@@ -100,7 +100,7 @@ if (-not (Test-Path $env:NIGHTMAIL_CONTRACTS_FILE)) {
 }
 $node = Get-Command node.exe -ErrorAction SilentlyContinue
 if ($null -eq $node) {
-    Write-Host 'ERROR: node.exe not found in PATH (Node 24 is required).'
+    Write-Host 'ERROR: node.exe not found in PATH (Node.js 24.12.0 or later is required).'
     exit 1
 }
 $env:NIGHTMAIL_NODE = $node.Source

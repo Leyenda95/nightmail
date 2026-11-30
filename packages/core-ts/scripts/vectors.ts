@@ -2,11 +2,11 @@
 // tests check them and the Rust core must reproduce them.
 //   node scripts/vectors.ts   → writes packages/test-vectors/crypto/{mailbox,request-auth,e2e-mail}.json
 //   (changing the format requires deliberately regenerating them; the spec is in that folder's README)
-import { createCipheriv, createHash, verify } from 'node:crypto';
+import { createCipheriv, createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { concatBytes, fromHex, toHex, uintBE } from '../src/bytes.ts';
-import { ed25519PublicKey, publicKeyObject, x25519PublicKey } from '../src/keys.ts';
+import { ed25519PublicKey, x25519PublicKey } from '../src/keys.ts';
 import {
   ENVELOPE_HEADER_LENGTH, ENVELOPE_SUITE, ENVELOPE_VERSION, MAILBOX_DOMAIN, MAX_ENVELOPE_LENGTH, NONCE_LENGTH, TAG_LENGTH,
   deriveMailboxKey, envelopeLengthFor, sealMailboxDeterministic, sealPadded,
@@ -26,6 +26,10 @@ import { NONCE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, canonicalHost, encode
 import {
   ED25519_LOW_ORDER, TRIVIAL_SIGNATURE, X25519_LOW_ORDER, X25519_NON_CANONICAL, sealWithHeader, x25519,
 } from '../test/fixtures.ts';
+import {
+  ED_BASE, ED_IDENTITY_POINT, L_ED25519, challenge, ed25519Scalar, edAdd, edDecode, edEncode, edMul, littleEndian,
+  littleEndianBytes, opensslAcceptsTrivialForgery, opensslVerify, plainVerify,
+} from '../test/ed25519-reference.ts';
 
 const VECTORS_DIR = new URL('../../test-vectors/crypto/', import.meta.url);
 export const MAILBOX_VECTORS_FILE = fileURLToPath(new URL('mailbox.json', VECTORS_DIR));
@@ -339,13 +343,21 @@ function nonCanonicalS(signature: Uint8Array): Uint8Array {
   return out;
 }
 
-/** First request for which an Ed25519 verifier that does not check the key accepts the trivial signature. */
+/**
+ * First request for which an Ed25519 verifier that does not check the key (`plainVerify`) accepts the
+ * trivial signature. Where OpenSSL is such a verifier (older OpenSSL, 3.5.4 tested) it must accept the same request,
+ * and it may never accept an earlier one (`opensslVerify` throws then).
+ */
 function forgeableRequest(lowOrderKey: Uint8Array): MailboxRequest {
-  const key = publicKeyObject('ed25519', lowOrderKey);
   // Works for at least 1 in 8 messages; the limit only prevents an endless loop if the encoding stops depending on the timestamp.
   for (let timestamp = 0; timestamp < 1000; timestamp++) {
     const request = { ...baseRequest, timestamp };
-    if (verify(null, encodeRequest(request), key, TRIVIAL_SIGNATURE)) return request;
+    const message = encodeRequest(request);
+    const byOpenssl = opensslVerify(lowOrderKey, message, TRIVIAL_SIGNATURE);
+    if (plainVerify(lowOrderKey, message, TRIVIAL_SIGNATURE)) {
+      if (opensslAcceptsTrivialForgery && !byOpenssl) throw new Error('OpenSSL and the plain verifier disagree');
+      return request;
+    }
   }
   throw new Error('no forgeable request found');
 }
@@ -636,28 +648,6 @@ function mailValidVectors() {
   });
 }
 
-const L_ED25519 = 2n ** 252n + 27742317777372353535851937790883648493n;
-const littleEndian = (bytes: Uint8Array) => bytes.reduceRight((acc, byte) => (acc << 8n) | BigInt(byte), 0n);
-
-function littleEndianBytes(value: bigint): Uint8Array {
-  const out = new Uint8Array(32);
-  for (let i = 0, rest = value; i < 32; i++, rest >>= 8n) out[i] = Number(rest & 0xffn);
-  return out;
-}
-
-/** The Ed25519 secret scalar `a` of a seed (RFC 8032 §5.1.5: SHA-512, low half, clamped). */
-function ed25519Scalar(secretKey: Uint8Array): bigint {
-  const h = Uint8Array.from(createHash('sha512').update(secretKey).digest().subarray(0, 32));
-  h[0]! &= 248;
-  h[31]! &= 127;
-  h[31]! |= 64;
-  return littleEndian(h);
-}
-
-/** k = SHA-512(R ‖ A ‖ M) mod L, with R and A as encoded (not reduced, not decoded). */
-const challenge = (r: Uint8Array, publicKey: Uint8Array, message: Uint8Array) =>
-  littleEndian(createHash('sha512').update(r).update(publicKey).update(message).digest()) % L_ED25519;
-
 /**
  * Valid Ed25519 equation with R = identity: S = k·a, k = SHA-512(R ‖ A ‖ M). Only the key holder can
  * build it. With the canonical encoding (`01 00 … 00`) OpenSSL accepts it and `verify_strict` does
@@ -669,59 +659,6 @@ function identityRSignature(secretKey: Uint8Array, message: Uint8Array, rBytes =
   return concatBytes(rBytes, littleEndianBytes((k * ed25519Scalar(secretKey)) % L_ED25519));
 }
 
-// Minimal edwards25519 arithmetic (extended coordinates, a = −1), only to build the mixed-order key
-// vectors: Node's crypto has no point operations. Variable time, test data only.
-const P_25519 = 2n ** 255n - 19n;
-type EdPoint = { x: bigint; y: bigint; z: bigint; t: bigint };
-const modP = (value: bigint) => ((value % P_25519) + P_25519) % P_25519;
-
-function powP(base: bigint, exponent: bigint): bigint {
-  let result = 1n;
-  for (let b = modP(base), e = exponent; e > 0n; e >>= 1n, b = (b * b) % P_25519) {
-    if (e & 1n) result = (result * b) % P_25519;
-  }
-  return result;
-}
-
-const invP = (value: bigint) => powP(value, P_25519 - 2n);
-const ED_D = modP(-121665n * invP(121666n));
-const SQRT_M1 = powP(2n, (P_25519 - 1n) / 4n);
-const ED_IDENTITY_POINT: EdPoint = { x: 0n, y: 1n, z: 1n, t: 0n };
-
-/** Unified addition (add-2008-hwcd-3), also valid for doubling. */
-function edAdd(p: EdPoint, q: EdPoint): EdPoint {
-  const a = modP((p.y - p.x) * (q.y - q.x)), b = modP((p.y + p.x) * (q.y + q.x));
-  const c = modP(2n * ED_D * p.t * q.t), d = modP(2n * p.z * q.z);
-  const e = b - a, f = d - c, g = d + c, h = b + a;
-  return { x: modP(e * f), y: modP(g * h), z: modP(f * g), t: modP(e * h) };
-}
-
-function edMul(scalar: bigint, point: EdPoint): EdPoint {
-  let result = ED_IDENTITY_POINT;
-  for (let n = scalar, add = point; n > 0n; n >>= 1n, add = edAdd(add, add)) {
-    if (n & 1n) result = edAdd(result, add);
-  }
-  return result;
-}
-
-function edDecode(bytes: Uint8Array): EdPoint {
-  const y = littleEndian(bytes) & (2n ** 255n - 1n);
-  const u = modP(y * y - 1n), v = modP(ED_D * y * y + 1n);
-  let x = powP(u * invP(v), (P_25519 + 3n) / 8n);
-  if (modP(v * x * x - u) !== 0n) x = modP(x * SQRT_M1);
-  if (modP(v * x * x - u) !== 0n) throw new Error('not a curve point');
-  if ((x & 1n) !== BigInt(bytes[31]! >> 7)) x = modP(-x);
-  return { x, y, z: 1n, t: modP(x * y) };
-}
-
-function edEncode(point: EdPoint): Uint8Array {
-  const zInverse = invP(point.z);
-  const out = littleEndianBytes(modP(point.y * zInverse));
-  out[31]! |= Number(modP(point.x * zInverse) & 1n) << 7;
-  return out;
-}
-
-const ED_BASE = edDecode(fromHex(`58${'66'.repeat(31)}`));
 // A point of order 8 (it is in the low-order list of README §2.1).
 const ED_TORSION_8 = edDecode(fromHex('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a'));
 
@@ -759,15 +696,23 @@ function mixedOrderSignature(payload: Uint8Array, multipleOf8: boolean): Uint8Ar
     const k = challenge(rBytes, mixedOrderSender.authPublicKey, message);
     if ((k % 8n === 0n) !== multipleOf8) continue;
     const signature = concatBytes(rBytes, littleEndianBytes((r + k * ed25519Scalar(mixedOrderSecretKey)) % L_ED25519));
-    const accepted = verify(null, message, publicKeyObject('ed25519', mixedOrderSender.authPublicKey), signature);
-    if (accepted !== multipleOf8) throw new Error('the plain verifier does not give the expected verdict');
+    const publicKey = mixedOrderSender.authPublicKey;
+    if (plainVerify(publicKey, message, signature) !== multipleOf8 || opensslVerify(publicKey, message, signature) !== multipleOf8) {
+      throw new Error('the plain verifier does not give the expected verdict');
+    }
     return signature;
   }
 }
 
-/** The vector only proves something if a plain Ed25519 verifier (OpenSSL) accepts the signature. */
+/**
+ * The vector only proves something if a plain Ed25519 verifier (one that does not check the key or R)
+ * accepts the signature. Checked with `plainVerify`, whatever this platform's OpenSSL does, and also
+ * with OpenSSL when it is such a verifier (older OpenSSL, 3.5.4 tested, see `opensslAcceptsTrivialForgery`).
+ */
 function acceptedByPlainVerifier(publicKey: Uint8Array, payload: Uint8Array, signature: Uint8Array): Uint8Array {
-  if (!verify(null, concatBytes(MAIL_DOMAIN_BYTES, payload), publicKeyObject('ed25519', publicKey), signature)) {
+  const message = concatBytes(MAIL_DOMAIN_BYTES, payload);
+  const byOpenssl = opensslVerify(publicKey, message, signature);
+  if (!plainVerify(publicKey, message, signature) || (opensslAcceptsTrivialForgery && !byOpenssl)) {
     throw new Error('the plain verifier rejects this vector: it would test nothing');
   }
   return signature;

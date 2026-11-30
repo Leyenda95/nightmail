@@ -20,7 +20,7 @@ set +u
 # shellcheck disable=SC1091
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null && nvm use >/dev/null
 set -u
-command -v node >/dev/null || { echo "ERROR: node not found (Node 24, see .nvmrc)."; exit 1; }
+command -v node >/dev/null || { echo "ERROR: node not found (Node.js 24.12.0 or later, see .nvmrc)."; exit 1; }
 
 # With Docker Desktop (WSL), start it if it is stopped.
 # shellcheck source=tools/dev/docker-desktop.sh

@@ -6,7 +6,9 @@ import {
   isUsableAuthPublicKey, publicKeyObject, x25519PublicKey,
 } from '../src/keys.ts';
 import { fromHex, toHex } from '../src/bytes.ts';
+import { ed25519Sign } from '../src/request-auth.ts';
 import { ED25519_LOW_ORDER, TRIVIAL_SIGNATURE, X25519_NON_CANONICAL } from './fixtures.ts';
+import { isSmallOrderPoint, opensslAcceptsTrivialForgery, opensslVerify, plainVerify } from './ed25519-reference.ts';
 
 test('x25519PublicKey reproduces RFC 7748 §6.1', () => {
   const alice = fromHex('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a');
@@ -48,12 +50,43 @@ test('isLowOrderEd25519PublicKey recognises the 14 low-order encodings', () => {
   for (const hex of ED25519_LOW_ORDER) assert.equal(isLowOrderEd25519PublicKey(fromHex(hex)), true, hex);
 });
 
-test('the listed keys really are low order: OpenSSL accepts a trivial signature for them', () => {
-  // With a low-order key, the signature (R = identity, S = 0) verifies for at least 1 in 8 messages.
+test('the listed keys really are low order: 8·A is the identity and a plain verifier accepts a trivial signature', () => {
+  // With a low-order key, the signature (R = identity, S = 0) verifies for at least 1 in 8 messages in a
+  // verifier that does not check the key. Older OpenSSL (3.5.4 tested) is one. Newer OpenSSL (3.5.9 tested) refuses these keys.
   for (const hex of ED25519_LOW_ORDER) {
-    const key = publicKeyObject('ed25519', fromHex(hex));
-    const forged = Array.from({ length: 200 }, (_, i) => i).some((i) => verify(null, Buffer.from([i]), key, TRIVIAL_SIGNATURE));
-    assert.ok(forged, hex);
+    const key = fromHex(hex);
+    assert.equal(isSmallOrderPoint(key), true, hex);
+    const messages = Array.from({ length: 200 }, (_, i) => Buffer.from([i]));
+    assert.ok(messages.some((message) => plainVerify(key, message, TRIVIAL_SIGNATURE)), hex);
+    // opensslVerify throws if OpenSSL accepts a signature the plain verifier rejects.
+    const byOpenssl = messages.filter((message) => opensslVerify(key, message, TRIVIAL_SIGNATURE)).length;
+    if (opensslAcceptsTrivialForgery) {
+      assert.equal(byOpenssl, messages.filter((message) => plainVerify(key, message, TRIVIAL_SIGNATURE)).length, hex);
+    } else {
+      assert.equal(byOpenssl, 0, hex);
+    }
+  }
+});
+
+test('the plain verifier is a real Ed25519 verifier: it agrees with RFC 8032 and with OpenSSL on normal keys', () => {
+  const seed = fromHex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60');
+  const key = ed25519PublicKey(seed);
+  const signature = fromHex(
+    'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b',
+  );
+  assert.equal(plainVerify(key, new Uint8Array(0), signature), true, 'RFC 8032 §7.1 test 1');
+  assert.equal(verify(null, new Uint8Array(0), publicKeyObject('ed25519', key), signature), true);
+  for (const offset of [0, 31, 32, 63]) {
+    const altered = Uint8Array.from(signature);
+    altered[offset]! ^= 0x01;
+    assert.equal(plainVerify(key, new Uint8Array(0), altered), false, `byte ${offset}`);
+  }
+  assert.equal(plainVerify(key, new Uint8Array(1), signature), false, 'another message');
+  assert.equal(plainVerify(key, new Uint8Array(0), TRIVIAL_SIGNATURE), false, 'the trivial signature with a normal key');
+  for (let i = 0; i < 20; i++) {
+    const secret = generateSecretKey(), message = Buffer.from([i]);
+    assert.equal(isSmallOrderPoint(ed25519PublicKey(secret)), false);
+    assert.equal(plainVerify(ed25519PublicKey(secret), message, ed25519Sign(secret, message)), true);
   }
 });
 

@@ -1,4 +1,4 @@
-# One command on Windows from a fresh clone to an open NightMail window. Needs Node.js 24 and Docker Desktop.
+# One command on Windows from a fresh clone to an open NightMail window. Needs Node.js 24.12.0 or later and Docker Desktop.
 #
 #   npm run demo:windows                  # or: powershell -ExecutionPolicy Bypass -File tools\dev\demo.ps1
 #   npm run demo:windows -- -Check        # only check the prerequisites, change nothing
@@ -149,10 +149,10 @@ function Miss([string]$Name, [string]$Detail, [string[]]$Help = @()) {
 $nodeWant = (Get-Content (Join-Path $Repo '.nvmrc') -Raw).Trim().TrimStart('v')
 if (Get-Command node.exe -ErrorAction SilentlyContinue) {
     $v = (& node.exe -v).Trim().TrimStart('v')
-    if ($v.Split('.')[0] -eq $nodeWant.Split('.')[0] -and (Test-Version $v $nodeWant)) { Ok 'node' $v }
-    else { Miss 'node' "found $v, need $nodeWant or a later $($nodeWant.Split('.')[0]).x" @('https://nodejs.org/en/download') }
+    if (Test-Version $v $nodeWant) { Ok 'node' $v }
+    else { Miss 'node' "found $v, need $nodeWant or later" @('https://nodejs.org/en/download') }
 } else {
-    Miss 'node' "need $nodeWant" @('https://nodejs.org/en/download')
+    Miss 'node' "need $nodeWant or later" @('https://nodejs.org/en/download')
 }
 if (Get-Command npm.cmd -ErrorAction SilentlyContinue) { Ok 'npm' (& npm.cmd -v) } else { Miss 'npm' 'comes with Node' @('Install Node (see above)') }
 

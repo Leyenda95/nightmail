@@ -2,7 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\dev\build.ps1 [-TargetDir <folder>] [-Jobs <n>]
 #
-# Requires Rust (MSVC) 1.90 or later, Node 24, Visual Studio Build Tools, WebView2, Strawberry Perl
+# Requires Rust (MSVC) 1.90 or later, Node.js 24.12.0 or later, Visual Studio Build Tools, WebView2, Strawberry Perl
 # (the OpenSSL build for the encrypted database needs it), npm ci in this checkout, and
 # vendor\base-styles (from tools/vendor-base-styles.sh, or copied from a Linux/WSL checkout).
 # Always build with the app window closed: a running executable cannot be overwritten.

@@ -70,10 +70,10 @@ miss() {
 
 if command -v node >/dev/null; then
   v="$(node -v | tr -d v)"
-  if [ "${v%%.*}" = "${NODE_WANT%%.*}" ] && version_ge "$v" "$NODE_WANT"; then ok node "$v"
-  else miss node "found $v, need $NODE_WANT or a later ${NODE_WANT%%.*}.x" "With nvm: nvm install (reads .nvmrc). Or https://nodejs.org/en/download"; fi
+  if version_ge "$v" "$NODE_WANT"; then ok node "$v"
+  else miss node "found $v, need $NODE_WANT or later" "With nvm: nvm install (reads .nvmrc). Or https://nodejs.org/en/download"; fi
 else
-  miss node "need $NODE_WANT" "Install nvm (https://github.com/nvm-sh/nvm#installing-and-updating), then: nvm install"
+  miss node "need $NODE_WANT or later" "Install nvm (https://github.com/nvm-sh/nvm#installing-and-updating), then: nvm install"
 fi
 if command -v npm >/dev/null; then ok npm "$(npm -v)"; else miss npm "comes with Node" "Install Node (see above)"; fi
 if command -v git >/dev/null; then ok git "$(git --version | awk '{print $3}')"

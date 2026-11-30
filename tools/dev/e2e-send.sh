@@ -10,7 +10,7 @@
 # Each new profile takes a plan from the Issuer, which gives 3 free plans per IP and day (then the simulated card,
 # 3 more): with --keep, runs after the first one create no addresses and take seconds.
 #
-# Needs the stack running (tools/dev/up.sh: devnet, payer, mail server with its Issuer and relayer) and Node 24 (nvm).
+# Needs the stack running (tools/dev/up.sh: devnet, payer, mail server with its Issuer and relayer) and Node.js 24.12.0 or later (nvm).
 # It does not stop or restart anything of the stack, and never touches the app's own profiles.
 # If the stack's mail server predates the delivery route (POST /v1/box/<addrKey>/deliver), or with --own-server, it
 # starts apps/server/test/serve-mail-server.ts (the same server code, without Issuer, relayer or payer) on free
@@ -34,8 +34,8 @@ set +u
 # shellcheck disable=SC1091
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null && nvm use >/dev/null
 set -u
-command -v node >/dev/null || { echo "ERROR: node not found (Node 24, see .nvmrc)."; exit 1; }
-[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 24 ] || { echo "ERROR: Node 24 or later is needed."; exit 1; }
+command -v node >/dev/null || { echo "ERROR: node not found (Node.js 24.12.0 or later, see .nvmrc)."; exit 1; }
+[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 24 ] || { echo "ERROR: Node.js 24.12.0 or later is needed."; exit 1; }
 command -v cargo >/dev/null || { echo "ERROR: cargo not found."; exit 1; }
 
 up() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }

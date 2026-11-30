@@ -75,7 +75,7 @@ NightMail runs on a local Midnight network in Docker.
 
 ### Windows
 
-You need Git, Node.js 24 (24.12.0 or later) and Docker Desktop (running, or it is started for you).
+You need Git, Node.js 24.12.0 or later (tested on Node 24 and Node 26) and Docker Desktop (running, or it is started for you).
 
 ```powershell
 git clone https://github.com/Leyenda95/nightmail.git
@@ -91,7 +91,7 @@ Alternative with WSL (Ubuntu) instead of the backend in Docker: clone to `C:\nig
 
 ### Linux or WSL
 
-You need Git, Node.js 24 (24.12.0 or later) and Docker.
+You need Git, Node.js 24.12.0 or later (tested on Node 24 and Node 26) and Docker.
 
 ```bash
 git clone https://github.com/Leyenda95/nightmail.git
@@ -260,7 +260,7 @@ bash tools/dev/down.sh                   # stops the payer and the server (add -
 
 Native Windows app by hand, only if you do not use `npm run demo:windows`. It expects a WSL copy at `~/nightmail` in the default WSL distribution, already set up as above.
 
-1. Set up mirrored networking, so that the WSL ports answer on Windows: add `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` and run `wsl --shutdown`. Install on Windows Node 24, Rust (MSVC) 1.90 or later, Visual Studio Build Tools, WebView2 and [Strawberry Perl](https://strawberryperl.com).
+1. Set up mirrored networking, so that the WSL ports answer on Windows: add `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` and run `wsl --shutdown`. Install on Windows Node.js 24.12.0 or later, Rust (MSVC) 1.90 or later, Visual Studio Build Tools, WebView2 and [Strawberry Perl](https://strawberryperl.com).
 2. In the Windows copy, run `npm ci` and copy `vendor/base-styles` and `contracts/managed` into it from the WSL copy. In WSL, run `bash tools/dev/up.sh`.
 3. On Windows, with the app closed:
 

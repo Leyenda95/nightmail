@@ -190,7 +190,7 @@ Field rules. Anything that breaks them **is neither signed nor verified**. Nothi
 
 ### 2.1 Signature verification (server)
 
-1. Reject if the public key is not usable (`isUsableAuthPublicKey`): 32 bytes, canonical `y` and **not low order**. The low-order keys are the 14 encodings in `lowOrderPublicKeys`: 7 values of `y`, with and without the sign bit. With a low-order key, the trivial signature (`R` = identity, `S` = 0) is valid for one message in a few, and OpenSSL accepts it. The `invalid` vectors described as "low-order key" are requests where this happens. The server also drops such addresses when it syncs the registry.
+1. Reject if the public key is not usable (`isUsableAuthPublicKey`): 32 bytes, canonical `y` and **not low order**. The low-order keys are the 14 encodings in `lowOrderPublicKeys`: 7 values of `y`, with and without the sign bit. With a low-order key, the trivial signature (`R` = identity, `S` = 0) is valid for one message in a few, and a plain verifier (for example OpenSSL 3.5.4) accepts it. Newer OpenSSL (3.5.9 tested) refuses it by itself. The `invalid` vectors described as "low-order key" are requests where this happens. The server also drops such addresses when it syncs the registry.
 2. Verify Ed25519 over the canonical encoding. Signatures whose length is not 64, and those with a non-canonical `S` (`S ≥ L`), are rejected.
 3. Any malformed input (key, signature or field) gives "invalid signature", without throwing a different error.
 
@@ -524,7 +524,7 @@ Applying the rules:
       3. look it up in the registry (`resolve_sender`);
       4. verify with that answer (`sender_resolver` / `senderResolverFor` and `open_mail` / `openMail`).
    3. The key is usable (`isUsableAuthPublicKey`, §2.1), and the signature is valid under the rules of `ed25519-dalek`'s `verify_strict`: canonical `S`, `R` compared byte for byte, and neither `R` nor the key of low order.
-      - OpenSSL does not reject a low-order `R`. A key holder can build a signature with `R` = identity that OpenSSL accepts. The TypeScript version adds that check to give the same verdict as Rust.
+      - Older OpenSSL (3.5.4 tested) does not reject a low-order `R`. A key holder can build a signature with `R` = identity that it accepts. Newer OpenSSL (3.5.9 tested) rejects it. The TypeScript version adds that check to give the same verdict as Rust.
       - Both check **without the cofactor** (`S·B = R + k·A`). Take a key with a small-order component (`A = a·B + T`, `T` of order 8; it is usable because it is not low order). A signature by its owner is valid only if 8 divides `k`, the same on both sides (vectors `mixedOrderKey`).
       - A verifier **with** the cofactor would accept all of them. Another implementation must verify without it to give the same verdict.
 4. **Result**: `messageId`, date, sender (`addrKey` and text) with **sender verified: yes/no**, recipient, subject and body. As "From", only the verified address may be shown as genuine, never unverified text from the mail.
@@ -564,7 +564,7 @@ The receiver keeps a single mail per (sender `addrKey`, `messageId`): the server
   - the same with `R` = identity written another way (`y = p + 1`, non-canonical, and with the sign bit set: a verifier that decoded `R` and compared points would accept them);
   - low-order key with the trivial signature.
 
-  The generator checks that a plain Ed25519 verifier with no extra rules (OpenSSL) accepts the canonical `R` = identity and the trivial signature. Otherwise those vectors would prove nothing.
+  The generator checks that a plain Ed25519 verifier with no extra rules (`packages/core-ts/test/ed25519-reference.ts`, and also OpenSSL when this platform's OpenSSL accepts the trivial signature) accepts the canonical `R` = identity and the trivial signature. Otherwise those vectors would prove nothing.
 - `mixedOrderKey[]`: mails from the address with the mixed-component key, with `plaintext`, `mail` and the expected `senderVerified`. One has `k` a multiple of 8 (**yes**) and another does not (**no**; with the cofactor it would be accepted). The generator checks that OpenSSL gives the same verdict.
 - `openFailures[]`: `plaintext` that must give the error:
   - empty, magic only, another magic;

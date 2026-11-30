@@ -9,6 +9,7 @@ import type { MailboxRequest } from '../src/request-auth.ts';
 import { ed25519PublicKey, publicKeyObject } from '../src/keys.ts';
 import { fromHex, toHex } from '../src/bytes.ts';
 import { ED25519_LOW_ORDER, TRIVIAL_SIGNATURE } from './fixtures.ts';
+import { opensslAcceptsTrivialForgery, opensslVerify, plainVerify } from './ed25519-reference.ts';
 
 const authSk = fromHex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60');
 const authPk = ed25519PublicKey(authSk);
@@ -193,17 +194,25 @@ test('verifyRequest rejects a key with a non-canonical y', () => {
   assert.equal(verifyRequest(fromHex(`f0${'ff'.repeat(31)}`), base, signature), false);
 });
 
-test('verifyRequest rejects low-order keys even though OpenSSL accepts the trivial signature', () => {
-  let demonstrated = 0;
+test('verifyRequest rejects low-order keys even though a plain verifier accepts the trivial signature', () => {
+  // Older OpenSSL (3.5.4 tested) is such a plain verifier. Newer OpenSSL (3.5.9 tested) refuses these keys by itself. The list
+  // must reject them on every platform, so the forgery is shown with `plainVerify`, not with OpenSSL.
   for (const hex of ED25519_LOW_ORDER) {
     const lowKey = fromHex(hex);
+    let demonstrated = 0;
     for (let t = 0; t < 200; t++) {
       const request = { ...base, timestamp: t };
       assert.equal(verifyRequest(lowKey, request, TRIVIAL_SIGNATURE), false, hex);
-      if (rawVerify(null, encodeRequest(request), publicKeyObject('ed25519', lowKey), TRIVIAL_SIGNATURE)) demonstrated++;
+      const message = encodeRequest(request);
+      // opensslVerify throws if OpenSSL accepts a signature the plain verifier rejects.
+      const byOpenssl = opensslVerify(lowKey, message, TRIVIAL_SIGNATURE);
+      if (plainVerify(lowKey, message, TRIVIAL_SIGNATURE)) {
+        demonstrated++;
+        assert.equal(byOpenssl, opensslAcceptsTrivialForgery, hex);
+      }
     }
+    assert.ok(demonstrated > 0, `${hex}: without the list, these forged signatures would be accepted`);
   }
-  assert.ok(demonstrated >= ED25519_LOW_ORDER.length, 'without the list, these forged signatures would be accepted');
 });
 
 test('isWithinTimeWindow: ±60 s tolerance, bounds included', () => {

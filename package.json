@@ -5,7 +5,7 @@
   "description": "Private email provider on Midnight: not even the operator knows which addresses are yours",
   "type": "module",
   "engines": {
-    "node": ">=24.12.0 <25"
+    "node": ">=24.12.0"
   },
   "workspaces": [
     "apps/desktop",

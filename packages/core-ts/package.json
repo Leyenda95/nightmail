@@ -5,7 +5,7 @@
   "description": "Shared NightMail cryptography in TypeScript: mailbox encryption and signing of mailbox requests",
   "type": "module",
   "engines": {
-    "node": ">=24.12.0 <25"
+    "node": ">=24.12.0"
   },
   "exports": {
     ".": "./src/index.ts",
