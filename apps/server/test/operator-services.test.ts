@@ -64,6 +64,31 @@ test('starts the Issuer and the relayer on their ports and closes them', async (
   await assert.rejects(post(services.issuerPort, '/v1/nada', {}));
 });
 
+test('the test NIGHT faucet is served only when asked for (local devnet) and the payer can send NIGHT', async (t) => {
+  const NIGHT_TO = { address: `mn_addr_undeployed1${'q'.repeat(58)}` };
+  let sent!: (address: string) => void;
+  let sends = 0;
+  const sentTo = new Promise<string>((resolve) => { sent = resolve; });
+  const setup = await prepare([]);
+  const payer: OperatorPayer = {
+    ...setup.payer,
+    sendNight: async (address) => { sends += 1; sent(address); return { status: 200, body: { status: 'sent', txHash: 'ab'.repeat(32) } }; },
+  };
+  const logs: string[] = [];
+  const on = await startOperatorServices({ dataDir: tempDir(t), registry: REGISTRY, log: capturingLogger(logs), setup: { ...setup, payer }, nightFaucet: true });
+  t.after(() => on.close());
+  assert.equal(await post(on.issuerPort, '/v1/faucet/night', NIGHT_TO), 202);
+  assert.ok(logs.some((l) => /test NIGHT faucet on \(local devnet\), at most 20 per hour/.test(l)));
+  const off = await startOperatorServices({ dataDir: tempDir(t), registry: REGISTRY, log: capturingLogger([]), setup: { ...setup, payer } });
+  t.after(() => off.close());
+  assert.equal(await post(off.issuerPort, '/v1/faucet/night', NIGHT_TO), 404, 'not on another network');
+  const noSend = await startOperatorServices({ dataDir: tempDir(t), registry: REGISTRY, log: capturingLogger([]), setup, nightFaucet: true });
+  t.after(() => noSend.close());
+  assert.equal(await post(noSend.issuerPort, '/v1/faucet/night', NIGHT_TO), 404, 'a payer client without sendNight');
+  assert.equal(await sentTo, NIGHT_TO.address, 'the background send reached the payer');
+  assert.equal(sends, 1, 'only the faucet that is on sends');
+});
+
 for (const [name, health, error] of [
   ['pays for ANOTHER registry', { status: 200, body: { ready: true, contract: 'cd'.repeat(32) } }, /another registry contract/],
   ['is ready but without a registry (started before the deployment)', { status: 200, body: { ready: true, contract: null } }, /no registry contract/],

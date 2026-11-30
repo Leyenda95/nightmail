@@ -53,6 +53,7 @@ export default {
         'Parte de los datos guardados de la cartera no se ha podido usar. Puede tardar más que otras veces.',
       ),
       addressReady: stage('Dirección lista', null),
+      requestingNight: stage('Pidiendo el NIGHT de prueba', null),
       recovering: stage('Buscando tus bonos en Midnight', 'Tu frase semilla ya está guardada y cifrada en este dispositivo.'),
     },
     bonoReady: stage('Bono confirmado', null),

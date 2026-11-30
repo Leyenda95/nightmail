@@ -5,11 +5,14 @@ import { NO_EXPIRY, Plan } from '@nightmail/midnight';
 import { Transaction } from '@midnightntwrk/ledger-v9';
 import { guaranteedOnly, relayProblem } from '../chain/relayable.ts';
 import { readRegistryAddress, type ServerConfig } from '../config.ts';
-import { openChain, type Chain } from '../chain/midnight.ts';
+import { openChain, refusedByNode, type Chain } from '../chain/midnight.ts';
 import { hasBonoLeaf, registryWitnesses, type RegistryPrivateState } from '../chain/registry.ts';
 import type { OperatorWallet } from '../wallet/operatorWallet.ts';
+import { parseUndeployedAddress, transferNight } from '../wallet/sendNight.ts';
 import { loadOrCreateSecret } from '../wallet/storage.ts';
-import { InvalidTransactionError, type PayerLog, type PayerPorts, type RegistryPort } from './payer.ts';
+import {
+  InvalidAddressError, InvalidTransactionError, NightUnknownError, type NightPort, type PayerLog, type PayerPorts, type RegistryPort,
+} from './payer.ts';
 
 /** The data dir doesn't match the chain (operator key, contract); restarting won't fix it. */
 export class PayerConfigError extends Error {}
@@ -83,6 +86,36 @@ export async function openPayerPorts(config: ServerConfig, wallet: OperatorWalle
     },
     send: (tx, beforeSubmit, onInBlock) => chain.send(tx, beforeSubmit, onInBlock),
     registry: await openRegistry(config, chain, log),
+    night: config.network === 'undeployed' ? nightPort(wallet) : null,
     close: () => following.unsubscribe(),
+  };
+}
+
+/**
+ * NIGHT transfers from the operator wallet (sendNight.ts). Only wired on the local devnet.
+ *
+ * No time limit of its own: the transfer cannot be cancelled once started, so the queue job waits for it, and the
+ * next wallet spend never runs beside it. If it hangs (the wallet waits for 'Finalized' on a subscription that is not
+ * recreated on reconnect, see sendPrepared in chain/midnight.ts), the payer's job deadline (withDeadline, onStuck)
+ * restarts the payer, as for any other stuck job. A failure after the submission started, other than the node
+ * refusing it on arrival, may still have landed: NightUnknownError.
+ */
+export function nightPort(wallet: OperatorWallet, transfer: typeof transferNight = transferNight): NightPort {
+  return {
+    send: async (address, amount) => {
+      let receiver;
+      try {
+        receiver = parseUndeployedAddress(address);
+      } catch {
+        throw new InvalidAddressError('not an unshielded local devnet address');
+      }
+      let submitting = false;
+      try {
+        return await transfer(wallet, receiver, amount, () => { submitting = true; });
+      } catch (e) {
+        if (submitting && !refusedByNode(e)) throw new NightUnknownError('NIGHT transfer submitted with no known result', { cause: e });
+        throw e;
+      }
+    },
   };
 }

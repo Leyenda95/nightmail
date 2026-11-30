@@ -28,6 +28,10 @@ token: string,
  */
 faucet: boolean, 
 /**
+ * The NightMail server of this network gives out test NIGHT (local devnet only, `request_night`).
+ */
+nightFaucet: boolean, 
+/**
  * The background registration of NIGHT for DUST generation that the app does on its own.
  */
 dustSetup: DustSetup, };

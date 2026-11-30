@@ -13,30 +13,30 @@ import { tempDir } from './temp-dir.ts';
 const ID = '1a'.repeat(32);
 const CONTRACT = 'c0'.repeat(32);
 const CONFIG: IssuerConfig = {
-  port: 0, captchaToken: 'cap', cardToken: 'card', trustedProxy: false, globalPerHour: 100, maxPending: 100,
+  port: 0, captchaToken: 'cap', cardToken: 'card', trustedProxy: false, globalPerHour: 100, maxPending: 100, nightPerHour: 20,
 };
 
 test('loadIssuerConfig: demo defaults', () => {
   assert.deepEqual(loadIssuerConfig({}), {
     port: 8788, captchaToken: 'nightmail-demo-captcha', cardToken: 'tok_nightmail_demo',
-    trustedProxy: false, globalPerHour: 100, maxPending: 100,
+    trustedProxy: false, globalPerHour: 100, maxPending: 100, nightPerHour: 20,
   });
 });
 
 test('loadIssuerConfig: everything can be changed through the environment', () => {
   const env = {
     NIGHTMAIL_ISSUER_PORT: '9000', NIGHTMAIL_ISSUER_CAPTCHA_TOKEN: 'a', NIGHTMAIL_ISSUER_CARD_TOKEN: 'b', NIGHTMAIL_ISSUER_TRUSTED_PROXY: '1',
-    NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR: '40', NIGHTMAIL_ISSUER_MAX_PENDING: '30',
+    NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR: '40', NIGHTMAIL_ISSUER_MAX_PENDING: '30', NIGHTMAIL_ISSUER_NIGHT_PER_HOUR: '5',
   };
   assert.deepEqual(loadIssuerConfig(env), {
-    port: 9000, captchaToken: 'a', cardToken: 'b', trustedProxy: true, globalPerHour: 40, maxPending: 30,
+    port: 9000, captchaToken: 'a', cardToken: 'b', trustedProxy: true, globalPerHour: 40, maxPending: 30, nightPerHour: 5,
   });
   assert.equal(loadIssuerConfig({ NIGHTMAIL_ISSUER_TRUSTED_PROXY: '0' }).trustedProxy, false);
 });
 
 test('loadIssuerConfig: invalid values throw with the variable name', () => {
   for (const port of ['0', '65536', 'abc', '80.5', '']) assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_PORT: port }), /NIGHTMAIL_ISSUER_PORT/, port);
-  for (const name of ['NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR', 'NIGHTMAIL_ISSUER_MAX_PENDING']) {
+  for (const name of ['NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR', 'NIGHTMAIL_ISSUER_MAX_PENDING', 'NIGHTMAIL_ISSUER_NIGHT_PER_HOUR']) {
     for (const value of ['0', '-1', '1.5', 'x', '']) assert.throws(() => loadIssuerConfig({ [name]: value }), new RegExp(name), `${name}=${value}`);
   }
   for (const value of ['', 'yes', 'true', '2']) assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_TRUSTED_PROXY: value }), /NIGHTMAIL_ISSUER_TRUSTED_PROXY/, value);

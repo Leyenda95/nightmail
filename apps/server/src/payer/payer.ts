@@ -1,6 +1,7 @@
-// The payer: the only thing that spends the operator's DUST. Two operations, through one serial queue:
+// The payer: the only thing that spends the operator's DUST. Its operations, through one serial queue:
 //   relay         pays for a transaction a client proved (balances DUST only)
 //   issue         issues a `bono` leaf (issueBono), idempotent per id
+//   sendNight     local devnet only: sends test NIGHT from the operator wallet (the app's faucet button)
 // No network or SDK here: wallet and chain come in through `PayerPorts` (ports.ts wires the real ones,
 // tests use doubles). Results never carry SDK messages, only fixed codes; details go to the operator log.
 //
@@ -55,7 +56,24 @@ export type PayerPorts = {
   send(tx: Prepared, beforeSubmit: (sent: SentTx) => void | Promise<void>, onInBlock?: OnInBlock): Promise<Outcome>;
   /** null if no contracts are deployed on this network yet (only relay works). */
   registry: RegistryPort | null;
+  /** NIGHT transfers from the operator wallet: only on the local devnet (undeployed), null or absent elsewhere. */
+  night?: NightPort | null;
 };
+
+export type NightPort = {
+  /**
+   * Sends `amount` base units of unshielded NIGHT to `address` and returns the tx id once final. Throws
+   * InvalidAddressError if the address is not an unshielded address of this network (nothing is sent then), and
+   * NightUnknownError if it was submitted but its result is unknown (it may still land).
+   */
+  send(address: string, amount: bigint): Promise<string>;
+};
+
+/** Not an unshielded NIGHT address of the payer's network. */
+export class InvalidAddressError extends Error {}
+
+/** The NIGHT transfer was submitted but its result is unknown: it may be in a block, and it may hold DUST coins. */
+export class NightUnknownError extends Error {}
 
 export type PayerLimits = {
   /** Hard hourly DUST caps (base units), one for relay and one for issue. */
@@ -72,10 +90,12 @@ export type PayerLog = { info(message: string): void; warn(message: string): voi
 /**
  * Why an operation was not served. `fee-over-cap`: the estimated fee alone exceeds the hourly cap (it
  * will never be paid under that cap). `indexer-behind`: the indexer lags too far to tell whether the leaf
- * is in the tree. `stopping`: the process is shutting down.
+ * is in the tree. `stopping`: the process is shutting down. `night-unknown`: the NIGHT transfer was submitted but its
+ * result is unknown (it may still land), so the caller must not send it again.
  */
 export type PayerError =
   | { error: 'invalid-tx' | 'no-contract' | 'id-conflict' | 'queue-full' | 'fee-over-cap' | 'stopping' | 'internal' }
+  | { error: 'no-faucet' | 'invalid-address' | 'night-unknown' }
   | { error: 'not-relayable'; reason: RelayProblem }
   | { error: 'dust-cap' | 'indexer-behind'; retryAfterS: number }
   | { error: 'dust-unavailable'; transient: boolean; retryAfterS: number };
@@ -92,6 +112,8 @@ export type IssueResult =
   | { status: 'already-issued' }
   | { status: 'pending'; txHash: string; retryAfterS: number }
   | Failed;
+/** The NIGHT transfer is final. */
+export type NightResult = { status: 'sent'; txHash: string };
 
 export type Health = {
   ready: boolean;
@@ -276,6 +298,32 @@ export class Payer {
     return this.enqueue('issue', () => this.issueNow(registry, id, plan));
   }
 
+  /**
+   * Local devnet faucet: sends `amount` NIGHT base units to `address` from the operator wallet, through the same
+   * queue as every other spend, and answers once the transfer is final. Not idempotent: the caller (the issuer's
+   * faucet) asks once per address. Its fee is not counted against the relay or issue caps. A transfer submitted with
+   * no known result is `night-unknown` and, like any other send of unknown result, may keep DUST coins reserved.
+   */
+  sendNight(address: string, amount: bigint): Promise<NightResult | PayerError> {
+    const night = this.ports.night;
+    if (!night) return Promise.resolve({ error: 'no-faucet' });
+    return this.enqueue('night', async (): Promise<NightResult | PayerError> => {
+      const wallet = this.ports.status();
+      if (!wallet.synced || wallet.dustCoins === 0) return this.dustUnavailable('night', 'not synced or no DUST coins');
+      try {
+        const txHash = await night.send(address, amount);
+        this.log.info(`night: sent ${amount} units, tx ${txHash}`);
+        return { status: 'sent', txHash };
+      } catch (e) {
+        if (e instanceof InvalidAddressError) return { error: 'invalid-address' };
+        if (!(e instanceof NightUnknownError)) throw e;
+        this.lastUnknownAt = this.now();
+        this.log.warn(`night: sent but the result is unknown: ${describe(e.cause ?? e)}`);
+        return { error: 'night-unknown' };
+      }
+    });
+  }
+
   private async issueNow(registry: RegistryPort, id: string, plan: IssuePlan): Promise<IssueResult | PayerError> {
     const idBytes = fromHex(id, 32, 'id');
     const indexed = await this.indexedTime(registry);
@@ -423,14 +471,14 @@ export class Payer {
     }
   }
 
-  private dustUnavailable(kind: Kind, detail: string | undefined): PayerError {
+  private dustUnavailable(kind: Kind | 'night', detail: string | undefined): PayerError {
     const transient = this.now() - this.lastUnknownAt < UNKNOWN_HOLD_MS;
     this.log.warn(`${kind}: the wallet could not pay${transient ? ' (DUST may be reserved by a send of unknown result)' : ''}: ${detail ?? ''}`);
     return { error: 'dust-unavailable', transient, retryAfterS: RETRY_AFTER_S };
   }
 
   /** Runs through the serial queue. Failures never leak their message: 'internal' to the caller, details to the log. */
-  private enqueue<T extends object>(kind: Kind, job: () => Promise<T | PayerError>): Promise<T | PayerError> {
+  private enqueue<T extends object>(kind: Kind | 'night', job: () => Promise<T | PayerError>): Promise<T | PayerError> {
     return this.queue.run(() => this.withDeadline(kind, job)).catch((e: unknown): PayerError => {
       if (e instanceof QueueFullError) return { error: 'queue-full' };
       if (e instanceof QueueStoppedError) return { error: 'stopping' };
@@ -440,7 +488,7 @@ export class Payer {
   }
 
   /** Past the deadline, warns once (onStuck) without aborting the job: it may be mid-submit. */
-  private async withDeadline<T>(kind: Kind, job: () => Promise<T>): Promise<T> {
+  private async withDeadline<T>(kind: Kind | 'night', job: () => Promise<T>): Promise<T> {
     const timer = setTimeout(() => {
       this.log.warn(`${kind}: still running after ${Math.round(this.jobDeadlineMs / 1000)} s: stuck, the queue is blocked`);
       this.onStuck();

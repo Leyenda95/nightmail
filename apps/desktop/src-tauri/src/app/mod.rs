@@ -32,11 +32,11 @@ use crate::mail::parser::{Breaker, parse_once};
 use crate::mail::send::Outbox;
 use crate::mail::sync::{MailSync, SyncTarget};
 use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
-use crate::orchestrator::ports::SystemEnv;
+use crate::orchestrator::ports::{IssuerError, SystemEnv};
 use crate::orchestrator::sidecar::SidecarChain;
 use crate::orchestrator::{
     AddressView, BonoInfo, Deps, NameCheck, OrchError, OrchEvent, Orchestrator, OrchestratorConfig, PendingSlot,
-    ResumeReport, RetryHint, RetryPolicy, ServerParts, SlotId, sync_target, tracked,
+    Progress, ResumeReport, RetryHint, RetryPolicy, ServerParts, SlotId, sync_target, tracked,
 };
 use crate::recovery::RecoveryReport;
 use crate::store::{BonoStatus, LocalStore, SlotStatus, StoreScope};
@@ -47,6 +47,26 @@ pub use send::{SentDetail, SentQuery, SentView};
 pub use views::*;
 
 pub type RealOrchestrator = Orchestrator<SidecarChain, HttpIssuer, HttpRelayer>;
+
+/// The only network whose server gives out test NIGHT (`request_night`).
+const NIGHT_FAUCET_NETWORK: &str = "undeployed";
+
+/// A test NIGHT request error, in the words the UI already has: already sent to this address, wait (with the time),
+/// the server cannot serve it, or it does not answer.
+fn night_error(error: IssuerError) -> AppError {
+    match error {
+        IssuerError::IdConflict => AppError::Core(CoreError::NightAlreadyRequested),
+        IssuerError::RateLimited { retry_after_s } => AppError::Orch(OrchError::RateLimited { retry_after_s }),
+        IssuerError::Unreachable => AppError::Orch(OrchError::ServerUnreachable),
+        IssuerError::BadConfig => AppError::Core(CoreError::BadConfig),
+        IssuerError::Busy { .. }
+        | IssuerError::Unavailable
+        | IssuerError::NotFound
+        | IssuerError::BadResponse
+        | IssuerError::CaptchaFailed
+        | IssuerError::PaymentFailed => AppError::Orch(OrchError::ServiceUnavailable),
+    }
+}
 pub type EventSink = Arc<dyn Fn(AppEvent) + Send + Sync>;
 pub type Result<T> = std::result::Result<T, AppError>;
 
@@ -858,7 +878,7 @@ impl Session {
         if let Some(claim) = setup {
             self.setup_dust(&orch, claim);
         }
-        Ok(WalletView::build(snapshot, self.config.test_token.as_ref()))
+        Ok(WalletView::build(snapshot, self.config.test_token.as_ref(), self.config.network == NIGHT_FAUCET_NETWORK))
     }
 
     /// Starts the claimed background registration and notifies when done (`WalletChanged`).
@@ -877,6 +897,34 @@ impl Session {
         let orch = self.orchestrator().await?;
         let price = orch.current_price().await?;
         Ok(tracked(op, orch.faucet(&token.address, &price)).await?)
+    }
+
+    /// Test NIGHT (local devnet only) for this profile's own unshielded address: the server's faucet accepts it and
+    /// sends it in the background, so this returns before it arrives (the UI re-reads the wallet until it does). The
+    /// address is the one the wallet gave when last opened; if this session has none yet, the wallet is opened for it
+    /// under the same operation `op` (its progress shows, as when reading the wallet).
+    pub async fn request_night(&self, op: u64) -> Result<()> {
+        let _op = self.enter()?;
+        if self.config.network != NIGHT_FAUCET_NETWORK {
+            return Err(AppError::Core(CoreError::NoTestToken));
+        }
+        let orch = self.orchestrator().await?;
+        tracked(op, async {
+            let address = match orch.known_wallet_address() {
+                Some(address) => address,
+                None => {
+                    let (snapshot, setup) = orch.wallet_snapshot().await?;
+                    if let Some(claim) = setup {
+                        self.setup_dust(&orch, claim);
+                    }
+                    snapshot.unshielded_address.ok_or(AppError::Core(CoreError::Internal))?
+                }
+            };
+            orch.emit(Progress::RequestingNight);
+            let issuer = HttpIssuer::new(Arc::clone(&self.transport), self.config.issuer.clone());
+            issuer.request_night(&address).await.map_err(night_error)
+        })
+        .await
     }
 
     pub async fn addresses(&self) -> Result<Vec<AddressView>> {

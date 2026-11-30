@@ -128,6 +128,8 @@ pub enum Progress {
     /// The saved wallet state could not be used; syncing from scratch (this will take a while).
     WalletStateDiscarded,
     AddressReady,
+    /// Asking the NightMail server for test NIGHT (local devnet only).
+    RequestingNight,
     Recovering {
         n: u32,
     },

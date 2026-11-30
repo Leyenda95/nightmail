@@ -234,6 +234,7 @@ pub fn run() {
             commands::pay_shielded,
             commands::wallet_info,
             commands::faucet,
+            commands::request_night,
             commands::list_addresses,
             commands::check_name,
             commands::create_mailbox,

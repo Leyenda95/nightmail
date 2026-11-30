@@ -5,6 +5,7 @@
 //   GET  /health                               readiness, DUST coins and balance, queue, lost fees
 //   POST /relay          { tx: hex }           pays for and submits a client-proved transaction
 //   POST /issue          { id: hex32, plan }   issues a `bono` leaf (idempotent per id)
+//   POST /send-night     { address, amount }   local devnet only: sends NIGHT (amount in base units, decimal)
 //
 // JSON only, size-capped, with exactly each route's fields. Errors are fixed codes (`{ error }`): SDK or
 // exception messages never leave the process (only the error type is logged).
@@ -17,7 +18,7 @@ import { ensurePrivateDir } from '../wallet/storage.ts';
 import { ISSUE_PLANS, type IssuePlan } from './journal.ts';
 import type { Payer, PayerError, PayerLog } from './payer.ts';
 
-export type PayerOps = Pick<Payer, 'health' | 'relay' | 'issue'>;
+export type PayerOps = Pick<Payer, 'health' | 'relay' | 'issue' | 'sendNight'>;
 
 export type ApiError = {
   error: 'bad-request' | 'not-found' | 'method-not-allowed' | 'payload-too-large' | 'unsupported-media-type' | 'not-ready' | 'internal';
@@ -35,6 +36,11 @@ const PROBE_TIMEOUT_MS = 2000;
 
 const HEX = /^(?:[0-9a-f]{2})+$/;
 const HEX32 = /^[0-9a-f]{64}$/;
+/** A bech32m Midnight address, lowercase (the wallet checks the network and the type). */
+const ADDRESS = /^mn_[a-z_]{1,40}1[02-9ac-hj-np-z]{6,400}$/;
+const AMOUNT = /^[1-9][0-9]{0,38}$/;
+/** Cap on one NIGHT transfer: 1,000,000 NIGHT (10^6 base units each). The faucet sends 5000. */
+export const MAX_NIGHT_UNITS = 10n ** 12n;
 
 type Reply = { status: number; body: unknown; headers?: Record<string, string> };
 
@@ -47,6 +53,9 @@ const STATUS_OF: Record<PayerError['error'], number> = {
   'not-relayable': 422,
   'fee-over-cap': 422,
   'id-conflict': 409,
+  'invalid-address': 422,
+  'no-faucet': 404,
+  'night-unknown': 504,
   'dust-cap': 429,
   'no-contract': 503,
   'queue-full': 503,
@@ -105,6 +114,13 @@ const ROUTES: Record<string, Handler> = {
     const input = fields(body, ['id', 'plan']);
     if (!input || !HEX32.test(input.id) || !ISSUE_PLANS.includes(input.plan as IssuePlan)) return BAD_REQUEST;
     return replyOf(await payer.issue(input.id, input.plan as IssuePlan));
+  },
+  '/send-night': async (payer, body) => {
+    const input = fields(body, ['address', 'amount']);
+    if (!input || !ADDRESS.test(input.address) || !AMOUNT.test(input.amount)) return BAD_REQUEST;
+    const amount = BigInt(input.amount);
+    if (amount > MAX_NIGHT_UNITS) return BAD_REQUEST;
+    return replyOf(await payer.sendNight(input.address, amount));
   },
 };
 

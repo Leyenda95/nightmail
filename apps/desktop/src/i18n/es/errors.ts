@@ -8,6 +8,7 @@
 // marks, informal "tu" and short sentences.
 import type { ErrorText } from '../../errors.ts';
 import { PAID_PLAN, TOKEN_NAME_PLURAL } from '../brand.ts';
+import { REFRESH } from './screensPlan.ts';
 
 /** An error in three parts; a `null` part is not stored (a dictionary holds no `null`). `tsc` does not check that English omits
  *  the same ones (the parts are optional): the tests do at run time
@@ -100,6 +101,11 @@ export default {
       'Termina la restauración. Después podrás usar el plan y las direcciones.',
     ),
     noTestToken: parts(`En esta red no se pueden pedir ${TOKEN_NAME_PLURAL} de prueba.`, null, null),
+    nightAlreadyRequested: parts(
+      'Esta cartera ya recibió su NIGHT de prueba.',
+      null,
+      `Si no aparece en el saldo, pulsa ${REFRESH}.`,
+    ),
     internal: GENERIC,
     // --- Connection to Midnight
     midnightUnavailable: parts('Ahora mismo no hay conexión con Midnight.', null, RETRY_SOON),

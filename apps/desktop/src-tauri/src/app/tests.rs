@@ -961,3 +961,23 @@ async fn server_health_says_which_service_answers() {
     targets.sort();
     assert_eq!(targets, ["/v1/relay", "/v1/time"]);
 }
+
+/// A test NIGHT request error comes out in words the UI already has: only an address that already got it is new.
+#[test]
+fn test_night_errors_map_to_ui_codes() {
+    let cases = [
+        (IssuerError::IdConflict, AppError::Core(CoreError::NightAlreadyRequested)),
+        (IssuerError::RateLimited { retry_after_s: 90 }, AppError::Orch(OrchError::RateLimited { retry_after_s: 90 })),
+        (IssuerError::Unreachable, AppError::Orch(OrchError::ServerUnreachable)),
+        (IssuerError::Busy { retry_after_s: 60 }, AppError::Orch(OrchError::ServiceUnavailable)),
+        (IssuerError::NotFound, AppError::Orch(OrchError::ServiceUnavailable)),
+        (IssuerError::Unavailable, AppError::Orch(OrchError::ServiceUnavailable)),
+        (IssuerError::BadResponse, AppError::Orch(OrchError::ServiceUnavailable)),
+        (IssuerError::BadConfig, AppError::Core(CoreError::BadConfig)),
+        (IssuerError::CaptchaFailed, AppError::Orch(OrchError::ServiceUnavailable)),
+        (IssuerError::PaymentFailed, AppError::Orch(OrchError::ServiceUnavailable)),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(night_error(error), expected, "{error:?}");
+    }
+}

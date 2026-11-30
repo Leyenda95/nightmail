@@ -7,7 +7,10 @@ import { describeError, ERROR_CODES, errorParts, isBadConfig, isBootFailure, isP
 import { senderAddress, formatDateTime, formatDust, formatNight, formatSize, recoveryFacts, seedWordCount, seedWords, slotKindName, slotLabel } from '../src/format.ts';
 import type { Progress } from '../src/bindings/Progress.ts';
 import type { WalletView } from '../src/bindings/WalletView.ts';
-import { cannotPay, dustSetupLine, faucetBlocked } from '../src/payment.ts';
+import {
+  cannotPay, dustSetupLine, faucetBlocked, NIGHT_READ_EVERY_MS, NIGHT_READS, nextNightRead, NO_NIGHT_REQUEST, nightArrived,
+  offerTestNight, type NightRequest,
+} from '../src/payment.ts';
 import { buildSrcDoc, cidImage, isAllowedImageSrc, isCidSrc, isRiskyCss, READER_CSP } from '../src/srcdoc.ts';
 import { progressParts } from '../src/progress.ts';
 import { prefs } from '../src/prefs.ts';
@@ -417,7 +420,8 @@ test('slotKindName and slotLabel: mailbox or alias, "en creación" and without a
 
 test('cannotPay and faucetBlocked: a payment that cannot go through is not confirmed', () => {
   const wallet: WalletView = {
-    unshieldedAddress: null, night: '5000000000', dust: '1', dustReady: true, token: '100', faucet: true, dustSetup: 'idle',
+    unshieldedAddress: null, night: '5000000000', dust: '1', dustReady: true, token: '100', faucet: true, nightFaucet: true,
+    dustSetup: 'idle',
   };
   assert.equal(cannotPay('100', wallet), null);
   assert.equal(cannotPay('100', { ...wallet, dustReady: false }), null, 'with NIGHT, DUST is waited for');
@@ -430,6 +434,36 @@ test('cannotPay and faucetBlocked: a payment that cannot go through is not confi
   assert.equal(faucetBlocked({ ...wallet, night: '0' }), false, 'with DUST there is already a fee');
 });
 
+test('test NIGHT: offered under the "you need NIGHT" notice on a test network, re-read until it arrives or the reads run out', () => {
+  const empty: WalletView = {
+    unshieldedAddress: 'mn_addr_undeployed1x', night: '0', dust: '0', dustReady: false, token: '0', faucet: true, nightFaucet: true,
+    dustSetup: 'idle',
+  };
+  assert.equal(offerTestNight(empty, NO_NIGHT_REQUEST), true);
+  assert.equal(offerTestNight({ ...empty, faucet: false }, NO_NIGHT_REQUEST), false, 'not on a network without a faucet');
+  assert.equal(
+    offerTestNight({ ...empty, nightFaucet: false }, NO_NIGHT_REQUEST), false, 'not where the server gives out no test NIGHT (preprod)',
+  );
+  assert.equal(offerTestNight({ ...empty, night: '1' }, NO_NIGHT_REQUEST), false, 'it already has NIGHT');
+  assert.equal(offerTestNight({ ...empty, dustReady: true }, NO_NIGHT_REQUEST), false, 'no notice: it has DUST');
+  const sending: NightRequest = { state: 'sending', reads: 0 };
+  assert.equal(offerTestNight(empty, sending), false, 'not twice while on its way');
+  assert.equal(offerTestNight(empty, { state: 'late', reads: NIGHT_READS }), true, 'once late it can be asked again');
+
+  let request = sending;
+  for (let i = 0; i < NIGHT_READS; i++) request = nextNightRead(request);
+  assert.deepEqual(request, { state: 'sending', reads: NIGHT_READS });
+  assert.deepEqual(nextNightRead(request), { state: 'late', reads: NIGHT_READS });
+  assert.equal(nextNightRead(NO_NIGHT_REQUEST), NO_NIGHT_REQUEST, 'nothing to read without a request');
+  assert.ok(NIGHT_READS * NIGHT_READ_EVERY_MS >= 5 * 60_000, 'it waits about five minutes');
+
+  assert.equal(nightArrived(sending, { ...empty, night: '5000000000' }), true);
+  assert.equal(nightArrived({ state: 'late', reads: 3 }, { ...empty, night: '1' }), true);
+  assert.equal(nightArrived(sending, empty), false);
+  assert.equal(nightArrived(sending, null), false, 'an unread wallet says nothing');
+  assert.equal(nightArrived(NO_NIGHT_REQUEST, { ...empty, night: '1' }), false);
+});
+
 test('dustSetupLine: the background registration line next to DUST, only when there is something to say', () => {
   assert.equal(dustSetupLine('idle'), null);
   assert.deepEqual(dustSetupLine('activating'), { icon: 'espera', text: 'Activando la generación de DUST' });
@@ -440,6 +474,10 @@ test('dustSetupLine: the background registration line next to DUST, only when th
     'No se ha podido activar la generación de DUST. Se volverá a intentar cuando vuelvas a abrir la aplicación.',
     'says when it will be retried',
   );
+});
+
+test('describeError: test NIGHT already requested names the Refresh button as the button says it', () => {
+  assert.match(describeError({ code: 'nightAlreadyRequested' }), /pulsa Actualizar\./);
 });
 
 test('describeError: no test token (named "NightMail token")', () => {
@@ -537,6 +575,7 @@ const STAGES: Progress[] = [
   { stage: 'serverUnreachable' },
   { stage: 'walletStateDiscarded' },
   { stage: 'addressReady' },
+  { stage: 'requestingNight' },
   { stage: 'recovering', n: 2 },
 ];
 

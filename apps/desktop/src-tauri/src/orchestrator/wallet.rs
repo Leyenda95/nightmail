@@ -178,6 +178,11 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok((WalletSnapshot { unshielded_address, balance, dust_setup }, claim))
     }
 
+    /// The embedded wallet's unshielded address as last opened by this orchestrator, without touching the wallet.
+    pub fn known_wallet_address(&self) -> Option<String> {
+        self.wallet_address.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Closes the wallet (best effort), unless a `buyBono` may still be in flight.
     pub(crate) async fn close_wallet_if_idle(&self) {
         if !self.wallet_in_flight.load(Ordering::SeqCst) {

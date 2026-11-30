@@ -5,7 +5,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, readFileSync, statSync, wri
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { MAX_BODY_BYTES, PayerSocketError, startPayerApi, type PayerOps } from '../src/payer/api.ts';
+import { MAX_BODY_BYTES, MAX_NIGHT_UNITS, PayerSocketError, startPayerApi, type PayerOps } from '../src/payer/api.ts';
 import { payerClient } from '../src/payer/client.ts';
 import { IssueJournal } from '../src/payer/journal.ts';
 import { Payer, type Health } from '../src/payer/payer.ts';
@@ -13,6 +13,7 @@ import { InsecurePermissionsError } from '../src/wallet/storage.ts';
 import { tempDir } from './temp-dir.ts';
 
 const ID = 'ab'.repeat(32);
+const ADDRESS = `mn_addr_undeployed1${'q'.repeat(58)}`;
 const HEALTH: Health = {
   ready: true, dustCoins: 5, dustBalance: 1250000000000000000000000n, queueLength: 2,
   lostFees: { count: 1, dust: 388032291803696n, byCause: { 'issue:FailFallible': { count: 1, dust: 388032291803696n } } },
@@ -26,6 +27,7 @@ function fakeOps(over: Partial<PayerOps> = {}) {
     health: () => HEALTH,
     relay: async (tx) => { calls.push(['relay', tx]); return { status: 'SucceedEntirely', txHash: ID }; },
     issue: async (id, plan) => { calls.push(['issue', id, plan]); return { status: 'issued', txHash: ID }; },
+    sendNight: async (address, amount) => { calls.push(['sendNight', address, amount]); return { status: 'sent', txHash: ID }; },
     ...over,
   };
   return { ops, calls };
@@ -171,8 +173,17 @@ test('POST /issue: arguments and result', async (t) => {
   assert.deepEqual(s.calls, [['issue', ID, 'paid']]);
 });
 
+test('POST /send-night: address and amount (base units, decimal text) reach the payer, the result comes back', async (t) => {
+  const s = await serve(t);
+  const r = await s.client.sendNight(ADDRESS, 5_000_000_000n);
+  assert.deepEqual([r.status, r.body], [200, { status: 'sent', txHash: ID }]);
+  assert.deepEqual(s.calls, [['sendNight', ADDRESS, 5_000_000_000n]]);
+});
+
 test('each payer error has its fixed HTTP code, those asking to wait carry Retry-After', async (t) => {
   const table: [object, number, string | undefined][] = [
+    [{ error: 'no-faucet' }, 404, undefined],
+    [{ error: 'invalid-address' }, 422, undefined],
     [{ error: 'invalid-tx' }, 422, undefined],
     [{ error: 'not-relayable', reason: 'unshielded-offer' }, 422, undefined],
     [{ error: 'id-conflict' }, 409, undefined],
@@ -228,6 +239,17 @@ test('strict JSON: a body that is not exactly the expected object → 400 bad-re
     ['/issue', { id: ID.slice(2), plan: 'free' }],
     ['/issue', { id: ID.toUpperCase(), plan: 'free' }],
     ['/issue', { id: ID, plan: 'free', validUntil: 1 }],
+    ['/send-night', { address: ADDRESS }],
+    ['/send-night', { amount: '1' }],
+    ['/send-night', { address: ADDRESS, amount: 1 }],
+    ['/send-night', { address: ADDRESS, amount: '0' }],
+    ['/send-night', { address: ADDRESS, amount: '-1' }],
+    ['/send-night', { address: ADDRESS, amount: '1.5' }],
+    ['/send-night', { address: ADDRESS, amount: '01' }],
+    ['/send-night', { address: ADDRESS, amount: (MAX_NIGHT_UNITS + 1n).toString() }],
+    ['/send-night', { address: ADDRESS.toUpperCase(), amount: '1' }],
+    ['/send-night', { address: 'not an address', amount: '1' }],
+    ['/send-night', { address: ADDRESS, amount: '1', extra: '' }],
   ];
   for (const [url, body] of bad) {
     const r = await post(s.socketPath, url, body);

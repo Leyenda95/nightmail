@@ -4,7 +4,8 @@ import type { Messages } from '../index.ts';
 import { PAID_PLAN, TOKEN_NAME, TOKEN_NAME_PLURAL, tokenAmount } from '../brand.ts';
 import { plural } from '../locale.ts';
 
-const REFRESH = 'Refresh';
+/** The wallet's re-read button, also named by error texts (`errors.ts`). */
+export const REFRESH = 'Refresh';
 
 export default {
   // Words used by several screens.
@@ -55,6 +56,9 @@ export default {
     requestToken: `Request ${TOKEN_NAME}`,
     tokenNote: `The ${TOKEN_NAME} is a test currency with no real value. It's used to pay for the plan on this test network.`,
     faucetBlocked: `You need NIGHT. Send it to the address above and press ${REFRESH}.`,
+    requestNight: 'Request test NIGHT',
+    nightSending: 'Sending 5000 test NIGHT to this wallet. The balance will update by itself as soon as it arrives.',
+    nightLate: `The test NIGHT hasn't arrived yet. Press ${REFRESH} in a few minutes.`,
     faucetDone: `${TOKEN_NAME_PLURAL} requested. If they don't show up yet, press ${REFRESH} in a few seconds.`,
     waitForPlan: 'Wait for the plan operation to finish.',
     opening: 'Opening the wallet',

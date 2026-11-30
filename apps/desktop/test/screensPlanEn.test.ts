@@ -32,7 +32,10 @@ test('en screensPlan: the fixed glossary', () => {
   assert.equal(en.wallet.addressUnavailable, 'Not available right now. Press Refresh later.');
   assert.equal(en.wallet.faucetBlocked, 'You need NIGHT. Send it to the address above and press Refresh.');
   assert.equal(en.wallet.faucetDone, "NightMail tokens requested. If they don't show up yet, press Refresh in a few seconds.");
-  for (const text of [en.wallet.addressUnavailable, en.wallet.faucetBlocked, en.wallet.faucetDone]) {
+  assert.equal(en.wallet.requestNight, 'Request test NIGHT');
+  assert.equal(en.wallet.nightLate, "The test NIGHT hasn't arrived yet. Press Refresh in a few minutes.");
+  assert.equal(en.wallet.nightSending, 'Sending 5000 test NIGHT to this wallet. The balance will update by itself as soon as it arrives.');
+  for (const text of [en.wallet.addressUnavailable, en.wallet.faucetBlocked, en.wallet.faucetDone, en.wallet.nightLate]) {
     assert.doesNotMatch(text, /[“”"]/, text);
   }
   assert.equal(en.wallet.refresh, 'Refresh');
@@ -103,6 +106,9 @@ test('es screensPlan: the usual Spanish', () => {
   assert.equal(es.wallet.addressUnavailable, 'Ahora no está disponible. Pulsa Actualizar más tarde.');
   assert.equal(es.wallet.faucetDone, 'Se han pedido NightMail tokens. Si aún no aparecen, pulsa Actualizar en unos segundos.');
   assert.equal(es.wallet.faucetBlocked, 'Necesitas NIGHT. Envíalo a la dirección de arriba y pulsa Actualizar.');
+  assert.equal(es.wallet.requestNight, 'Pedir NIGHT de prueba');
+  assert.equal(es.wallet.nightLate, 'El NIGHT de prueba aún no ha llegado. Pulsa Actualizar dentro de unos minutos.');
+  assert.equal(es.wallet.nightSending, 'Se están enviando 5000 NIGHT de prueba a esta cartera. El saldo se actualizará solo en cuanto lleguen.');
   assert.equal(es.wallet.tokenNote, 'El NightMail token es una moneda de prueba, sin valor real. Sirve para pagar el plan en esta red de pruebas.');
   assert.equal(es.addresses.createdBold + es.addresses.createdRest, 'Dirección creada. Ya puede recibir correo. Nadie puede relacionarla con tus otras direcciones.');
 });

@@ -49,6 +49,8 @@ try {
   closers.push(() => server.close());
   const services = await startOperatorServices({
     dataDir: config.dataDir, registry: mail.registryAddress, log, setup, host: mail.listenHost,
+    // Test NIGHT for the app's button: only on the local devnet (the payer refuses on any other network too).
+    nightFaucet: config.network === 'undeployed',
     ...(inclusions && { onRelayIncluded: () => inclusions.note() }),
   });
   closers.push(() => services.close());

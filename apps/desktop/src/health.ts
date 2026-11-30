@@ -221,10 +221,16 @@ export function useMidnightGate() {
       setChecking(false);
     }
   }, []);
+  // The same check, for a background read that is simply skipped when Midnight is missing: no notice, no `checking`.
+  const quietGate = useCallback(async (n: Needs): Promise<boolean> => {
+    const after = await health.check();
+    return alive.current && midnightBlocker(known(after), n) === null;
+  }, []);
   return {
     blocker: needs && midnightBlocker(known(snap), needs),
     checking,
     gate,
+    quietGate,
     waiting: known(snap)?.indexer === false,
   };
 }

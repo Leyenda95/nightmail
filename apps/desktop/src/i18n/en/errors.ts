@@ -5,6 +5,7 @@
 // same places. Why each one is true: the comments in `es/errors.ts`.
 import type { ErrorText } from '../../errors.ts';
 import { PAID_PLAN, TOKEN_NAME_PLURAL } from '../brand.ts';
+import { REFRESH } from './screensPlan.ts';
 import type { Messages } from '../index.ts';
 
 /** As in `es/errors.ts`: a `null` part is not stored. */
@@ -86,6 +87,11 @@ export default {
       'Finish the restore. After that you can use the plan and the addresses.',
     ),
     noTestToken: parts(`${TOKEN_NAME_PLURAL} can't be requested on this network.`, null, null),
+    nightAlreadyRequested: parts(
+      'This wallet already received its test NIGHT.',
+      null,
+      `If it doesn't show in the balance, press ${REFRESH}.`,
+    ),
     internal: GENERIC,
     // --- Connection to Midnight
     midnightUnavailable: parts("There's no connection to Midnight right now.", null, RETRY_SOON),

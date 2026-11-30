@@ -1,6 +1,7 @@
 // Sends NIGHT from the operator wallet to an unshielded address on the local devnet (undeployed), acting as a
 // NIGHT faucet (on preprod the official faucet is a website). Used by bin/send-night.ts, bin/fund-night.ts (called
-// by the app e2e tests) and the sidecar wallet's devnet test.
+// by the app e2e tests), the sidecar wallet's devnet test and the payer's /send-night route (the app's
+// "Request test NIGHT" button, through the issuer's POST /v1/faucet/night).
 //
 // External input (arguments, address, amount) is validated here, before any wallet is opened.
 import { lstatSync } from 'node:fs';
@@ -123,12 +124,25 @@ export async function sendNight(
   progress('Syncing the operator wallet and checking it has DUST for the fee…');
   await ensureSpendableDust(wallet);
   progress('Building and signing the transaction (the proof may take a while)…');
+  return transferNight(wallet, receiver, amount, () => progress('Submitting the transaction to the network…'));
+}
+
+/**
+ * Builds, signs and submits the NIGHT transfer, with the wallet already synced and holding DUST (the payer checks
+ * that itself). Returns the tx id once the wallet reports it final. `beforeSubmit` is told right before submitting.
+ */
+export async function transferNight(
+  wallet: OperatorWallet,
+  receiver: UnshieldedAddress,
+  amount: bigint,
+  beforeSubmit: () => void = () => {},
+): Promise<string> {
   const recipe = await wallet.facade.transferTransaction(
     [{ type: 'unshielded', outputs: [{ type: ledger.unshieldedToken().raw, receiverAddress: receiver, amount }] }],
     { ttl: new Date(Date.now() + TTL_MS) },
   );
   const signed = await wallet.facade.signRecipe(recipe, wallet.keystore.signDataAsync);
   const finalized = await wallet.facade.finalizeRecipe(signed);
-  progress('Submitting the transaction to the network…');
+  beforeSubmit();
   return String(await wallet.facade.submitTransaction(finalized));
 }

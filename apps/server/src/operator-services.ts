@@ -4,6 +4,7 @@
 // then `startOperatorServices` runs once the mail server is in sync.
 // Limitation: the payer's contract is checked once; /issue should carry it.
 import { adaptPayer, type RawPayer } from './issuer/payer-client.ts';
+import type { NightPayer } from './issuer/night-faucet.ts';
 import { type IssuerConfig, loadIssuerConfig, startIssuer } from './issuer/start.ts';
 import { errorKind, type Logger } from './log.ts';
 import { payerClient, payerSocketPath } from './payer/client.ts';
@@ -12,7 +13,7 @@ import { loadRelayerConfig, type RelayerConfig, startRelayer } from './relayer/s
 
 type Reply = { status: number; body: unknown };
 /** The subset of the payer client (payer/client.ts) used here. */
-export type OperatorPayer = RawPayer & RelayerDeps['payer'] & { health(): Promise<Reply> };
+export type OperatorPayer = RawPayer & RelayerDeps['payer'] & { health(): Promise<Reply> } & Partial<Pick<NightPayer, 'sendNight'>>;
 
 /** How long to wait for the payer's `/health` at startup (the client alone would wait up to 30 min). */
 export const PAYER_CHECK_TIMEOUT_MS = 5_000;
@@ -41,6 +42,8 @@ export type StartOptions = {
   host?: string;
   /** Told of each relayed transaction included (registry/settling.ts). */
   onRelayIncluded?: () => void;
+  /** Serve the test NIGHT faucet (POST /v1/faucet/night). Only on the local devnet (undeployed). */
+  nightFaucet?: boolean;
 };
 
 export type RunningOperatorServices = { issuerPort: number; relayerPort: number; close(): Promise<void> };
@@ -98,8 +101,10 @@ export async function prepareOperatorServices(options: PrepareOptions): Promise<
 export async function startOperatorServices(options: StartOptions): Promise<RunningOperatorServices> {
   const { dataDir, registry, log, setup: { payer, issuerConfig, relayerConfig } } = options;
   const host = options.host === undefined ? {} : { host: options.host };
+  const sendNight = payer.sendNight;
+  const nightPayer = options.nightFaucet && sendNight ? { health: () => payer.health(), sendNight: sendNight.bind(payer) } : undefined;
   const issuer = await startIssuer({
-    dataDir, contract: registry, payer: adaptPayer(payer, log), log, config: issuerConfig, ...host,
+    dataDir, contract: registry, payer: adaptPayer(payer, log), log, config: issuerConfig, ...host, ...(nightPayer && { nightPayer }),
   });
   try {
     const relayer = await startRelayer({

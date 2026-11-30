@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-request-night"
+description = "Enables the request_night command without any pre-configured scope."
+commands.allow = ["request_night"]
+
+[[permission]]
+identifier = "deny-request-night"
+description = "Denies the request_night command without any pre-configured scope."
+commands.deny = ["request_night"]

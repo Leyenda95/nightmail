@@ -22,6 +22,7 @@ fn main() {
         "pay_shielded",
         "wallet_info",
         "faucet",
+        "request_night",
         "list_addresses",
         "check_name",
         "create_mailbox",

@@ -52,6 +52,8 @@ export const api = {
   payShielded: (amount: string, op: number) => invoke<BonoInfo>('pay_shielded', { amount, op }),
   walletInfo: (op: number) => invoke<WalletView>('wallet_info', { op }),
   faucet: (op: number) => invoke<void>('faucet', { op }),
+  /** Test NIGHT for this profile's wallet (local test network). Resolves once the server accepted it, not when it arrives. */
+  requestNight: (op: number) => invoke<void>('request_night', { op }),
   listAddresses: () => invoke<AddressView[]>('list_addresses'),
   checkName: (name: string) => invoke<NameCheck>('check_name', { name }),
   createMailbox: (name: string, op: number) => invoke<AddressView>('create_mailbox', { name, op }),

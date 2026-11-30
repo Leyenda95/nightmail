@@ -6,7 +6,8 @@
 import { PAID_PLAN, TOKEN_NAME, TOKEN_NAME_PLURAL, tokenAmount } from '../brand.ts';
 import { plural } from '../locale.ts';
 
-const REFRESH = 'Actualizar';
+/** The wallet's re-read button, also named by error texts (`errors.ts`). */
+export const REFRESH = 'Actualizar';
 
 export default {
   // Words used by several screens.
@@ -61,6 +62,9 @@ export default {
     requestToken: `Pedir ${TOKEN_NAME}`,
     tokenNote: `El ${TOKEN_NAME} es una moneda de prueba, sin valor real. Sirve para pagar el plan en esta red de pruebas.`,
     faucetBlocked: `Necesitas NIGHT. Envíalo a la dirección de arriba y pulsa ${REFRESH}.`,
+    requestNight: 'Pedir NIGHT de prueba',
+    nightSending: 'Se están enviando 5000 NIGHT de prueba a esta cartera. El saldo se actualizará solo en cuanto lleguen.',
+    nightLate: `El NIGHT de prueba aún no ha llegado. Pulsa ${REFRESH} dentro de unos minutos.`,
     faucetDone: `Se han pedido ${TOKEN_NAME_PLURAL}. Si aún no aparecen, pulsa ${REFRESH} en unos segundos.`,
     waitForPlan: 'Espera a que termine la operación del plan.',
     opening: 'Abriendo la cartera',

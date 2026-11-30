@@ -26,6 +26,7 @@
     "allow-pay-shielded",
     "allow-wallet-info",
     "allow-faucet",
+    "allow-request-night",
     "allow-list-addresses",
     "allow-check-name",
     "allow-create-mailbox",

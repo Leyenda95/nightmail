@@ -11,7 +11,10 @@ import { InfoTip } from '../components/InfoTip.tsx';
 import { Progreso } from '../components/Progreso.tsx';
 import { formatDust, formatNight } from '../format.ts';
 import { useMidnightGate, type Needs } from '../health.ts';
-import { dustSetupLine, faucetBlocked } from '../payment.ts';
+import {
+  dustSetupLine, faucetBlocked, NIGHT_READ_EVERY_MS, nextNightRead, NO_NIGHT_REQUEST, nightArrived, offerTestNight,
+  type NightRequest,
+} from '../payment.ts';
 import { progressParts } from '../progress.ts';
 import { t } from '../i18n/index.ts';
 import type { CoreEvents } from '../useCoreEvents.ts';
@@ -58,13 +61,19 @@ function WalletDetails({ wallet }: { wallet: WalletView }) {
 interface ButtonsProps {
   wallet: WalletView | null;
   disabled: boolean;
+  night: NightRequest;
   onLoad: () => void;
   onFaucet: () => void;
+  onRequestNight: () => void;
 }
 
-/** "Ver cartera" / "Actualizar" and, on test networks, the faucet (disabled without DUST or NIGHT, and it says so). */
-function WalletButtons({ wallet, disabled, onLoad, onFaucet }: ButtonsProps) {
+/**
+ * "Ver cartera" / "Actualizar" and, on test networks, the faucet (disabled without DUST or NIGHT, and it says so). Under
+ * that notice, the button that asks the server for test NIGHT, and then whether it is on its way.
+ */
+function WalletButtons({ wallet, disabled, night, onLoad, onFaucet, onRequestNight }: ButtonsProps) {
   const faucet = wallet?.faucet ? { blocked: faucetBlocked(wallet) } : null;
+  const words = t().screensPlan.wallet;
   return (
     <>
       <div className="nm-fila">
@@ -85,6 +94,19 @@ function WalletButtons({ wallet, disabled, onLoad, onFaucet }: ButtonsProps) {
         <Aviso tone="info">
           <p>{t().screensPlan.wallet.faucetBlocked}</p>
         </Aviso>
+      )}
+      {wallet && offerTestNight(wallet, night) && (
+        <div className="nm-fila">
+          <button type="button" className={MEDIUM} disabled={disabled} onClick={onRequestNight}>
+            {words.requestNight}
+          </button>
+        </div>
+      )}
+      {night.state !== 'idle' && (
+        <p className="nm-pista">
+          <Icon name="espera" className="nm-ic" />
+          {night.state === 'sending' ? words.nightSending : words.nightLate}
+        </p>
       )}
     </>
   );
@@ -120,6 +142,11 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
   useEffect(() => {
     otherBusyNow.current = otherBusy;
   }, [otherBusy]);
+  // The same for a background read of test NIGHT: if meanwhile something else took the wallet or the page left view, it is skipped.
+  const pollBlockedNow = useRef(disabled || hidden);
+  useEffect(() => {
+    pollBlockedNow.current = disabled || hidden;
+  }, [disabled, hidden]);
 
   async function canStart(needs: Needs): Promise<boolean> {
     if (disabled || midnight.checking) return false;
@@ -171,6 +198,35 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
     if (await canStart('red')) await readWallet();
   }
 
+  // Test NIGHT: the server accepts the request and sends it in the background, so the wallet is re-read (as with
+  // "Actualizar") every few seconds until it arrives, or until the reads run out.
+  const [night, setNight] = useState<NightRequest>(NO_NIGHT_REQUEST);
+  if (nightArrived(night, wallet)) setNight(NO_NIGHT_REQUEST);
+
+  async function requestNight() {
+    if (disabled) return;
+    const accepted = await tracked(async (o) => {
+      await api.requestNight(o);
+      return true;
+    });
+    if (accepted) setNight({ state: 'sending', reads: 0 });
+  }
+
+  // As Load and Refresh, Midnight is checked before each read. If it does not answer, that read is skipped without a
+  // notice and without holding the buttons: the next one tries again.
+  const readForNight = useEffectEvent(async () => {
+    const next = nextNightRead(night);
+    setNight(next);
+    if (next.state !== 'sending') return;
+    if (!(await midnight.quietGate('red')) || pollBlockedNow.current || otherBusyNow.current) return;
+    await readWallet();
+  });
+  useEffect(() => {
+    if (night.state !== 'sending' || disabled || hidden) return;
+    const timer = setTimeout(() => void readForNight(), NIGHT_READ_EVERY_MS);
+    return () => clearTimeout(timer);
+  }, [night, disabled, hidden]);
+
   async function faucet() {
     if (!(await canStart('pruebas'))) return;
     const ok = await tracked(async (o) => {
@@ -192,7 +248,14 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
       {otherBusy && !busy && <p className="nm-pista">{t().screensPlan.wallet.waitForPlan}</p>}
       {busy && <Progreso stage={shown.stage} note={shown.note ?? undefined} />}
       <MidnightWaiting show={busy && midnight.waiting} />
-      <WalletButtons wallet={wallet} disabled={disabled} onLoad={load} onFaucet={faucet} />
+      <WalletButtons
+        wallet={wallet}
+        disabled={disabled}
+        night={night}
+        onLoad={load}
+        onFaucet={faucet}
+        onRequestNight={requestNight}
+      />
       {faucetDone && (
         <Aviso tone="info">
           <p>{t().screensPlan.wallet.faucetDone}</p>

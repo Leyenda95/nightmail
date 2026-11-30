@@ -54,6 +54,8 @@ pub enum CoreError {
     RecoveryPending,
     /// This network has no test token, so there is no faucet.
     NoTestToken,
+    /// The server already sent test NIGHT to this wallet's address (once per address).
+    NightAlreadyRequested,
     Internal,
 }
 
@@ -286,6 +288,8 @@ pub struct WalletView {
     pub token: String,
     /// This network has a TestToken faucet.
     pub faucet: bool,
+    /// The NightMail server of this network gives out test NIGHT (local devnet only, `request_night`).
+    pub night_faucet: bool,
     /// The background registration of NIGHT for DUST generation that the app does on its own.
     pub dust_setup: DustSetup,
 }
@@ -298,13 +302,14 @@ impl std::fmt::Debug for WalletView {
             .field("dust_ready", &self.dust_ready)
             .field("token", &self.token)
             .field("faucet", &self.faucet)
+            .field("night_faucet", &self.night_faucet)
             .field("dust_setup", &self.dust_setup)
             .finish_non_exhaustive()
     }
 }
 
 impl WalletView {
-    pub fn build(snapshot: WalletSnapshot, token: Option<&TestToken>) -> Self {
+    pub fn build(snapshot: WalletSnapshot, token: Option<&TestToken>, night_faucet: bool) -> Self {
         let balance = snapshot.balance;
         let amount = token.and_then(|t| balance.tokens.iter().find(|b| b.color.eq_ignore_ascii_case(&t.color)));
         Self {
@@ -314,6 +319,7 @@ impl WalletView {
             dust_ready: balance.dust_coins > 0,
             token: amount.map_or_else(|| "0".into(), |b| b.amount.clone()),
             faucet: token.is_some(),
+            night_faucet,
             dust_setup: snapshot.dust_setup,
         }
     }
@@ -609,7 +615,7 @@ mod tests {
         };
         let snapshot =
             WalletSnapshot { unshielded_address: Some("mn_addr".into()), balance, dust_setup: DustSetup::Activating };
-        let view = WalletView::build(snapshot.clone(), Some(&token));
+        let view = WalletView::build(snapshot.clone(), Some(&token), true);
         let expected = WalletView {
             unshielded_address: Some("mn_addr".into()),
             night: "5000000000".into(),
@@ -617,15 +623,16 @@ mod tests {
             dust_ready: true,
             token: "100".into(),
             faucet: true,
+            night_faucet: true,
             dust_setup: DustSetup::Activating,
         };
         assert_eq!(view, expected);
-        let without = WalletView::build(snapshot.clone(), None);
-        assert_eq!((without.token.as_str(), without.faucet), ("0", false));
+        let without = WalletView::build(snapshot.clone(), None, false);
+        assert_eq!((without.token.as_str(), without.faucet, without.night_faucet), ("0", false, false));
         let mut empty = snapshot;
         empty.balance.dust_coins = 0;
         empty.balance.tokens.clear();
-        let view = WalletView::build(empty, Some(&token));
+        let view = WalletView::build(empty, Some(&token), false);
         assert_eq!((view.token.as_str(), view.dust_ready), ("0", false));
     }
 

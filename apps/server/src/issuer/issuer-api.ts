@@ -4,6 +4,9 @@
 //   POST /v1/bono/fiat    {id, cardToken}                 simulated paid plan (Night Plus, no period). Clients from
 //                                                         before still send period = monthly | annual: accepted, ignored
 //   POST /v1/bono/status  {id}                            receipt and state of a request
+//   POST /v1/faucet/night {address}                       local devnet only: 5000 test NIGHT to that unshielded
+//                                                         address (night-faucet.ts). 202 sending, 409 already sent,
+//                                                         429 hourly cap, 503 payer not ready, 404 not on this network
 //
 // The id never goes in the URL, where proxy logs would pair it with the IP.
 // Order: validate -> known id (same receipt, skips CAPTCHA and limits; other plan: 409) -> too many pending
@@ -16,6 +19,7 @@ import type { Logger } from '../log.ts';
 import { clientKey } from './client-ip.ts';
 import { fail, json, readJsonObject, type Reply, respond } from './http.ts';
 import type { Issuer } from './issuer.ts';
+import type { NightFaucet } from './night-faucet.ts';
 import type { IssuePlan } from './payer-client.ts';
 import type { ReceiptSigner } from './receipt.ts';
 import type { BonoRequest } from './store.ts';
@@ -64,18 +68,24 @@ export type IssuerApiDeps = {
   now?: () => number;
   /** Per-client rate-limit key; defaults to the socket IP (IPv6 grouped by /64). */
   clientKey?: (req: IncomingMessage) => string;
+  /** Test NIGHT faucet, only on the local devnet; absent: its route answers 404. */
+  faucet?: Pick<NightFaucet, 'request'>;
 };
 
-type RouteKind = 'free' | 'fiat' | 'status';
+type RouteKind = 'free' | 'fiat' | 'status' | 'night';
 type Signup = { plan: IssuePlan; id: string; token: string };
 
 const ID_RE = /^[0-9a-f]{64}$/;
 /** The `period` that clients from before Night Plus still send on `fiat` (validated, then ignored). */
 const LEGACY_PERIODS: readonly string[] = ['monthly', 'annual'];
-const ROUTES = new Map<string, RouteKind>([['/v1/bono/free', 'free'], ['/v1/bono/fiat', 'fiat'], ['/v1/bono/status', 'status']]);
+const ROUTES = new Map<string, RouteKind>([
+  ['/v1/bono/free', 'free'], ['/v1/bono/fiat', 'fiat'], ['/v1/bono/status', 'status'], ['/v1/faucet/night', 'night'],
+]);
 
 export const parseRoute = (url: string | undefined): RouteKind | undefined => ROUTES.get(url ?? '');
 
+/** Retry-After when the payer cannot send test NIGHT yet. */
+const FAUCET_RETRY_AFTER_S = 60;
 const NOT_FOUND = fail(404, 'not_found');
 const BAD_REQUEST = fail(400, 'bad_request');
 const CONFLICT = fail(409, 'id_conflict');
@@ -173,18 +183,39 @@ class IssuerApi {
     return request ? this.receipt(request) : NOT_FOUND;
   }
 
+  /** Test NIGHT for an unshielded devnet address (night-faucet.ts). */
+  private async night(body: Record<string, unknown>): Promise<Reply> {
+    const faucet = this.deps.faucet;
+    if (!faucet) return NOT_FOUND;
+    if (!hasExactly(body, ['address'])) return BAD_REQUEST;
+    const answer = await faucet.request(body['address'] as string);
+    switch (answer.status) {
+      case 'sending':
+        return json(202, { state: 'sending' });
+      case 'already-sent':
+        return fail(409, 'already_requested');
+      case 'rate-limited':
+        return json(429, { error: 'rate_limited', retryAfterS: answer.retryAfterS }, { 'Retry-After': String(answer.retryAfterS) });
+      case 'unavailable':
+        return json(503, { error: 'unavailable', retryAfterS: FAUCET_RETRY_AFTER_S }, { 'Retry-After': String(FAUCET_RETRY_AFTER_S) });
+      case 'bad-address':
+        return BAD_REQUEST;
+    }
+  }
+
   private route(req: IncomingMessage): Promise<Reply> | Reply {
     const time = this.now();
     const key = this.clientKey(req);
     if (!this.perIpAll.hit(key, time)) return rateLimited(this.limits.perIpAll);
     const kind = parseRoute(req.url);
-    if (!kind) return NOT_FOUND;
+    if (!kind || (kind === 'night' && !this.deps.faucet)) return NOT_FOUND;
     return req.method === 'POST' ? this.dispatch(req, kind, key, time) : METHOD_NOT_ALLOWED;
   }
 
   private async dispatch(req: IncomingMessage, kind: RouteKind, key: string, time: number): Promise<Reply> {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
     if (!body.ok) return body.reply;
+    if (kind === 'night') return this.night(body.value);
     return kind === 'status' ? this.status(body.value) : this.signup(kind, body.value, key, time);
   }
 

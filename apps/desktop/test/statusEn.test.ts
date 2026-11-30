@@ -62,6 +62,7 @@ test('en progress: every stage has an English heading, and the same notes as Spa
     note: 'Waiting for Midnight to confirm the operation.',
   });
   assert.deepEqual(progressParts({ stage: 'requestingBono' }), { stage: 'Requesting the voucher', note: null });
+  assert.deepEqual(progressParts({ stage: 'requestingNight' }), { stage: 'Requesting test NIGHT', note: null });
   assert.equal(progressParts({ stage: 'bonoReady', n: 2 }).stage, 'Voucher confirmed');
   assert.equal(progressParts({ stage: 'recovering', n: 64 }).stage, 'Looking for your vouchers on Midnight');
   assert.match(progressParts({ stage: 'recovering', n: 64 }).note!, /recovery phrase/);

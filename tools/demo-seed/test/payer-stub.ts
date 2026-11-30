@@ -63,6 +63,7 @@ export async function startStubPayer(): Promise<StubPayer> {
   const ops: PayerOps = {
     health: () => stub.health,
     relay: () => Promise.resolve({ error: "internal" }),
+    sendNight: () => Promise.resolve({ error: "no-faucet" }),
     issue: (id, plan) => {
       stub.issues.push({ id, plan });
       return answer(stub.issue(id, plan, stub.issues.length));

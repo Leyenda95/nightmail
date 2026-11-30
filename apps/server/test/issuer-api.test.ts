@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { createPublicKey, verify } from 'node:crypto';
 import { createIssuerServer, DEFAULT_ISSUER_LIMITS, type IssuerApiDeps } from '../src/issuer/issuer-api.ts';
 import { Issuer } from '../src/issuer/issuer.ts';
+import { NightFaucet, type FaucetAnswer } from '../src/issuer/night-faucet.ts';
 import type { IssueOutcome, PayerClient } from '../src/issuer/payer-client.ts';
 import { createReceiptSigner, receiptMessage, SPKI_PREFIX } from '../src/issuer/receipt.ts';
 import { IssuerStore } from '../src/issuer/store.ts';
@@ -297,4 +298,63 @@ test('by default the per-client limit uses the socket IP and ignores X-Forwarded
 test('maxConnections 0 (no cap in Node) is respected, it does not fall back to the default', async (t) => {
   const s = await start(t, { limits: { maxConnections: 0 } });
   assert.equal(s.server.maxConnections, 0);
+});
+
+// --- POST /v1/faucet/night (local devnet only) --------------------------------------------------------
+
+const NIGHT_TO = `mn_addr_undeployed1${'q'.repeat(58)}`;
+
+/** A faucet double that answers `answer` and records the addresses it was asked for. */
+function faucetDouble(answer: FaucetAnswer) {
+  const asked: string[] = [];
+  return { asked, faucet: { request: async (address: string) => { asked.push(address); return answer; } } };
+}
+
+test('faucet: without one (any network but the local devnet) the route does not exist: 404, also for other methods', async (t) => {
+  const s = await start(t);
+  for (const method of ['POST', 'GET']) {
+    const r = await call(s.port, method, '/v1/faucet/night', method === 'POST' ? { address: NIGHT_TO } : undefined);
+    assert.deepEqual([r.status, r.body], [404, { error: 'not_found' }], method);
+  }
+});
+
+test('faucet: each answer has its status and fixed body, the address reaches the faucet as sent', async (t) => {
+  const cases: [FaucetAnswer, number, unknown, string | undefined][] = [
+    [{ status: 'sending' }, 202, { state: 'sending' }, undefined],
+    [{ status: 'already-sent' }, 409, { error: 'already_requested' }, undefined],
+    [{ status: 'rate-limited', retryAfterS: 1234 }, 429, { error: 'rate_limited', retryAfterS: 1234 }, '1234'],
+    [{ status: 'unavailable' }, 503, { error: 'unavailable', retryAfterS: 60 }, '60'],
+    [{ status: 'bad-address' }, 400, { error: 'bad_request' }, undefined],
+  ];
+  for (const [answer, statusCode, body, retryAfter] of cases) {
+    const double = faucetDouble(answer);
+    const s = await start(t, { faucet: double.faucet });
+    const r = await call(s.port, 'POST', '/v1/faucet/night', { address: NIGHT_TO });
+    assert.deepEqual([r.status, r.body, r.headers['retry-after']], [statusCode, body, retryAfter], answer.status);
+    assert.deepEqual(double.asked, [NIGHT_TO]);
+  }
+});
+
+test('faucet: a body other than exactly {address: string} is 400 without asking the faucet, GET is 405', async (t) => {
+  const double = faucetDouble({ status: 'sending' });
+  const s = await start(t, { faucet: double.faucet });
+  for (const body of [{}, { address: 7 }, { address: NIGHT_TO, amount: '1' }, { to: NIGHT_TO }]) {
+    const r = await call(s.port, 'POST', '/v1/faucet/night', body);
+    assert.deepEqual([r.status, r.body], [400, { error: 'bad_request' }], JSON.stringify(body));
+  }
+  const get = await call(s.port, 'GET', '/v1/faucet/night');
+  assert.deepEqual([get.status, get.headers['allow']], [405, 'POST']);
+  assert.deepEqual(double.asked, []);
+});
+
+test('faucet: with the real NightFaucet, the second request for the same address is 409 once sent', async (t) => {
+  const payer = {
+    health: async () => ({ status: 200, body: { ready: true } }),
+    sendNight: async () => ({ status: 200, body: { status: 'sent', txHash: 'ab'.repeat(32) } }),
+  };
+  const faucet = new NightFaucet({ payer, log: capturingLogger([]), limit: { limit: 5, windowMs: 3_600_000 } });
+  const s = await start(t, { faucet });
+  assert.equal((await call(s.port, 'POST', '/v1/faucet/night', { address: NIGHT_TO })).status, 202);
+  await faucet.idle();
+  assert.equal((await call(s.port, 'POST', '/v1/faucet/night', { address: NIGHT_TO })).status, 409);
 });

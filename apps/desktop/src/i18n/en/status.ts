@@ -59,6 +59,7 @@ export default {
         "Some of the wallet's saved data couldn't be used. It may take longer than usual.",
       ),
       addressReady: stage('Address ready', null),
+      requestingNight: stage('Requesting test NIGHT', null),
       recovering: stage('Looking for your vouchers on Midnight', 'Your recovery phrase is already saved and encrypted on this device.'),
     },
     bonoReady: stage('Voucher confirmed', null),

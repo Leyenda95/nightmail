@@ -7,7 +7,9 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { idK, leaf as leafOf, NO_EXPIRY, Plan } from '@nightmail/midnight';
 import type { ServerConfig } from '../src/config.ts';
-import { openRegistry, PayerConfigError } from '../src/payer/ports.ts';
+import { MidnightBech32m, UnshieldedAddress } from '@midnightntwrk/wallet-sdk';
+import { InvalidAddressError, NightUnknownError } from '../src/payer/payer.ts';
+import { nightPort, openRegistry, PayerConfigError } from '../src/payer/ports.ts';
 import { deployRegistrySim, rand } from './registry-sim.ts';
 import { tempDir } from './temp-dir.ts';
 
@@ -83,4 +85,53 @@ test('with everything in order: proves calls with the operator key, checks the l
   await s.sim.issue(id, Plan.paid);
   assert.deepEqual(await registry.hasLeaves(leaves), [true, false], 'reads the current state, not a stored one');
   assert.deepEqual(await registry.indexedTime(), new Date(1_234_000), 'the indexer time of the connection');
+});
+
+// --- nightPort (local devnet NIGHT transfers) ---------------------------------------------------------
+
+const RECEIVER = new UnshieldedAddress(Buffer.alloc(32, 7));
+const DEVNET_ADDRESS = MidnightBech32m.encode('undeployed', RECEIVER).asString();
+const WALLET = {} as never;
+
+test('nightPort: a valid devnet address is decoded and sent, and the tx id comes back', async () => {
+  const calls: [UnshieldedAddress, bigint][] = [];
+  const port = nightPort(WALLET, async (_wallet, receiver, amount, beforeSubmit) => {
+    calls.push([receiver, amount]);
+    beforeSubmit?.();
+    return 'tx-1';
+  });
+  assert.equal(await port.send(DEVNET_ADDRESS, 5n), 'tx-1');
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0]![0].equals(RECEIVER));
+  assert.equal(calls[0]![1], 5n);
+});
+
+test('nightPort: an address of another network, shielded or not bech32m is InvalidAddressError, nothing is sent', async () => {
+  let transfers = 0;
+  const port = nightPort(WALLET, async () => { transfers += 1; return 'tx'; });
+  const bad = [
+    MidnightBech32m.encode('preprod', RECEIVER).asString(), 'hola', DEVNET_ADDRESS.slice(0, -1) + (DEVNET_ADDRESS.endsWith('q') ? 'p' : 'q'),
+  ];
+  for (const address of bad) await assert.rejects(port.send(address, 1n), InvalidAddressError, address);
+  assert.equal(transfers, 0);
+});
+
+test('nightPort: a failure before submitting is a plain error (nothing sent); after submitting, NightUnknownError', async () => {
+  const before = nightPort(WALLET, async () => { throw new Error('balancing failed'); });
+  await assert.rejects(before.send(DEVNET_ADDRESS, 1n), (e: unknown) => !(e instanceof NightUnknownError) && /balancing failed/.test((e as Error).message));
+  const lost = new Error('socket closed while waiting for Finalized');
+  const after = nightPort(WALLET, async (_w, _r, _a, beforeSubmit) => { beforeSubmit?.(); throw lost; });
+  await assert.rejects(after.send(DEVNET_ADDRESS, 1n), (e: unknown) => e instanceof NightUnknownError && e.cause === lost);
+});
+
+test('nightPort: no time limit of its own, it waits for the transfer however long it takes (the job deadline covers a hang)', async () => {
+  let finish!: (txHash: string) => void;
+  const port = nightPort(WALLET, () => new Promise<string>((resolve) => { finish = resolve; }));
+  const sending = port.send(DEVNET_ADDRESS, 1n);
+  let settled = false;
+  void sending.finally(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(settled, false);
+  finish('late-tx');
+  assert.equal(await sending, 'late-tx');
 });
