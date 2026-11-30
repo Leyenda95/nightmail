@@ -10,7 +10,8 @@
 # Then each step runs only if it is not done yet: npm ci, base stylesheet, contracts, devnet,
 # contract deployment, app build, payer and mail server (tools/dev/up.sh) and the window.
 # --backend-only skips the app prerequisites (Rust, C tools, Tauri libraries), its build and the window.
-# The contracts are not compiled again if their output exists; --rebuild only covers the app.
+# The contracts are compiled again only when their sources change, and then deployed again on the local
+# network (the old deployment is kept in a separate folder). --rebuild only covers the app.
 # It never installs system software. The one thing it fetches on its own is the pinned Compact
 # compiler, into ~/.compact, through the Compact CLI (no admin rights needed).
 set -uo pipefail
@@ -26,7 +27,7 @@ for arg in "$@"; do
     --check) CHECK_ONLY=1 ;;
     --rebuild) REBUILD=1 ;;
     --backend-only) BACKEND_ONLY=1 ;;
-    -h|--help) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) echo "Usage: bash tools/dev/demo.sh [--check] [--rebuild] [--backend-only] [--help]"; exit 2 ;;
   esac
 done
@@ -56,6 +57,8 @@ done
 export PATH
 # shellcheck source=tools/dev/docker-desktop.sh
 . "$ROOT/tools/dev/docker-desktop.sh"
+# shellcheck source=tools/dev/contract-keys.sh
+. "$ROOT/tools/dev/contract-keys.sh"
 
 # ---------- 1. Prerequisites ----------
 echo "[1/8] Checking prerequisites"
@@ -193,14 +196,40 @@ else
 fi
 
 # ---------- 4. Contracts ----------
+# Compiled again when contracts/src or the pinned compiler changed since the last compile ($CONTRACTS_SOURCES_FILE),
+# or when that record is missing (contracts compiled before it existed). The compiler makes the same keys from the
+# same sources, so compiling again unchanged sources does not count as a change of the contracts in step 6.
+SOURCES="$(contract_sources)"
+KEYS_FILE=$OPERATOR_DIR/contracts-keys.sha256
+# A finished deployment made before contracts-keys.sha256 existed is judged by its date now, before compiling changes
+# the time of the keys: if it is newer than the current keys, it was made with them, and they are recorded.
+if [ -f "$CONTRACTS_JSON" ] && [ ! -f "$KEYS_FILE" ] && contract_keys_present \
+   && deployment_matches "$OPERATOR_DIR" "$(contract_keys)"; then
+  contract_keys > "$KEYS_FILE"
+fi
+KEYS_BEFORE=
+SIM_DONE=
 if [ -f contracts/managed/registry/contract/index.js ] && [ -f contracts/managed/token/contract/index.js ] \
-   && [ -d contracts/managed/registry/keys ] && [ -d contracts/managed/token/keys ]; then
+   && [ -d contracts/managed/registry/keys ] && [ -d contracts/managed/token/keys ] \
+   && [ "$(cat "$CONTRACTS_SOURCES_FILE" 2>/dev/null)" = "$SOURCES" ]; then
   echo "[4/8] Contracts already compiled"
 else
-  echo "[4/8] Compiling the contracts with ZK keys (takes a few minutes)"
+  if contract_keys_present; then
+    # The keys an unfinished deployment without a recorded fingerprint may have been started with (step 6).
+    KEYS_BEFORE="$(contract_keys)"
+    echo "[4/8] Compiling the contracts again with ZK keys, to match their sources (takes a few minutes)"
+  else
+    echo "[4/8] Compiling the contracts with ZK keys (takes a few minutes)"
+  fi
+  rm -f "$CONTRACTS_SOURCES_FILE"
   npm run compile -w contracts || exit 1
+  echo "      Compiling the simulator version"
+  npm run compile:sim -w contracts || exit 1
+  echo "$SOURCES" > "$CONTRACTS_SOURCES_FILE"
+  SIM_DONE=1
 fi
-if [ -f contracts/managed/registry-sim/contract/index.js ] && [ -f contracts/managed/token-sim/contract/index.js ]; then
+if [ -n "$SIM_DONE" ]; then :
+elif [ -f contracts/managed/registry-sim/contract/index.js ] && [ -f contracts/managed/token-sim/contract/index.js ]; then
   echo "      Simulator version already compiled"
 else
   echo "      Compiling the simulator version"
@@ -236,8 +265,46 @@ registry_on_chain() {
       .catch(() => process.exit(4));
   ' "$CONTRACTS_JSON" "$INDEXER_URL"
 }
+payer_up() { pgrep -f '^node .*src/bin/operator-wallet[.]ts' >/dev/null; }
+server_up() { ss -ltn 'sport = :8789' 2>/dev/null | grep -q LISTEN; }
+KEYS="$(contract_keys)"
 DEPLOYED=5
 if [ -f "$CONTRACTS_JSON" ]; then registry_on_chain; DEPLOYED=$?; fi
+# A deployment made with other compiled contracts than the current ones (their sources changed) rejects the
+# app's proofs. It is moved aside and the contracts are deployed again.
+STALE=
+case $DEPLOYED in
+  0|4) deployment_matches "$OPERATOR_DIR" "$KEYS" || STALE=1 ;;
+  5) if [ ! -f "$CONTRACTS_JSON" ]; then :
+     elif [ -f "$KEYS_FILE" ]; then [ "$(cat "$KEYS_FILE")" != "$KEYS" ] && STALE=1
+     else [ -n "$KEYS_BEFORE" ] && [ "$KEYS_BEFORE" != "$KEYS" ] && STALE=1
+     fi ;;
+esac
+if [ -n "$STALE" ] && [ "$DEPLOYED" = 4 ]; then
+  echo "ERROR: the contracts changed since they were deployed, and the local indexer does not answer, so they"
+  echo "       cannot be deployed again now. The deployment was not changed. Wait a few minutes and run this again."
+  exit 1
+fi
+if [ -n "$STALE" ]; then
+  # Only the deployment on the local network is ever moved aside.
+  [ "$OPERATOR_DIR" = .data/operator/undeployed ] || { echo "ERROR: $OPERATOR_DIR is not the local network folder."; exit 1; }
+  echo "[6/8] The contracts changed since they were deployed. Deploying them again on the local network."
+  if payer_up || server_up; then
+    echo "      Stopping the payer and the mail server, which use the old contracts"
+    bash tools/dev/down.sh
+    # The payer saves its wallet state in the operator folder while it closes: wait until it is gone.
+    for _ in $(seq 1 60); do { payer_up || server_up; } || break; sleep 1; done
+    if payer_up || server_up; then
+      echo "ERROR: the payer or the mail server is still running. Stop them and run this again. Nothing else was changed."
+      exit 1
+    fi
+  fi
+  OLD="$OPERATOR_DIR.old-$(date +%Y%m%d-%H%M%S)"
+  mv -T "$OPERATOR_DIR" "$OLD" || exit 1
+  echo "      The old deployment was kept in $OLD."
+  echo "      The addresses created with it no longer work. Close the app and open it again, then create new addresses in it."
+  DEPLOYED=5
+fi
 if [ "$DEPLOYED" != 5 ]; then
   case $DEPLOYED in
     0) echo "[6/8] Contracts already deployed ($CONTRACTS_JSON)" ;;
@@ -251,6 +318,8 @@ if [ "$DEPLOYED" != 5 ]; then
 else
   if [ -f "$CONTRACTS_JSON" ]; then echo "[6/8] Resuming the unfinished deployment of the contracts"
   else echo "[6/8] Deploying the contracts to the local network"; fi
+  # Recorded before it starts, so that an unfinished deployment is not resumed with other compiled contracts.
+  (umask 077 && mkdir -p "$OPERATOR_DIR") && echo "$KEYS" > "$KEYS_FILE" || exit 1
   NIGHTMAIL_NETWORK=undeployed npm run deploy-contracts -w apps/server -- --price 100 || exit 1
 fi
 
@@ -265,8 +334,6 @@ else
 fi
 
 # ---------- 8. Payer, mail server and window ----------
-payer_up() { pgrep -f '^node .*src/bin/operator-wallet[.]ts' >/dev/null; }
-server_up() { ss -ltn 'sport = :8789' 2>/dev/null | grep -q LISTEN; }
 if payer_up && server_up && [ -f .data/dev/run.env ]; then
   echo "[8/8] Payer and mail server already running"
 elif payer_up || server_up; then

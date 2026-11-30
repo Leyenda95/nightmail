@@ -37,6 +37,19 @@ if [ ! -f .data/operator/undeployed/contracts.json ]; then
   echo "       NIGHTMAIL_NETWORK=undeployed npm run deploy-contracts -w apps/server -- --price 100"
   exit 1
 fi
+# The deployed contracts must be the ones compiled from the current sources, or the app's proofs are rejected.
+# shellcheck source=tools/dev/contract-keys.sh
+. "$ROOT/tools/dev/contract-keys.sh"
+if contract_keys_present && { contract_sources_changed || ! deployment_matches .data/operator/undeployed "$(contract_keys)"; }; then
+  echo "ERROR: the contracts changed since they were deployed. The payer and the mail server were not started."
+  echo "       Run npm run demo to compile and deploy them again (add -- --backend-only to start only the backend)."
+  exit 1
+fi
+# A deployment made by hand (deploy-contracts) has no record yet: once judged by its date, record the keys it was
+# made with, so that compiling the same sources again later does not count as a change.
+if contract_keys_present && [ ! -f .data/operator/undeployed/contracts-keys.sha256 ]; then
+  contract_keys > .data/operator/undeployed/contracts-keys.sha256
+fi
 # The Docker backend (infra/backend, npm run demo:windows) uses the same ports and the same devnet wallet.
 if [ -n "$(docker ps -q --filter name=^nightmail-backend-payer$ --filter status=running 2>/dev/null)" ]; then
   echo "ERROR: the Docker backend (infra/backend) is running. Stop it first:"

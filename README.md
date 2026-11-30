@@ -245,6 +245,8 @@ bash tools/dev/build.sh                  # builds the desktop app (debug version
 
 On the local network the operator wallet uses the public seed of the development network, which already has funds. The deployment saves the contract addresses in `.data/operator/undeployed/contracts.json`.
 
+When the contracts change (for example after a `git pull`), `up.sh` refuses to start. Run `npm run demo` once: it compiles the contracts again, keeps the old deployment in `.data/operator/undeployed.old-<date>` and deploys them again. Addresses created before that no longer work, so close the app, open it again and create new ones.
+
 Every day:
 
 ```bash
