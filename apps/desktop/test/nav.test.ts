@@ -17,9 +17,11 @@ import {
   noticeFocusSelectors,
   openHere,
   panes,
+  quietSwap,
   START,
   type Nav,
   type NavAction,
+  type SwapState,
 } from '../src/nav.ts';
 import type { Layout } from '../src/prefs.ts';
 import { addressesNote, ANSWER_LIMIT_MS, holdDown, mailDownText, mailDownShown, midnightLine, overdue, partLine, waitReason, watchOverdue, type OverdueEnv, planName, quotaPercent, serverLine, serviceLine, sideAddress, type StatusLineView } from '../src/sidebar.ts';
@@ -577,4 +579,17 @@ test('the service status panel checks on opening (not on closing) and keeps noth
   const status = readFileSync(join(import.meta.dirname, '../src/serviceStatus.ts'), 'utf8');
   assert.match(status, /checkAllOnOpen = \(\) => Promise\.all\(\[health\.refresh\(OPEN_CHECK_AFTER_MS\), serverHealth\.refresh\(OPEN_CHECK_AFTER_MS\)\]\)/);
   assert.match(status, /checkAll = \(\) => Promise\.all\(\[health\.check\(\), serverHealth\.check\(\)\]\)/);
+});
+
+test('quietSwap: only becoming visible plays the view entrance, not the inbox swapping empty state and list in view', () => {
+  let s: SwapState = { hidden: false, empty: true, quiet: false };
+  const step = (hidden: boolean, empty: boolean) => (s = quietSwap(s, hidden, empty)).quiet;
+  assert.equal(step(false, true), false, 'nothing changes');
+  assert.equal(step(false, false), true, 'first mail arrives in view: the list replaces the empty state without the entrance');
+  assert.equal(step(false, true), true, 'archiving the last one in view: same');
+  assert.equal(step(true, true), false, 'another view: reset');
+  assert.equal(step(true, false), false, 'mail arrives while hidden');
+  assert.equal(step(false, false), false, 'coming back to the inbox: that is a change of view, it enters');
+  const same = quietSwap(s, false, false);
+  assert.equal(same, s, 'unchanged: the same object (no extra render)');
 });

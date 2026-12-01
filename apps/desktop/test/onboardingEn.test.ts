@@ -28,10 +28,10 @@ test('en onboarding: the fixed glossary', () => {
   assert.equal(en.welcome.showPhrase.title, 'Your recovery phrase');
   assert.equal(en.welcome.restore.phrase, 'Recovery phrase');
   assert.equal(en.welcome.menu.create, 'Create my recovery phrase');
-  // Short text at creation (owner, 2026-11-26): it starts with where to keep it and ends with "we cannot recover it".
+  // Short text at creation: it starts with where to keep it and ends with "we cannot recover it".
   assert.equal(en.welcome.showPhrase.text, 'Keep it somewhere safe and offline. Whoever has these 24 words can access your profile. We cannot recover it for you.');
   assert.equal(es.welcome.showPhrase.text, 'Guárdala en un lugar seguro, sin conexión. Quien tenga estas 24 palabras puede acceder a tu perfil. Nosotros no podremos recuperarla por ti.');
-  // No note under the phrase about seeing it again in Settings (owner, 2026-11-26).
+  // No note under the phrase about seeing it again in Settings.
   assert.equal('note' in en.welcome.showPhrase, false);
   assert.equal('note' in es.welcome.showPhrase, false);
   assert.equal(DICTIONARIES.en.settings.seed.title, en.welcome.restore.phrase);
@@ -80,7 +80,7 @@ test('profiles: the same words in both languages, "perfil" and never "cuenta"', 
   assert.equal(DICTIONARIES.es.screensMail.sidebar.logOut, 'Cerrar sesión');
   assert.equal(DICTIONARIES.en.screensMail.sidebar.logOut, 'Log out');
   // No visible onboarding text says "cuenta" or "account" any more (the "Sin cuenta" slogan lives in `slogans`). The one
-  // exception is the menu title, which says there are none (owner, 2026-11-26), like that slogan.
+  // exception is the menu title, which says there are none, like that slogan.
   const strings = (o: unknown): string[] =>
     typeof o === 'string' ? [o] : typeof o === 'object' && o !== null ? Object.values(o).flatMap(strings) : [];
   for (const text of strings(es)) if (text !== es.welcome.menu.title) assert.doesNotMatch(text, /cuenta/i, text);
@@ -174,7 +174,8 @@ test('every screen before entering has the language selector, the same as the fr
   assert.match(fn(app, 'Startup'), /^ {8}<Languages \/>$/m);
   for (const kind of ['loading', 'badConfig', 'error']) {
     const block = app.match(new RegExp(`case '${kind}':[\\s\\S]*?</Startup>`))?.[0] ?? '';
-    assert.match(block, /return \(\s*<Startup>/, kind);
+    // Loading carries the startup drawing (`opening`) instead of the symbol.
+    assert.match(block, kind === 'loading' ? /return \(\s*<Startup opening>/ : /return \(\s*<Startup>/, kind);
   }
   // Front screen (unlock, menu, create, view the phrase, restore and its steps): all inside `Portada`, which paints it.
   assert.match(fn(welcome, 'Portada'), /<Languages \/>/);

@@ -136,7 +136,7 @@ function List({ list, openId, hidden, resizable, onOpen, onRefresh }: ListProps)
             onRefresh();
           }}
         >
-          <Icon name="arrows-rotate" className={classes('nm-ic', spin.spinning && 'nm-fila__gira')} />
+          <Icon name="arrows-rotate" className={classes('nm-ic', spin.spinning && 'nm-fila__gira keep-motion')} />
           <span className="sr-only">{words.refresh}</span>
         </button>
       </header>

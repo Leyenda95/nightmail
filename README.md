@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center"><b>Not even we can connect the dots.</b></p>
+<p align="center"><b>Even we can't connect the dots.</b></p>
 
 ## What NightMail is
 

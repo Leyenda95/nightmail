@@ -1,7 +1,8 @@
 // Front screen (no session): welcome, create a profile (first its new seed phrase, then its name and password),
 // restore and unlock. On the left, the fixed night panel (also in the light theme; with the night's primitive
-// colours, no nested theme); on the right, the form of each step and, in the top corner, the language (Settings
-// only shows after unlocking). Under the logo, the rotating slogans. From here too, the other accounts on this device (the back arrow of the unlock step, `Accounts.tsx`).
+// colours, no nested theme) with the animated drawing of each step; on the right, the form of each step and, in the
+// top corner, the language (Settings only shows after unlocking). Under the logo, the rotating slogans. From here too,
+// the other accounts on this device (the back arrow of the unlock step, `Accounts.tsx`).
 import { useEffect, useState, type ReactNode } from 'react';
 import { accountNameTooLong, hasOtherAccounts, MAX_ACCOUNT_NAME } from '../accounts.ts';
 import { api, nextOp } from '../api.ts';
@@ -14,11 +15,14 @@ import { CopyButton } from '../components/Copiable.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { Languages } from '../components/Languages.tsx';
 import { Logo } from '../components/Logo.tsx';
+import { Escena } from '../components/dibujos/Escena.tsx';
 import { Noche } from '../components/Noche.tsx';
 import { Progreso } from '../components/Progreso.tsx';
+import { frontDrawing, type DrawingId } from '../dibujos.ts';
 import { seedWordCount, seedWords } from '../format.ts';
 import { t } from '../i18n/index.ts';
-import { useQuietEntry } from '../profileSwitch.ts';
+import { NightOpening, useOpeningShown } from '../nightOpening.ts';
+import { useQuietEntry, useSwitchedIn } from '../profileSwitch.ts';
 import { progressParts } from '../progress.ts';
 import { phraseProblem } from '../seedCheck.ts';
 import { domSloganClock, rotateSlogans, sloganMemory } from '../slogans.ts';
@@ -83,12 +87,23 @@ function Slogans() {
   );
 }
 
+/** A step's drawing in the night panel. It enters by itself, so it uses up the opening's night entrance
+ *  (`useOpeningShown`): a night shown later in this opening appears without entering late. Its lantern is the same
+ *  one as the picture before: it flies in from there (`glide`, lanternGlide.ts). */
+function StepDrawing({ id, quiet }: { id: DrawingId; quiet: boolean }) {
+  useOpeningShown();
+  return <Escena id={id} quiet={quiet} glide />;
+}
+
 /** Frame of the whole front screen: the night panel and, on the right, the box with the current step. `paso` tells apart the
  *  steps that share a component (Restaurar: phrase, progress, result) so the box re-enters with its
  *  fade; between different components it already mounts anew. The first box after switching profile appears without
- *  the fade (`useQuietEntry`): a switch shows no transition. */
+ *  the fade (`useQuietEntry`): a switch shows no transition.
+ *  At the bottom of the night panel, the drawing of the step (`frontDrawing`, dibujos.ts), in the place of the brand's
+ *  night, which stays for the steps without one. Always moving: the drawings setting is only for inside the mailbox. */
 function Portada({ paso, children }: { paso?: string; children: ReactNode }) {
   const quiet = useQuietEntry(paso);
+  const drawing = frontDrawing(paso);
   return (
     <div className="nm-raiz">
       <div className="nm-portada">
@@ -97,7 +112,7 @@ function Portada({ paso, children }: { paso?: string; children: ReactNode }) {
             <Logo dark />
           </div>
           <Slogans />
-          <Noche />
+          {drawing === null ? <Noche /> : <StepDrawing id={drawing} quiet={quiet} />}
         </div>
         <div className="nm-portada__panel">
           <div key={paso} className={quiet ? 'nm-portada__caja nm-portada__caja--quieta' : 'nm-portada__caja'}>
@@ -144,7 +159,7 @@ function Unlock({ onDone, onAccounts }: { onDone: () => void; onAccounts: () => 
   const fieldError = code === 'wrongPassword' ? error : null;
   const s = t().onboarding.welcome.unlock;
   return (
-    <Portada>
+    <Portada paso="desbloquear">
       {/* To the profile list ("Elige un perfil"), the same arrow as on the other steps. */}
       <Back onBack={onAccounts} disabled={busy} label={t().onboarding.accounts.backToAccounts} />
       <h1 className="nm-portada__titulo">{s.title}</h1>
@@ -392,7 +407,7 @@ function Restore({ events, onBack, onDone }: { events: CoreEvents; onBack: () =>
     </>
   );
   return (
-    <Portada paso="frase">
+    <Portada paso="restaurar">
       <Back
         onBack={() => {
           setPhrase('');
@@ -501,7 +516,19 @@ export function AccountsScreen({ onBack, notice = null, initial }: AccountsScree
   );
 }
 
-export function Welcome({ status, events, onDone, chooser, onChooser, notice = null, menuAccounts, chooserAccounts }: Props) {
+/** The front screen. One opening of it (this mount): its night makes its entrance once (`nightOpening.ts`), whatever
+ *  step shows first, except right after switching profile (no opening, `null`). */
+export function Welcome(props: Props) {
+  const switched = useSwitchedIn();
+  const [opening] = useState(() => (switched ? null : {}));
+  return (
+    <NightOpening.Provider value={opening}>
+      <WelcomeStep {...props} />
+    </NightOpening.Provider>
+  );
+}
+
+function WelcomeStep({ status, events, onDone, chooser, onChooser, notice = null, menuAccounts, chooserAccounts }: Props) {
   const [mode, setMode] = useState<Mode>('menu');
   const back = () => setMode('menu');
   if (chooser) return <AccountsScreen onBack={() => onChooser(false)} notice={notice} initial={chooserAccounts} />;

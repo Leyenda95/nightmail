@@ -219,3 +219,18 @@ export const SENT_TITLE_ID = 'nm-enviados-titulo';
  *  visible list or, if the list is hidden (two panels with a message open), the reader. The first that accepts
  *  focus wins (both views stay mounted and the hidden one does not accept it). */
 export const noticeFocusSelectors = (list: List): string[] => [`#${listTitleId(list)}`, 'article.nm-lector'];
+
+/** A view that swaps its own container while in view (the inbox: its empty state for the list, or back) does not play
+ *  the view-change entrance (app.css, `nm-vista--quieta`): only becoming visible is a change of view. `quiet` stays
+ *  until the view is hidden (taking the class away while shown would start the animation). */
+export interface SwapState {
+  hidden: boolean;
+  empty: boolean;
+  quiet: boolean;
+}
+
+export function quietSwap(prev: SwapState, hidden: boolean, empty: boolean): SwapState {
+  if (prev.hidden === hidden && prev.empty === empty) return prev;
+  if (prev.hidden !== hidden) return { hidden, empty, quiet: false };
+  return { hidden, empty, quiet: !hidden };
+}

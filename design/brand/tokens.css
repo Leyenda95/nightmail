@@ -39,6 +39,16 @@
   --nm-radius-xl: 18px;
   --nm-destello-duracion: 700ms;
   --nm-destello-curva: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --nm-mov-pulsar: 100ms;
+  --nm-mov-rapido: 200ms;
+  --nm-mov-medio: 200ms;
+  --nm-mov-vista: 220ms;
+  --nm-mov-escena: 550ms;
+  --nm-curva-sale: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --nm-curva-vista: cubic-bezier(0.3, 0.7, 0.4, 1);
+  --nm-curva-va: cubic-bezier(0.4, 0, 1, 1);
+  --nm-curva-suave: cubic-bezier(0.4, 0, 0.2, 1);
+  --nm-curva-muelle: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 /* Light theme (default). */

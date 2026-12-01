@@ -9,6 +9,8 @@ import './styles/brand.css'
 // The UI's own styles (nm-* classes). They go last: they only use the variables above and, at equal
 // specificity, must win over the base stylesheet's rules.
 import './styles/app.css'
+// The animated drawings (components/dibujos/): only `.dn` classes, inside their own svg.
+import './styles/dibujos.css'
 import App from './App.tsx'
 import { prefs } from './prefs.ts'
 import { watchInputModality } from './modality.ts'

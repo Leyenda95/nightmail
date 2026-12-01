@@ -8,7 +8,7 @@ export default {
   headline: 'El correo más privado del mundo.',
   list: [
     'Ni nosotros podemos atar cabos.',
-    'Sin cuenta. Sin número de teléfono. Sin IP.',
+    'Sin cuenta. Sin IP. Sin rastro.',
     'Tu correo privado. Regístrate con libertad.',
     'Regístrate donde quieras. Sin compartir nada.',
   ],

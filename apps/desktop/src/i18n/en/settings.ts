@@ -39,6 +39,12 @@ export default {
     on: { title: 'On', text: 'The NightMail icon shows how many unread emails are in the inbox.' },
     off: { title: 'Off', text: 'The icon shows no number. The padlock still appears when NightMail is locked.' },
   },
+  drawings: {
+    legend: 'Animated drawings inside the mailbox',
+    on: { title: 'On', text: 'They move in the empty inbox, and a short one appears when you send a message.' },
+    off: { title: 'Off', text: 'They stay still, and none appears when you send.' },
+    note: 'Only affects the large drawings inside the mailbox, not the unlock screen or the wait indicators.',
+  },
   profileName: {
     title: 'Profile name',
     text: (max: number): string =>

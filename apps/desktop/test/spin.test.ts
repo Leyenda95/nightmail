@@ -69,8 +69,8 @@ test('"Bloquear" and "Cerrar sesión" both lock and then show the profile list',
   assert.match(app, /badgeLocked\(\);\s*\/\/[^\n]*\n\s*void showChooser\(true\)\.then\(refresh\);/);
 });
 
-test("Sent's refresh is local and instant: its turn is decoration and stops with reduced motion", () => {
+test("Sent's refresh turns like the others (reduced motion is no longer honoured: keep-motion only for consistency)", () => {
   const icons = iconsIn('Sent.tsx');
   assert.equal(icons.length, 1);
-  assert.match(icons[0] ?? '', /spin\.spinning && 'nm-fila__gira'\)/);
+  assert.match(icons[0] ?? '', /spin\.spinning && 'nm-fila__gira keep-motion'\)/);
 });

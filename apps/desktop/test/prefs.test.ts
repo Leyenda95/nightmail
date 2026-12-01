@@ -104,8 +104,9 @@ test('the keys and defaults are the designed ones', () => {
     locale: 'nm.idioma',
     sound: 'nm.sonido',
     badgeCount: 'nm.insignia-numero',
+    drawings: 'nm.dibujos',
   });
-  assert.deepEqual(DEFAULT_PREFS, { theme: 'oscuro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(DEFAULT_PREFS, { theme: 'oscuro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(SIZES[0], DEFAULT_PREFS.size, 'the first size is the default');
   assert.deepEqual([...THEMES], ['sistema', 'claro', 'oscuro']);
   assert.deepEqual([...LAYOUTS], ['tres', 'dos']);
@@ -157,10 +158,10 @@ test('store: reads what is saved only once and validates each preference separat
   const { env, storage } = fakeEnv({ 'nm.tema': 'oscuro', 'nm.disposicion': 'cuatro', 'nm.ancho-lista': '26', 'nm.tamano': '130' });
   const prefs = createPrefs(env);
   assert.equal(storage.reads, 0, 'does not touch storage until asked');
-  assert.deepEqual(prefs.get(), { theme: 'oscuro', layout: 'tres', listWidth: 26, size: '125', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'oscuro', layout: 'tres', listWidth: 26, size: '125', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   // The same snapshot as long as nothing changes (required by `useSyncExternalStore`).
   assert.equal(prefs.get(), prefs.get());
-  assert.equal(storage.reads, 7);
+  assert.equal(storage.reads, 8);
 });
 
 test('store: with nothing saved, without storage or if it throws, the default', () => {
@@ -186,7 +187,7 @@ test('store: changing the theme saves it, applies it to the document and notifie
   const off = prefs.subscribe(() => (calls += 1));
 
   prefs.setTheme('claro');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.tema'), 'claro');
   assert.equal(root.theme(), 'light');
   assert.equal(calls, 1);
@@ -214,12 +215,12 @@ test('store: changing the layout saves it and notifies, without touching the the
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setLayout('dos');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.disposicion'), 'dos');
   assert.equal(storage.items.get('nm.tema'), 'claro');
   assert.equal(calls, 1);
   // Another store over the same thing (the app on reopening) reads what was stored.
-  assert.deepEqual(createPrefs({ storage: () => storage, root: () => root }).get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(createPrefs({ storage: () => storage, root: () => root }).get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
 });
 
 test('store: if it cannot be saved, the change still holds until the app closes', () => {
@@ -230,7 +231,7 @@ test('store: if it cannot be saved, the change still holds until the app closes'
   prefs.setTheme('claro');
   prefs.setLayout('dos');
   prefs.setSize('150');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: '150', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: '150', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(root.theme(), 'light');
   assert.equal(root.font(), '21');
   assert.equal(calls, 3);
@@ -246,7 +247,7 @@ test('store: the list width is read clamped, saved as text and holds for next ti
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setListWidth(28);
-  assert.deepEqual(prefs.get(), { theme: 'oscuro', layout: 'tres', listWidth: 28, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'oscuro', layout: 'tres', listWidth: 28, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.ancho-lista'), '28');
   assert.equal(root.theme(), 'dark', 'does not touch the theme');
   assert.equal(calls, 1);
@@ -369,7 +370,7 @@ test('store: changing the size saves it, applies it to the document at once and 
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setSize('125');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: '125', locale: 'en', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: '125', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.tamano'), '125');
   assert.equal(root.font(), '18');
   assert.equal(root.theme(), 'light', 'also leaves the theme set');
@@ -504,7 +505,7 @@ test('store: changing the language saves it, sets lang at once and notifies, odd
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setLocale('es');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'es', sound: 'on', badgeCount: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'es', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.idioma'), 'es');
   assert.equal(root.lang(), 'es');
   assert.equal(root.theme(), 'light', 'also leaves the theme set');

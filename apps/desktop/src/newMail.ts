@@ -50,6 +50,18 @@ export function holdNotice(notice: MailNotice, held: boolean): MailNotice {
   return notice.count === 0 || notice.held === held ? notice : { ...notice, held };
 }
 
+/** The inbox badge jumps once for each arrival of new mail (app.css, "MOTION"): a key that changes with each arrival, so
+ *  the badge mounts anew and plays it, or `null` while nothing has arrived since the main view mounted (`atStart`): what
+ *  was there on unlocking does not jump. */
+export const badgeBump = (arrived: number, atStart: number): number | null => (arrived > atStart ? arrived : null);
+
+/** Does the badge jump now? Only for an arrival whose jump has not played yet (`played`: the `bump` whose animation
+ *  already ended). So a badge that goes and comes back (everything read and one marked unread again, a reload that
+ *  dips to 0) does not jump again without new mail. */
+export const badgeJumps = (bump: number | null, played: number | null): boolean => bump !== null && bump !== played;
+/** The badge's own animation (app.css): its end is the end of the jump and the ring. */
+export const BADGE_JUMP = 'nm-num-salta';
+
 /** How long the notice takes to hide itself, from the last arrival (if the pointer or focus is not on it). */
 export const AUTO_HIDE_MS = NOTICE_HIDE_MS;
 
@@ -65,10 +77,11 @@ const subscribeStill = (onChange: () => void) => {
 const useWindowStill = (): boolean => useSyncExternalStore(subscribeStill, readStill);
 
 /** The new-mail notice, up to date with `arrived` and the view. It sounds on each notified arrival (if the sound is
- *  on in Settings) and hides itself after `AUTO_HIDE_MS`. */
+ *  on in Settings) and hides itself after `AUTO_HIDE_MS`. `bump`: the inbox badge's key (`badgeBump`). */
 export function useMailNotice(arrived: number, inInboxView: boolean) {
   const inInbox = watchingInbox(inInboxView, useWindowStill());
   const [notice, setNotice] = useState(() => noticeStart(arrived));
+  const [atStart] = useState(arrived);
   // State that follows its data: adjusted while rendering (no effect that renders twice).
   const next = nextNotice(notice, arrived, inInbox);
   if (next !== notice) setNotice(next);
@@ -98,5 +111,5 @@ export function useMailNotice(arrived: number, inInboxView: boolean) {
   }, []);
   const dismiss = useCallback(() => setNotice(dismissNotice), [setNotice]);
   const hold = useCallback((on: boolean) => setNotice((n) => holdNotice(n, on)), [setNotice]);
-  return { count, dismiss, hold };
+  return { count, dismiss, hold, bump: badgeBump(arrived, atStart) };
 }

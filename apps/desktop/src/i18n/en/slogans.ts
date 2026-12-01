@@ -8,7 +8,7 @@ export default {
   headline: "The world's most private email.",
   list: [
     "Even we can't connect the dots.",
-    'No account. No phone number. No IP.',
+    'No account. No IP. No trace.',
     'Email privately. Sign up freely.',
     'Sign up anywhere. Share nothing.',
   ],

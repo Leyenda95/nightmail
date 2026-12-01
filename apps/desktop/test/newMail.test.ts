@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { SyncView } from '../src/bindings/SyncView.ts';
 import { createChime, GAIN, halfCosine, REST_AFTER_MS, SOUND, type ChimeContext } from '../src/chime.ts';
 import { DICTIONARIES } from '../src/i18n/index.ts';
-import { afterSync, dismissNotice, holdNotice, nextNotice, noticeStart, watchingInbox } from '../src/newMail.ts';
+import { afterSync, BADGE_JUMP, badgeBump, badgeJumps, dismissNotice, holdNotice, nextNotice, noticeStart, watchingInbox } from '../src/newMail.ts';
 import { soundChoices } from '../src/screens/settings.ts';
 
 const round = (stored: number, more: Partial<SyncView> = {}): SyncView => ({ stored, skipped: 0, failed: 0, deferred: 0, fresh: 0, ...more });
@@ -389,4 +389,45 @@ test('in the Inbox with the window still a notice arrives (and plays), with the 
   const seen = nextNotice(start, 1, watchingInbox(true, false));
   assert.equal(seen.count, 0);
   assert.equal(seen.chimes, 0);
+});
+
+// --- The inbox badge jumps once per arrival (app.css, "MOTION")
+
+test('badgeBump: nothing for what was there on unlocking, a new key with each arrival (also with the inbox in view)', () => {
+  assert.equal(badgeBump(4, 4), null, 'at first load: the badge does not jump');
+  assert.equal(badgeBump(5, 4), 5);
+  assert.notEqual(badgeBump(7, 4), badgeBump(5, 4), 'another arrival: another key, so it jumps again');
+});
+
+test('badgeJumps: once per arrival, and not again when the badge goes and comes back without new mail', () => {
+  // The badge's life as InboxRow sees it: `played` is set to `bump` when its jump ends (onAnimationEnd).
+  let played: number | null = null;
+  const atStart = 4;
+  const seen: boolean[] = [];
+  const frame = (arrived: number, endsNow = false) => {
+    const bump = badgeBump(arrived, atStart);
+    seen.push(badgeJumps(bump, played));
+    if (endsNow && badgeJumps(bump, played)) played = bump;
+  };
+  frame(4); // unlocking with 4 unread: still
+  frame(5, true); // new mail: jumps, and the jump ends
+  frame(5); // everything read, then one marked unread again (the badge mounts again): still
+  frame(5); // a reload that dipped to 0 and came back: still
+  frame(6); // more new mail: jumps again
+  assert.deepEqual(seen, [false, true, false, false, true]);
+  assert.equal(badgeJumps(null, null), false);
+});
+
+test('Sidebar: the badge carries the key, and the jump class only until its jump has played', () => {
+  const sidebar = readFileSync(new URL('../src/components/Sidebar.tsx', import.meta.url), 'utf8');
+  assert.ok(sidebar.includes('const jumps = badgeJumps(bump, played);'));
+  assert.ok(sidebar.includes("className={classes('nm-fila__num', jumps && 'nm-fila__num--llega')}"));
+  assert.ok(sidebar.includes('if (e.animationName === BADGE_JUMP) setPlayed(bump);'));
+  // The name it waits for is the badge's own animation in app.css.
+  const css = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8');
+  assert.ok(css.includes(`.nm-fila__num--llega { position: relative; animation: ${BADGE_JUMP} `));
+  const main = readFileSync(new URL('../src/screens/Main.tsx', import.meta.url), 'utf8');
+  assert.ok(main.includes('bump={newMail.bump}'));
+  const notice = readFileSync(new URL('../src/screens/NewMailNotice.tsx', import.meta.url), 'utf8');
+  assert.ok(notice.includes('className="nm-correo-nuevo"'), 'the notice comes down into the strip');
 });

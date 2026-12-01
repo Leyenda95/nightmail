@@ -44,6 +44,14 @@ export default {
     on: { title: 'Activado', text: 'El icono de NightMail muestra cuántos correos sin leer hay en la bandeja de entrada.' },
     off: { title: 'Desactivado', text: 'El icono no muestra ningún número. Al bloquear NightMail sigue apareciendo el candado.' },
   },
+  // The big animated drawings inside the mailbox (dibujos.ts): the empty inbox, the first address and sending.
+  // Activated by default on Windows, deactivated on Linux.
+  drawings: {
+    legend: 'Dibujos animados dentro del correo',
+    on: { title: 'Activados', text: 'Se mueven en la bandeja vacía y aparece uno breve al enviar un mensaje.' },
+    off: { title: 'Desactivados', text: 'Se ven quietos y no aparece ninguno al enviar.' },
+    note: 'Solo afecta a los dibujos grandes de dentro del correo, no a la pantalla de desbloqueo ni a los indicadores de espera.',
+  },
   // screens/ProfileNameCard.tsx: renaming the open profile (accounts.ts, `set_account_name`).
   profileName: {
     title: 'Nombre del perfil',

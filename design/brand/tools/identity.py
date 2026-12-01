@@ -27,7 +27,7 @@ PRIMITIVES = {
     "alba-200": "#e9e2d0",
     "alba-300": "#d5ccb8",
     "alba-400": "#b8b2a3",
-    "lumbre": "#ffcf5c",  # Lumbre: the firefly's light (accent over Noche)
+    "lumbre": "#ffcf5c",  # Lumbre: the light of the luciérnaga (accent over Noche)
     "miel": "#b07400",  # Miel: the same light, by day (the logo's lantern and markers over Alba)
     "anil": "#1c4a7a",  # Añil: the night used as ink (accent and interaction over Alba)
 }
@@ -222,6 +222,20 @@ STATIC = {
     "radius-xl": "18px",
     "destello-duracion": "700ms",
     "destello-curva": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+    # Motion: short and ending, only transform and opacity.
+    # Tuned 2026-12-01 in the real app: the first times (90/150/220 ms with the fast curve)
+    # were over in ~60 ms and nobody saw them. Tuned again 2026-12-02: 380 ms per view and 900 ms for the night felt
+    # slow. Views and panels 150-250 ms, a drawing's whole entrance under 700 ms.
+    "mov-pulsar": "100ms",  # a button sinking when pressed
+    "mov-rapido": "200ms",  # hover colours, menus
+    "mov-medio": "200ms",  # dialogs and their dark background, a notice entering
+    "mov-vista": "220ms",  # changing view or front-screen step: fade in and grow from 97 %
+    "mov-escena": "550ms",  # the front screen's night: yours arriving (once)
+    "curva-sale": "cubic-bezier(0.2, 0.8, 0.2, 1)",  # entries: fast, braking on arrival
+    "curva-vista": "cubic-bezier(0.3, 0.7, 0.4, 1)",  # a view entering: braking too, spread over the whole time
+    "curva-va": "cubic-bezier(0.4, 0, 1, 1)",  # leaving: starts slow, speeds up as it goes
+    "curva-suave": "cubic-bezier(0.4, 0, 0.2, 1)",  # state changes
+    "curva-muelle": "cubic-bezier(0.34, 1.56, 0.64, 1)",  # spring: overshoots ~10 % and settles
 }
 # (CSS family, file in fonts/, weight range, style)
 FONTS = [

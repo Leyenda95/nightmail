@@ -342,7 +342,7 @@ test('a cold start always shows the profile list first when there is a profile t
   assert.doesNotMatch(commands, /list_first_at_startup/);
   // The UI asks before its first screen, so the list is the first thing painted after loading, with no frame between.
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /if \(await api\.takeShowAccounts\(\)\.catch\(\(\) => false\)\) await showChooser\(true\);\s*await refresh\(\);/);
+  assert.match(app, /if \(await api\.takeShowAccounts\(\)\.catch\(\(\) => false\)\) await showChooser\(true\);\s*await opening;\s*await refresh\(\);/);
   // Choosing the open profile on that list leaves it for its front screen (unlock) without asking the core again.
   const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
   assert.match(screen, /row\.current \? onLeave\(\) : void open\(row\.id, \(\) => api\.switchAccount\(row\.id\)\)/);

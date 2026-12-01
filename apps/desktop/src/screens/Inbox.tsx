@@ -1,12 +1,13 @@
 // Inbox: the message list for all addresses or the one chosen in the sidebar, and what replaces it when empty.
 // Data comes from `useMessages`; the rules, from `inbox.ts`.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
-import illustration from '../../../../design/brand/ilustracion-bandeja-vacia.svg';
 import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import type { MessageView } from '../bindings/MessageView.ts';
 import { Copiable } from '../components/Copiable.tsx';
+import { Escena } from '../components/dibujos/Escena.tsx';
 import { Icon } from '../components/Icon.tsx';
+import { emptyDrawing } from '../dibujos.ts';
 import { formatReceived, formatShortDate, senderAddress } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { cappedNote, firstUseSteps, focusOrphaned, recipientText, stepRow, type EmptyState, type ListHeading } from '../inbox.ts';
@@ -588,14 +589,17 @@ function FirstUse({ planKey, onPlan, onNew }: { planKey: number; onPlan: () => v
 }
 
 /** Instead of the empty list, full width: first use or the empty inbox. The title carries the `id` of the list's:
- *  if the last message is archived or deleted, focus goes there. */
+ *  if the last message is archived or deleted, focus goes there. Above, its drawing (`emptyDrawing`): moving, or still
+ *  with the drawings setting off. */
 export function InboxEmpty({ state, error, syncing, spinning, onSync, onPlan, onNew, planKey }: EmptyProps) {
   useRescueFocus();
   const words = t().screensMail.inbox;
+  // The drawings setting off: the same drawing, still.
+  const { drawings } = usePrefs();
   return (
     <section className="nm-vacio">
       <div className="nm-vacio__noche">
-        <img src={illustration} alt="" />
+        <Escena id={emptyDrawing(state.kind)} still={drawings === 'off'} />
       </div>
       {state.kind === 'restauracion-pendiente' ? (
         <>

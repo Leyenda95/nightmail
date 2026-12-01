@@ -16,14 +16,15 @@ import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Sidebar } from '../components/Sidebar.tsx';
 import { afterSend, EMPTY_DRAFT, hasContent, NEW_MESSAGE_ID, pickFrom, type Draft, type ReplySeed } from '../compose.ts';
+import { showSentDrawing } from '../dibujos.ts';
 import { errorParts } from '../errors.ts';
 import { mailDomain } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { emptyState, headingFor, inAddress, isCapped, unreadCounts, type Unread } from '../inbox.ts';
 import { useMailNotice } from '../newMail.ts';
-import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocusSelectors, openHere, panes, START, type List, type Nav, type NavAction, type View } from '../nav.ts';
+import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocusSelectors, openHere, panes, quietSwap, START, type List, type SwapState, type Nav, type NavAction, type View } from '../nav.ts';
 import { classes } from '../pieces.ts';
-import { useEffectiveLayout, usePrefs, type Layout } from '../prefs.ts';
+import { prefs, useEffectiveLayout, usePrefs, type Layout } from '../prefs.ts';
 import { listWidthStyle } from '../resize.ts';
 import { useServerLine } from '../serviceStatus.ts';
 import { mailDownShown } from '../sidebar.ts';
@@ -41,6 +42,7 @@ import { Reader } from './Reader.tsx';
 import { RecoveryDialog, RecoveryRetry } from './Recovery.tsx';
 import { ResumeNotices } from './ResumeNotices.tsx';
 import { SentFolder } from './Sent.tsx';
+import { SentDrawing } from './SentDrawing.tsx';
 import { Settings } from './Settings.tsx';
 import { useAction } from './useAction.ts';
 import { useMessageList, useMessages, type Messages } from './useMessages.ts';
@@ -113,16 +115,21 @@ function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, un
   );
   const shown = useShown(inbox.messages, nav.addrKey, onLoaded);
   const empty = shown && openId === null ? emptyState(shown.length, addresses, nav.addrKey, { restoring, read: inbox.messages?.length, archived }) : null;
+  // Swapping the empty state for the list (or back) while in view is not a change of view: no entrance (`quietSwap`).
+  const [swap, setSwap] = useState<SwapState>(() => ({ hidden, empty: empty !== null, quiet: false }));
+  const nextSwap = quietSwap(swap, hidden, empty !== null);
+  if (nextSwap !== swap) setSwap(nextSwap);
+  const quiet = nextSwap.quiet && 'nm-vista--quieta';
   if (empty) {
     return (
-      <div className="nm-paneles nm-paneles--uno" hidden={hidden}>
+      <div className={classes('nm-paneles nm-paneles--uno', quiet)} hidden={hidden}>
         <InboxEmpty state={empty} error={inbox.error} syncing={inbox.syncing} spinning={spinning} onSync={onSync} onPlan={() => onNav({ type: 'go', view: 'plan' })} onNew={() => onNav({ type: 'new' })} planKey={planKey} />
       </div>
     );
   }
   // Two panels: a single column with the wide list (rows in columns) or the reader in its place.
   return (
-    <div className={classes('nm-paneles', layout === 'dos' && 'nm-paneles--dos')} style={listWidthStyle(layout === 'tres', listWidth)} hidden={hidden}>
+    <div className={classes('nm-paneles', layout === 'dos' && 'nm-paneles--dos', quiet)} style={listWidthStyle(layout === 'tres', listWidth)} hidden={hidden}>
       <Inbox
         messages={shown}
         heading={headingFor(nav.addrKey, addresses, unread)}
@@ -208,6 +215,10 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
   // "Mensaje enviado.", over the list the app returned to. It leaves as soon as another view is shown.
   const [notice, setNotice] = useState<View | null>(null);
   if (notice !== null && nav.view !== notice) setNotice(null);
+  // The "sent" drawing (`SentDrawing`): when it was shown, and its key. Unlike the notice, it does not follow the view: it
+  // goes by itself after its 5 s, or on a click.
+  const [sentDrawing, setSentDrawing] = useState<{ key: number; at: number } | null>(null);
+  const closeSentDrawing = useCallback(() => setSentDrawing(null), []);
 
   const fresh = (draft: Draft, reply: boolean): ComposeState => ({
     draft,
@@ -249,7 +260,12 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
   };
   const onSent = (view: SentView) => {
     setSentTick((n) => n + 1);
-    if (afterSend(view.status) === 'sent') {
+    const outcome = afterSend(view.status);
+    // It went out: the "sent" drawing, if the drawings are on (a new key starts it again).
+    if (showSentDrawing(prefs.get().drawings, outcome)) {
+      setSentDrawing((d) => ({ key: (d?.key ?? 0) + 1, at: performance.now() }));
+    }
+    if (outcome === 'sent') {
       setCompose(null);
       setSentOpen(view.id);
       onNav({ type: 'go', view: 'enviados' });
@@ -271,7 +287,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
       onNo={() => setWaiting(null)}
     />
   );
-  return { compose, onNew, onReply, onChange, onDiscard, onSent, dialog, sentOpen, setSentOpen, sentTick, notice, dismissNotice: () => setNotice(null) };
+  return { compose, onNew, onReply, onChange, onDiscard, onSent, dialog, sentOpen, setSentOpen, sentTick, notice, dismissNotice: () => setNotice(null), sentDrawing, closeSentDrawing };
 }
 
 export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () => void }) {
@@ -409,6 +425,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
           syncing={inbox.syncing}
           spinning={syncSpin.spinning}
           onSync={onSync}
+          bump={newMail.bump}
           pending={pending.count}
           serverNow={serverNow}
         />
@@ -525,6 +542,10 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
           <Page title={t().screensMail.screens.settings} intro={t().screensMail.screens.settingsIntro} hidden={view !== 'ajustes'}>
             <Settings />
           </Page>
+          {/* After sending, over whatever is in view, without taking focus or blocking anything. */}
+          {composer.sentDrawing && (
+            <SentDrawing key={composer.sentDrawing.key} at={composer.sentDrawing.at} onDone={composer.closeSentDrawing} />
+          )}
         </main>
       </div>
       {/* Dialogs: the late result of a restore. */}

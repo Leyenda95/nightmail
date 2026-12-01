@@ -1,5 +1,5 @@
 // Interface preferences: theme, layout, list width, interface size, language, sound on new mail and the unread count
-// on the taskbar badge.
+// on the taskbar badge, and the animated drawings inside the mailbox.
 // They are stored in `localStorage` on this device; they do not go through the core nor touch the mail. The pure
 // rules come first; then the store (with storage and document injected, so it can be tested with `node --test`)
 // and, at the end, the only part that depends on React.
@@ -7,6 +7,7 @@
 // `public/tema.js` repeats the theme, size and language rules by hand to apply them before painting. If you change
 // a key here, the values or what is set on `<html>`, change it there too: `test/prefs.test.ts` runs it and compares.
 import { useSyncExternalStore } from 'react';
+import { isWindows } from './dibujos.ts';
 import { clampListWidth, LIST_WIDTH_DEFAULT, LIST_WIDTH_MIN, parseListWidth, READER_MIN_REM } from './resize.ts';
 
 /** Themes that can be chosen in Settings. */
@@ -39,6 +40,12 @@ export type Sound = (typeof SOUNDS)[number];
 export const BADGE_COUNTS = ['on', 'off'] as const;
 export type BadgeCount = (typeof BADGE_COUNTS)[number];
 
+/** The big animated drawings inside the unlocked mailbox (`dibujos.ts`): on, or off (still empty states and nothing on
+ *  sending). Its default depends on the system (`defaultDrawings`). The front screen and the small motion do not
+ *  depend on it. */
+export const DRAWING_MODES = ['on', 'off'] as const;
+export type Drawings = (typeof DRAWING_MODES)[number];
+
 export interface Prefs {
   theme: Theme;
   layout: Layout;
@@ -48,8 +55,10 @@ export interface Prefs {
   locale: Locale;
   sound: Sound;
   badgeCount: BadgeCount;
+  drawings: Drawings;
 }
 
+/** `drawings` here is the default when the system is not known (tests); the app's comes from `defaultDrawings`. */
 export const DEFAULT_PREFS: Prefs = {
   theme: 'oscuro',
   layout: 'tres',
@@ -58,6 +67,7 @@ export const DEFAULT_PREFS: Prefs = {
   locale: 'en',
   sound: 'on',
   badgeCount: 'on',
+  drawings: 'on',
 };
 
 /** `localStorage` key of each preference. */
@@ -69,6 +79,7 @@ export const STORAGE_KEYS = {
   locale: 'nm.idioma',
   sound: 'nm.sonido',
   badgeCount: 'nm.insignia-numero',
+  drawings: 'nm.dibujos',
 } as const;
 
 /** `data-theme` values understood by `design/brand/tokens.css`; also the theme that ends up shown. */
@@ -108,6 +119,16 @@ export function parseSound(raw: unknown): Sound {
 /** Anything other than "off" is "on": the number is only hidden on purpose. */
 export function parseBadgeCount(raw: unknown): BadgeCount {
   return oneOf(BADGE_COUNTS, raw, DEFAULT_PREFS.badgeCount);
+}
+
+/** The drawings' default on this system: on in Windows, off elsewhere (Linux paints them on the CPU). */
+export function defaultDrawings(userAgent: string): Drawings {
+  return isWindows(userAgent) ? 'on' : 'off';
+}
+
+/** "on" or "off" as stored; anything else (nothing stored) is the system's default, `fallback`. */
+export function parseDrawings(raw: unknown, fallback: Drawings = DEFAULT_PREFS.drawings): Drawings {
+  return oneOf(DRAWING_MODES, raw, fallback);
 }
 
 /** Default `--setting-font-size`: the base stylesheet sets `html { font-size: calc(var(--setting-font-size) * 16 / 14 %) }` and
@@ -238,6 +259,8 @@ export interface PrefsEnv {
   root(): PrefsRoot | null | undefined;
   /** The screen, for "Automático". Without it (in tests), 100 %. */
   screen?(): ScreenInfo | null | undefined;
+  /** The webview's user agent, for the drawings' default (`defaultDrawings`). Without it (in tests), `DEFAULT_PREFS`. */
+  userAgent?(): string;
 }
 
 export interface PrefsStore {
@@ -252,6 +275,7 @@ export interface PrefsStore {
   setLocale(locale: Locale): void;
   setSound(sound: Sound): void;
   setBadgeCount(badgeCount: BadgeCount): void;
+  setDrawings(drawings: Drawings): void;
   /** Notifies every change; returns how to unsubscribe. */
   subscribe(listener: () => void): () => void;
   /** The size applied now (`resolveSize` with the screen at this moment). */
@@ -289,6 +313,7 @@ function readPrefs(env: PrefsEnv): Prefs {
     locale: parseLocale(readItem(env, STORAGE_KEYS.locale)),
     sound: parseSound(readItem(env, STORAGE_KEYS.sound)),
     badgeCount: parseBadgeCount(readItem(env, STORAGE_KEYS.badgeCount)),
+    drawings: parseDrawings(readItem(env, STORAGE_KEYS.drawings), env.userAgent ? defaultDrawings(env.userAgent()) : undefined),
   };
 }
 
@@ -335,6 +360,7 @@ export function createPrefs(env: PrefsEnv): PrefsStore {
     setLocale: (locale) => set('locale', parseLocale(locale)),
     setSound: (sound) => set('sound', parseSound(sound)),
     setBadgeCount: (badgeCount) => set('badgeCount', parseBadgeCount(badgeCount)),
+    setDrawings: (drawings) => set('drawings', parseDrawings(drawings, get().drawings)),
     subscribe(listener) {
       listeners.add(listener);
       return () => void listeners.delete(listener);
@@ -350,6 +376,7 @@ export const prefs = createPrefs({
     const w = globalThis.window;
     return w?.screen ? { width: w.screen.width, height: w.screen.height, dpr: w.devicePixelRatio } : undefined;
   },
+  userAgent: () => globalThis.navigator?.userAgent ?? '',
 });
 
 /** What is used from `window` to learn that the screen may have changed. */

@@ -1,5 +1,5 @@
-// Settings page: language, layout, theme, interface size, sound and the taskbar number. They apply instantly and are
-// stored on this device (`localStorage`); there is no save button nor anything that can fail. At the end, the
+// Settings page: language, layout, theme, interface size, sound, the taskbar number and the drawings inside the
+// mailbox. They apply instantly and are stored on this device (`localStorage`); there is no save button nor anything that can fail. At the end, the
 // password: changing it goes in a dialog (`PasswordChange`). Then seeing the recovery phrase (`SeedReveal`, with the
 // password) and deleting the open profile from this computer, also in dialogs (`DeleteProfile.tsx`). Those three and
 // the profile name card are the only things on the page that talk to the core. Below everything, the NightMail version.
@@ -18,7 +18,7 @@ import { PasswordChange } from './PasswordChange.tsx';
 // The profile name card talks to the core too (`set_account_name`): it lives in its own file.
 import { ProfileNameCard } from './ProfileNameCard.tsx';
 import { SeedReveal } from './SeedReveal.tsx';
-import { badgeCountChoices, languageChoices, layoutChoices, sizeChoices, soundChoices, themeChoices, type Choice } from './settings.ts';
+import { badgeCountChoices, drawingChoices, languageChoices, layoutChoices, offersTaskbarBadge, sizeChoices, soundChoices, themeChoices, type Choice } from './settings.ts';
 
 interface GroupProps<T extends string> {
   legend: string;
@@ -167,7 +167,7 @@ function DeleteProfileCard() {
 }
 
 export function Settings() {
-  const { layout, theme, size, locale, sound, badgeCount } = usePrefs();
+  const { layout, theme, size, locale, sound, badgeCount, drawings } = usePrefs();
   const forced = useEffectiveLayout() !== layout;
   const applied = useAppliedSize();
   const s = t().settings;
@@ -194,12 +194,22 @@ export function Settings() {
       />
       <Group legend={s.size.legend} name="tamano" choices={sizeChoices(applied)} value={size} onChange={prefs.setSize} note={s.size.note} />
       <Group legend={s.sound.legend} name="sonido" choices={soundChoices()} value={sound} onChange={prefs.setSound} />
+      {offersTaskbarBadge(navigator.userAgent) && (
+        <Group
+          legend={s.badgeCount.legend}
+          name="insignia-numero"
+          choices={badgeCountChoices()}
+          value={badgeCount}
+          onChange={prefs.setBadgeCount}
+        />
+      )}
       <Group
-        legend={s.badgeCount.legend}
-        name="insignia-numero"
-        choices={badgeCountChoices()}
-        value={badgeCount}
-        onChange={prefs.setBadgeCount}
+        legend={s.drawings.legend}
+        name="dibujos"
+        choices={drawingChoices()}
+        value={drawings}
+        onChange={prefs.setDrawings}
+        note={s.drawings.note}
       />
       <ProfileNameCard />
       <PasswordCard />

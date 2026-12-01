@@ -6,8 +6,8 @@
 // - `data-oculta`: ONLY hidden (minimised, on another desktop). For the three wait indicators
 //   (`.nm-luz--trabaja`, `.nm-fila__gira` of "Actualizar" and `.nm-espera__gira` of the wait icon). With the window
 //   visible but unfocused they keep spinning, so it is visible that work is going on.
-// The lights and the front screen are still by default (without `<html data-movimiento>`, see app.css). `data-quieto`
-// is kept so that motion can be turned back on without further changes.
+// The address lights, the front screen's night and the animated drawings (styles/dibujos.css) move endlessly:
+// `data-quieto` is what keeps them from painting while nobody is looking.
 //
 // It starts in motion and only stops on an event (`blur` or `visibilitychange`): if one never arrived, the window
 // stays as it was before (moving), never stopped without reason.

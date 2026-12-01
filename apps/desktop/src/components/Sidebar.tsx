@@ -9,6 +9,7 @@ import type { PlanView } from '../bindings/PlanView.ts';
 import { t } from '../i18n/index.ts';
 import type { Unread } from '../inbox.ts';
 import type { Nav, NavAction, View } from '../nav.ts';
+import { BADGE_JUMP, badgeJumps } from '../newMail.ts';
 import { classes } from '../pieces.ts';
 import { ServiceStatus } from '../screens/ServiceStatus.tsx';
 import { addressesNote, planName, quotaPercent, sideAddress, unreadBadge, type StatusLineView } from '../sidebar.ts';
@@ -40,6 +41,8 @@ interface Props {
   /** Its icon turns together with the list's (`useSpin` in `Main.tsx`). */
   spinning: boolean;
   onSync: () => void;
+  /** The inbox badge jumps once with each arrival of new mail (`badgeBump`, `newMail.ts`); `null`: nothing arrived yet. */
+  bump: number | null;
   /** The NightMail server line with its deadline (`useServerLine`): the same one that decides the mail notice. */
   serverNow: StatusLineView;
 }
@@ -61,8 +64,12 @@ function UnreadNum({ n }: { n: number }) {
 /** "Bandeja de entrada": the navigation button, "Actualizar" and the badge with the unread count. They are two
  *  sibling buttons (never one inside the other); "Actualizar" and the badge sit over the right end of the
  *  row. The badge is not announced: its data goes in the button's name (`sr-only`). While syncing it is not disabled
- *  (focus would be lost): `aria-busy` and the `syncNow` guard. */
-function InboxRow({ unread, on, syncing, spinning, onGo, onSync }: { unread: number; on: boolean; syncing: boolean; spinning: boolean; onGo: () => void; onSync: () => void }) {
+ *  (focus would be lost): `aria-busy` and the `syncNow` guard. With each arrival of new mail (`bump` changes) the
+ *  badge mounts anew and jumps once (app.css, "MOTION"); when its animation ends that arrival counts as played
+ *  (`badgeJumps`), so the badge coming back later does not jump again. */
+function InboxRow({ unread, on, syncing, spinning, bump, onGo, onSync }: { unread: number; on: boolean; syncing: boolean; spinning: boolean; bump: number | null; onGo: () => void; onSync: () => void }) {
+  const [played, setPlayed] = useState<number | null>(null);
+  const jumps = badgeJumps(bump, played);
   return (
     <li className={classes('nm-fila', unread > 0 && 'nm-fila--num')}>
       <button type="button" className="nm-nav__item nm-fila__ir" aria-current={current(on)} onClick={onGo}>
@@ -82,7 +89,14 @@ function InboxRow({ unread, on, syncing, spinning, onGo, onSync }: { unread: num
           <Icon name="arrows-rotate" className={classes('nm-ic', spinning && 'nm-fila__gira keep-motion')} />
         </button>
         {unread > 0 && (
-          <span className="nm-fila__num" aria-hidden="true">
+          <span
+            key={bump ?? 'quieto'}
+            className={classes('nm-fila__num', jumps && 'nm-fila__num--llega')}
+            aria-hidden="true"
+            onAnimationEnd={(e) => {
+              if (e.animationName === BADGE_JUMP) setPlayed(bump);
+            }}
+          >
             {unreadBadge(unread)}
           </span>
         )}
@@ -114,10 +128,10 @@ function MenuItem({ icon, label, on, count = 0, tag, onClick }: MenuItemProps) {
   );
 }
 
-function Menu({ nav, unread, pending, go, syncing, spinning, onSync }: { nav: Props['nav']; unread: number; pending: PendingCount; go: (view: View) => void; syncing: boolean; spinning: boolean; onSync: () => void }) {
+function Menu({ nav, unread, pending, go, syncing, spinning, bump, onSync }: { nav: Props['nav']; unread: number; pending: PendingCount; go: (view: View) => void; syncing: boolean; spinning: boolean; bump: number | null; onSync: () => void }) {
   return (
     <ul className="nm-nav">
-      <InboxRow unread={unread} on={nav.view === 'bandeja' && nav.addrKey === null} syncing={syncing} spinning={spinning} onGo={() => go('bandeja')} onSync={onSync} />
+      <InboxRow unread={unread} on={nav.view === 'bandeja' && nav.addrKey === null} syncing={syncing} spinning={spinning} bump={bump} onGo={() => go('bandeja')} onSync={onSync} />
       {/* The archive: no counter; it is not filtered by address. */}
       <MenuItem icon="archive-box" label={t().mail.inbox.archiveTitle} on={nav.view === 'archivo'} onClick={() => go('archivo')} />
       {/* What was sent from this device: no counter, not filtered by address. */}
@@ -261,7 +275,7 @@ function SettingsMenu({ on, onSettings, onLogOut }: { on: boolean; onSettings: (
   );
 }
 
-export function Sidebar({ nav, addresses, unread, planKey, onNav, onCompose, onLock, onLogOut, locking, pending, syncing, spinning, onSync, serverNow }: Props) {
+export function Sidebar({ nav, addresses, unread, planKey, onNav, onCompose, onLock, onLogOut, locking, pending, syncing, spinning, onSync, bump, serverNow }: Props) {
   const go = (view: View) => onNav({ type: 'go', view });
   return (
     <nav className="nm-side" aria-label={t().screensMail.sidebar.navLabel}>
@@ -279,7 +293,7 @@ export function Sidebar({ nav, addresses, unread, planKey, onNav, onCompose, onL
         {t().screensMail.sidebar.newMessage}
       </button>
       <div className="nm-side__centro">
-        <Menu nav={nav} unread={unread.total} pending={pending} go={go} syncing={syncing} spinning={spinning} onSync={onSync} />
+        <Menu nav={nav} unread={unread.total} pending={pending} go={go} syncing={syncing} spinning={spinning} bump={bump} onSync={onSync} />
         <Addresses nav={nav} addresses={addresses} unread={unread} onNav={onNav} />
       </div>
       <div className="nm-side__pie">

@@ -12,11 +12,20 @@ const nightmailIcons = fileURLToPath(new URL('../../design/icons/icons.ts', impo
 // which cannot be excluded from outside. NightMail uses the brand's own (styles/brand.css), so every @font-face
 // coming from base.scss is dropped: without them Vite does not copy ~3.4 MB of fonts to dist and their licences
 // need not be distributed.
-const dropBaseFonts = {
-  postcssPlugin: 'nightmail-drop-base-fonts',
-  Once(root: { source?: { input?: { file?: string } }; walkAtRules: (name: string, cb: (rule: { remove: () => void }) => void) => void }) {
+// Motion ignores the system's "reduce motion": WebView2 turns Windows without
+// "Animation effects" into `prefers-reduced-motion`, and the base stylesheet (`base/_media.scss`) then sets every
+// animation and transition of the document to ~0, except on `.keep-motion`. That `@media` block is dropped here too,
+// so the app's motion (styles/app.css: short entries of transform and opacity, and the slow beats of the lights,
+// paused with the window in the background) always runs. `.keep-motion` stays and is harmless.
+type AtRule = { params: string; remove: () => void }
+const trimBase = {
+  postcssPlugin: 'nightmail-trim-base',
+  Once(root: { source?: { input?: { file?: string } }; walkAtRules: (name: string, cb: (rule: AtRule) => void) => void }) {
     if (!root.source?.input?.file?.endsWith('/src/styles/base.scss')) return
     root.walkAtRules('font-face', (rule) => rule.remove())
+    root.walkAtRules('media', (rule) => {
+      if (rule.params.includes('prefers-reduced-motion')) rule.remove()
+    })
   },
 }
 
@@ -33,7 +42,7 @@ export default defineConfig({
     ],
   },
   css: {
-    postcss: { plugins: [dropBaseFonts] },
+    postcss: { plugins: [trimBase] },
     preprocessorOptions: {
       scss: {
         loadPaths: [`${baseStyles}/scss`],

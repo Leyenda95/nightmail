@@ -105,7 +105,16 @@ if ($null -eq $node) {
 }
 $env:NIGHTMAIL_NODE = $node.Source
 
-# Backend services as seen from Windows. Without the payer and server the app opens but cannot create addresses or request plans.
+New-Item -ItemType Directory -Force $State | Out-Null
+$log = Join-Path $State "window$LogSuffix.log"
+$err = Join-Path $State "window$LogSuffix.err.log"
+$proc = Start-Process -FilePath $Bin -WorkingDirectory (Join-Path $Repo 'apps\desktop') -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
+Write-Host "Window open (pid $($proc.Id)), profile $ProfileDir"
+Write-Host "Logs: $log and $err"
+
+# Backend services as seen from Windows, checked once the window is already opening (each one that does not answer
+# took 1.5 s, all of them 9 s before the window, with the backend stopped). Without the payer and server the app
+# opens but cannot create addresses or request plans.
 # String keys on purpose: with numeric keys, $puertos[$p] would index by position instead of by port.
 $puertos = [ordered]@{ '9944' = 'devnet node'; '8088' = 'indexer'; '6300' = 'proof server'; '8787' = 'mail API'; '8788' = 'issuer'; '8789' = 'relayer' }
 $falta = @()
@@ -129,10 +138,3 @@ if (-not $payer) { $falta += 'the payer' }
 if ($falta.Count -gt 0) {
     Write-Host ('WARNING: not responding: ' + ($falta -join ', ') + ". $StartHint")
 }
-
-New-Item -ItemType Directory -Force $State | Out-Null
-$log = Join-Path $State "window$LogSuffix.log"
-$err = Join-Path $State "window$LogSuffix.err.log"
-$proc = Start-Process -FilePath $Bin -WorkingDirectory (Join-Path $Repo 'apps\desktop') -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden -PassThru
-Write-Host "Window open (pid $($proc.Id)), profile $ProfileDir"
-Write-Host "Logs: $log and $err"

@@ -42,8 +42,10 @@ export function NewMailNotice({ count, onGo, onDismiss, onHold }: Props) {
     [],
   );
   const words = t().screensMail.newMail;
+  // `nm-correo-nuevo`: it comes down into the strip when it appears (app.css, "MOTION").
   return (
     <div
+      className="nm-correo-nuevo"
       onMouseEnter={() => onHold(true)}
       onMouseLeave={() => onHold(false)}
       onFocus={() => {

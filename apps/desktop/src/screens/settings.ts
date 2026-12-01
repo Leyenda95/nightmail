@@ -1,6 +1,7 @@
 // The options of the Settings page: text and drawing of each. Kept apart from `Settings.tsx` so it can be tested with
 // `node --test` that no option of `prefs.ts` is missing (oxlint: `only-export-components`).
 // They are functions and not constants: texts come from the language of that moment (no `t()` at load).
+import { isWindows } from '../dibujos.ts';
 import { formatPercent } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import {
@@ -8,6 +9,7 @@ import {
   LOCALES,
   SIZES,
   type BadgeCount,
+  type Drawings,
   type FixedSize,
   type Layout,
   type Locale,
@@ -106,3 +108,16 @@ export function badgeCountChoices(): readonly Choice<BadgeCount>[] {
     { value: 'off', ...s.off, boxes: 0 },
   ];
 }
+
+/** The big drawings inside the mailbox: on or off, no drawing of their own (like the sound). */
+export function drawingChoices(): readonly Choice<Drawings>[] {
+  const s = t().settings.drawings;
+  return [
+    { value: 'on', ...s.on, boxes: 0 },
+    { value: 'off', ...s.off, boxes: 0 },
+  ];
+}
+
+/** Whether the taskbar number setting is offered: only on Windows, where `set_taskbar_badge` does something (it is a no-op
+ *  elsewhere). The webview there (WebView2) always says "Windows" in its user agent; WebKitGTK says "Linux". */
+export const offersTaskbarBadge = (userAgent: string): boolean => isWindows(userAgent);

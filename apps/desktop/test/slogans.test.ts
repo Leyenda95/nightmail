@@ -154,13 +154,13 @@ test('the fixed headline: a separate key in both languages, no forbidden marks a
 test('the slogans: all four, in their order, in both languages', () => {
   assert.deepEqual(DICTIONARIES.en.slogans.list, [
     "Even we can't connect the dots.",
-    'No account. No phone number. No IP.',
+    'No account. No IP. No trace.',
     'Email privately. Sign up freely.',
     'Sign up anywhere. Share nothing.',
   ]);
   assert.deepEqual(DICTIONARIES.es.slogans.list, [
     'Ni nosotros podemos atar cabos.',
-    'Sin cuenta. Sin número de teléfono. Sin IP.',
+    'Sin cuenta. Sin IP. Sin rastro.',
     'Tu correo privado. Regístrate con libertad.',
     'Regístrate donde quieras. Sin compartir nada.',
   ]);

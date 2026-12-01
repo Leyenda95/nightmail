@@ -6,6 +6,8 @@ import { badgeCleared, badgeLocked } from './badge.ts';
 import type { AccountView } from './bindings/AccountView.ts';
 import type { AppStatus } from './bindings/AppStatus.ts';
 import { Aviso } from './components/Aviso.tsx';
+import { Arranque } from './components/dibujos/Arranque.tsx';
+import { STARTUP_DRAWING_MS } from './dibujos.ts';
 import { Icon } from './components/Icon.tsx';
 import { Languages } from './components/Languages.tsx';
 import { LogoSymbol } from './components/Logo.tsx';
@@ -38,13 +40,21 @@ function failure(e: unknown): Load {
 
 /** Frame of the startup screens (loading, incomplete configuration, error): the brand symbol and,
  *  centred, whatever applies. The symbol is decoration and picks its version by the theme in view, like the logo.
- *  In the top corner, the language selector, as on the front screen: none of them has Settings. */
-function Startup({ children }: { children: ReactNode }) {
+ *  While opening (`opening`), instead of the symbol its drawing: the lantern lights up and opens its wings (always
+ *  night, on its own dark card). In the top corner, the language selector, as on the front screen: none of them has
+ *  Settings. */
+function Startup({ opening = false, children }: { opening?: boolean; children: ReactNode }) {
   return (
     <div className="nm-raiz">
       <div className="nm-centro">
         <div className="nm-centro__caja">
-          <LogoSymbol />
+          {opening ? (
+            <div className="nm-arranque">
+              <Arranque glide />
+            </div>
+          ) : (
+            <LogoSymbol />
+          )}
           {children}
         </div>
         <Languages />
@@ -150,11 +160,20 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
   const [startup] = useState(first === null);
   useEffect(() => {
     if (!startup) return;
+    // The startup drawing plays whole once even when everything is read at once (it used to be gone before the
+    // window painted its first frame): the first screen waits for it, and its lantern flies on into that screen.
+    // Unmounted before it ends (development's double effect), the wait is cleared and that run stops there.
+    let timer = 0;
+    const opening = new Promise((done) => {
+      timer = window.setTimeout(done, STARTUP_DRAWING_MS);
+    });
     void (async () => {
       // Asked once, before the first screen: the core forgets it on answering. The list is read first too.
       if (await api.takeShowAccounts().catch(() => false)) await showChooser(true);
+      await opening;
       await refresh();
     })();
+    return () => window.clearTimeout(timer);
   }, [startup, refresh, showChooser]);
 
   // "Reintentar" goes through "loading": if it fails again with the same text, it is visible (and announced) that it was tried.
@@ -178,7 +197,7 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
   switch (load.kind) {
     case 'loading':
       return (
-        <Startup>
+        <Startup opening>
           <p className="nm-fila" role="status">
             <Luz mode="trabaja" /> {s.opening}
           </p>

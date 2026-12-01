@@ -126,25 +126,19 @@
   flex: none;
 }
 .nm-luz--apagada { background: var(--nm-marca-apagada); box-shadow: none; }
-/* STILL BY DEFAULT. Nothing that repeats endlessly moves by default: the address lights and the front screen's night
-   stay at rest (light fully on, yours in its place). The beats stay defined but only apply with `<html data-movimiento>`.
-   To turn it back on, add `data-movimiento` to `<html>` in `index.html`.
-   What only moves while something is genuinely working (`nm-luz--trabaja` with "Abriendo NightMail..." and the
-   `Progreso` stages, the "Actualizar" spin while syncing and the wait icon's spin, `espera`) does NOT depend on this switch. */
+/* THE BEATS ARE ON: the address lights with new mail and the
+   front screen's night beat endlessly, slowly and smoothly, and only while the window is in front: unfocused, hidden
+   or minimised they pause and paint nothing (`data-quieto`, the stillness block below). */
 /* Each address beats with a different period (coprime): they never synchronise. */
-/* Cost: without a GPU (WebKitGTK on WSLg) every frame is painted on the CPU; with a continuous curve, five beating
-   lights asked for 60 frames per second (~95 % of a core, measured). With `steps()` it only paints at each step (12 per
-   rise or fall: ~0.05 opacity every ~0.2 s, unnoticeable): ~80 % less. And with the window unfocused or hidden they
-   stop (the stillness block, `stillness.ts`).
-   SINGLE SWITCH, steps or curve: `--nm-latido-paso` rules the lights that beat and the front screen's night.
-   Setting it to `ease-in-out` restores smooth motion (more CPU). The "working" light is NOT on this switch: it is the
-   only one on screen while the user waits, so it always pulses with a continuous curve (see below). */
-:root { --nm-latido-paso: steps(12); }
-:root[data-movimiento] .nm-luz--late { animation: nm-latido 5.3s var(--nm-latido-paso) infinite; }
-:root[data-movimiento] .nm-luz--late-2 { animation-duration: 7.1s; animation-delay: -2s; }
-:root[data-movimiento] .nm-luz--late-3 { animation-duration: 11.3s; animation-delay: -6s; }
-:root[data-movimiento] .nm-luz--late-4 { animation-duration: 13.7s; animation-delay: -4s; }
-:root[data-movimiento] .nm-luz--late-5 { animation-duration: 17.9s; animation-delay: -9s; }
+/* Fluid, with a continuous curve. They were in steps
+   (`steps(12)`) to save CPU where there is no GPU (WebKitGTK on WSLg paints every frame on the CPU), but the steps
+   showed. On Linux the drawings inside the mailbox are off by default, and with the window unfocused or hidden
+   everything here stops (the stillness block, `stillness.ts`). Only `opacity` moves. */
+.nm-luz--late { animation: nm-latido 5.3s ease-in-out infinite; }
+.nm-luz--late-2 { animation-duration: 7.1s; animation-delay: -2s; }
+.nm-luz--late-3 { animation-duration: 11.3s; animation-delay: -6s; }
+.nm-luz--late-4 { animation-duration: 13.7s; animation-delay: -4s; }
+.nm-luz--late-5 { animation-duration: 17.9s; animation-delay: -9s; }
 /* Something running (proof, payment, wallet): a shorter beat. It always comes with the stage text. Smooth and continuous
    (like the sync spin, `nm-fila__gira`): a single small dot, so the paint cost is low, and it only runs while waiting. */
 .nm-luz--trabaja { animation: nm-latido-fluido 1.4s ease-in-out infinite; will-change: opacity; }
@@ -158,16 +152,12 @@
   18% { transform: scale(1.7); box-shadow: 0 0 0 6px rgb(var(--nm-luz-rgb) / 0.28), 0 0 18px 4px rgb(var(--nm-luz-rgb) / 0.6); }
   100% { transform: scale(1); box-shadow: var(--nm-halo); }
 }
-/* Reduced motion: only decorative things are removed (beats and flashes of the lights). The wait indicators
-   (`nm-espera__gira`, `nm-fila__gira` and `nm-luz--trabaja`) ALWAYS move: Windows turns off "Animation effects" on many
-   machines and WebView2 turns that into `prefers-reduced-motion`; with them still, the app looked hung. They are slow,
-   gentle spins or beats, nothing flashes.
-   This block is not enough on its own. The base stylesheet (`_media.scss`) forces `animation-duration: .01ms !important` on the whole document
-   for `*:not(.keep-motion)`, so each wait indicator also carries the `keep-motion` class in the TSX. The same
-   goes for the front screen's slogans (`.nm-lema`): their fade always shows. */
-@media (prefers-reduced-motion: reduce) {
-  .nm-luz:not(.nm-luz--trabaja) { animation: none !important; }
-}
+/* Reduced motion is NOT honoured, in the whole app: Windows turns off "Animation
+   effects" on many machines and WebView2 turns that into `prefers-reduced-motion`; with everything still, the app
+   looked hung and dead. The base stylesheet's kill-switch (`_media.scss`) is dropped at build time (vite.config.ts) and
+   there is no reduced-motion @media here. What keeps it gentle is the rule of the motion block ("MOTION", below):
+   short, ending, transform and opacity only. What repeats endlessly (the beats above) is slow, smooth, and pauses
+   with the window in the background. `keep-motion` (wait indicators, slogans) no longer changes anything; it stays as a harmless mark. */
 
 /* ------------------------------------------------------------------ pieces */
 .nm-tag {
@@ -844,10 +834,9 @@
 .nm-cols { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 1.25rem; align-items: start; }
 .nm-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; min-inline-size: 0; }
 
-/* Empty state: the illustration is always night, also in the light theme. */
+/* Empty state: the drawing (`emptyDrawing`, dibujos.ts) is always night, also in the light theme. */
 .nm-vacio { flex: 1; display: grid; justify-items: center; align-content: center; gap: 1rem; padding: 2rem; text-align: center; background: var(--background-norm); }
 .nm-vacio__noche { inline-size: min(26rem, 100%); border-radius: var(--border-radius-xl); background: var(--nm-noche-900); overflow: hidden; }
-.nm-vacio__noche img { display: block; inline-size: 100%; block-size: auto; }
 .nm-vacio__titulo { font-size: 1.25rem; font-weight: var(--nm-font-weight-bold); line-height: 1.3; }
 .nm-vacio p { max-inline-size: 46ch; color: var(--text-weak); }
 .nm-vacio__botones { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.75rem; }
@@ -884,30 +873,46 @@
 .nm-portada__lema { margin-block-start: 0.75rem; max-inline-size: 30ch; font-size: clamp(1rem, 1.9vw, 1.25rem); font-weight: var(--nm-font-weight-semibold); line-height: 1.3; color: color-mix(in srgb, var(--nm-alba-100) 80%, transparent); overflow-wrap: normal; hyphens: manual; }
 /* Rotating slogans (`slogans.ts`): all in the same cell, so the box is as tall as the longest and the night does not
    jump. A soft, two-stage fade (the previous one leaves, then the new one enters; never two half-faded at once). Only
-   `opacity`, and only during the change: nothing is painted in between. An exception to "still by default". The fade also
-   shows with reduced motion. The base stylesheet removes transitions on all `*:not(.keep-motion)`, so each `.nm-lema` carries
-   `keep-motion` in Welcome.tsx (and nothing else on the front screen). With the window still (`data-quieto`), the clock in
-   `slogans.ts` stops and there are no changes. */
+   `opacity`, and only during the change: nothing is painted in between. Each
+   `.nm-lema` still carries `keep-motion` in Welcome.tsx (from when the base stylesheet's reduced-motion switch applied;
+   now harmless). With the window still (`data-quieto`), the clock in `slogans.ts` stops and there are no changes. */
 .nm-lemas { display: grid; }
 .nm-lema { grid-area: 1 / 1; opacity: 0; visibility: hidden; transition: opacity 450ms ease-in, visibility 0s linear 450ms; }
 .nm-lema--visible { opacity: 1; visibility: visible; transition: opacity 600ms ease-out 450ms, visibility 0s linear 450ms; }
 .nm-noche, .nm-portada__noche > svg { display: block; inline-size: 100%; block-size: auto; }
 .nm-portada__noche > svg { flex: 0 1 auto; min-block-size: 0; }
-/* Front screen motion. There is no reduced-motion @media of its own in this block, but with
-   `prefers-reduced-motion` (Windows without "Animation effects") the base stylesheet (`_media.scss`) leaves these animations at
-   0.01 ms and a single iteration: the night stays still. Only the slogans (above) carry `keep-motion` and still
-   fade. Only `opacity` and `transform`, slow and of small amplitude: nothing flashes (periods of 5 s or more, the light
-   never drops below 0.55) and the layout does not move. */
-/* In steps, like the light (above): 12 per rise or fall are indistinguishable from the continuous curve at this pace and
-   amplitude, and the front screen goes from ~1640 to ~330 cs of CPU every 10 s (WebKitGTK without a GPU, measured). */
-/* Still by default (see "STILL BY DEFAULT" above): it only beats with `<html data-movimiento>`. Without it the
-   rest pose of frames 0 %/100 % shows (lights fully on, yours in its place). */
-:root[data-movimiento] .nm-noche__luz { animation: nm-noche-late 5.3s var(--nm-latido-paso) infinite; }
-:root[data-movimiento] .nm-noche__luz--2 { animation-duration: 7.1s; animation-delay: -2s; }
-:root[data-movimiento] .nm-noche__luz--3 { animation-duration: 11.3s; animation-delay: -6s; }
-:root[data-movimiento] .nm-noche__luz--4 { animation-duration: 13.7s; animation-delay: -4s; }
-:root[data-movimiento] .nm-noche__luz--5 { animation-duration: 17.9s; animation-delay: -9s; }
-:root[data-movimiento] .nm-noche__tuya { animation: nm-noche-vuela 9s var(--nm-latido-paso) infinite; }
+/* Front screen motion. Only `opacity` and `transform`, slow and of small amplitude: nothing flashes (periods of 5 s or
+   more, the light never drops below 0.55) and the layout does not move. */
+/* Smooth, like the light (above): a continuous curve, no steps.
+   The beats are on the groups (each light, yours); they pause with the window in the background (`data-quieto`). */
+.nm-noche__luz { animation: nm-noche-late 5.3s ease-in-out infinite; }
+.nm-noche__luz--2 { animation-duration: 7.1s; animation-delay: -2s; }
+.nm-noche__luz--3 { animation-duration: 11.3s; animation-delay: -6s; }
+.nm-noche__luz--4 { animation-duration: 13.7s; animation-delay: -4s; }
+.nm-noche__luz--5 { animation-duration: 17.9s; animation-delay: -9s; }
+.nm-noche__tuya { animation: nm-noche-vuela 9s ease-in-out infinite; }
+/* The entrance, once per opening of the front screen (`.nm-noche--entra`, `nightOpening.ts` and `Noche.tsx`: not after
+   switching profile, and the class goes once yours has arrived, so a night hidden and shown again by a narrow window
+   does not enter twice): the lights appear one by one, 60 ms apart, and yours rises into place with them. All of it
+   is over in ~650 ms (it was 1.8 s and felt slow). When yours flies in from the previous picture
+   (`lanternGlide.ts`, `.nm-noche--viaja`) it has no entrance of its own: it is already there, moving.
+   It moves the shapes INSIDE each group, not the group: the beat of the group runs underneath from the start (their
+   opacities multiply and their shifts add up), so when the entrance ends nothing jumps and only the beat goes on. It is
+   not paused in the background (it ends by itself in ~650 ms). A night mounted by another step while the entrance is
+   under way carries `--nm-noche-hace` (how far in it already was): every delay is shortened by it, so the lights go on
+   from where they were instead of jumping to full. */
+.nm-noche--entra :is(.nm-noche__luz, .nm-noche__tuya) > * { transform-box: fill-box; transform-origin: center; }
+.nm-noche--entra .nm-noche__luz > * { animation: nm-noche-asoma 400ms var(--nm-curva-sale) calc(0ms - var(--nm-noche-hace, 0ms)) backwards; }
+.nm-noche--entra .nm-noche__luz--2 > * { animation-delay: calc(60ms - var(--nm-noche-hace, 0ms)); }
+.nm-noche--entra .nm-noche__luz--3 > * { animation-delay: calc(120ms - var(--nm-noche-hace, 0ms)); }
+.nm-noche--entra .nm-noche__luz--4 > * { animation-delay: calc(180ms - var(--nm-noche-hace, 0ms)); }
+.nm-noche--entra .nm-noche__luz--5 > * { animation-delay: calc(240ms - var(--nm-noche-hace, 0ms)); }
+.nm-noche--entra .nm-noche__tuya > * { animation: nm-noche-llega var(--nm-mov-escena) var(--nm-curva-sale) calc(100ms - var(--nm-noche-hace, 0ms)) backwards; }
+.nm-noche--viaja .nm-noche__tuya > * { animation: none; }
+/* The group that flies (lanternGlide.ts): its transform is in the user units of the svg, from the origin. */
+.nm-noche__viaje { transform-box: view-box; transform-origin: 0 0; }
+@keyframes nm-noche-asoma { from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: none; } }
+@keyframes nm-noche-llega { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 @keyframes nm-noche-late { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 @keyframes nm-noche-vuela { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 /* Stillness (`stillness.ts`): with the window unfocused or hidden (`data-quieto`), nothing decorative that beats endlessly
@@ -920,9 +925,9 @@
 :root[data-oculta] .nm-luz--trabaja,
 :root[data-oculta] .nm-fila__gira,
 :root[data-oculta] .nm-espera__gira { animation-play-state: paused; }
-/* The form enters with a short fade on mounting each step; without blocking clicks, focus or typing. */
-.nm-portada__caja { animation: nm-portada-entra 220ms ease-out backwards; }
-@keyframes nm-portada-entra { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+/* The form enters on mounting each step exactly like a view of the mailbox (`nm-vista-entra`, motion block): the same
+   fade, the same growth from the centre, the same time. Without blocking clicks, focus or typing. */
+.nm-portada__caja { animation: nm-vista-entra var(--nm-mov-vista) var(--nm-curva-vista) backwards; }
 /* The first box after switching profile in place appears at once: a switch shows no transition. */
 .nm-portada__caja.nm-portada__caja--quieta { animation: none; }
 .nm-portada__panel { display: grid; place-items: center; min-block-size: 0; overflow: auto; padding: 2.5rem; background: var(--background-norm); }
@@ -979,8 +984,8 @@
 /* The trash can is drawn only over the profile under the pointer, to lighten the screen. At rest it is transparent, NOT
    display:none or visibility:hidden, so it keeps its space (the box never resizes) and stays reachable with Tab: it shows
    on row hover, when focus is anywhere in the row (the choose button too) and on its own keyboard focus. It fades with
-   the button's own transition (`.button`: 0.15s on every property, so its hover background keeps fading too), which the
-   base stylesheet (`_media.scss`) removes under `prefers-reduced-motion`. Without hover (touch) it is always visible. */
+   the button's own transition (`.button`, motion block: opacity and the colours, 200 ms). Without
+   hover (touch) it is always visible. */
 .nm-cuenta__borrar { flex: none; opacity: 0; }
 .nm-cuentas__fila:hover .nm-cuenta__borrar,
 .nm-cuentas__fila:focus-within .nm-cuenta__borrar,
@@ -1186,6 +1191,135 @@
 .nm-msg__estado .nm-ic, .nm-envio .nm-ic { inline-size: 0.875rem; block-size: 0.875rem; }
 .nm-msg__estado--failed, .nm-envio--failed { color: var(--signal-danger); font-weight: var(--nm-font-weight-semibold); }
 .nm-envio { font-size: inherit; }
+
+/* ------------------------------------------------------------------ motion */
+/* MOTION. Things enter with a gesture and leave at once. Short and
+   ending: nothing here repeats. Only `transform` and `opacity` move (without a GPU, WebKitGTK paints every frame on
+   the CPU; colours only fade on hover, once). The times and curves are the brand's tokens (`--nm-mov-*`,
+   `--nm-curva-*`, design/brand). Reduced motion is not honoured on purpose (see the light block, above). */
+
+/* Changing view: the view in front fades in from nothing, growing from 97 %, in 220 ms (it was 380 ms from 95 %: it
+   felt slow). Every view and every front-screen step enters the same way, from the same centre.
+   The views stay mounted and switch with `hidden` (Main.tsx): taking `hidden` away gives the view a box again and the animation plays anew by
+   itself (checked in Chromium with `getAnimations()`). Only the containers that switch, not what is inside them (a
+   nested one would add up). When the inbox swaps its empty state for the list (or back) while in view, the new
+   container carries `nm-vista--quieta` (`quietSwap`, nav.ts): that is not a change of view.
+   It used to grow from 98.5 % in 220 ms with the fast curve (`--nm-curva-sale`): that curve does 2/3 of the way in the
+   first 40 ms, so the whole entrance was over in about four frames and could not be seen. Its own curve
+   (`--nm-curva-vista`) spreads it over the full time. */
+.nm-main > .nm-paneles,
+.nm-main > .nm-pagina,
+.nm-main > .nm-redactar { animation: nm-vista-entra var(--nm-mov-vista) var(--nm-curva-vista); }
+.nm-main > .nm-vista--quieta { animation: none; }
+@keyframes nm-vista-entra { from { opacity: 0; transform: scale(0.97); } to { opacity: 1; transform: none; } }
+
+/* Dialogs grow from 92 % while the dark background fades in, both in 200 ms; the menus that open upwards from their
+   button ("Ajustes", "Estado del servicio") rise 6 px. Closing stays instant (they stop being painted). Where
+   `::backdrop` does not animate, the background simply appears at once. */
+.nm-dialogo[open] { animation: nm-dialogo-entra var(--nm-mov-medio) var(--nm-curva-sale); }
+.nm-dialogo[open]::backdrop { animation: nm-fundido-entra var(--nm-mov-medio) var(--nm-curva-suave); }
+.nm-menu-panel,
+.nm-estado-panel { animation: nm-menu-entra var(--nm-mov-rapido) var(--nm-curva-sale); }
+@keyframes nm-dialogo-entra { from { opacity: 0; transform: scale(0.92); } to { opacity: 1; transform: none; } }
+@keyframes nm-fundido-entra { from { opacity: 0; } to { opacity: 1; } }
+@keyframes nm-menu-entra { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* Buttons, menu items, rows and option cards: the hover colour fades instead of jumping. This replaces the base
+   `.button` transition (0.15 s on every property) with 200 ms (`--nm-mov-rapido`) on the colours and the shadow only,
+   plus the press. */
+.button,
+.nm-nav__item,
+.nm-dir,
+.nm-msg,
+.nm-cuentas__fila,
+.nm-eleccion,
+.nm-cupo,
+.nm-estado,
+.nm-casilla__caja,
+.nm-copiar__boton,
+.nm-info__boton,
+.nm-fila__act,
+.nm-side__mas,
+.nm-aviso__cerrar,
+.nm-con-ojo__boton {
+  --nm-pulsa: 220ms var(--nm-curva-muelle);
+  transition:
+    background-color var(--nm-mov-rapido) var(--nm-curva-suave),
+    border-color var(--nm-mov-rapido) var(--nm-curva-suave),
+    color var(--nm-mov-rapido) var(--nm-curva-suave),
+    box-shadow var(--nm-mov-rapido) var(--nm-curva-suave),
+    opacity var(--nm-mov-rapido) var(--nm-curva-suave),
+    transform var(--nm-pulsa);
+}
+/* Buttons (not list rows: the text would move under the click) sink a little while pressed and come back with a
+   small spring: in 100 ms, out in 220 ms (`--nm-pulsa`: the transition of the state being entered is the one used).
+   How much they sink depends on their size (`--nm-hunde`), so the edge never moves more than ~2 px: the hit area moves
+   with the button, and a click whose release lands outside the shrunk edge would be lost. Small and icon buttons (up to
+   ~70 px) 0.95 (~1.5 px); medium base buttons (up to ~200 px) 0.98 (~2 px); large and full-width ones (300-400 px)
+   0.99 (~2 px). The small ones sink the most because their ~1 px went unnoticed. */
+.button { --nm-hunde: 0.98; }
+.button.button-small, .button.button-for-icon { --nm-hunde: 0.95; }
+.button.button-large, .button.w-full { --nm-hunde: 0.99; }
+:is(.button, .nm-copiar__boton, .nm-info__boton, .nm-fila__act, .nm-side__mas, .nm-aviso__cerrar, .nm-con-ojo__boton):active:not(:disabled, [aria-disabled="true"]) {
+  --nm-pulsa: var(--nm-mov-pulsar) var(--nm-curva-suave);
+  transform: scale(var(--nm-hunde, 0.95));
+}
+/* Filled buttons also lift a little on hover: a soft shadow fades in under them along with the hover colour (the same
+   200 ms), instead of growing (which would move the edge). Not with the keyboard ring on: that ring is a shadow too. */
+:is(.button-solid-norm, .button-solid-weak, .button-solid-danger):hover:not(:disabled, [aria-disabled="true"], :focus-visible) {
+  box-shadow: var(--shadow-norm);
+}
+
+/* New mail (`newMail.ts`): the notice comes down into the strip; the inbox badge jumps once, in time with the high
+   note of the sound (110 ms, `chime.ts`), and one ring of light spreads from it and goes out. Only for mail that
+   arrives in this session (`badgeBump`), never for what was there on unlocking, and once per arrival (`badgeJumps`:
+   the class goes when the badge's own animation ends). That animation lasts as long as the ring (600 ms): the jump
+   takes its first half (300 ms) and it then holds still, so its end is the end of the whole effect. */
+.nm-correo-nuevo { animation: nm-aviso-baja var(--nm-mov-medio) var(--nm-curva-sale); }
+@keyframes nm-aviso-baja { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
+.nm-fila__num--llega { position: relative; animation: nm-num-salta 600ms var(--nm-curva-muelle) 110ms; }
+.nm-fila__num--llega::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 2px rgb(var(--nm-luz-rgb) / 0.7);
+  opacity: 0;
+  pointer-events: none;
+  animation: nm-num-onda 600ms var(--nm-curva-sale) 110ms;
+}
+@keyframes nm-num-salta { 0%, 50%, 100% { transform: scale(1); } 20% { transform: scale(1.2); } }
+@keyframes nm-num-onda { from { opacity: 1; transform: scale(1); } to { opacity: 0; transform: scale(1.6); } }
+
+/* DRAWINGS (components/dibujos/; the scenes themselves are in styles/dibujos.css). Always night, also in the light
+   theme: where the background is not the night panel they sit on a dark card of their own. They pause with the window
+   in the background (`data-quieto`) and a hidden view (`hidden`, a narrow front screen) does not paint them at all.
+   On the front screen each step puts its own in the place of the brand's night (`.nm-portada__noche > svg`, above). */
+/* Startup ("Abriendo NightMail…"): the lantern lighting up instead of the 48 px symbol. */
+.nm-arranque { inline-size: min(20rem, 100%); border-radius: var(--border-radius-xl); background: var(--nm-noche-950); overflow: hidden; }
+/* A message sent (SentDrawing.tsx): a small night card in the bottom end corner of the main panel, over whatever is in
+   view, for its 5 s. It rises in and, at the end, fades out; a click closes it before. No focus, no screen reader. */
+.nm-main { position: relative; }
+.nm-enviado {
+  position: absolute;
+  inset-block-end: 1.25rem;
+  inset-inline-end: 1.25rem;
+  z-index: 5;
+  inline-size: min(16rem, calc(100% - 2.5rem));
+  border: 1px solid var(--nm-noche-700);
+  border-radius: var(--border-radius-xl);
+  background: var(--nm-noche-900);
+  box-shadow: 0 0.5rem 1.5rem rgb(var(--shadow-default-color) / var(--shadow-lifted-opacity));
+  overflow: hidden;
+  cursor: pointer;
+  animation:
+    nm-enviado-entra var(--nm-mov-medio) var(--nm-curva-sale),
+    nm-enviado-sale 180ms var(--nm-curva-va) 4820ms forwards;
+}
+@keyframes nm-enviado-entra { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes nm-enviado-sale { to { opacity: 0; } }
+/* With the window unfocused or hidden the card waits: its rise and fade stop, as its 5 s do (`sentCountdown`). */
+:root[data-quieto] .nm-enviado { animation-play-state: paused; }
 
 /* Narrow windows and large fonts */
 /* The breakpoints are in container rem, which follow the font size: at 150 % a 720 px window is 30 rem

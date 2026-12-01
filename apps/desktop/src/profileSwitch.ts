@@ -26,6 +26,14 @@ export function useQuietEntry(step: string | undefined): boolean {
   return quiet !== null && quiet.step === step;
 }
 
+/** Was this screen mounted as the first one after switching profile (before its first box marks the switch as
+ *  entered)? Read once, on mounting. The front screen's night does not light up then: a switch shows no transition. */
+export function useSwitchedIn(): boolean {
+  const token = useContext(QuietEntry);
+  const [switched] = useState(() => token !== null && !entered.has(token));
+  return switched;
+}
+
 /** `error`: why deleting the open profile failed after closing it (it opened again), to show on the new screens. */
 type Listener = (error: unknown) => void;
 
