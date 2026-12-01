@@ -577,6 +577,7 @@ const STAGES: Progress[] = [
   { stage: 'addressReady' },
   { stage: 'requestingNight' },
   { stage: 'recovering', n: 2 },
+  { stage: 'checkingRecipient' },
 ];
 
 test('progress: the stage is a heading (initial capital, no full stop) and the reason goes apart', () => {

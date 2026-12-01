@@ -3,7 +3,8 @@
 //! [`Outbox::send`]:
 //! 1. The sending address must be one of ours and not abandoned; subject and body within the format's limits.
 //! 2. The recipient is looked up in the registry on this device ([`SendContext::resolve_recipient`], that is
-//!    `Orchestrator::resolve_recipient`): nobody is asked which address we are after.
+//!    `Orchestrator::resolve_new_recipient`, which waits a little for an address created a moment ago): nobody is
+//!    asked which address we are after.
 //! 3. The date is the sending address's server time (`GET /v1/time` in a session of its own, `mail::client`), never
 //!    the local clock: a clock offset shared by all of a user's addresses would link them. Without it nothing is sent.
 //! 4. The mail is signed with the sending address's auth key and sealed to the recipient's `encPk`
@@ -126,7 +127,7 @@ pub trait SendContext: Sync {
     /// The auth seed of one of our addresses (derived from the seed phrase).
     fn auth_seed(&self, address: &Address) -> Option<Zeroizing<[u8; 32]>>;
 
-    /// `Orchestrator::resolve_recipient`. If the registry cannot be read at all (Midnight not started),
+    /// `Orchestrator::resolve_new_recipient`. If the registry cannot be read at all (Midnight not started),
     /// `RegistryUnavailable`.
     fn resolve_recipient(&self, text: &str) -> impl Future<Output = Lookup> + Send;
 }

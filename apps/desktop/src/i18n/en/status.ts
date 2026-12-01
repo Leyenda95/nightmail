@@ -60,6 +60,7 @@ export default {
       ),
       addressReady: stage('Address ready', null),
       requestingNight: stage('Requesting test NIGHT', null),
+      checkingRecipient: stage('Checking recipient', null),
       recovering: stage('Looking for your vouchers on Midnight', 'Your recovery phrase is already saved and encrypted on this device.'),
     },
     bonoReady: stage('Voucher confirmed', null),
@@ -176,6 +177,40 @@ export default {
     bonosLabel: 'Pending vouchers',
     unchecked: 'not checked.',
     uncheckedWith: (text: string): string => `not checked: ${text}`,
+    lost: {
+      title: (count: number): string =>
+        plural(count, { one: "One address wasn't created.", other: `${count} addresses weren't created.` }, 'en'),
+      cause: (count: number): string =>
+        plural(
+          count,
+          {
+            one: "Midnight didn't confirm it, so it was removed from your addresses.",
+            other: "Midnight didn't confirm them, so they were removed from your addresses.",
+          },
+          'en',
+        ),
+      retrying: (count: number): string =>
+        plural(
+          count,
+          {
+            one: "NightMail is trying again on its own, and you'll see it in “In progress”. Don't share it until it appears again.",
+            other:
+              "NightMail is trying again on its own, and you'll see them in “In progress”. Don't share them until they " +
+              'appear again.',
+          },
+          'en',
+        ),
+      spent: (count: number): string =>
+        plural(
+          count,
+          {
+            one: "Its slot in your plan can't be used anymore. If you have slots left, create another address.",
+            other: "Their slots in your plan can't be used anymore. If you have slots left, create other addresses.",
+          },
+          'en',
+        ),
+      dismiss: 'Dismiss notice',
+    },
   },
 
   // health.ts

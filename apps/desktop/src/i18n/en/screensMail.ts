@@ -125,6 +125,8 @@ export default {
       'It arrived end-to-end encrypted, but the sending address is not in the NightMail registry. Treat it with caution.',
     sealVerifiedShort: 'End-to-end encrypted, sender verified',
     sealUnverifiedShort: 'End-to-end encrypted, sender not verified',
+    sealChecking: 'Checking sender…',
+    sealCheckingShort: 'End-to-end encrypted, checking sender',
   },
   // screens/Compose.tsx
   compose: {
@@ -140,6 +142,7 @@ export default {
     size: (used: string, limit: string): string => `Size: ${used} of ${limit}`,
     send: 'Send',
     sending: 'Sending…',
+    checkingRecipient: 'Checking recipient…',
     discard: 'Discard',
     shortcut: 'Ctrl+Enter to send',
     noAddress: 'To send mail you need an address of your own.',

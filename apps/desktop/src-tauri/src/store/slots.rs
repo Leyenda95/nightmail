@@ -193,13 +193,53 @@ impl LocalStore {
             return Err(StoreError::Conflict);
         }
         self.write(|tx| {
-            let patch = SlotPatch {
-                addr_key: Some(address.addr_key),
-                ..SlotPatch::default()
-            };
-            transition(tx, key, SlotStatus::Used, &patch, now, false)?;
-            addresses::insert(tx, address)?;
+            complete(tx, key, address, now)?;
             journal_id.map_or(Ok(()), |id| cursors::remove_journal_row(tx, id).map(drop))
+        })
+    }
+
+    /// Like [`complete_slot`](Self::complete_slot), for an address the relayer reported as included in a block that
+    /// may not be final yet: it is also marked as waiting to be seen in the finalized state, from `since` (Unix
+    /// seconds, chain time). All or nothing, so a completed slot is never left without that mark.
+    pub fn complete_slot_unconfirmed(&self, key: SlotKey, address: &Address, since: i64, now: i64) -> Result<()> {
+        if (address.kind, address.n, address.j) != (key.kind, key.n, key.j) {
+            return Err(StoreError::Conflict);
+        }
+        self.write(|tx| {
+            complete(tx, key, address, now)?;
+            addresses::set_unconfirmed(tx, &address.addr_key, since)
+        })
+    }
+
+    /// An address that was waiting to be seen in the finalized state never appeared there: undoes its completion in
+    /// one transaction. The address row goes (recorded in `lost_addresses` for the user's notice) and its slot goes
+    /// back to `reserving` with the attempts it had (a mailbox with its name again), so the usual flow checks the
+    /// chain and proves again. With `burn` (its nullifier holds an address that is not ours) the slot becomes `burned`
+    /// instead. `false`, with nothing changed, if the address is gone or no longer waiting; `Conflict` if its slot does
+    /// not hold it. An abandoned address is not undone (the user gave it up: it is neither shown again nor created
+    /// again): only its waiting mark goes, and its slot stays `used`. Also `false`.
+    pub fn lose_unconfirmed_address(&self, addr_key: &Bytes32, burn: bool, now: i64) -> Result<bool> {
+        self.write(|tx| {
+            let Some(address) = addresses::get(tx, addr_key)? else { return Ok(false) };
+            if !addresses::is_unconfirmed(tx, addr_key)? {
+                return Ok(false);
+            }
+            if addresses::is_abandoned(tx, addr_key)? {
+                addresses::clear_unconfirmed(tx, addr_key)?;
+                return Ok(false);
+            }
+            let key = SlotKey { n: address.n, kind: address.kind, j: address.j };
+            let slot = get(tx, key)?.ok_or(StoreError::Conflict)?;
+            if slot.status != SlotStatus::Used || slot.addr_key != Some(*addr_key) {
+                return Err(StoreError::Conflict);
+            }
+            let (to, pending_name) =
+                if burn { (SlotStatus::Burned, None) } else { (SlotStatus::Reserving, address.name.clone()) };
+            let data = SlotPatch { addr_key: None, pending_name };
+            check_state(key.kind, to, &data)?;
+            addresses::remove_lost(tx, &address, !burn, now)?;
+            write_state(tx, key, to, &data, now)?;
+            Ok(true)
         })
     }
 
@@ -278,9 +318,21 @@ impl LocalStore {
                 }
                 None => insert(tx, &used_slot(slot, address, now))?,
             }
-            addresses::insert(tx, address).map(drop)
+            addresses::insert(tx, address)?;
+            // Read from the chain: if it was waiting to be seen there, it no longer is.
+            addresses::clear_unconfirmed(tx, &address.addr_key)
         })
     }
+}
+
+/// The slot becomes `used` with the address's `addr_key` and the address is inserted.
+fn complete(conn: &Connection, key: SlotKey, address: &Address, now: i64) -> Result<()> {
+    let patch = SlotPatch {
+        addr_key: Some(address.addr_key),
+        ..SlotPatch::default()
+    };
+    transition(conn, key, SlotStatus::Used, &patch, now, false)?;
+    addresses::insert(conn, address).map(drop)
 }
 
 fn used_slot(slot: &Slot, address: &Address, now: i64) -> Slot {

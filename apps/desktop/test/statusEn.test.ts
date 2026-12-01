@@ -12,7 +12,7 @@ import type { WalletView } from '../src/bindings/WalletView.ts';
 import { abandonButton, abandonedNote, abandonedText, abandonLabel, abandonNote, abandonTexts, pendingTag, quotaNotice, seeMailLabel } from '../src/addresses.ts';
 import { midnightBlocker, midnightWaitingText, noNetworkText, noProofServerText } from '../src/health.ts';
 import { DICTIONARIES } from '../src/i18n/index.ts';
-import { resumeBusy, resumeSummary, resumeTitle, retryNowButton, serverBackText, serverDownText } from '../src/notices.ts';
+import { lostNotice, resumeBusy, resumeSummary, resumeTitle, retryNowButton, serverBackText, serverDownText } from '../src/notices.ts';
 import { bonoParts, cannotPay, dustSetupLine, offerTitle } from '../src/payment.ts';
 import { actionLabels, inProcessText, pendingButton, pendingParts, stillPendingText, stopGenericText, stoppedText, stopReasonText } from '../src/pending.ts';
 import { prefs } from '../src/prefs.ts';
@@ -194,4 +194,28 @@ test('en Midnight health: blockers and the waiting note', () => {
   assert.match(noNetworkText(), /start it\. If not, wait a few minutes and try again\.$/);
   assert.match(noProofServerText(), /Start it and try again\.$/);
   assert.match(midnightWaitingText(), /The operation is still waiting\./);
+});
+
+test('en lost addresses notice', () => {
+  const lost = (id: number, display: string, retrying: boolean) => ({ id, display, kind: 'mailbox' as const, retrying });
+  const one = lostNotice([lost(1, 'ana@nightmail.local', true)]);
+  assert.equal(one?.title, "One address wasn't created.");
+  assert.equal(one?.cause, "Midnight didn't confirm it, so it was removed from your addresses.");
+  assert.equal(
+    one?.groups[0]?.next,
+    "NightMail is trying again on its own, and you'll see it in “In progress”. Don't share it until it appears again.",
+  );
+  const two = lostNotice([lost(1, 'a@nightmail.local', true), lost(2, 'b@nightmail.local', true)]);
+  assert.equal(two?.title, "2 addresses weren't created.");
+  assert.equal(two?.cause, "Midnight didn't confirm them, so they were removed from your addresses.");
+  assert.match(two?.groups[0]?.next ?? '', /you'll see them in “In progress”\. Don't share them until they appear again\.$/);
+  const mixed = lostNotice([lost(1, 'a@nightmail.local', true), lost(2, 'b@nightmail.local', false)]);
+  assert.equal(mixed?.title, "2 addresses weren't created.");
+  assert.equal(mixed?.groups[1]?.next, "Its slot in your plan can't be used anymore. If you have slots left, create another address.");
+  const spentTwo = lostNotice([lost(1, 'a@nightmail.local', false), lost(2, 'b@nightmail.local', false)]);
+  assert.equal(
+    spentTwo?.groups[0]?.next,
+    "Their slots in your plan can't be used anymore. If you have slots left, create other addresses.",
+  );
+  assert.equal(DICTIONARIES.en.status.notices.lost.dismiss, 'Dismiss notice');
 });

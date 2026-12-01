@@ -6,6 +6,8 @@ export interface FakeOptions {
   rejected?: string[];
   /** RCPT reply for specific addresses (e.g. "451 4.7.1 inténtalo luego", "251 reenviado"). */
   rcptReplies?: Record<string, string>;
+  /** Addresses answered with a temporary 451 the first N times, then accepted (shared by all connections). */
+  rcptTransient?: Record<string, number>;
   /** Greeting reply (default 220); `null` means no greeting. */
   greeting?: string | null;
   /** Reply at the end of DATA (default 250). */
@@ -43,6 +45,7 @@ export async function startFakeServer(options: FakeOptions = {}): Promise<FakeSe
   const commands: string[] = [];
   const messages: string[] = [];
   const violations: string[] = [];
+  const transientLeft = new Map(Object.entries(options.rcptTransient ?? {}));
   const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -70,6 +73,11 @@ export async function startFakeServer(options: FakeOptions = {}): Promise<FakeSe
       if (verb === "EHLO") write("250-nightmail.local\r\n250 SIZE 1000000\r\n");
       else if (verb === "RCPT") {
         const addr = /<(.*)>/.exec(line)?.[1] ?? "";
+        const transient = transientLeft.get(addr) ?? 0;
+        if (transient > 0) {
+          transientLeft.set(addr, transient - 1);
+          return reply("451 4.3.0 Recipient not verifiable now, try again later");
+        }
         reply(options.rcptReplies?.[addr] ?? (options.rejected?.includes(addr) ? "550 5.1.1 no existe" : "250 ok"));
       } else if (verb === "DATA") {
         data = "";

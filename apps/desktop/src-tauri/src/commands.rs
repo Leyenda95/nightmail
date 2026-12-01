@@ -12,8 +12,8 @@ use ts_rs::TS;
 
 use crate::accounts::{AccountId, AccountView, Accounts, DeleteError, Deletion};
 use crate::app::{
-    App, AppError, AppStatus, CoreError, FlagsInput, MessageDetail, MessageQuery, MessageView, PlanView, Secret,
-    SeedDraft, SeedPhrase, SentDetail, SentQuery, SentView, ServerHealth, WalletView,
+    App, AppError, AppStatus, CoreError, FlagsInput, LostAddressView, MessageDetail, MessageQuery, MessageView,
+    PlanView, Secret, SeedDraft, SeedPhrase, SentDetail, SentQuery, SentView, ServerHealth, WalletView,
 };
 use crate::instance::ProfileLock;
 use crate::keys;
@@ -407,8 +407,9 @@ pub async fn send_mail(
     to_text: String,
     subject: String,
     body: Secret,
+    op: u64,
 ) -> Reply<SentView> {
-    state.profile().await.app()?.session().await?.send_mail(from_addr_key, to_text, subject, body).await
+    state.profile().await.app()?.session().await?.send_mail(from_addr_key, to_text, subject, body, op).await
 }
 
 /// Delivers a sent message that is not `sent` again: the same mail (Message-ID and date), so the recipient keeps one.
@@ -472,6 +473,18 @@ pub async fn forget_pending_bono(state: State<'_>, n: u32, k: u32) -> Reply<()> 
 #[tauri::command]
 pub async fn list_pending_slots(state: State<'_>) -> Reply<Vec<PendingSlot>> {
     state.profile().await.app()?.session().await?.pending_slots().await
+}
+
+/// Addresses shown as created that never reached the chain, until the user closes the notice.
+#[tauri::command]
+pub async fn list_lost_addresses(state: State<'_>) -> Reply<Vec<LostAddressView>> {
+    state.profile().await.app()?.session().await?.lost_addresses().await
+}
+
+/// The user closed that notice: forgets the lost addresses it showed (their `id`s).
+#[tauri::command]
+pub async fn dismiss_lost_addresses(state: State<'_>, ids: Vec<i64>) -> Reply<()> {
+    state.profile().await.app()?.session().await?.dismiss_lost_addresses(ids).await
 }
 
 /// Resumes unfinished work now; the result arrives as an event (`resumed`/`resumeFailed`).
@@ -833,6 +846,8 @@ pub const COMMANDS: &[&str] = &[
     "abandon_slot",
     "forget_pending_bono",
     "list_pending_slots",
+    "list_lost_addresses",
+    "dismiss_lost_addresses",
     "resume_now",
     "inspect_link",
     "open_link",

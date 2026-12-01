@@ -54,6 +54,9 @@ pub struct MessageSummary {
     pub e2e: bool,
     /// Only with `e2e`: signed by the key the registry has for the sender address, and for this address.
     pub sender_verified: bool,
+    /// Only with `e2e` and not `sender_verified`: the registry did not have the sender yet, and it is still being
+    /// looked up again (`store::inbox`, sender checks). The verdict is not final.
+    pub sender_checking: bool,
 }
 
 opaque_debug!(MessageSummary {
@@ -64,7 +67,8 @@ opaque_debug!(MessageSummary {
     archived,
     deleted,
     e2e,
-    sender_verified
+    sender_verified,
+    sender_checking
 });
 
 #[derive(Clone, PartialEq, Eq)]
@@ -118,7 +122,8 @@ const SET_FLAGS: &str = concat!(
 );
 
 const SUMMARY_COLUMNS: &str = "id, addr_key, server_id, received_at, size_bucket, from_addr, subject, sent_at, \
-                               preview, is_read, starred, archived, deleted, e2e, sender_verified";
+                               preview, is_read, starred, archived, deleted, e2e, sender_verified, \
+                               EXISTS(SELECT 1 FROM sender_checks c WHERE c.message_id = messages.id)";
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
     Ok(MessageSummary {
@@ -139,13 +144,14 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         deleted: row.get(12)?,
         e2e: row.get(13)?,
         sender_verified: row.get(14)?,
+        sender_checking: row.get(15)?,
     })
 }
 
 fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         summary: map_summary(row)?,
-        raw: row.get(15)?,
+        raw: row.get(16)?,
     })
 }
 

@@ -3,6 +3,7 @@
 import { errorParts } from './errors.ts';
 import { t } from './i18n/index.ts';
 import { resumeNotice } from './pending.ts';
+import type { LostAddressView } from './bindings/LostAddressView.ts';
 import type { OrchError } from './bindings/OrchError.ts';
 import type { ResumeReport } from './bindings/ResumeReport.ts';
 import type { ServerHealth } from './bindings/ServerHealth.ts';
@@ -104,4 +105,36 @@ export function resumeSummary(
   const serverDown = slots.serverDown || bonosT.serverDown;
   const causes = [resumeError && tell(resumeError, slots), serverDown ? serverDownText() : null].filter(Boolean);
   return { cause: causes.length > 0 ? causes.join(' ') : null, lines, stale };
+}
+
+/** One group of the lost-addresses notice: the addresses it is about and what happens to them. */
+export interface LostGroup {
+  key: 'retrying' | 'spent';
+  addresses: string[];
+  next: string;
+}
+
+/** The notice about addresses that were shown as created and that Midnight never confirmed, or `null` if there are
+ *  none. One headline and one cause for all of them, then a group for those the core creates again on its own and one
+ *  for those whose slot was spent by someone else (they cannot be created with it), each with its addresses and what
+ *  happens next. It stays until the user closes it; `ids` are what closing it forgets (only what it showed). */
+export function lostNotice(
+  lost: readonly LostAddressView[],
+): { title: string; cause: string; groups: LostGroup[]; ids: number[] } | null {
+  if (lost.length === 0) return null;
+  const words = t().status.notices.lost;
+  const group = (key: LostGroup['key'], list: readonly LostAddressView[]): LostGroup[] =>
+    list.length === 0
+      ? []
+      : [{
+          key,
+          addresses: list.map((a) => a.display),
+          next: key === 'retrying' ? words.retrying(list.length) : words.spent(list.length),
+        }];
+  return {
+    title: words.title(lost.length),
+    cause: words.cause(lost.length),
+    groups: [...group('retrying', lost.filter((a) => a.retrying)), ...group('spent', lost.filter((a) => !a.retrying))],
+    ids: lost.map((a) => a.id),
+  };
 }

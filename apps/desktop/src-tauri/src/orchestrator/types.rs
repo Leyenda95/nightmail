@@ -133,6 +133,9 @@ pub enum Progress {
     Recovering {
         n: u32,
     },
+    /// Sending: the recipient is not in the registry yet but may have been created a moment ago, so it is looked up
+    /// again for a short while.
+    CheckingRecipient,
 }
 
 /// A progress event with the operation it belongs to (the caller sets the id with [`tracked`]; 0 = no id).

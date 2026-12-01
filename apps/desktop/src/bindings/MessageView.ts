@@ -16,4 +16,9 @@ e2e: boolean,
  * Only with `e2e`: the signature, by the key the registry has for the `from` address, checked out for this
  * address. Without it, `from` is only what the mail claims.
  */
-senderVerified: boolean, };
+senderVerified: boolean, 
+/**
+ * Only with `e2e` and not `sender_verified`: the registry did not have the sender yet and it is still being looked
+ * up ("checking sender"). The verdict is not final.
+ */
+senderChecking: boolean, };

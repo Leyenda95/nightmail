@@ -428,6 +428,7 @@ fn summary_of(m: &NewMessage) -> MessageSummary {
         deleted: false,
         e2e: false,
         sender_verified: false,
+        sender_checking: false,
     }
 }
 
@@ -2080,4 +2081,145 @@ fn migration_v5_burns_the_two_step_reservations() {
             (2, SlotStatus::Reserving, Some("ana".into())),
         ]
     );
+}
+
+// ---------- addresses waiting to be seen in the finalized state (migration v6) ----------
+
+/// The mailbox of `key()`, named "juan" (as `finish` stores it).
+fn named_mailbox(b: u8) -> Address {
+    Address { name: Some("juan".into()), display: "juan@nightmail.local".into(), ..mailbox_address(b) }
+}
+
+/// `key()` completed with `named_mailbox(1)`, waiting since 500, with one attempt counted.
+fn waiting_mailbox(s: &LocalStore) {
+    mailbox_in(s, SlotStatus::Reserving);
+    s.bump_slot_attempts(key(), 20).unwrap();
+    s.complete_slot_unconfirmed(key(), &named_mailbox(1), 500, 30).unwrap();
+}
+
+#[test]
+fn migration_v6_keeps_existing_addresses_confirmed() {
+    let dir = TempDir::new().unwrap();
+    {
+        let s = LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..5]).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 5);
+        s.insert_address(&address(1)).unwrap();
+    }
+    let s = open_in(&dir);
+    assert_eq!(s.schema_version().unwrap(), CURRENT);
+    assert_eq!(s.list_addresses().unwrap(), vec![address(1)]);
+    assert!(s.unconfirmed_addresses().unwrap().is_empty());
+    assert!(!s.has_unconfirmed_addresses().unwrap());
+    assert!(s.lost_addresses().unwrap().is_empty());
+}
+
+#[test]
+fn an_unconfirmed_completion_is_atomic_and_survives_a_restart() {
+    let dir = TempDir::new().unwrap();
+    {
+        let s = open_in(&dir);
+        mailbox_in(&s, SlotStatus::Reserving);
+        // Another key already holds (n, kind, j): nothing is written, not even the mark.
+        s.insert_address(&mailbox_address(9)).unwrap();
+        let clash = s.complete_slot_unconfirmed(key(), &named_mailbox(2), 500, 30);
+        assert_eq!(clash, Err(StoreError::Conflict));
+        assert_eq!(s.get_slot(key()).unwrap().unwrap().status, SlotStatus::Reserving);
+        assert!(s.unconfirmed_addresses().unwrap().is_empty());
+        s.conn().execute("DELETE FROM addresses", []).unwrap();
+        s.complete_slot_unconfirmed(key(), &named_mailbox(1), 500, 30).unwrap();
+        s.close().unwrap();
+    }
+    let s = open_in(&dir);
+    assert_eq!(s.unconfirmed_addresses().unwrap(), vec![(named_mailbox(1), 500)]);
+    assert!(s.has_unconfirmed_addresses().unwrap());
+    assert_eq!(s.list_addresses().unwrap(), vec![named_mailbox(1)], "shown as created meanwhile");
+    assert!(s.confirm_address(&[1; 32]).unwrap());
+    assert!(!s.confirm_address(&[1; 32]).unwrap(), "only once");
+    assert!(s.unconfirmed_addresses().unwrap().is_empty());
+    assert_eq!(s.list_addresses().unwrap(), vec![named_mailbox(1)]);
+}
+
+#[test]
+fn a_lost_address_goes_and_its_slot_returns_to_reserving_with_its_name_and_attempts() {
+    let (_d, s) = fresh();
+    waiting_mailbox(&s);
+    s.insert_message(&message(1, "m1", 40)).unwrap();
+    assert!(s.lose_unconfirmed_address(&[1; 32], false, 700).unwrap());
+    assert_eq!(s.get_address(&[1; 32]).unwrap(), None);
+    assert!(s.list_messages(&MessageFilter::default()).unwrap().is_empty(), "its rows go with it");
+    let slot = s.get_slot(key()).unwrap().unwrap();
+    assert_eq!(
+        (slot.status, slot.addr_key, slot.pending_name.as_deref(), slot.attempts, slot.updated_at),
+        (SlotStatus::Reserving, None, Some("juan"), 1, 700)
+    );
+    let lost = s.lost_addresses().unwrap();
+    let shown = LostAddress {
+        id: lost[0].id,
+        display: "juan@nightmail.local".into(),
+        kind: SlotKind::Mailbox,
+        retrying: true,
+        lost_at: 700,
+    };
+    assert_eq!(lost, vec![shown.clone()]);
+    assert!(!s.lose_unconfirmed_address(&[1; 32], false, 701).unwrap(), "already gone: nothing");
+    // Another one lost after the notice was read: closing the notice forgets only what it showed.
+    s.conn()
+        .execute("INSERT INTO lost_addresses (display, kind, retrying, lost_at) VALUES ('ana@x', 'alias', 0, 800)", [])
+        .unwrap();
+    s.dismiss_lost_addresses(&[shown.id, 9999]).unwrap();
+    let left = s.lost_addresses().unwrap();
+    assert_eq!((left.len(), left[0].display.as_str(), left[0].retrying), (1, "ana@x", false));
+    s.dismiss_lost_addresses(&[left[0].id]).unwrap();
+    assert!(s.lost_addresses().unwrap().is_empty());
+}
+
+#[test]
+fn an_abandoned_address_that_never_landed_only_stops_waiting() {
+    let (_d, s) = fresh();
+    waiting_mailbox(&s);
+    s.abandon_address(&[1; 32], 40).unwrap();
+    assert!(!s.lose_unconfirmed_address(&[1; 32], false, 700).unwrap(), "nothing to tell");
+    assert!(s.unconfirmed_addresses().unwrap().is_empty(), "no longer waiting");
+    assert_eq!(s.list_abandoned_addresses().unwrap(), vec![named_mailbox(1)], "kept, abandoned");
+    let slot = s.get_slot(key()).unwrap().unwrap();
+    assert_eq!((slot.status, slot.addr_key), (SlotStatus::Used, Some([1; 32])), "not created again");
+    assert!(s.lost_addresses().unwrap().is_empty());
+}
+
+#[test]
+fn a_confirmed_address_is_never_lost_and_a_foreign_one_burns_the_slot() {
+    let (_d, s) = fresh();
+    waiting_mailbox(&s);
+    s.confirm_address(&[1; 32]).unwrap();
+    assert!(!s.lose_unconfirmed_address(&[1; 32], false, 700).unwrap());
+    assert_eq!(s.get_address(&[1; 32]).unwrap(), Some(named_mailbox(1)));
+    assert_eq!(s.get_slot(key()).unwrap().unwrap().status, SlotStatus::Used);
+
+    let (_d, s) = fresh();
+    waiting_mailbox(&s);
+    assert!(s.lose_unconfirmed_address(&[1; 32], true, 700).unwrap());
+    let slot = s.get_slot(key()).unwrap().unwrap();
+    assert_eq!((slot.status, slot.addr_key, slot.pending_name), (SlotStatus::Burned, None, None));
+    assert_eq!(s.lost_addresses().unwrap().len(), 1);
+}
+
+#[test]
+fn losing_an_address_its_slot_does_not_hold_changes_nothing() {
+    let (_d, s) = fresh();
+    waiting_mailbox(&s);
+    // The slot no longer holds it (contradiction): Conflict, everything rolled back.
+    s.conn().execute("UPDATE slots SET addr_key = ?1", [[3u8; 32]]).unwrap();
+    assert_eq!(s.lose_unconfirmed_address(&[1; 32], false, 700), Err(StoreError::Conflict));
+    assert_eq!(s.get_address(&[1; 32]).unwrap(), Some(named_mailbox(1)));
+    assert!(s.lost_addresses().unwrap().is_empty());
+    assert_eq!(s.unconfirmed_addresses().unwrap().len(), 1);
+}
+
+#[test]
+fn reconciling_from_the_chain_confirms_a_waiting_address() {
+    let (_d, s) = fresh();
+    waiting_mailbox(&s);
+    let slot = s.get_slot(key()).unwrap().unwrap();
+    s.reconcile_address(&slot, &named_mailbox(1), 40).unwrap();
+    assert!(s.unconfirmed_addresses().unwrap().is_empty());
 }

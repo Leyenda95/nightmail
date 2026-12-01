@@ -11,6 +11,7 @@
 //! - Events reach the UI through a single sink ([`AppEvent`]).
 
 pub mod config;
+mod confirm;
 #[cfg(test)]
 mod e2e;
 #[cfg(test)]
@@ -168,6 +169,8 @@ pub struct Session {
     resume_wake: Notify,
     /// Tells the `resume` loop that an operation found our server not serving (see `ResumeLoop::server`).
     server_wake: Notify,
+    /// The confirm loop is alive ([`confirm`]).
+    confirming: std::sync::atomic::AtomicBool,
 }
 
 /// `resume` loop state: whether it is alive, whether someone asked for another turn right now (`resume_now`), and
@@ -528,6 +531,7 @@ impl App {
             resuming: Default::default(),
             resume_wake: Notify::new(),
             server_wake: Notify::new(),
+            confirming: Default::default(),
         });
         let sink = Arc::clone(&self.sink);
         session.spawn(async move {
@@ -555,7 +559,7 @@ impl SenderDirectory for SessionSenders<'_> {
     fn resolve_sender<'a>(&'a self, addr_key: &'a [u8; 32], address: &'a str) -> BoxFuture<'a, SenderAnswer> {
         Box::pin(async move {
             let orch = self.0.orchestrator().await.map_err(|_| DirectoryError::RegistryUnavailable)?;
-            orch.resolve_sender(addr_key, address).await
+            orch.look_up_sender(addr_key, address).await
         })
     }
 }
@@ -585,8 +589,10 @@ fn orch_error(e: AppError) -> OrchError {
     }
 }
 
-/// On unlock: the pending restore if there is one; otherwise unfinished work (with automatic retry).
+/// On unlock: the pending restore if there is one; otherwise unfinished work (with automatic retry). Addresses still
+/// waiting to be seen in the finalized state are checked again either way ([`confirm`]).
 async fn resume_in_background(session: Arc<Session>) {
+    session.confirm_if_waiting().await;
     if session.recovery_pending().await.unwrap_or(false) {
         let event = match session.recover(0).await {
             Ok(report) => AppEvent::Recovered { report },
@@ -658,6 +664,8 @@ async fn resume_loop(mut running: ResumeRunning, wait_first: bool, first: RetryH
             running.in_turn = true;
             turn = session.resume_turn(asked || turn.notice, asked).await;
             running.in_turn = false;
+            // The turn may have finished addresses: they wait to be seen in the finalized state.
+            session.confirm_if_waiting().await;
         }
         // Prepare the wake-up before checking `requested`, so a request in between is not lost.
         let wake = session.resume_wake.notified();
@@ -1129,8 +1137,12 @@ impl Session {
     }
 
     /// After a user address operation: if it ended with a failure that may resolve itself and may leave the slot
-    /// unfinished, schedule a waiting retry ([`Session::resume_later`]). `busy` and `bonoNotReady` leave nothing.
+    /// unfinished, schedule a waiting retry ([`Session::resume_later`]). `busy` and `bonoNotReady` leave nothing. If it
+    /// created an address, check in the background that it reaches the finalized state ([`confirm`]).
     pub fn retry_later_if_needed<T>(self: &Arc<Self>, result: &Result<T>) {
+        if result.is_ok() {
+            self.confirm_later();
+        }
         if let Err(AppError::Orch(error)) = result
             && error.may_clear_by_itself()
             && !matches!(error, OrchError::Busy | OrchError::BonoNotReady { .. })

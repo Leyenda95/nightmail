@@ -26,8 +26,9 @@ function intentProblem(i: IntentShape): RelayProblem | null {
  * Whether every call runs entirely in the guaranteed part (no fallible transcript). The payer's early answer
  * (payer.ts) rests on such a transaction with no offers (see relayProblem) having applied once it is in a block: the
  * node should check the guaranteed part again when building the block, with that block's time, and there is no
- * fallible part that could fail inside one. That is not proven yet (test-devnet/inblock.devnet.ts decides it), so the
- * early answer stays off. An action that is not a recognizable call counts as fallible.
+ * fallible part that could fail inside one (test-devnet/inblock.devnet.ts checks it against a node). A block can still
+ * be dropped before finality, which the app covers by checking the address again once final. Anything else (a
+ * fallible part, an action that is not a recognizable call) is answered only when final.
  */
 export function guaranteedOnly(tx: { intents?: Map<number, { actions?: readonly unknown[] }> }): boolean {
   const actions = [...(tx.intents?.values() ?? [])].flatMap((i) => i.actions ?? []);

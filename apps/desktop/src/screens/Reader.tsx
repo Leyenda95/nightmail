@@ -2,7 +2,9 @@
 // `iframe sandbox=""` after DOMPurify and with its own CSP (contract of `mail::parser`), on always-light paper; text is
 // painted by the app (React escapes it) and follows the theme.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { api } from '../api.ts';
+import type { AppEvent } from '../bindings/AppEvent.ts';
 import type { InlineImageView } from '../bindings/InlineImageView.ts';
 import type { MessageDetail } from '../bindings/MessageDetail.ts';
 import { Aviso } from '../components/Aviso.tsx';
@@ -302,15 +304,64 @@ function Bar({ reply, loaded, archived, toggle, asText, onMark, onDelete, onTogg
   );
 }
 
-/** The sender seal: a quiet line if the sender was checked, a sober notice if it arrived sealed but could not be checked, nothing for SMTP mail. */
+/** The command's error for a message that does not exist (`CoreError` `notFound`). */
+function isNotFound(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'notFound';
+}
+
+/**
+ * The message's summary for the seal: while its sender is still being checked, read again after each sync round (the
+ * `synced` event: only a round can settle it), so the open message shows the verdict (within some 10 minutes).
+ * Stops at the verdict. `null` once the message no longer exists (`notFound`: it gave way to a verified copy, or its
+ * address was given up): then no seal is shown, and the list, refreshed by the same round, no longer has it. Any other
+ * failure to read it is passing: the last seal known stays, and the next round reads it again.
+ */
+function useLiveSeal(summary: MessageDetail['summary']): MessageDetail['summary'] | null {
+  const [current, setCurrent] = useState<MessageDetail['summary'] | null>(summary);
+  const checking = current !== null && senderSeal(current) === 'checking';
+  const id = summary.id;
+  useEffect(() => {
+    if (!checking) return;
+    let stopped = false;
+    const unlisten = listen<AppEvent>('nightmail', (event) => {
+      if (event.payload.kind !== 'synced') return;
+      api.getMessage(id).then(
+        (detail) => {
+          if (!stopped) setCurrent(detail.summary);
+        },
+        (error: unknown) => {
+          if (!stopped && isNotFound(error)) setCurrent(null);
+        },
+      );
+    });
+    return () => {
+      stopped = true;
+      void unlisten.then((stop) => stop());
+    };
+  }, [checking, id]);
+  return current;
+}
+
+/** The sender seal: a quiet line if the sender was checked or is still being checked (an address created a moment
+ *  ago), a sober notice if it arrived sealed but could not be checked, nothing for SMTP mail. */
 function SealNote({ summary }: { summary: MessageDetail['summary'] }) {
   const words = t().screensMail.reader;
-  const seal = senderSeal(summary);
+  const live = useLiveSeal(summary);
+  if (live === null) return null;
+  const seal = senderSeal(live);
   if (seal === 'verified') {
     return (
       <p className="nm-lector__sello">
         <Icon name="checkmark-circle" className="nm-ic" />
         <span>{words.sealVerified}</span>
+      </p>
+    );
+  }
+  if (seal === 'checking') {
+    return (
+      <p className="nm-lector__sello">
+        <Icon name="espera" className="nm-ic" />
+        <span>{words.sealChecking}</span>
       </p>
     );
   }

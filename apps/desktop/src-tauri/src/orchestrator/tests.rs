@@ -429,6 +429,7 @@ async fn without_night_there_is_no_dust_to_wait_for() {
     let expected = OrchError::InsufficientFunds { asset: FundsAsset::Dust };
     assert_eq!(h.orch.faucet("aa", "5").await, Err(expected), "right away, no waits");
     assert_eq!(h.calls("wallet.faucet"), 0);
+    assert_eq!(h.calls("wallet.sync"), 2, "decided on a fresh read after registerDust");
     assert_eq!(h.orch.pay_shielded(PRICE).await.map(drop), Err(expected));
     assert_eq!(h.calls("wallet.buyBono"), 0);
     assert!(!h.progress().contains(&Progress::WaitingDust));
@@ -656,6 +657,68 @@ async fn a_payment_during_the_background_setup_waits_for_it_without_registering_
     assert_eq!(h.world.lock().unwrap().register_results, [true, false], "the payment one no longer registers anything");
     assert_eq!(h.calls("wallet.close"), 1);
     assert!(!h.world.lock().unwrap().wallet_open);
+}
+
+/// The background registration holds the NIGHT coins it spends, so a payment that starts meanwhile reads neither NIGHT
+/// nor DUST. After waiting for the registration it reads again: no false "insufficient DUST", it waits for the DUST.
+#[tokio::test]
+async fn a_payment_that_reads_no_night_during_the_background_setup_reads_again_after_it() {
+    let mut h = harness().await;
+    night(&h, 5_000, 5_000);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    set(&h, |w| w.register_gate = Some(gate.clone()));
+    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
+    set(&h, |w| {
+        // The payment's first read, with the NIGHT held; the next one, with it back but no DUST coin yet.
+        w.script_sync.extend([(0, 0), (5_000, 0)]);
+        w.script_buy.push_back(no_dust());
+    });
+    let control = async {
+        while h.calls("wallet.sync") < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!((h.calls("wallet.registerDust"), h.calls("wallet.sync")), (1, 2), "waiting for the background one");
+        gate.add_permits(1);
+    };
+    let work = async { tokio::join!(h.orch.setup_dust(claim), h.orch.pay_shielded(PRICE), control) };
+    let (registered, paid, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), work).await.unwrap();
+    assert!(registered);
+    assert!(paid.is_ok(), "{paid:?}");
+    assert_eq!(h.world.lock().unwrap().register_results, [true, false]);
+    assert_eq!((h.calls("wallet.sync"), h.calls("wallet.buyBono")), (3, 2));
+    assert!(h.progress().contains(&Progress::WaitingDust));
+}
+
+/// Registration done but not synced by the wallet yet: the NIGHT still reads 0 on the fresh read. The finished
+/// registration says there is NIGHT, so the payment waits for the DUST instead of failing.
+#[tokio::test]
+async fn a_payment_right_after_the_background_setup_waits_for_the_dust() {
+    let mut h = harness().await;
+    night(&h, 5_000, 5_000);
+    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
+    assert!(h.orch.setup_dust(claim).await);
+    set(&h, |w| {
+        w.script_sync.extend([(0, 0), (0, 0)]);
+        w.script_buy.push_back(no_dust());
+    });
+    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
+    assert_eq!(h.world.lock().unwrap().register_results, [true, false]);
+    assert_eq!((h.calls("wallet.sync"), h.calls("wallet.buyBono")), (3, 2));
+    assert!(h.progress().contains(&Progress::WaitingDust));
+    // A failed one says nothing: with no NIGHT and no DUST, right away.
+    night(&h, 6_000, 1_000);
+    set(&h, |w| w.script_register.push_back(no_dust()));
+    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
+    assert!(!h.orch.setup_dust(claim).await);
+    set(&h, |w| {
+        w.script_sync.extend([(0, 0), (0, 0)]);
+        w.register_nothing = true;
+    });
+    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::InsufficientFunds { asset: FundsAsset::Dust }));
+    assert_eq!(h.calls("wallet.faucet"), 0);
 }
 
 // --- Addresses ----------------------------------------------------------------------------------------------

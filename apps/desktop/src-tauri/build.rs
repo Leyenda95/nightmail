@@ -45,6 +45,8 @@ fn main() {
         "abandon_slot",
         "forget_pending_bono",
         "list_pending_slots",
+        "list_lost_addresses",
+        "dismiss_lost_addresses",
         "resume_now",
         "inspect_link",
         "open_link",

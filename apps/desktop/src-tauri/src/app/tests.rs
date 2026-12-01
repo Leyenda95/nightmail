@@ -981,3 +981,109 @@ fn test_night_errors_map_to_ui_codes() {
         assert_eq!(night_error(error), expected, "{error:?}");
     }
 }
+
+/// Polls `done` for up to ~2 s.
+async fn eventually(done: impl Fn() -> bool) -> bool {
+    for _ in 0..200 {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_waiting_for_the_chain_keeps_waiting_without_midnight_and_a_lost_one_is_listed_until_closed() {
+    use std::sync::atomic::Ordering;
+    let dir = private_tempdir();
+    let (app, events) = make_app(dir.path());
+    app.create_seed_now(secret("contraseña")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let key = crate::store::SlotKey { n: 0, kind: SlotKind::Mailbox, j: 0 };
+    let address = Address {
+        addr_key: [7; 32],
+        kind: SlotKind::Mailbox,
+        n: 0,
+        j: 0,
+        display: "juan@nightmail.local".into(),
+        name: Some("juan".into()),
+        created_at: 1,
+    };
+    session
+        .store
+        .with(move |s| {
+            let slot = crate::store::Slot {
+                key,
+                slot_nul: [1; 32],
+                status: crate::store::SlotStatus::Reserving,
+                addr_key: None,
+                pending_name: Some("juan".into()),
+                attempts: 1,
+                updated_at: 1,
+            };
+            s.insert_slot(&slot)?;
+            s.complete_slot_unconfirmed(key, &address, 100, 1)
+        })
+        .await
+        .unwrap();
+
+    // Without Midnight the loop keeps looking (with its pauses) and changes nothing.
+    session.confirm_if_waiting().await;
+    assert!(session.confirming.load(Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(session.confirming.load(Ordering::SeqCst), "still waiting");
+    assert_eq!(session.addresses().await.unwrap()[0].display, "juan@nightmail.local", "shown meanwhile");
+    assert!(session.lost_addresses().await.unwrap().is_empty());
+    assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AppEvent::AddressesChanged)));
+
+    // Once nothing waits (here lost, as the orchestrator does it) the loop ends, and the notice stays until closed.
+    session.store.with(|s| s.lose_unconfirmed_address(&[7; 32], false, 5).map(drop)).await.unwrap();
+    assert!(eventually(|| !session.confirming.load(Ordering::SeqCst)).await, "the loop ended");
+    assert!(session.addresses().await.unwrap().is_empty());
+    let lost = session.lost_addresses().await.unwrap();
+    let expected = LostAddressView {
+        id: lost[0].id,
+        display: "juan@nightmail.local".into(),
+        kind: crate::protocol::AddressKind::Mailbox,
+        retrying: true,
+    };
+    assert_eq!(lost, vec![expected]);
+    assert_eq!(session.lost_addresses().await.unwrap().len(), 1, "reading it does not close it");
+    let too_many = vec![0; MAX_BULK_IDS + 1];
+    assert_eq!(session.dismiss_lost_addresses(too_many).await.unwrap_err(), AppError::Core(CoreError::InvalidInput));
+    session.dismiss_lost_addresses(vec![lost[0].id]).await.unwrap();
+    assert!(session.lost_addresses().await.unwrap().is_empty());
+
+    // With nothing waiting, asking for the loop does not start it.
+    session.confirm_if_waiting().await;
+    assert!(!session.confirming.load(Ordering::SeqCst));
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_lost_addresses_refreshes_them_and_schedules_their_retry() {
+    use crate::orchestrator::ConfirmReport;
+    let dir = private_tempdir();
+    let (app, events) = make_app(dir.path());
+    app.create_seed_now(secret("contraseña")).await.unwrap();
+    let session = app.session().await.unwrap();
+    // Let the unlock's own turn finish, so only the pass below can start the retry loop.
+    assert!(eventually(|| !session.resume_state().running).await);
+    let changed = || events.lock().unwrap().iter().filter(|e| matches!(e, AppEvent::AddressesChanged)).count();
+
+    // Nothing lost: nothing to refresh and no retry.
+    assert_eq!(session.after_confirm(ConfirmReport { lost: 0, next_check_s: Some(40) }), Some(40));
+    assert_eq!(changed(), 0);
+    assert!(!session.resume_state().running);
+
+    // Lost: the list is read again and the automatic retry is scheduled (waiting first, not run at once).
+    assert_eq!(session.after_confirm(ConfirmReport { lost: 1, next_check_s: None }), None);
+    assert_eq!(changed(), 1);
+    let (running, requested) = {
+        let state = session.resume_state();
+        (state.running, state.requested)
+    };
+    assert!(running && !requested, "a waiting retry, as after any unfinished operation");
+    app.shutdown().await;
+}

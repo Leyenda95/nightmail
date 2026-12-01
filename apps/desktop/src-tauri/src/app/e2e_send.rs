@@ -1,7 +1,8 @@
 //! End to end on the devnet: two profiles write to each other through NightMail.
 //!
 //! Profiles A and B (temporary folders) each get a free plan and a mailbox through the real Issuer and relayer. A
-//! sends to B; B syncs and sees it sealed end to end with the sender checked, subject and body intact, and A has it
+//! sends to B; B syncs and sees it sealed end to end with the sender checked (first as "checking sender" if A's new
+//! mailbox is not final yet), subject and body intact, and A has it
 //! in «Sent» as `sent`. B answers A the same way. Then the refusals: an address that does not exist, a mail over
 //! 25 MiB, an envelope over the server's largest one, a box the server does not know, and the same mail (same
 //! Message-ID) delivered twice, which B keeps once. Times are printed for the address creation, the sending and the
@@ -134,12 +135,29 @@ async fn wait_for_subject(session: &Session, subject: &str) -> Vec<MessageView> 
     wait_until(session, |list| list.iter().any(|m| m.subject.as_deref() == Some(subject))).await
 }
 
+/// Waits until the mail with that subject is listed with a final sender verdict, and says whether it was seen as
+/// "checking sender" first. A mailbox just created is shown as ready once its transaction is in a block, some 15 s
+/// before the other profile's registry read (finalized blocks) has it, so its first mail usually arrives while the
+/// sender cannot be found yet: it is listed at once as checking, and becomes verified on a later lookup.
+async fn wait_for_verdict(session: &Session, subject: &str) -> (Vec<MessageView>, bool) {
+    let seen_checking = std::sync::atomic::AtomicBool::new(false);
+    let list = wait_until(session, |list| {
+        let Some(mail) = list.iter().find(|m| m.subject.as_deref() == Some(subject)) else { return false };
+        if mail.sender_checking {
+            seen_checking.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        !mail.sender_checking
+    })
+    .await;
+    (list, seen_checking.into_inner())
+}
+
 /// Sends, checks the stored state, and returns how long `send_mail` took.
 async fn send(from: &Profile, to: &str, subject: &str, body: &str) -> (SentView, Duration) {
     let started = Instant::now();
     let sent = from
         .session
-        .send_mail(from.mailbox.addr_key.clone(), to.into(), subject.into(), Secret(Zeroizing::new(body.into())))
+        .send_mail(from.mailbox.addr_key.clone(), to.into(), subject.into(), Secret(Zeroizing::new(body.into())), 0)
         .await
         .expect("send_mail");
     (sent, started.elapsed())
@@ -150,7 +168,7 @@ async fn send(from: &Profile, to: &str, subject: &str, body: &str) -> (SentView,
 async fn check_received(to: &Profile, from: &Profile, list: &[MessageView], subject: &str, body: &str) {
     let view = list.iter().find(|m| m.subject.as_deref() == Some(subject)).expect("the mail is listed");
     assert!(view.e2e, "sealed end to end by the sender");
-    assert!(view.sender_verified, "sender checked against the registry");
+    assert!(view.sender_verified && !view.sender_checking, "sender checked against the registry");
     assert_eq!(view.addr_key, to.mailbox.addr_key, "in the recipient's mailbox");
     assert!(view.from.as_deref().is_some_and(|f| f.contains(&from.mailbox.display)), "from the sender's address");
     let detail = to.session.message(view.id).await.unwrap();
@@ -193,12 +211,12 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let (sent, send_took) = send(&a, &b.mailbox.display, &subject, body).await;
     assert_eq!((sent.status, sent.failure), (SentStatusView::Sent, None), "the server took it");
     let receiving = Instant::now();
-    let list = wait_for_subject(&b.session, &subject).await;
+    let (list, checked_late) = wait_for_verdict(&b.session, &subject).await;
     let receive_took = receiving.elapsed();
     assert_eq!(with_subject(&list, &subject), 1);
     check_received(&b, &a, &list, &subject, body).await;
     check_sent(&a, &b, &subject, body).await;
-    eprintln!("A → B: sent in {send_took:.1?}, received in {receive_took:.1?}");
+    eprintln!("A → B: sent in {send_took:.1?}, received and verified in {receive_took:.1?} (shown as checking first: {checked_late})");
 
     // 3. B answers A, written as the user would (other case, spaces around).
     let reply_subject = format!("Re: {subject}");
@@ -207,18 +225,22 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let (reply, reply_send_took) = send(&b, &to_a, &reply_subject, reply_body).await;
     assert_eq!(reply.status, SentStatusView::Sent);
     let receiving = Instant::now();
-    let list = wait_for_subject(&a.session, &reply_subject).await;
+    let (list, reply_checked_late) = wait_for_verdict(&a.session, &reply_subject).await;
     let reply_receive_took = receiving.elapsed();
     check_received(&a, &b, &list, &reply_subject, reply_body).await;
     check_sent(&b, &a, &reply_subject, reply_body).await;
-    eprintln!("B → A: sent in {reply_send_took:.1?}, received in {reply_receive_took:.1?}");
+    eprintln!(
+        "B → A: sent in {reply_send_took:.1?}, received and verified in {reply_receive_took:.1?} (shown as checking \
+         first: {reply_checked_late})"
+    );
 
-    // 4. An address that does not exist: refused before anything is stored or sent.
+    // 4. An address that does not exist: refused before anything is stored or sent (after looking it up again for
+    //    half a minute, in case it had just been created).
     let sent_before = a.session.count_sent(None).await.unwrap();
     let nobody = format!("{}@{}", fresh_name(), a.app.config.mail_domain);
     let error = a
         .session
-        .send_mail(a.mailbox.addr_key.clone(), nobody, "Hola".into(), Secret(Zeroizing::new("x".into())))
+        .send_mail(a.mailbox.addr_key.clone(), nobody, "Hola".into(), Secret(Zeroizing::new("x".into())), 0)
         .await
         .unwrap_err();
     assert_eq!(error, AppError::Send(SendError::RecipientNotFound));
@@ -226,7 +248,13 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let huge = "a".repeat(MAX_MAIL_LENGTH + 1);
     let error = a
         .session
-        .send_mail(a.mailbox.addr_key.clone(), b.mailbox.display.clone(), "Grande".into(), Secret(Zeroizing::new(huge)))
+        .send_mail(
+            a.mailbox.addr_key.clone(),
+            b.mailbox.display.clone(),
+            "Grande".into(),
+            Secret(Zeroizing::new(huge)),
+            0,
+        )
         .await
         .unwrap_err();
     assert_eq!(error, AppError::Send(SendError::MessageTooLarge));
@@ -239,11 +267,24 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let stray = crate::crypto::seal_envelope(&[0x42; 32], b"x").unwrap();
     let mut unknown = [0u8; 32];
     getrandom::fill(&mut unknown).unwrap();
-    assert_eq!(outcome(client.deliver(&unknown, stray).await).0, SentState::Failed(SendFailure::NoRecipient));
+    // For a minute after a relayed transaction is included, the server cannot tell yet whether a box exists
+    // (apps/server/src/registry/settling.ts): `503`, and `404` once that minute is over.
+    let mut state = outcome(client.deliver(&unknown, stray.clone()).await).0;
+    if state == SentState::Failed(SendFailure::ChainUnavailable) {
+        eprintln!("unknown box: the server is still settling a recent inclusion, asking again in a minute");
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        state = outcome(client.deliver(&unknown, stray).await).0;
+    }
+    assert_eq!(state, SentState::Failed(SendFailure::NoRecipient));
     let oversized = vec![1u8; 32 * 1024 * 1024 + 64 * 1024];
     let (state, _) = outcome(client.deliver(&b_key, oversized).await);
     eprintln!("oversized envelope: {state:?}");
-    assert_eq!(state, SentState::Failed(SendFailure::TooLarge));
+    // The server answers `413` from the headers and closes without reading the body, on purpose (deliver.ts): a
+    // client still sending may lose that answer (it does on Windows) and see the connection cut instead.
+    assert!(
+        matches!(state, SentState::Failed(SendFailure::TooLarge | SendFailure::Network)),
+        "refused as too large, or cut while still sending: {state:?}"
+    );
 
     // 6. The same mail (same Message-ID and date) delivered again, as a retry or a server that replays it: B keeps
     //    one. A later mail shows when B has gone past the copy.

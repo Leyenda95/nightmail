@@ -445,7 +445,9 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         }
     }
 
-    /// Closes the slot with its address (atomic in the store).
+    /// Closes the slot with its address (atomic in the store). The relayer may have answered once the transaction was
+    /// in a block, before that block was final, so the address is also marked as waiting to be seen in the finalized
+    /// state (`confirm.rs`). Nothing visible changes while it waits.
     async fn finish(&self, slot: &Slot, addr_key: [u8; 32], name: Option<String>) -> Result<Address> {
         let display = match &name {
             Some(name) => format!("{name}@{}", self.d.config.mail_domain),
@@ -460,8 +462,9 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             name,
             created_at: self.now(),
         };
+        let since = self.inclusion_time().await;
         let (key, now, stored) = (slot.key, self.now(), address.clone());
-        self.db(move |s| s.complete_slot(key, &stored, None, now)).await?;
+        self.db(move |s| s.complete_slot_unconfirmed(key, &stored, since, now)).await?;
         self.emit(super::Progress::AddressReady);
         Ok(address)
     }

@@ -5,7 +5,12 @@
 //! - it decodes as an e2e mail ([`e2e::declared_sender`]): its declared sender is looked up in the registry
 //!   ([`SenderDirectory`]) and the mail opened with that answer ([`settle`]). Verified or not, it is stored with that
 //!   verdict. If the registry could not answer, it waits in the store (`e2e_pending`) and sync tries again later: a
-//!   passing failure never marks a mail unverified for good.
+//!   passing failure never marks a mail unverified for good. If the registry does not have the sender but it could
+//!   still appear there as declared ([`SenderRecord::NotYetRegistered`]), the mail is stored unverified with a sender
+//!   check ([`recheck`]): a new address is shown as ready a few seconds before other apps can find it, so its first
+//!   mail is looked up again a few times before the verdict is final. Any other "no" (registered to another
+//!   `addrKey`, another domain…) is final at once. Only a lookup that finds the sender's key, and a signature that
+//!   checks against it, ever verifies a mail.
 //! - a plaintext that starts with the e2e marker but does not decode is either an SMTP message that happens to begin
 //!   with those bytes (anyone can send that by SMTP), or an e2e mail this app cannot read (a newer version, or
 //!   damaged). Only the first can be a MIME message: after the marker a MIME header line goes on with text, while the
@@ -22,6 +27,7 @@
 //! unverified, and a shared clock offset could link a sender's addresses. Deduplication is the store's
 //! (`store::inbox`).
 
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, UNIX_EPOCH};
@@ -30,17 +36,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::directory::{DirectoryError, sender_resolver};
+use super::directory::{DirectoryError, SenderRecord, sender_resolver};
 use super::e2e::{self, Address, MAX_DATE, MailOpenError, Party, ReceivedMail};
 use super::parser::{self, Breaker};
-use crate::store::{E2eInsert, E2eMeta, LocalStore, NewMessage};
+use crate::store::{E2eInsert, E2eMeta, LocalStore, NewMessage, NewSenderCheck, SenderCheckSettled, StoreError};
 
-/// What a sender lookup answers: the sender's `authPk` if the declared address resolves to the declared `addrKey`,
-/// `None` if not, an error if the registry cannot tell right now.
-pub type SenderAnswer = Result<Option<[u8; 32]>, DirectoryError>;
+/// What a sender lookup answers ([`SenderRecord`]): the sender's `authPk` if the declared address resolves to the
+/// declared `addrKey`, otherwise whether it may still appear in the registry or never can; an error if the registry
+/// cannot tell right now.
+pub type SenderAnswer = Result<SenderRecord, DirectoryError>;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Looks up the sender of a received e2e mail in the registry. In the app, `Orchestrator::resolve_sender`, which
+/// Looks up the sender of a received e2e mail in the registry. In the app, `Orchestrator::look_up_sender`, which
 /// applies the same resolution as sending.
 pub trait SenderDirectory: Send + Sync {
     fn resolve_sender<'a>(&'a self, addr_key: &'a [u8; 32], address: &'a str) -> BoxFuture<'a, SenderAnswer>;
@@ -87,25 +94,92 @@ pub fn is_unreadable_e2e(plaintext: &[u8]) -> bool {
         && plaintext.get(e2e::MAGIC.len()).is_some_and(|&b| (b < b' ' && !b"\t\r\n".contains(&b)) || b == 0x7f)
 }
 
+/// Opens `plaintext` as the e2e mail for `me` with the registry's `answer` about its `declared` sender. Also says
+/// whether the sender was looked up and is not registered yet ([`SenderRecord::NotYetRegistered`]), the only case
+/// worth looking up again: any other "no" is final.
+fn open_with(
+    plaintext: &[u8],
+    me: &Party<'_>,
+    declared: &Address,
+    answer: SenderAnswer,
+) -> (Result<ReceivedMail, MailOpenError>, bool) {
+    let not_yet = matches!(answer, Ok(SenderRecord::NotYetRegistered));
+    let asked = Cell::new(false);
+    let resolver = sender_resolver(&declared.addr_key, &declared.address, answer.map(SenderRecord::key));
+    let opened = e2e::open_mail(plaintext, me, |addr_key, address| {
+        asked.set(true);
+        resolver(addr_key, address)
+    });
+    (opened, not_yet && asked.get())
+}
+
 /// Opens the e2e mail in `plaintext` with the registry's `answer` about its declared sender and stores it (store
-/// rules for duplicates). Runs on a blocking thread.
+/// rules for duplicates). If the registry did not have the sender, it is stored unverified with a sender check due
+/// at `check_at` (Unix seconds). Runs on a blocking thread.
 pub fn settle(
     store: &LocalStore,
     arrival: &Arrival,
     plaintext: &[u8],
     declared: &Address,
     answer: SenderAnswer,
+    check_at: i64,
 ) -> crate::store::Result<Settled> {
     let me = Party { addr_key: arrival.addr_key, address: &arrival.address };
-    let resolver = sender_resolver(&declared.addr_key, &declared.address, answer);
-    match e2e::open_mail(plaintext, &me, resolver) {
-        Ok(mail) => store_mail(store, arrival, &mail).map(Settled::Stored),
-        Err(MailOpenError::SenderUnavailable) => Ok(Settled::SenderUnavailable),
-        Err(MailOpenError::Invalid) => Ok(Settled::NotE2e),
+    match open_with(plaintext, &me, declared, answer) {
+        (Ok(mail), missing) => {
+            let check = (missing && !mail.sender_verified).then_some(NewSenderCheck { plaintext, next_at: check_at });
+            store_mail(store, arrival, &mail, check).map(Settled::Stored)
+        }
+        (Err(MailOpenError::SenderUnavailable), _) => Ok(Settled::SenderUnavailable),
+        (Err(MailOpenError::Invalid), _) => Ok(Settled::NotE2e),
     }
 }
 
-fn store_mail(store: &LocalStore, arrival: &Arrival, mail: &ReceivedMail) -> crate::store::Result<E2eInsert> {
+/// What another lookup made of a mail whose sender is being checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rechecked {
+    /// The verdict is final ([`SenderCheckSettled`]).
+    Settled(SenderCheckSettled),
+    /// Still not in the registry: looked up again later.
+    Later,
+    /// The registry could not answer: nothing changed, not counted as a lookup.
+    SenderUnavailable,
+}
+
+/// One more lookup for the stored mail `message_id`, being checked, that `me` received: `plaintext` is its signed
+/// mail and `declared` its declared sender, `answer` the registry's. It becomes verified only if the registry has the
+/// sender and the signature checks out; if the sender is still missing it waits for lookup `attempts + 1` at
+/// `next_at`, unless `last`, which leaves it unverified for good. Runs on a blocking thread.
+pub fn recheck(
+    store: &LocalStore,
+    me: &Party<'_>,
+    message_id: i64,
+    plaintext: &[u8],
+    (declared, answer): (&Address, SenderAnswer),
+    (attempts, next_at, last): (u32, i64, bool),
+) -> crate::store::Result<Rechecked> {
+    let verified = match open_with(plaintext, me, declared, answer) {
+        (Err(MailOpenError::SenderUnavailable), _) => return Ok(Rechecked::SenderUnavailable),
+        (Ok(mail), true) if !mail.sender_verified && !last => {
+            return match store.delay_sender_check(message_id, plaintext, attempts, next_at) {
+                Ok(()) => Ok(Rechecked::Later),
+                Err(StoreError::NotFound) => Ok(Rechecked::Settled(SenderCheckSettled::Gone)),
+                Err(error) => Err(error),
+            };
+        }
+        (Ok(mail), _) => mail.sender_verified,
+        // It opened when it arrived; if it no longer does, it stays unverified.
+        (Err(MailOpenError::Invalid), _) => false,
+    };
+    store.settle_sender_check(message_id, plaintext, verified).map(Rechecked::Settled)
+}
+
+fn store_mail(
+    store: &LocalStore,
+    arrival: &Arrival,
+    mail: &ReceivedMail,
+    check: Option<NewSenderCheck<'_>>,
+) -> crate::store::Result<E2eInsert> {
     let mut raw = synthesize_mime(mail, &arrival.address, arrival.received_at);
     // Through the sync circuit breaker like any other message, so the list shows what the reader will.
     let marker = [&arrival.addr_key[..], arrival.server_id.as_bytes()].concat();
@@ -124,7 +198,10 @@ fn store_mail(store: &LocalStore, arrival: &Arrival, mail: &ReceivedMail) -> cra
         sender_date: mail.date,
         sender_verified: mail.sender_verified,
     };
-    let inserted = store.insert_e2e_message(&message, &meta);
+    let inserted = match check {
+        Some(check) => store.insert_e2e_checking(&message, &meta, check),
+        None => store.insert_e2e_message(&message, &meta),
+    };
     message.raw.zeroize();
     inserted
 }

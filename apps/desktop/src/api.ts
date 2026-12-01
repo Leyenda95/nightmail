@@ -7,6 +7,7 @@ import type { BonoInfo } from './bindings/BonoInfo.ts';
 import type { DeleteOutcome } from './bindings/DeleteOutcome.ts';
 import type { FlagsInput } from './bindings/FlagsInput.ts';
 import type { LinkInfo } from './bindings/LinkInfo.ts';
+import type { LostAddressView } from './bindings/LostAddressView.ts';
 import type { MessageDetail } from './bindings/MessageDetail.ts';
 import type { MessageQuery } from './bindings/MessageQuery.ts';
 import type { MessageView } from './bindings/MessageView.ts';
@@ -69,8 +70,8 @@ export const api = {
   syncNow: () => invoke<void>('sync_now'),
   // Sending to NightMail addresses and "Enviados". `send_mail` fails (`SendError`) only when nothing was stored or sent;
   // once stored, a refused delivery is the message's state (`failed`), to retry with `retrySent`.
-  sendMail: (fromAddrKey: string, toText: string, subject: string, body: string) =>
-    invoke<SentView>('send_mail', { fromAddrKey, toText, subject, body }),
+  sendMail: (fromAddrKey: string, toText: string, subject: string, body: string, op: number) =>
+    invoke<SentView>('send_mail', { fromAddrKey, toText, subject, body, op }),
   retrySent: (id: number) => invoke<SentView>('retry_sent', { id }),
   listSent: (query: SentQuery) => invoke<SentView[]>('list_sent', { query }),
   getSent: (id: number) => invoke<SentDetail>('get_sent', { id }),
@@ -80,6 +81,8 @@ export const api = {
   // Actions after an error.
   retryStale: () => invoke<void>('retry_stale'),
   listPendingSlots: () => invoke<PendingSlot[]>('list_pending_slots'),
+  listLostAddresses: () => invoke<LostAddressView[]>('list_lost_addresses'),
+  dismissLostAddresses: (ids: number[]) => invoke<void>('dismiss_lost_addresses', { ids }),
   resumePausedSlot: (slot: SlotId, op: number) => invoke<AddressView>('resume_paused_slot', { slot, op }),
   abandonSlot: (slot: SlotId) => invoke<void>('abandon_slot', { slot }),
   forgetPendingBono: (n: number, k: number) => invoke<void>('forget_pending_bono', { n, k }),

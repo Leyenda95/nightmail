@@ -11,7 +11,9 @@ use crate::mail::parser::inline::InlineImage;
 use crate::mail::sync::SyncReport;
 use super::config::TestToken;
 use crate::orchestrator::{DustSetup, OrchError, ProgressEvent, ResumeReport, WalletSnapshot, slot_limit};
-use crate::store::{Address, BonoLeaf, BonoStatus, MessageFilter, MessageFlags, MessageSummary, Plan, SlotKind};
+use crate::store::{
+    Address, BonoLeaf, BonoStatus, LostAddress, MessageFilter, MessageFlags, MessageSummary, Plan, SlotKind,
+};
 
 /// Application layer errors (orchestrator errors pass through as is, with their own `code`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
@@ -390,6 +392,9 @@ pub struct MessageView {
     /// Only with `e2e`: the signature, by the key the registry has for the `from` address, checked out for this
     /// address. Without it, `from` is only what the mail claims.
     pub sender_verified: bool,
+    /// Only with `e2e` and not `sender_verified`: the registry did not have the sender yet and it is still being looked
+    /// up ("checking sender"). The verdict is not final.
+    pub sender_checking: bool,
 }
 
 impl std::fmt::Debug for MessageView {
@@ -414,6 +419,7 @@ impl From<&MessageSummary> for MessageView {
             deleted: m.deleted,
             e2e: m.e2e,
             sender_verified: m.sender_verified,
+            sender_checking: m.e2e && !m.sender_verified && m.sender_checking,
         }
     }
 }
@@ -565,6 +571,41 @@ impl From<SyncReport> for SyncView {
     }
 }
 
+/// An address that was shown as created and never reached the chain (`lost_addresses`). `Debug` omits the address.
+#[derive(Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub struct LostAddressView {
+    /// What closing the notice passes back (`dismiss_lost_addresses`).
+    #[ts(type = "number")]
+    pub id: i64,
+    pub display: String,
+    pub kind: crate::protocol::AddressKind,
+    /// The app creates it again on its own; `false`: its slot was spent by someone else and cannot be used.
+    pub retrying: bool,
+}
+
+impl std::fmt::Debug for LostAddressView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LostAddressView")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("retrying", &self.retrying)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<&LostAddress> for LostAddressView {
+    fn from(a: &LostAddress) -> Self {
+        Self {
+            id: a.id,
+            display: a.display.clone(),
+            kind: crate::orchestrator::to_protocol_kind(a.kind),
+            retrying: a.retrying,
+        }
+    }
+}
+
 /// Core-to-UI event (a single Tauri event channel, `nightmail`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -586,7 +627,8 @@ pub enum AppEvent {
     ExitDeferred,
     /// An unfinished slot started or stopped running: re-read the list.
     PendingChanged,
-    /// The address list changed (one was abandoned): re-read addresses, plan and messages.
+    /// The address list changed (one was abandoned, or one shown as created never reached the chain): re-read
+    /// addresses, plan, messages and the lost addresses.
     AddressesChanged,
     /// The background NIGHT-for-DUST registration finished: the wallet on screen is stale.
     WalletChanged,
@@ -712,6 +754,7 @@ mod tests {
             deleted: false,
             e2e: false,
             sender_verified: false,
+            sender_checking: false,
         }
     }
 
@@ -719,10 +762,17 @@ mod tests {
     fn message_view_carries_the_end_to_end_verdict() {
         let plain = serde_json::to_value(MessageView::from(&summary())).unwrap();
         assert_eq!((&plain["e2e"], &plain["senderVerified"]), (&false.into(), &false.into()));
+        assert_eq!(plain["senderChecking"], false);
         let checked = MessageSummary { e2e: true, sender_verified: true, ..summary() };
         let detail = MessageDetail::build(&checked, None);
         let json = serde_json::to_value(&detail).unwrap();
         assert_eq!((&json["summary"]["e2e"], &json["summary"]["senderVerified"]), (&true.into(), &true.into()));
+        let checking = MessageSummary { e2e: true, sender_checking: true, ..summary() };
+        assert_eq!(serde_json::to_value(MessageView::from(&checking)).unwrap()["senderChecking"], true);
+        // Never "checking" next to a final verdict, nor on SMTP mail.
+        for settled in [MessageSummary { sender_verified: true, ..checking.clone() }, MessageSummary { e2e: false, ..checking }] {
+            assert!(!MessageView::from(&settled).sender_checking);
+        }
     }
 
     #[test]

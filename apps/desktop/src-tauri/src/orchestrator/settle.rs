@@ -93,7 +93,8 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok(Some(Address { addr_key, kind: key.kind, n: key.n, j: key.j, display, name, created_at: self.now() }))
     }
 
-    async fn keys_match(&self, key: SlotKey, entry: &AddressEntry) -> Result<bool> {
+    /// Whether the on-chain record carries the slot's keys (and, for an alias, the `addrKey` they derive).
+    pub(crate) async fn keys_match(&self, key: SlotKey, entry: &AddressEntry) -> Result<bool> {
         let keys = self.address_keys(key)?;
         let (enc_pk, auth_pk) = (hex::encode(keys.enc_public), hex::encode(keys.auth_public));
         if entry.enc_pk != enc_pk || entry.auth_pk != auth_pk || entry.kind != to_protocol_kind(key.kind) {

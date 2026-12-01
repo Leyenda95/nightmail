@@ -14,6 +14,7 @@ mod actions;
 pub(crate) mod addresses;
 pub(crate) mod bonos;
 pub(crate) mod chain;
+mod confirm;
 mod directory;
 mod dust;
 pub mod http;
@@ -46,6 +47,7 @@ pub use addresses::NameCheck;
 pub use addresses::sync_target;
 #[allow(unused_imports)]
 pub use bonos::BonoInfo;
+pub use confirm::ConfirmReport;
 pub use dust::{DustClaim, DustSetup};
 pub(crate) use bonos::NO_EXPIRY;
 #[allow(unused_imports)]

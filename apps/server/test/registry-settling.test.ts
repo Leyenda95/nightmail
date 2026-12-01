@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { loadEarlyRelayAnswer } from '../src/payer/config.ts';
 import { DEFAULT_SETTLING_MS, RecentInclusions, settlingWindow } from '../src/registry/settling.ts';
 
-test('the window exists only with the early relay answer on: off (the default) keeps 550/404 as before', () => {
-  assert.equal(settlingWindow(loadEarlyRelayAnswer({})), undefined, 'unset: no window');
-  assert.equal(settlingWindow(loadEarlyRelayAnswer({ NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER: '0' })), undefined);
+test('the window exists only with the early relay answer on (the default): off keeps 550/404 as before', () => {
+  assert.ok(settlingWindow(loadEarlyRelayAnswer({})) instanceof RecentInclusions, 'unset: on, with the window');
+  assert.equal(settlingWindow(loadEarlyRelayAnswer({ NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER: '0' })), undefined, '0: no window');
   const on = settlingWindow(loadEarlyRelayAnswer({ NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER: '1' }));
   assert.ok(on instanceof RecentInclusions);
   assert.equal(on.settling(), false, 'nothing included yet');

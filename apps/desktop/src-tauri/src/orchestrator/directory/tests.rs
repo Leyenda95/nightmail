@@ -2,6 +2,7 @@
 //! `nube.verde.` plus the first 12 hex characters of its `addrKey`).
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -9,8 +10,9 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use super::super::fakes::*;
 use crate::crypto::open_envelope;
 use crate::crypto::test_vectors::{array, bytes, items, load, text};
-use crate::mail::directory::{DirectoryError, Recipient, sender_resolver};
+use crate::mail::directory::{DirectoryError, Recipient, SenderRecord, sender_resolver};
 use crate::mail::e2e::{MailOpenError, Party, ReceivedMail, declared_sender, open_mail, open_mail_envelope};
+use crate::orchestrator::Progress;
 use crate::orchestrator::addresses::alias_form;
 use crate::protocol::{AddressEntry, AddressKind, HashOp, codes};
 
@@ -176,6 +178,48 @@ async fn an_address_not_found_is_looked_up_again_in_a_newer_read() {
     assert_eq!(h.orch.resolve_recipient("eva@nightmail.local").await.map(|r| r.enc_pk), Ok(enc_pk(3)));
 }
 
+/// How long the harness slept, in seconds.
+fn slept_s(h: &Harness) -> u64 {
+    h.env.slept.lock().unwrap().iter().map(Duration::as_secs).sum()
+}
+
+#[tokio::test]
+async fn a_recipient_created_a_moment_ago_is_looked_up_until_the_registry_has_it() {
+    let mut h = setup().await;
+    let eva = mailbox_key(&h, "eva").await;
+    // Shown as created to its owner, but in the registry only from the third read on (not final yet).
+    set(&h, |w| w.script_appear = [vec![], vec![], vec![entry(&eva, AddressKind::Mailbox, 3)]].into());
+    let found = h.orch.resolve_new_recipient("eva@nightmail.local").await;
+    assert_eq!(found.map(|r| r.enc_pk), Ok(enc_pk(3)));
+    assert_eq!(h.env.slept.lock().unwrap().len(), 2, "one new read after each wait");
+    assert_eq!(h.progress(), [Progress::CheckingRecipient; 2], "the screen says it is checking the recipient");
+}
+
+#[tokio::test]
+async fn a_recipient_still_missing_after_the_wait_is_not_found() {
+    let mut h = setup().await;
+    assert_eq!(h.orch.resolve_new_recipient("eva@nightmail.local").await, Err(DirectoryError::NotFound));
+    let waited = slept_s(&h);
+    assert!((30..=36).contains(&waited), "about half a minute, not more: {waited} s");
+    assert!(!h.progress().is_empty());
+}
+
+#[tokio::test]
+async fn a_recipient_found_or_that_can_never_exist_is_answered_without_waiting() {
+    let mut h = setup().await;
+    assert!(h.orch.resolve_new_recipient("juan@nightmail.local").await.is_ok());
+    for text in [
+        // Reserved: nobody receives mail as `admin`.
+        "admin@nightmail.local",
+        // Other words with a suffix another alias already holds.
+        "otra.nube.a1a1a1a1a1a1@nightmail.local",
+    ] {
+        assert_eq!(h.orch.resolve_new_recipient(text).await, Err(DirectoryError::NotFound), "{text}");
+    }
+    assert_eq!(h.orch.resolve_new_recipient("juan@gmail.com").await, Err(DirectoryError::ForeignDomain));
+    assert_eq!((slept_s(&h), h.progress()), (0, vec![]));
+}
+
 #[tokio::test]
 async fn a_sender_is_resolved_only_with_its_own_address() {
     let h = setup().await;
@@ -200,6 +244,51 @@ async fn a_sender_is_resolved_only_with_its_own_address() {
     // A registry that cannot answer is an error, not "unverified".
     advance(&h, 121);
     assert_eq!(sender(juan, "juan@nightmail.local").await, Err(DirectoryError::RegistryStale));
+}
+
+#[tokio::test]
+async fn only_a_sender_that_may_still_be_registered_as_declared_is_worth_looking_up_again() {
+    let h = setup().await;
+    let juan = crate::orchestrator::bytes32(&mailbox_key(&h, "juan").await).unwrap();
+    let nadie = crate::orchestrator::bytes32(&mailbox_key(&h, "nadie").await).unwrap();
+    // A reserved name has no addrKey to declare: any one is refused.
+    let admin = [0xad; 32];
+    let alias = [0xa1; 32];
+    let look = |addr_key: [u8; 32], address: &'static str| {
+        let orch = &h.orch;
+        async move { orch.look_up_sender(&addr_key, address).await }
+    };
+    assert_eq!(look(juan, "juan@nightmail.local").await, Ok(SenderRecord::Key(auth_pk(1))));
+    // Not registered yet, written as the registry would write it: a mailbox with its name's addrKey, or an alias text.
+    assert_eq!(look(nadie, "nadie@nightmail.local").await, Ok(SenderRecord::NotYetRegistered));
+    assert_eq!(look([0xc1; 32], "nube.verde.c1c1c1c1c1c1@nightmail.local").await, Ok(SenderRecord::NotYetRegistered));
+    for (addr_key, address) in [
+        // Existing addresses declared with another addrKey (a forger's own).
+        ([0xc1; 32], "juan@nightmail.local"),
+        ([0xc1; 32], ALIAS),
+        (juan, ALIAS),
+        (alias, "juan@nightmail.local"),
+        // A mailbox name whose addrKey is not the declared one: it can never be registered as declared.
+        ([0xc1; 32], "nadie@nightmail.local"),
+        // Other words with an existing alias's suffix: that suffix is taken, so no such alias can ever be registered.
+        ([0xc1; 32], "sol.rojo.a1a1a1a1a1a1@nightmail.local"),
+        // Written differently from how the registry would write it, another domain, not an address, a reserved name.
+        (nadie, "Nadie@nightmail.local"),
+        (juan, "juan@gmail.com"),
+        (juan, "juan"),
+        (admin, "admin@nightmail.local"),
+    ] {
+        assert_eq!(look(addr_key, address).await, Ok(SenderRecord::Refused), "{address}");
+    }
+    // An unusable key is final too.
+    let eva = mailbox_key(&h, "eva").await;
+    set(&h, |w| w.addresses.push(AddressEntry { enc_pk: "00".repeat(32), ..entry(&eva, AddressKind::Mailbox, 3) }));
+    advance(&h, 31);
+    let eva = crate::orchestrator::bytes32(&eva).unwrap();
+    assert_eq!(look(eva, "eva@nightmail.local").await, Ok(SenderRecord::Refused));
+    // A registry that cannot answer is an error.
+    advance(&h, 121);
+    assert_eq!(look(nadie, "nadie@nightmail.local").await, Err(DirectoryError::RegistryStale));
 }
 
 /// The receiving flow: decrypt, read the declared sender, look it up (asynchronous), verify with that answer.

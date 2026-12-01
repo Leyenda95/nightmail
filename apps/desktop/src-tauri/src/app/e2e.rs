@@ -49,7 +49,9 @@ pub(super) fn fresh_name() -> String {
     format!("juan{}", hex::encode(bytes))
 }
 
-/// Sends with `tools/demo-mailer` (the server's SMTP, 127.0.0.1:2525).
+/// Sends with `tools/demo-mailer` (the server's SMTP, 127.0.0.1:2525). Addresses just created are shown as ready
+/// some 15 s before the server sees them (it reads finalized blocks); meanwhile it answers `451`, which the tool
+/// retries like a mail server would (`--retry-for`, two minutes by default).
 fn send_demo_mail(targets: &[String]) {
     let mut cmd = std::process::Command::new("node");
     cmd.current_dir(repo()).arg("tools/demo-mailer/src/cli.ts").args(["--name", "Juan"]);

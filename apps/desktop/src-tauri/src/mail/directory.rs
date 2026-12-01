@@ -152,6 +152,8 @@ pub struct Registry {
     aliases: HashMap<String, [u8; 32]>,
     /// Texts of aliases whose suffix another alias also has.
     shared_suffix: HashSet<String>,
+    /// The suffix of every alias.
+    suffixes: HashSet<String>,
 }
 
 impl fmt::Debug for Registry {
@@ -195,15 +197,22 @@ impl Registry {
                 by_suffix.entry(suffix(text).to_owned()).or_default().push((text.to_owned(), addr_key));
             }
         }
-        let (mut aliases, mut shared_suffix) = (HashMap::new(), HashSet::new());
-        for group in by_suffix.into_values() {
+        let (mut aliases, mut shared_suffix, mut suffixes) = (HashMap::new(), HashSet::new(), HashSet::new());
+        for (alias_suffix, group) in by_suffix {
+            suffixes.insert(alias_suffix);
             if let [(text, addr_key)] = group.as_slice() {
                 aliases.insert(text.clone(), *addr_key);
             } else {
                 shared_suffix.extend(group.into_iter().map(|(text, _)| text));
             }
         }
-        Some(Self { block_height, block_timestamp, records, aliases, shared_suffix })
+        Some(Self { block_height, block_timestamp, records, aliases, shared_suffix, suffixes })
+    }
+
+    /// Whether an alias already holds the suffix of `alias_text`: then no other alias with it can ever be registered
+    /// (the app refuses to create one, and the server gives a suffix to its first alias).
+    pub fn suffix_taken(&self, alias_text: &str) -> bool {
+        self.suffixes.contains(suffix(alias_text))
     }
 
     /// Is this state recent enough to trust a "not found" or a key from it, at `now_ms` (Unix ms)?
@@ -253,6 +262,41 @@ pub struct Recipient {
 impl fmt::Debug for Recipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Recipient(..)")
+    }
+}
+
+/// What the registry says about the sender a received mail declares (`Orchestrator::look_up_sender`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SenderRecord {
+    /// The declared address resolves to the declared `addrKey`: its `authPk`, to check the signature with.
+    Key([u8; 32]),
+    /// Not in the registry, but it could still appear there as declared: a NightMail address written as the registry
+    /// would write it and, for a mailbox, whose `addrKey` is the hash of its name. An address created a moment ago is
+    /// shown as ready before other apps can find it, so it is worth looking up again.
+    NotYetRegistered,
+    /// It can never check out as declared: registered to another `addrKey`, written differently, another domain, not
+    /// an address, a reserved name, a mailbox `addrKey` that is not its name's, or unusable keys. Final.
+    Refused,
+}
+
+impl SenderRecord {
+    /// The key, if any (what `e2e::open_mail` needs).
+    pub fn key(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::NotYetRegistered | Self::Refused => None,
+        }
+    }
+}
+
+/// Leaves the key out of logs.
+impl fmt::Debug for SenderRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Key(_) => "Key(..)",
+            Self::NotYetRegistered => "NotYetRegistered",
+            Self::Refused => "Refused",
+        })
     }
 }
 

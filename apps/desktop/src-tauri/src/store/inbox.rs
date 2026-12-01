@@ -12,6 +12,11 @@
 //! An envelope that ends up as no message (dropped, or replaced) is remembered in `e2e_dropped`, and one waiting in
 //! `e2e_pending` counts as known too ([`LocalStore::known_server_ids`]), so sync never downloads either again. If
 //! messages are ever really purged, the verified ones must leave a tombstone, or a new delivery would bring them back.
+//!
+//! A mail whose sender the registry did not have yet is stored unverified with a **sender check** (migration v7):
+//! shown as "checking sender" and looked up again a few times. It counts as unverified for deduplication meanwhile.
+//! If the sender then checks out it becomes verified in place ([`LocalStore::settle_sender_check`]), with the same
+//! rules as a verified mail arriving: a verified copy already stored wins, and unverified copies give way to it.
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use zeroize::Zeroizing;
@@ -61,6 +66,41 @@ pub struct DueE2e {
     pub attempts: u32,
 }
 
+/// The sender check a new mail is stored with: its signed plaintext and when to look its sender up again.
+#[derive(Clone, Copy)]
+pub struct NewSenderCheck<'a> {
+    pub plaintext: &'a [u8],
+    /// Unix seconds.
+    pub next_at: i64,
+}
+
+/// Leaves the plaintext out of logs.
+impl std::fmt::Debug for NewSenderCheck<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewSenderCheck").field("next_at", &self.next_at).finish_non_exhaustive()
+    }
+}
+
+/// A stored mail whose sender check is due: its message id and how many lookups it already had since it arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueSenderCheck {
+    pub message_id: i64,
+    pub attempts: u32,
+}
+
+/// What [`LocalStore::settle_sender_check`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderCheckSettled {
+    /// The sender checked out: the mail is verified now, after removing `replaced` unverified copies.
+    Verified { replaced: usize },
+    /// The sender checked out, but a verified copy was already stored: this one was removed.
+    Duplicate,
+    /// The verdict stays unverified, for good.
+    Unverified,
+    /// No check for that message (already settled, or the message was removed): nothing changed.
+    Gone,
+}
+
 fn exists(tx: &Transaction<'_>, sql: &str, args: impl rusqlite::Params) -> Result<bool> {
     Ok(tx.query_row(sql, args, |_| Ok(())).optional()?.is_some())
 }
@@ -73,10 +113,54 @@ fn drop_envelope(tx: &Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> R
     Ok(())
 }
 
+/// (our address, sender `addrKey`, sender messageId): what deduplication goes by.
+type DedupKey = (Bytes32, Bytes32, [u8; MESSAGE_ID_LENGTH]);
+
+/// Whether a verified mail with that key is stored.
+fn verified_exists(tx: &Transaction<'_>, key: &DedupKey) -> Result<bool> {
+    let sql = "SELECT 1 FROM messages WHERE addr_key = ?1 AND sender_addr_key = ?2 AND sender_message_id = ?3
+               AND sender_verified = 1";
+    exists(tx, sql, params![key.0, key.1, key.2])
+}
+
+/// Removes the unverified copies with that key (other than message `keep`), remembering their envelopes as dropped
+/// (their sender checks go with them). Returns how many.
+fn remove_unverified_copies(tx: &Transaction<'_>, key: &DedupKey, keep: Option<i64>) -> Result<usize> {
+    let copies: Vec<(i64, String)> = {
+        let mut select = tx.prepare(
+            "SELECT id, server_id FROM messages WHERE addr_key = ?1 AND sender_addr_key = ?2
+             AND sender_message_id = ?3 AND e2e = 1 AND sender_verified = 0 AND (?4 IS NULL OR id != ?4)",
+        )?;
+        let rows = select.query_map(params![key.0, key.1, key.2, keep], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (copy, server_id) in &copies {
+        drop_envelope(tx, &key.0, server_id)?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", [copy])?;
+    }
+    Ok(copies.len())
+}
+
 impl LocalStore {
     /// Stores a received e2e mail (`m.raw` is its synthesised MIME) following the deduplication rules of this module,
     /// in one transaction that also forgets its pending copy and its failed attempts. The address must exist.
     pub fn insert_e2e_message(&self, m: &NewMessage, e2e: &E2eMeta) -> Result<E2eInsert> {
+        self.insert_e2e(m, e2e, None)
+    }
+
+    /// [`Self::insert_e2e_message`] for an unverified mail whose sender the registry did not have yet: if it is
+    /// stored, it is with a sender check due at `check.next_at` (no lookups done yet since it arrived).
+    pub fn insert_e2e_checking(&self, m: &NewMessage, e2e: &E2eMeta, check: NewSenderCheck<'_>) -> Result<E2eInsert> {
+        if e2e.sender_verified {
+            return Err(StoreError::Conflict);
+        }
+        if check.plaintext.len() > MAX_MAIL_LENGTH {
+            return Err(StoreError::OutOfRange);
+        }
+        self.insert_e2e(m, e2e, Some(check))
+    }
+
+    fn insert_e2e(&self, m: &NewMessage, e2e: &E2eMeta, check: Option<NewSenderCheck<'_>>) -> Result<E2eInsert> {
         let sender_date = i64::try_from(e2e.sender_date).ok().filter(|&d| d <= MAX_DATE as i64);
         let sender_date = sender_date.ok_or(StoreError::OutOfRange)?;
         let key = (m.addr_key, e2e.sender_addr_key, e2e.sender_message_id);
@@ -89,28 +173,11 @@ impl LocalStore {
             if exists(tx, known, params![id.0, id.1])? {
                 return Ok(E2eInsert::Known);
             }
-            let verified = "SELECT 1 FROM messages WHERE addr_key = ?1 AND sender_addr_key = ?2
-                            AND sender_message_id = ?3 AND sender_verified = 1";
-            if exists(tx, verified, params![key.0, key.1, key.2])? {
+            if verified_exists(tx, &key)? {
                 drop_envelope(tx, &m.addr_key, &m.server_id)?;
                 return Ok(E2eInsert::Duplicate);
             }
-            let mut replaced = 0;
-            if e2e.sender_verified {
-                let copies: Vec<(i64, String)> = {
-                    let mut select = tx.prepare(
-                        "SELECT id, server_id FROM messages WHERE addr_key = ?1 AND sender_addr_key = ?2
-                         AND sender_message_id = ?3 AND e2e = 1 AND sender_verified = 0",
-                    )?;
-                    let rows = select.query_map(params![key.0, key.1, key.2], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                    rows.collect::<rusqlite::Result<_>>()?
-                };
-                for (copy, server_id) in &copies {
-                    drop_envelope(tx, &m.addr_key, server_id)?;
-                    tx.execute("DELETE FROM messages WHERE id = ?1", [copy])?;
-                }
-                replaced = copies.len();
-            }
+            let replaced = if e2e.sender_verified { remove_unverified_copies(tx, &key, None)? } else { 0 };
             tx.execute(
                 "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, from_addr, subject, sent_at,
                    preview, e2e, sender_verified, sender_addr_key, sender_message_id, sender_date)
@@ -131,7 +198,72 @@ impl LocalStore {
                     sender_date
                 ],
             )?;
-            Ok(E2eInsert::Stored { id: tx.last_insert_rowid(), replaced })
+            let message_id = tx.last_insert_rowid();
+            if let Some(check) = check {
+                tx.execute(
+                    "INSERT INTO sender_checks (message_id, plaintext, attempts, next_at) VALUES (?1, ?2, 0, ?3)",
+                    params![message_id, check.plaintext, check.next_at],
+                )?;
+            }
+            Ok(E2eInsert::Stored { id: message_id, replaced })
+        })
+    }
+
+    /// At most `limit` sender checks of the messages of `addr_key` due at `now`, oldest due first.
+    pub fn due_sender_checks(&self, addr_key: &Bytes32, now: i64, limit: u32) -> Result<Vec<DueSenderCheck>> {
+        let sql = "SELECT c.message_id, c.attempts FROM sender_checks c JOIN messages m ON m.id = c.message_id
+                   WHERE m.addr_key = ?1 AND c.next_at <= ?2 ORDER BY c.next_at, c.message_id LIMIT ?3";
+        self.query_all(sql, params![addr_key, now, limit], |r| {
+            Ok(DueSenderCheck { message_id: r.get(0)?, attempts: r.get(1)? })
+        })
+    }
+
+    /// The signed plaintext of a message still being checked; `None` if it is not (any more).
+    pub fn sender_check_plaintext(&self, message_id: i64) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let sql = "SELECT plaintext FROM sender_checks WHERE message_id = ?1";
+        self.query_opt(sql, [message_id], |r| Ok(Zeroizing::new(r.get::<_, Vec<u8>>(0)?)))
+    }
+
+    /// Records another lookup that did not find the sender: `attempts` since it arrived, the next one due at
+    /// `next_at`. `plaintext` is the one that was checked: if the message no longer holds it (removed, and its id
+    /// reused), `NotFound`.
+    pub fn delay_sender_check(&self, message_id: i64, plaintext: &[u8], attempts: u32, next_at: i64) -> Result<()> {
+        self.run_found(
+            "UPDATE sender_checks SET attempts = ?3, next_at = ?4 WHERE message_id = ?1 AND plaintext = ?2",
+            params![message_id, plaintext, attempts, next_at],
+        )
+    }
+
+    /// Ends the sender check of a message with its final verdict, in one transaction. `plaintext` is the mail that was
+    /// checked: only the check holding exactly it is ended, so a verdict never lands on another mail that took a freed
+    /// id. `verified` only from a real registry lookup whose key the mail's signature checked against. Verified, it
+    /// follows the deduplication rules of a verified mail arriving: a verified copy already stored wins (this one is
+    /// removed and its envelope remembered as dropped), otherwise the unverified copies with the same sender and id are
+    /// removed and this one becomes verified, keeping what was done with it (read, starred…).
+    pub fn settle_sender_check(&self, message_id: i64, plaintext: &[u8], verified: bool) -> Result<SenderCheckSettled> {
+        self.write(|tx| {
+            let ended = "DELETE FROM sender_checks WHERE message_id = ?1 AND plaintext = ?2";
+            if tx.execute(ended, params![message_id, plaintext])? == 0 {
+                return Ok(SenderCheckSettled::Gone);
+            }
+            if !verified {
+                return Ok(SenderCheckSettled::Unverified);
+            }
+            let sql = "SELECT addr_key, server_id, sender_addr_key, sender_message_id FROM messages
+                       WHERE id = ?1 AND e2e = 1 AND sender_verified = 0";
+            let row = tx.query_row(sql, [message_id], |r| {
+                Ok(((r.get::<_, Bytes32>(0)?, r.get::<_, Bytes32>(2)?, r.get(3)?), r.get::<_, String>(1)?))
+            });
+            let Some((key, server_id)) = row.optional()? else { return Ok(SenderCheckSettled::Gone) };
+            let key: DedupKey = key;
+            if verified_exists(tx, &key)? {
+                drop_envelope(tx, &key.0, &server_id)?;
+                tx.execute("DELETE FROM messages WHERE id = ?1", [message_id])?;
+                return Ok(SenderCheckSettled::Duplicate);
+            }
+            let replaced = remove_unverified_copies(tx, &key, Some(message_id))?;
+            tx.execute("UPDATE messages SET sender_verified = 1 WHERE id = ?1", [message_id])?;
+            Ok(SenderCheckSettled::Verified { replaced })
         })
     }
 

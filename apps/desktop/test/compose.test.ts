@@ -26,6 +26,7 @@ import {
   replySubject,
   replyTarget,
   sendErrorField,
+  sendingText,
   senderOf,
   sentActionText,
   sentFailureText,
@@ -277,4 +278,12 @@ test('the texts of writing and "Enviados" say the same in English and carry thei
       if (typeof value === 'string') assert.doesNotMatch(value, FORBIDDEN, value);
     }
   }
+});
+
+test('while sending, the button says when a recipient created a moment ago is being looked up again', () => {
+  assert.equal(sendingText(undefined), 'Enviando…');
+  assert.equal(sendingText({ stage: 'checkingRecipient' }), 'Comprobando destinatario…');
+  // Another operation's stage never shows here.
+  assert.equal(sendingText({ stage: 'proving' }), 'Enviando…');
+  assert.equal(DICTIONARIES.en.screensMail.compose.checkingRecipient, 'Checking recipient…');
 });

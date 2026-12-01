@@ -138,7 +138,8 @@ test('two conflicting guaranteed-only calls: the loser is never reported in a bl
     assert.equal(winners.length, 1, `exactly one applies: ${pair.map((s) => s.outcome.status).join(', ')}`);
     wins.push(...winners);
     const loser = pair.find((s) => s !== winners[0])!;
-    // The claim. If this fails, keep NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER off.
+    // The claim. If this fails, turn the early answer off (NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER=0) until it is understood:
+    // the app would still undo such an address once final, but the user would have seen it as created.
     assert.equal(loser.inBlock, null,
       `DISPROVEN: the loser was reported in a block and ended ${loser.outcome.status}: an early answer would have said SucceedEntirely`);
     assert.ok(['rejected', 'unknown'].includes(loser.outcome.status), `the loser never reached a block: ${loser.outcome.status}`);

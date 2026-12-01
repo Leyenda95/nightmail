@@ -79,15 +79,21 @@ interface RowProps {
   onPick: Pick;
 }
 
-/** Small mark by the sender: checked sender (lock) or sealed but unchecked (warning). Nothing for SMTP mail. */
+/** Small mark by the sender: checked sender (lock), still checking it (the wait ring, as every "Comprobando…") or
+ *  sealed but unchecked (warning). Nothing for SMTP mail. */
 function SealMark({ message }: { message: MessageView }) {
   const seal = senderSeal(message);
   if (seal === 'none') return null;
   const words = t().screensMail.reader;
-  const label = seal === 'verified' ? words.sealVerifiedShort : words.sealUnverifiedShort;
+  const marks = {
+    verified: { label: words.sealVerifiedShort, icon: 'lock' },
+    checking: { label: words.sealCheckingShort, icon: 'espera' },
+    unverified: { label: words.sealUnverifiedShort, icon: 'exclamation-circle' },
+  } as const;
+  const { label, icon } = marks[seal];
   return (
     <span className={`nm-msg__sello nm-msg__sello--${seal}`} role="img" aria-label={label} title={label}>
-      <Icon name={seal === 'verified' ? 'lock' : 'exclamation-circle'} size={12} className="nm-ic" />
+      <Icon name={icon} size={12} className="nm-ic" />
     </span>
   );
 }

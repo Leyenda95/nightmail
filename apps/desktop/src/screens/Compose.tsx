@@ -8,7 +8,7 @@
 // "Enviar" is not disabled while it works (focus would be lost, and Ctrl+Enter may come from any field): it carries
 // `aria-disabled`, the wait icon, and a second press does nothing. The fields become read only meanwhile.
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { api } from '../api.ts';
+import { api, nextOp } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
@@ -25,6 +25,7 @@ import {
   problemText,
   sendErrorField,
   senderAddresses,
+  sendingText,
   type ComposeField,
   type Draft,
 } from '../compose.ts';
@@ -34,6 +35,7 @@ import { t } from '../i18n/index.ts';
 import type { View } from '../nav.ts';
 import { classes, describedBy } from '../pieces.ts';
 import { errorCode } from '../pending.ts';
+import type { CoreEvents } from '../useCoreEvents.ts';
 
 /** The message being written: what it holds now (`draft`), what it held on opening (`seed`, to know whether anything
  *  was written), whether it is a reply, and the view it was opened from (where discarding returns). `key` changes
@@ -47,6 +49,8 @@ export interface ComposeState {
 }
 
 interface Props {
+  /** The core's events: the progress of the send in flight («Comprobando destinatario…»). */
+  events: CoreEvents;
   state: ComposeState;
   /** Our addresses (`null` until they load). */
   addresses: AddressView[] | null;
@@ -128,7 +132,7 @@ function useOpeningFocus(hidden: boolean, draft: Draft, ids: Record<ComposeField
   }, [hidden, ids]);
 }
 
-export function Compose({ state, addresses, domain, hidden, onChange, onSent, onDiscard, onAddresses }: Props) {
+export function Compose({ events, state, addresses, domain, hidden, onChange, onSent, onDiscard, onAddresses }: Props) {
   const { draft, seed, reply } = state;
   const words = t().screensMail.compose;
   const base = useId();
@@ -143,6 +147,8 @@ export function Compose({ state, addresses, domain, hidden, onChange, onSent, on
   const [submitted, setSubmitted] = useState(false);
   const [sending, setSending] = useState(false);
   const sendingNow = useRef(false);
+  // The operation id of the send in flight: its progress says when the recipient is being looked up again.
+  const [op, setOp] = useState<number | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [asking, setAsking] = useState(false);
   useOpeningFocus(hidden, draft, ids);
@@ -179,8 +185,10 @@ export function Compose({ state, addresses, domain, hidden, onChange, onSent, on
     sendingNow.current = true;
     setSending(true);
     setFailure(null);
+    const myOp = nextOp();
+    setOp(myOp);
     try {
-      const view = await api.sendMail(draft.fromKey, draft.to, draft.subject, draft.body);
+      const view = await api.sendMail(draft.fromKey, draft.to, draft.subject, draft.body, myOp);
       onSent(view);
     } catch (e) {
       const field = sendErrorField(errorCode(e));
@@ -210,6 +218,7 @@ export function Compose({ state, addresses, domain, hidden, onChange, onSent, on
   const general = failure !== null && failure.field === null ? describeError(failure.error) : null;
   const toHelp = domain === null ? words.toHelpPlain : words.toHelp(domain);
   const sizeText = words.size(formatSize(size), limitText());
+  const sendingLabel = sendingText(sending && op !== null ? events.progress[op] : undefined);
 
   return (
     <section className="nm-redactar" aria-labelledby={titleId} hidden={hidden}>
@@ -328,7 +337,7 @@ export function Compose({ state, addresses, domain, hidden, onChange, onSent, on
             aria-keyshortcuts="Control+Enter Meta+Enter"
           >
             {sending && <Icon name="espera" className="nm-ic" />}
-            {sending ? words.sending : words.send}
+            {sending ? sendingLabel : words.send}
           </button>
           <button type="button" className="button button-medium button-outline-weak nm-btn" aria-disabled={sending || undefined} aria-keyshortcuts="Escape" onClick={cancel}>
             {words.discard}
@@ -339,7 +348,7 @@ export function Compose({ state, addresses, domain, hidden, onChange, onSent, on
         </div>
         {/* What "Enviar" is doing, for the screen reader (the button's text changes, but is not announced). */}
         <p className="sr-only" role="status">
-          {sending ? words.sending : ''}
+          {sending ? sendingLabel : ''}
         </p>
       </form>
       {asking && (

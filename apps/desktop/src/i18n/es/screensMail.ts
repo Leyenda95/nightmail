@@ -124,6 +124,9 @@ export default {
       'Llegó cifrado de punta a punta, pero la dirección de origen no figura en el registro de NightMail. Trátalo con cautela.',
     sealVerifiedShort: 'Cifrado de punta a punta, remitente comprobado',
     sealUnverifiedShort: 'Cifrado de punta a punta, remitente sin comprobar',
+    /** The registry did not have the sender yet (an address created a moment ago): it is being looked up again. */
+    sealChecking: 'Comprobando remitente…',
+    sealCheckingShort: 'Cifrado de punta a punta, comprobando remitente',
   },
   // screens/Compose.tsx: writing a message ("Nuevo mensaje" and "Responder").
   compose: {
@@ -139,6 +142,8 @@ export default {
     size: (used: string, limit: string): string => `Tamaño: ${used} de ${limit}`,
     send: 'Enviar',
     sending: 'Enviando…',
+    /** The recipient is not in the registry yet (an address created a moment ago): it is being looked up again. */
+    checkingRecipient: 'Comprobando destinatario…',
     discard: 'Descartar',
     shortcut: 'Ctrl+Intro para enviar',
     noAddress: 'Para enviar correo necesitas una dirección propia.',

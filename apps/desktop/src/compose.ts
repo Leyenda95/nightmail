@@ -6,6 +6,7 @@
 // `is_subject`, `is_body` and the length of the whole mail). The core checks again when sending: these only save a
 // round trip and say which field to fix.
 import type { AddressView } from './bindings/AddressView.ts';
+import type { Progress } from './bindings/Progress.ts';
 import type { SendError } from './bindings/SendError.ts';
 import type { SentFailureView } from './bindings/SentFailureView.ts';
 import type { SentStatusView } from './bindings/SentStatusView.ts';
@@ -143,6 +144,13 @@ export const firstProblem = (problems: Problems): ComposeField | null => FIELDS.
 /** The text of a field's problem, in the current language. */
 export function problemText(problem: Problem): string {
   return problem === 'empty' ? t().screensMail.compose.toEmpty : describeError({ code: problem });
+}
+
+/** What "Enviar" says while sending: that the recipient is being looked up again (an address created a moment ago,
+ *  not yet in the registry) when the core says so for this send, otherwise that it is sending. */
+export function sendingText(progress: Progress | undefined): string {
+  const words = t().screensMail.compose;
+  return progress?.stage === 'checkingRecipient' ? words.checkingRecipient : words.sending;
 }
 
 /** The field an error of `send_mail` belongs to (it is shown under it), or `null`: it goes above the buttons. */

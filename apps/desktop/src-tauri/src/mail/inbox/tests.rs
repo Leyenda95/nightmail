@@ -7,6 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::crypto::random_bytes;
+use crate::mail::directory::SenderRecord;
 use crate::mail::e2e::{MESSAGE_ID_LENGTH, OutgoingMail, sign_mail};
 use crate::store::{Address as StoredAddress, MessageFilter, SlotKind, StoreScope};
 
@@ -44,17 +45,28 @@ impl FakeDirectory {
     pub fn lookups(&self) -> u32 {
         self.lookups.load(Ordering::SeqCst)
     }
+
+    /// As the orchestrator answers: the key of that exact (`addrKey`, address); an address registered to another
+    /// `addrKey`, or outside `nightmail.local`, never checks out; any other may still be registered.
+    fn record(&self, addr_key: &[u8; 32], address: &str) -> SenderRecord {
+        let keys = self.keys.lock().unwrap();
+        if let Some(key) = keys.get(&(*addr_key, address.to_owned())) {
+            return SenderRecord::Key(*key);
+        }
+        let taken = keys.keys().any(|(_, registered)| registered == address);
+        if taken || !address.ends_with("@nightmail.local") {
+            SenderRecord::Refused
+        } else {
+            SenderRecord::NotYetRegistered
+        }
+    }
 }
 
 impl SenderDirectory for FakeDirectory {
     fn resolve_sender<'a>(&'a self, addr_key: &'a [u8; 32], address: &'a str) -> BoxFuture<'a, SenderAnswer> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         let out = self.outages.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
-        let answer = if out {
-            Err(DirectoryError::RegistryUnavailable)
-        } else {
-            Ok(self.keys.lock().unwrap().get(&(*addr_key, address.to_owned())).copied())
-        };
+        let answer = if out { Err(DirectoryError::RegistryUnavailable) } else { Ok(self.record(addr_key, address)) };
         Box::pin(async move { answer })
     }
 }
@@ -185,7 +197,7 @@ fn settle_with(store: &LocalStore, server_id: &str, plaintext: &[u8], directory:
         .build()
         .unwrap()
         .block_on(directory.resolve_sender(&declared.addr_key, &declared.address));
-    settle(store, &arrival(server_id), plaintext, &declared, answer).unwrap()
+    settle(store, &arrival(server_id), plaintext, &declared, answer, 7210).unwrap()
 }
 
 fn stored(store: &LocalStore) -> Vec<crate::store::MessageSummary> {
@@ -234,6 +246,99 @@ fn a_mail_that_does_not_check_out_is_stored_unverified() {
     let all = stored(&store);
     assert_eq!(all.len(), 4);
     assert!(all.iter().all(|m| m.e2e && !m.sender_verified));
+    // Only a sender that may still be registered is looked up again: a bad signature, another domain or a mail for
+    // someone else is final.
+    let mut checking: Vec<_> = all.iter().map(|m| (m.server_id.as_str(), m.sender_checking)).collect();
+    checking.sort();
+    assert_eq!(checking, [("s0", true), ("s1", false), ("s2", false), ("s3", false)]);
+    assert_eq!(store.due_sender_checks(&ME_KEY, 7209, u32::MAX).unwrap().len(), 0, "due at check_at");
+    assert_eq!(store.due_sender_checks(&ME_KEY, 7210, u32::MAX).unwrap().len(), 1);
+}
+
+#[test]
+fn a_forger_claiming_an_existing_address_is_unverified_at_once() {
+    let (_dir, store) = store_with_me();
+    let (owner, directory) = (TestSender::new(2, "ana@nightmail.local"), FakeDirectory::default());
+    owner.register(&directory);
+    // Ana's address with another addrKey (the forger's own), and an address in another domain: neither can ever check
+    // out as declared, so the caution notice shows at once.
+    let forger = TestSender::new(6, "ana@nightmail.local");
+    let foreign = TestSender::new(7, "ana@gmail.com");
+    for (i, plaintext) in [forger.sign([1; 16], (ME_KEY, ME), "a", "b"), foreign.sign([2; 16], (ME_KEY, ME), "a", "b")]
+        .iter()
+        .enumerate()
+    {
+        let Settled::Stored(E2eInsert::Stored { id, .. }) = settle_with(&store, &format!("f{i}"), plaintext, &directory)
+        else {
+            panic!("not stored")
+        };
+        let summary = store.get_message(id).unwrap().unwrap().summary;
+        assert!(summary.e2e && !summary.sender_verified && !summary.sender_checking, "{i}");
+    }
+    assert!(store.due_sender_checks(&ME_KEY, i64::MAX, u32::MAX).unwrap().is_empty());
+}
+
+/// Settles `plaintext` once with `directory` (which must not have its sender) and returns the stored message id.
+fn stored_checking(store: &LocalStore, server_id: &str, plaintext: &[u8], directory: &FakeDirectory) -> i64 {
+    match settle_with(store, server_id, plaintext, directory) {
+        Settled::Stored(E2eInsert::Stored { id, .. }) => id,
+        other => panic!("not stored: {other:?}"),
+    }
+}
+
+/// Looks the sender of message `id` up again in `directory`: lookup `attempts`, `last` or not.
+fn recheck_with(store: &LocalStore, id: i64, directory: &FakeDirectory, attempts: u32, last: bool) -> Rechecked {
+    let plaintext = store.sender_check_plaintext(id).unwrap().unwrap();
+    let declared = declared_sender(&plaintext).unwrap();
+    let answer = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(directory.resolve_sender(&declared.addr_key, &declared.address));
+    let me = Party { addr_key: ME_KEY, address: ME };
+    recheck(store, &me, id, &plaintext, (&declared, answer), (attempts, 8000, last)).unwrap()
+}
+
+fn summary(store: &LocalStore, id: i64) -> crate::store::MessageSummary {
+    store.get_message(id).unwrap().unwrap().summary
+}
+
+#[test]
+fn a_new_sender_found_on_a_later_lookup_verifies_the_mail() {
+    let (_dir, store) = store_with_me();
+    let (sender, directory) = (TestSender::new(2, "nueva@nightmail.local"), FakeDirectory::default());
+    let id = stored_checking(&store, "c1", &sender.sign([7; 16], (ME_KEY, ME), "Hola", "x"), &directory);
+    assert!(summary(&store, id).sender_checking);
+    // Still not in the registry: another lookup later.
+    assert_eq!(recheck_with(&store, id, &directory, 1, false), Rechecked::Later);
+    assert_eq!(store.due_sender_checks(&ME_KEY, 8000, u32::MAX).unwrap()[0].attempts, 1);
+    // The registry cannot answer: nothing changes.
+    directory.fail_next(1);
+    assert_eq!(recheck_with(&store, id, &directory, 2, false), Rechecked::SenderUnavailable);
+    assert_eq!(store.due_sender_checks(&ME_KEY, 8000, u32::MAX).unwrap()[0].attempts, 1);
+    // Now it is: verified, the same message.
+    sender.register(&directory);
+    let verified = Rechecked::Settled(SenderCheckSettled::Verified { replaced: 0 });
+    assert_eq!(recheck_with(&store, id, &directory, 2, false), verified);
+    let settled = summary(&store, id);
+    assert!(settled.sender_verified && !settled.sender_checking);
+}
+
+#[test]
+fn a_sender_never_found_or_with_another_key_ends_unverified() {
+    let (_dir, store) = store_with_me();
+    let directory = FakeDirectory::default();
+    let ghost = TestSender::new(2, "fantasma@nightmail.local");
+    let id = stored_checking(&store, "c1", &ghost.sign([7; 16], (ME_KEY, ME), "Hola", "x"), &directory);
+    assert_eq!(recheck_with(&store, id, &directory, 4, true), Rechecked::Settled(SenderCheckSettled::Unverified));
+    let settled = summary(&store, id);
+    assert!(settled.e2e && !settled.sender_verified && !settled.sender_checking);
+    // A forger: the address appears in the registry, but with its real owner's key. Final at once, not verified.
+    let forger = TestSender::new(3, "ana@nightmail.local");
+    let id = stored_checking(&store, "c2", &forger.sign([8; 16], (ME_KEY, ME), "Hola", "x"), &directory);
+    let owner = TestSender { seed: crate::crypto::random_bytes(), ..TestSender::new(3, "ana@nightmail.local") };
+    owner.register(&directory);
+    assert_eq!(recheck_with(&store, id, &directory, 1, false), Rechecked::Settled(SenderCheckSettled::Unverified));
+    assert!(!summary(&store, id).sender_verified);
 }
 
 #[test]

@@ -198,15 +198,21 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
 
     /// Syncs (with the wallet already open) and registers NIGHT for DUST if there are no DUST coins (if the background
     /// is registering, waits for it). With neither DUST nor NIGHT to generate it there is nothing to wait for:
-    /// `InsufficientFunds dust` immediately.
+    /// `InsufficientFunds dust` immediately. Otherwise the payment waits for the DUST (`wait_for_dust`).
     async fn prepare_wallet(&self) -> Result<()> {
         let balance = self.sync_wallet().await?;
-        if balance.dust_coins == 0 {
-            self.emit(Progress::RegisteringDust);
-            let registered = self.register_dust().await?;
-            if !registered && balance.night == "0" {
-                return Err(NO_DUST);
-            }
+        if balance.dust_coins > 0 {
+            return Ok(());
+        }
+        self.emit(Progress::RegisteringDust);
+        if self.register_dust().await? || balance.night != "0" {
+            return Ok(());
+        }
+        // NIGHT read 0 before waiting for a background registration, which holds the NIGHT coins while it runs:
+        // decide on a fresh read, and while the wallet has not synced the registration yet, on the registration itself.
+        let fresh = self.sync_wallet().await?;
+        if fresh.dust_coins == 0 && fresh.night == "0" && !self.night_registered_in_background() {
+            return Err(NO_DUST);
         }
         Ok(())
     }

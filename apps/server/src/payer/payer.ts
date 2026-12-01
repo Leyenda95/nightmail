@@ -5,12 +5,15 @@
 // No network or SDK here: wallet and chain come in through `PayerPorts` (ports.ts wires the real ones,
 // tests use doubles). Results never carry SDK messages, only fixed codes; details go to the operator log.
 //
-// Early relay answer (`earlyRelayAnswer`, OFF by default): a client transaction whose calls all run in the guaranteed
-// part is answered as soon as it is in a block, without waiting ~13 s more for finality and the indexer. That rests
-// on "in a block means it applied" (the node checks the guaranteed part again when building the block), which is
-// not proven yet: test-devnet/inblock.devnet.ts decides it, and the switch stays off until it passes. The queue job
-// itself still runs to the final result, so the next DUST spend only starts once the wallet has settled this one
-// (as before), and the accounting (cap, lost fees) uses the final result. Operator transactions (issue, NIGHT
+// Early relay answer (`earlyRelayAnswer`, ON by default, NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER=0 turns it off): a client
+// transaction whose calls all run in the guaranteed part is answered as soon as it is in a block, without waiting
+// ~13 s more for finality and the indexer. "In a block" is almost always "applied" (the node checks the guaranteed
+// part again when building the block), but a block can still be dropped before finality. So the app does not take
+// the answer as final: it checks each address created this way again once the chain is final, and undoes it if it
+// never landed (desktop orchestrator/confirm.rs). test-devnet/inblock.devnet.ts checks the claim against a node. The
+// queue job itself still runs to the final result, so the next DUST spend only starts once the wallet has settled
+// this one (as before), and the accounting (cap, lost fees) uses the final result; an answer the final result
+// contradicts is counted (`earlyAnswersWrong`, `earlyAnswersUnconfirmed`). Operator transactions (issue, NIGHT
 // registration) always answer only when final.
 import { ctx as ctxOf, fromHex, leaf as leafOf, NO_EXPIRY, Plan } from '@nightmail/midnight';
 import { EXPIRY_MARGIN_MS } from '../chain/deploy.ts';

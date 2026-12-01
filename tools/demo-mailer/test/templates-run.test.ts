@@ -77,18 +77,20 @@ describe("parseSettings", () => {
   it("default values", () => {
     assert.deepEqual(parseSettings(["--to", "a@b.c"]), {
       recipients: [{ address: "a@b.c", template: undefined }],
-      count: 1, template: undefined, name: undefined, sizeKb: 256, host: "127.0.0.1", port: 2525,
+      count: 1, template: undefined, name: undefined, sizeKb: 256, host: "127.0.0.1", port: 2525, retryFor: 120,
     });
   });
   it("several --to, template per recipient and options", () => {
-    const s = parseSettings(["--to", "a@b.c=welcome", "--to", "d@e.f", "--count", "3", "--template", "long", "--name", "Ana", "--port", "99", "--host", "h"]);
+    const s = parseSettings(["--to", "a@b.c=welcome", "--to", "d@e.f", "--count", "3", "--template", "long", "--name", "Ana", "--port", "99", "--host", "h", "--retry-for", "0"]);
     assert.deepEqual(s, {
       recipients: [{ address: "a@b.c", template: "welcome" }, { address: "d@e.f", template: undefined }],
-      count: 3, template: "long", name: "Ana", sizeKb: 256, host: "h", port: 99,
+      count: 3, template: "long", name: "Ana", sizeKb: 256, host: "h", port: 99, retryFor: 0,
     });
   });
   it("errors", () => {
     assert.throws(() => parseSettings([]), /missing --to/);
+    assert.throws(() => parseSettings(["--to", "a@b.c", "--retry-for", "-1"]), /--retry-for/);
+    assert.throws(() => parseSettings(["--to", "a@b.c", "--retry-for", "x"]), /--retry-for/);
     assert.throws(() => parseSettings(["--to", "a@b.c", "--count", "0"]), /--count/);
     assert.throws(() => parseSettings(["--to", "a@b.c", "--port", "x"]), /--port/);
     assert.throws(() => parseSettings(["--to", "a@b.c", "--template", "nope"]), /unknown template/);
@@ -135,6 +137,50 @@ describe("run", () => {
       "1 failed send(s).",
     ]);
     assert.equal(server.messages.length, 1);
+  });
+
+  it("retries a temporary refusal like a mail server, waiting longer each time", async () => {
+    // A NightMail address created a moment ago: the server does not see it yet.
+    server = await startFakeServer({ rcptTransient: { "nueva@nightmail.local": 3 } });
+    const out: string[] = [];
+    const waits: number[] = [];
+    const code = await run(["--to", "nueva@nightmail.local", "--port", String(server.port)], (l) => out.push(l), async (ms) => {
+      waits.push(ms);
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(waits, [2_000, 4_000, 8_000]);
+    assert.equal(out.length, 5);
+    for (const [i, s] of ["2", "4", "8"].entries()) {
+      assert.equal(out[i], `RETRY     [welcome] nueva@nightmail.local: 451 4.3.0 Recipient not verifiable now, try again later (again in ${s} s)`);
+    }
+    assert.deepEqual(out.slice(3), ["ACCEPTED  [welcome] nueva@nightmail.local", "All delivered."]);
+    assert.equal(server.messages.length, 1);
+  });
+
+  it("gives up on a temporary refusal after --retry-for seconds, and never retries a permanent one", async () => {
+    server = await startFakeServer({ rcptTransient: { "nueva@nightmail.local": 100 }, rejected: ["nadie@nightmail.local"] });
+    const out: string[] = [];
+    const waits: number[] = [];
+    const argv = ["--to", "nueva@nightmail.local", "--to", "nadie@nightmail.local", "--retry-for", "40", "--port", String(server.port)];
+    const code = await run(argv, (l) => out.push(l), async (ms) => {
+      waits.push(ms);
+    });
+    assert.equal(code, 1);
+    // 2 + 4 + 8 + 16 = 30 s waited; another 30 s would pass 40.
+    assert.deepEqual(waits, [2_000, 4_000, 8_000, 16_000]);
+    assert.match(out[4]!, /^REJECTED {2}\[welcome\] nueva@nightmail\.local: 451 /);
+    assert.equal(out[5], "REJECTED  [welcome] nadie@nightmail.local: 550 5.1.1 no existe");
+    assert.equal(out.at(-1), "2 failed send(s).");
+  });
+
+  it("with --retry-for 0 a temporary refusal is reported at once", async () => {
+    server = await startFakeServer({ rcptTransient: { "nueva@nightmail.local": 1 } });
+    const out: string[] = [];
+    const code = await run(["--to", "nueva@nightmail.local", "--retry-for", "0", "--port", String(server.port)], (l) => out.push(l), async () => {
+      assert.fail("no wait");
+    });
+    assert.equal(code, 1);
+    assert.match(out[0]!, /^REJECTED {2}\[welcome\] nueva@nightmail\.local: 451 /);
   });
 
   it("a 552 after DATA is reported as REJECTED, not ERROR", async () => {

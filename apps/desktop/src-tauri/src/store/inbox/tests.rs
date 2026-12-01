@@ -214,6 +214,129 @@ fn pending_mail_waits_its_turn_and_counts_as_known() {
     assert_eq!(known(&s, 1, &["p1", "p2"]), ["p1", "p2"]);
 }
 
+const SIGNED: &[u8] = b"nightmail:e2e signed";
+
+/// An unverified mail stored with a sender check due at `next_at`.
+fn checking(s: &LocalStore, server_id: &str, subject: &str, meta: E2eMeta, next_at: i64) -> i64 {
+    let check = NewSenderCheck { plaintext: SIGNED, next_at };
+    stored_id(s.insert_e2e_checking(&message(1, server_id, subject), &meta, check).unwrap())
+}
+
+fn is_checking(s: &LocalStore, id: i64) -> bool {
+    s.get_message(id).unwrap().unwrap().summary.sender_checking
+}
+
+#[test]
+fn a_mail_being_checked_is_listed_unverified_and_due_in_turn() {
+    let (_dir, s) = fresh();
+    let late = checking(&s, "c2", "later", meta(6, 1, false), 200);
+    let soon = checking(&s, "c1", "soon", meta(5, 1, false), 100);
+    let plain = stored_id(s.insert_e2e_message(&message(1, "u1", "plain"), &meta(7, 1, false)).unwrap());
+    assert_eq!(listed(&s), [("later".into(), true, false), ("plain".into(), true, false), ("soon".into(), true, false)]);
+    assert!(is_checking(&s, soon) && is_checking(&s, late) && !is_checking(&s, plain));
+    let listed_checking: Vec<bool> =
+        s.list_messages(&MessageFilter::default()).unwrap().iter().map(|m| m.sender_checking).collect();
+    assert_eq!(listed_checking.iter().filter(|c| **c).count(), 2);
+    let due = |now| s.due_sender_checks(&[1; 32], now, u32::MAX).unwrap();
+    assert!(due(99).is_empty());
+    assert_eq!(due(200), [DueSenderCheck { message_id: soon, attempts: 0 }, DueSenderCheck { message_id: late, attempts: 0 }]);
+    assert!(s.due_sender_checks(&[2; 32], i64::MAX, u32::MAX).unwrap().is_empty(), "per address");
+    assert_eq!(s.sender_check_plaintext(soon).unwrap().as_deref().map(Vec::as_slice), Some(SIGNED));
+    s.delay_sender_check(soon, SIGNED, 2, 300).unwrap();
+    assert_eq!(due(250), [DueSenderCheck { message_id: late, attempts: 0 }]);
+    assert_eq!(due(300)[1], DueSenderCheck { message_id: soon, attempts: 2 });
+    assert_eq!(s.delay_sender_check(plain, SIGNED, 1, 1), Err(StoreError::NotFound));
+    // Only an unverified mail can be checked, and its plaintext fits a mail.
+    let verified = NewSenderCheck { plaintext: SIGNED, next_at: 0 };
+    assert_eq!(s.insert_e2e_checking(&message(1, "v", "v"), &meta(8, 1, true), verified), Err(StoreError::Conflict));
+    let huge = vec![0; crate::mail::e2e::MAX_MAIL_LENGTH + 1];
+    let check = NewSenderCheck { plaintext: &huge, next_at: 0 };
+    assert_eq!(s.insert_e2e_checking(&message(1, "h", "h"), &meta(8, 2, false), check), Err(StoreError::OutOfRange));
+}
+
+#[test]
+fn a_sender_that_checks_out_later_verifies_the_mail_in_place() {
+    let (_dir, s) = fresh();
+    let id = checking(&s, "c1", "real", meta(5, 1, false), 0);
+    // Someone else's copy with the same sender and id, and unrelated mail.
+    let fake = stored_id(s.insert_e2e_message(&message(1, "u1", "fake"), &meta(5, 1, false)).unwrap());
+    stored_id(s.insert_e2e_message(&message(1, "o1", "other"), &meta(5, 2, false)).unwrap());
+    s.set_flags(id, &MessageFlags { is_read: Some(true), starred: Some(true), ..MessageFlags::default() }).unwrap();
+    assert_eq!(s.settle_sender_check(id, SIGNED, true).unwrap(), SenderCheckSettled::Verified { replaced: 1 });
+    let real = s.get_message(id).unwrap().unwrap().summary;
+    assert!(real.sender_verified && !real.sender_checking, "the same message, now verified");
+    assert!(real.is_read && real.starred, "what was done with it stays");
+    assert!(s.get_message(fake).unwrap().is_none());
+    assert_eq!(listed(&s), [("other".into(), true, false), ("real".into(), true, true)]);
+    assert!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap().is_empty());
+    assert_eq!(known(&s, 1, &["c1", "u1"]), ["c1", "u1"]);
+    // Settled once: a second answer changes nothing.
+    assert_eq!(s.settle_sender_check(id, SIGNED, false).unwrap(), SenderCheckSettled::Gone);
+    assert!(s.get_message(id).unwrap().unwrap().summary.sender_verified);
+}
+
+#[test]
+fn a_mail_checked_out_late_gives_way_to_a_verified_copy() {
+    let (_dir, s) = fresh();
+    let id = checking(&s, "c1", "late", meta(5, 1, false), 0);
+    // The same mail arrives again, and this time it verifies at once: the copy being checked gives way.
+    let inserted = s.insert_e2e_message(&message(1, "v1", "real"), &meta(5, 1, true)).unwrap();
+    assert!(matches!(inserted, E2eInsert::Stored { replaced: 1, .. }), "{inserted:?}");
+    assert_eq!(listed(&s), [("real".into(), true, true)]);
+    // (SQLite may give the new message the freed id: the check must not carry over to it.)
+    assert!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap().is_empty(), "its check went with it");
+    assert_eq!(s.settle_sender_check(id, SIGNED, true).unwrap(), SenderCheckSettled::Gone);
+    assert!(!is_checking(&s, stored_id(inserted)));
+    // A copy being checked while a verified one is stored (stored as a duplicate before, so build it by hand): if it
+    // checks out later, it is removed rather than shown twice.
+    let other = checking(&s, "c2", "second", meta(6, 1, false), 0);
+    s.conn().execute("UPDATE messages SET sender_addr_key = ?1 WHERE id = ?2", rusqlite::params![[5u8; 32], other]).unwrap();
+    assert_eq!(s.settle_sender_check(other, SIGNED, true).unwrap(), SenderCheckSettled::Duplicate);
+    assert!(s.get_message(other).unwrap().is_none());
+    assert_eq!(listed(&s), [("real".into(), true, true)]);
+    assert_eq!(known(&s, 1, &["c1", "c2", "v1"]), ["c1", "c2", "v1"], "none is downloaded again");
+}
+
+#[test]
+fn a_sender_still_missing_after_its_lookups_stays_unverified_for_good() {
+    let (_dir, s) = fresh();
+    let id = checking(&s, "c1", "forged", meta(5, 1, false), 0);
+    assert_eq!(s.settle_sender_check(id, SIGNED, false).unwrap(), SenderCheckSettled::Unverified);
+    let summary = s.get_message(id).unwrap().unwrap().summary;
+    assert!(summary.e2e && !summary.sender_verified && !summary.sender_checking);
+    assert!(s.sender_check_plaintext(id).unwrap().is_none(), "its plaintext is not kept");
+    // Removing a message removes its check.
+    let other = checking(&s, "c2", "x", meta(6, 1, false), 0);
+    s.conn().execute("DELETE FROM messages WHERE id = ?1", [other]).unwrap();
+    assert!(s.sender_check_plaintext(other).unwrap().is_none());
+}
+
+#[test]
+fn a_verdict_only_lands_on_the_mail_that_was_checked() {
+    let (_dir, s) = fresh();
+    let id = checking(&s, "c1", "x", meta(5, 1, false), 0);
+    // Another mail under the same id (one removed meanwhile, its id reused): nothing changes.
+    assert_eq!(s.delay_sender_check(id, b"another mail", 1, 99), Err(StoreError::NotFound));
+    assert_eq!(s.settle_sender_check(id, b"another mail", true).unwrap(), SenderCheckSettled::Gone);
+    let summary = s.get_message(id).unwrap().unwrap().summary;
+    assert!(!summary.sender_verified && summary.sender_checking);
+    assert_eq!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap()[0].attempts, 0);
+    assert_eq!(s.due_sender_checks(&[1; 32], i64::MAX, 0).unwrap().len(), 0, "at most `limit`");
+}
+
+#[test]
+fn abandoning_an_address_ends_the_sender_checks_of_its_mail() {
+    let (_dir, s) = fresh();
+    let id = checking(&s, "c1", "x", meta(5, 1, false), 0);
+    let check = NewSenderCheck { plaintext: SIGNED, next_at: 0 };
+    let other = stored_id(s.insert_e2e_checking(&message(2, "c2", "y"), &meta(5, 2, false), check).unwrap());
+    assert!(s.abandon_address(&[1; 32], 9).unwrap());
+    assert!(s.sender_check_plaintext(id).unwrap().is_none(), "unverified for good, its plaintext dropped");
+    assert!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap().is_empty());
+    assert!(is_checking(&s, other), "another address's mail goes on");
+    assert_eq!(s.settle_sender_check(id, SIGNED, true).unwrap(), SenderCheckSettled::Gone);
+}
+
 #[test]
 fn the_schema_refuses_inconsistent_e2e_rows() {
     let (_dir, s) = fresh();
@@ -292,11 +415,13 @@ fn an_encrypted_v3_database_migrates_to_v4_keeping_its_data() {
     // The new columns and tables work on the migrated file.
     stored_id(s.insert_e2e_message(&message(1, "v1", "nuevo"), &meta(5, 1, true)).unwrap());
     s.add_e2e_pending(&pending(2, "p1"), 0).unwrap();
+    let check = checking(&s, "c1", "comprobando", meta(6, 1, false), 0);
     s.close().unwrap();
     let again = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
     assert_eq!(again.schema_version().unwrap(), schema::MIGRATIONS.len() as u32);
-    assert_eq!(listed(&again).len(), 3);
+    assert_eq!(listed(&again).len(), 4);
     assert!(again.get_e2e_pending(&[2; 32], "p1").unwrap().is_some());
+    assert!(is_checking(&again, check), "a sender check survives a restart");
 }
 
 #[test]

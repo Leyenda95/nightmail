@@ -34,6 +34,7 @@ import { ArchiveView } from './Archive.tsx';
 import { Compose, DiscardDialog, type ComposeState } from './Compose.tsx';
 import { ExitNotice } from './common.tsx';
 import { Inbox, InboxEmpty } from './Inbox.tsx';
+import { LostAddressNotice } from './LostAddressNotice.tsx';
 import { MailDownNotice, MailDownStatus } from './MailDownNotice.tsx';
 import { NewMailNotice, NewMailStatus } from './NewMailNotice.tsx';
 import { PendingSection } from './PendingSection.tsx';
@@ -456,6 +457,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
             {newMail.count > 0 && <NewMailNotice count={newMail.count} onGo={goToInbox} onDismiss={newMail.dismiss} onHold={newMail.hold} />}
             {events.exitDeferred && <ExitNotice />}
             <ResumeNotices events={events} pending={pending.slots} />
+            <LostAddressNotice reloadKey={events.syncTick} />
             {events.recoverFailed && !late && <RecoveryRetry strip message={errorParts(events.recoverFailed).what} onReport={setLate} />}
           </div>
           <InboxView
@@ -502,6 +504,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
           {composer.compose && (
             <Compose
               key={composer.compose.key}
+              events={events}
               state={composer.compose}
               addresses={addresses}
               domain={domain}

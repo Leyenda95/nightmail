@@ -54,6 +54,7 @@ export default {
       ),
       addressReady: stage('Dirección lista', null),
       requestingNight: stage('Pidiendo el NIGHT de prueba', null),
+      checkingRecipient: stage('Comprobando destinatario', null),
       recovering: stage('Buscando tus bonos en Midnight', 'Tu frase semilla ya está guardada y cifrada en este dispositivo.'),
     },
     bonoReady: stage('Bono confirmado', null),
@@ -176,6 +177,50 @@ export default {
     bonosLabel: 'Bonos pendientes',
     unchecked: 'sin comprobar.',
     uncheckedWith: (text: string): string => `sin comprobar: ${text}`,
+    // An address shown as created that Midnight never confirmed (`lostNotice`).
+    lost: {
+      title: (count: number): string =>
+        plural(
+          count,
+          { one: 'Una dirección no ha llegado a crearse.', other: `${count} direcciones no han llegado a crearse.` },
+          'es',
+        ),
+      // For all of them, by the total.
+      cause: (count: number): string =>
+        plural(
+          count,
+          {
+            one: 'Midnight no llegó a confirmarla y se ha quitado de tus direcciones.',
+            other: 'Midnight no llegó a confirmarlas y se han quitado de tus direcciones.',
+          },
+          'es',
+        ),
+      // Under the addresses the app creates again on its own.
+      retrying: (count: number): string =>
+        plural(
+          count,
+          {
+            one:
+              'NightMail vuelve a intentarlo por su cuenta y la verás en «En proceso». No la compartas hasta que vuelva a ' +
+              'aparecer.',
+            other:
+              'NightMail vuelve a intentarlo por su cuenta y las verás en «En proceso». No las compartas hasta que ' +
+              'vuelvan a aparecer.',
+          },
+          'es',
+        ),
+      // Under those whose slot was spent by someone else: they cannot be created with it.
+      spent: (count: number): string =>
+        plural(
+          count,
+          {
+            one: 'Su hueco en tu plan ya no sirve. Si te quedan huecos, crea otra dirección.',
+            other: 'Sus huecos en tu plan ya no sirven. Si te quedan huecos, crea otras direcciones.',
+          },
+          'es',
+        ),
+      dismiss: 'Cerrar el aviso',
+    },
   },
 
   // health.ts

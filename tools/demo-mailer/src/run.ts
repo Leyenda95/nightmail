@@ -14,7 +14,17 @@ const USAGE = `Usage: node tools/demo-mailer/src/cli.ts --to <address[=template]
   --size-kb <N>        Size of the "long" template (default 256)
   --host <host>        SMTP server (default 127.0.0.1)
   --port <port>        SMTP port (default 2525)
+  --retry-for <s>      Keep retrying a temporary refusal (4xx) for up to this many
+                       seconds, as a mail server would (default 120, 0 = never)
   --help               Show this help`;
+
+/** First wait before retrying a temporary refusal; doubles each time up to `RETRY_MAX_MS`. */
+const RETRY_FIRST_MS = 2_000;
+const RETRY_MAX_MS = 30_000;
+
+export type Sleep = (ms: number) => Promise<void>;
+
+const realSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface Recipient {
   address: string;
@@ -29,6 +39,13 @@ export interface Settings {
   sizeKb: number;
   host: string;
   port: number;
+  /** Seconds to keep retrying a temporary refusal. */
+  retryFor: number;
+}
+
+function nonNegativeInt(value: string, name: string): number {
+  if (!/^(0|[1-9]\d*)$/.test(value)) throw new Error(`--${name} must be a non-negative integer`);
+  return Number(value);
 }
 
 function positiveInt(value: string, name: string): number {
@@ -66,6 +83,7 @@ export function parseSettings(argv: string[]): Settings | "help" {
       "size-kb": { type: "string", default: "256" },
       host: { type: "string", default: "127.0.0.1" },
       port: { type: "string", default: "2525" },
+      "retry-for": { type: "string", default: "120" },
       help: { type: "boolean", default: false },
     },
   });
@@ -79,6 +97,7 @@ export function parseSettings(argv: string[]): Settings | "help" {
     sizeKb: positiveInt(values["size-kb"], "size-kb"),
     host: values.host,
     port: parsePort(values.port),
+    retryFor: nonNegativeInt(values["retry-for"], "retry-for"),
   };
 }
 
@@ -91,7 +110,11 @@ interface Outcome {
   ok: boolean;
   /** No point in continuing (no server). */
   abort?: boolean;
+  /** A temporary refusal (4xx): worth trying again later. */
+  transient?: boolean;
 }
+
+const isTransient = (code: number | undefined): boolean => code !== undefined && code >= 400 && code < 500;
 
 /** Sends one email (`i`: index for this recipient, `seq`: index in the whole batch). */
 async function sendOne(settings: Settings, recipient: Recipient, i: number, seq: number): Promise<Outcome> {
@@ -113,7 +136,9 @@ async function sendOne(settings: Settings, recipient: Recipient, i: number, seq:
       data: buildMessage(spec),
     });
     const rejected = result.rejected[0];
-    if (rejected) return { line: `REJECTED  ${label}: ${rejected.code} ${rejected.text}`, ok: false };
+    if (rejected) {
+      return { line: `REJECTED  ${label}: ${rejected.code} ${rejected.text}`, ok: false, transient: isTransient(rejected.code) };
+    }
     return { line: `ACCEPTED  ${label}`, ok: true };
   } catch (error) {
     if (error instanceof ConnectError) {
@@ -122,12 +147,36 @@ async function sendOne(settings: Settings, recipient: Recipient, i: number, seq:
     }
     if (!(error instanceof SmtpError)) throw error;
     const verdict = error.code === undefined ? "ERROR    " : "REJECTED ";
-    return { line: `${verdict} ${label}: ${error.message}`, ok: false };
+    return { line: `${verdict} ${label}: ${error.message}`, ok: false, transient: isTransient(error.code) };
   }
 }
 
-/** Runs the CLI and returns the exit code (0 if everything was accepted). */
-export async function run(argv: string[], out: (line: string) => void): Promise<number> {
+/**
+ * Sends one email and, like a mail server, tries again after a temporary refusal (4xx: for instance a NightMail
+ * address created a moment ago that the server does not see yet) until `retryFor` seconds of waiting are used up,
+ * waiting 2 s, 4 s, 8 s… (at most 30 s) in between. Each retry is reported on its own line.
+ */
+async function sendRetrying(
+  settings: Settings,
+  recipient: Recipient,
+  [i, seq]: [number, number],
+  out: (line: string) => void,
+  sleep: Sleep,
+): Promise<Outcome> {
+  let waited = 0;
+  let wait = RETRY_FIRST_MS;
+  for (;;) {
+    const outcome = await sendOne(settings, recipient, i, seq);
+    if (!outcome.transient || waited + wait > settings.retryFor * 1_000) return outcome;
+    out(`${outcome.line.replace(/^REJECTED /, "RETRY    ")} (again in ${wait / 1_000} s)`);
+    await sleep(wait);
+    waited += wait;
+    wait = Math.min(wait * 2, RETRY_MAX_MS);
+  }
+}
+
+/** Runs the CLI and returns the exit code (0 if everything was accepted). `sleep` waits between retries. */
+export async function run(argv: string[], out: (line: string) => void, sleep: Sleep = realSleep): Promise<number> {
   let settings: Settings | "help";
   try {
     settings = parseSettings(argv);
@@ -143,7 +192,7 @@ export async function run(argv: string[], out: (line: string) => void): Promise<
   let seq = 0;
   for (const recipient of settings.recipients) {
     for (let i = 0; i < settings.count; i++) {
-      const { line, ok, abort } = await sendOne(settings, recipient, i, seq++);
+      const { line, ok, abort } = await sendRetrying(settings, recipient, [i, seq++], out, sleep);
       out(line);
       if (abort) return 1;
       if (!ok) failures++;

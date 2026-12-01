@@ -6,12 +6,14 @@
 //   NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR   hard cap on what `relay` pays per hour
 //   NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR   hard cap on what `issue` pays per hour
 //   NIGHTMAIL_PAYER_MAX_QUEUE             running plus waiting operations (1-10000)
-//   NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER    1: answer guaranteed-only relays once in a block, before finality
-//                                         (payer.ts). 0 or unset: off. Only turn it on once
-//                                         test-devnet/inblock.devnet.ts passes against the node in use.
+//   NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER    1 or unset: answer guaranteed-only relays once in a block, before
+//                                         finality (payer.ts), ~13 s sooner. 0: only once final. The app
+//                                         checks every such address again once final and undoes it if it
+//                                         never landed (desktop orchestrator/confirm.rs).
+//                                         test-devnet/inblock.devnet.ts checks the node in use.
 //                                         The mail server reads it too: only with it on does it treat
 //                                         unknown recipients as "try later" for a while after an
-//                                         inclusion (registry/settling.ts).
+//                                         inclusion (registry/settling.ts). Set it the same for both.
 import type { PayerLimits } from './payer.ts';
 
 /** Base units per DUST (15 decimals). */
@@ -21,7 +23,7 @@ export const DEFAULT_PAYER_LIMITS: PayerLimits = {
   relayDustPerHour: 100n * DUST_UNIT,
   issueDustPerHour: 50n * DUST_UNIT,
   maxQueue: 32,
-  earlyRelayAnswer: false,
+  earlyRelayAnswer: true,
 };
 
 /** A 0/1 switch; anything else is a config error. */

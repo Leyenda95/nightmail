@@ -13,7 +13,7 @@ use super::{AppError, CoreError, MAX_PAGE, Result, Secret, Session, check_len};
 use crate::mail::directory::{DirectoryError, Recipient};
 use crate::mail::e2e::{MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH};
 use crate::mail::send::{OutboxError, SendContext, SendError};
-use crate::orchestrator::sync_target;
+use crate::orchestrator::{sync_target, tracked};
 use crate::store::{Address, SendFailure, SentFilter, SentState, SentSummary};
 
 /// Longest recipient text accepted from the UI: an address takes at most 255 bytes, plus spaces around it.
@@ -195,19 +195,21 @@ impl SendContext for Session {
 
     async fn resolve_recipient(&self, text: &str) -> std::result::Result<Recipient, DirectoryError> {
         let orchestrator = self.orchestrator().await.map_err(|_| DirectoryError::RegistryUnavailable)?;
-        orchestrator.resolve_recipient(text).await
+        orchestrator.resolve_new_recipient(text).await
     }
 }
 
 impl Session {
     /// Sends a mail from our address `from_addr_key` (hex) to the NightMail address in `to_text`, and returns it as
-    /// stored (`sent`, or `failed` with the reason). Errors only when nothing was stored or sent.
+    /// stored (`sent`, or `failed` with the reason). Errors only when nothing was stored or sent. Its progress
+    /// (checking a recipient created a moment ago) goes out with the operation id `op`.
     pub async fn send_mail(
         &self,
         from_addr_key: String,
         to_text: String,
         subject: String,
         body: Secret,
+        op: u64,
     ) -> Result<SentView> {
         let from = addr_key(&from_addr_key)?;
         if to_text.len() > MAX_RECIPIENT_TEXT {
@@ -220,7 +222,7 @@ impl Session {
             return Err(SendError::MessageTooLarge.into());
         }
         let _op = self.enter()?;
-        let id = self.outbox.send(self, &from, &to_text, &subject, body.0).await?;
+        let id = tracked(op, self.outbox.send(self, &from, &to_text, &subject, body.0)).await?;
         self.sent_view(id).await
     }
 

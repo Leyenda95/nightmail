@@ -5,7 +5,7 @@ Sends realistic demo emails (written in Spanish) to the local NightMail SMTP ser
 ## Before you start
 
 - **The mail server must be running.** For example, start the whole local stack with `bash tools/dev/up.sh`, or only the server with `npm run mail-server -w apps/server`.
-- **Every recipient address must already exist.** It must be a NightMail address registered on the network the server uses. Create it in the app first. The server answers `550` to an address it does not know (or `451` while the server is still syncing, or after too many unknown addresses from one IP), and the tool reports it as `REJECTED`.
+- **Every recipient address must already exist.** It must be a NightMail address registered on the network the server uses. Create it in the app first. The server answers `550` to an address it does not know (or `451` while the server is still syncing, or after too many unknown addresses from one IP), and the tool reports it as `REJECTED`. A `451` is temporary: like a real mail server, the tool tries again for up to two minutes first (lines marked `RETRY`). This covers an address created a moment ago, which the app shows as ready some seconds before the server sees it.
 
 For the common case, `bash tools/dev/mail.sh name@nightmail.local [other@nightmail.local ...]` wraps this tool: it passes each address as `--to` with the default options.
 
@@ -31,6 +31,7 @@ node tools/demo-mailer/src/cli.ts --to prueba@nightmail.local --template images
 - `--name`: the name used in greetings. Without it, greetings are neutral ("Hola,"), because an alias has no first name.
 - `--size-kb N`: size of the `long` template (default 256).
 - `--host` (default 127.0.0.1) and `--port` (default 2525): the SMTP server.
+- `--retry-for S`: how many seconds to keep retrying a temporary refusal (any `4xx`), waiting 2, 4, 8… up to 30 s between tries (default 120, `0` reports it at once).
 - `--help`: shows the usage.
 
 ## Templates

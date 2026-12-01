@@ -27,6 +27,9 @@ pub(super) const QUICK: SyncConfig = SyncConfig {
     sender_retry_base: Duration::ZERO,
     sender_retry_cap: Duration::ZERO,
     sender_max_attempts: 3,
+    sender_check_base: Duration::ZERO,
+    sender_checks: 3,
+    sender_checks_per_round: 10,
 };
 
 pub(super) const NO_PACE: ClientConfig = ClientConfig {

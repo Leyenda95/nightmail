@@ -4,10 +4,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::ports::{Chain, Issuer, Relayer};
-use super::{OrchError, Orchestrator, bytes32};
-use crate::mail::directory::{DirectoryError, LocalPart, Recipient, Registry, Target, parse_address};
+use super::{OrchError, Orchestrator, Progress, bytes32};
+use crate::mail::directory::{
+    DirectoryError, LocalPart, Recipient, Registry, SenderRecord, Target, parse_address,
+};
 use crate::protocol::{AddressKind, NameProblem};
 
 /// A registry read is reused for this long (seconds) while it is still recent enough.
@@ -15,6 +18,12 @@ const CACHE_TTL_S: i64 = 30;
 /// An address not found in a read older than this (seconds) is looked up again in a new one, so an address
 /// registered a moment ago is found, without a full read for every unknown sender.
 const RECHECK_AFTER_S: i64 = 5;
+/// Pause before looking up again a recipient that may have been created a moment ago: just over
+/// [`RECHECK_AFTER_S`], so every look is a new read.
+const RECIPIENT_RECHECK: Duration = Duration::from_secs(RECHECK_AFTER_S as u64 + 1);
+/// How long such a recipient is waited for (seconds): an address is shown as created once in a block, some 15 to
+/// 20 s before the registry read (finalized blocks) has it.
+const RECIPIENT_WAIT_S: i64 = 30;
 
 /// The last registry read and when it was made (Unix seconds).
 pub(crate) struct CachedRegistry {
@@ -60,6 +69,25 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         })
     }
 
+    /// [`Self::resolve_recipient`] for sending: a recipient not found that could still be registered
+    /// ([`Self::registrable`]) may be an address created a moment ago, shown as created once in a block but not yet in
+    /// the registry read, so it is looked up again every few seconds for up to [`RECIPIENT_WAIT_S`] before "not
+    /// found", saying so ([`Progress::CheckingRecipient`]).
+    pub async fn resolve_new_recipient(&self, text: &str) -> Result<Recipient, DirectoryError> {
+        let started = self.now();
+        loop {
+            match self.resolve_recipient(text).await {
+                Err(DirectoryError::NotFound)
+                    if self.now().saturating_sub(started) < RECIPIENT_WAIT_S && self.registrable(text).await?.is_some() =>
+                {
+                    self.emit(Progress::CheckingRecipient);
+                    self.sleep(RECIPIENT_RECHECK).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// The `authPk` of the sender of a received mail (`e2e::declared_sender`), only if `address` resolves exactly as
     /// [`Self::resolve_recipient`] would resolve it to send (domain exactly the configured one, alias by its full
     /// text, mailbox by `H(name)`, reserved names never), to this same `addr_key`, written byte for byte as the
@@ -67,11 +95,57 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// included); an error only if the registry cannot answer (try again later rather than marking the mail
     /// unverified). With [`crate::mail::directory::sender_resolver`] it becomes the argument of `e2e::open_mail`.
     pub async fn resolve_sender(&self, addr_key: &[u8; 32], address: &str) -> Result<Option<[u8; 32]>, DirectoryError> {
+        self.look_up_sender(addr_key, address).await.map(SenderRecord::key)
+    }
+
+    /// [`Self::resolve_sender`], telling apart a sender that may still appear in the registry as declared
+    /// ([`SenderRecord::NotYetRegistered`]: only a NightMail address the registry does not have, written as it would
+    /// be written, and for a mailbox with the `addrKey` of its name) from one that never can
+    /// ([`SenderRecord::Refused`]): registered to another `addrKey`, another domain, unusable keys…
+    pub async fn look_up_sender(&self, addr_key: &[u8; 32], address: &str) -> Result<SenderRecord, DirectoryError> {
         match self.resolve_recipient(address).await {
-            Ok(found) => Ok((found.addr_key == *addr_key && found.address == address).then_some(found.auth_pk)),
+            Ok(found) if found.addr_key == *addr_key && found.address == address => Ok(SenderRecord::Key(found.auth_pk)),
+            Ok(_) => Ok(SenderRecord::Refused),
             Err(error) if error.is_registry() => Err(error),
-            Err(_) => Ok(None),
+            Err(DirectoryError::NotFound) if self.could_be_registered(addr_key, address).await? => {
+                Ok(SenderRecord::NotYetRegistered)
+            }
+            Err(_) => Ok(SenderRecord::Refused),
         }
+    }
+
+    /// Whether `address`, not found in the registry, could appear there exactly as declared with `addr_key`: written
+    /// byte for byte as the registry would write it and, for a mailbox, `addr_key` = H(name) (a reserved name never).
+    /// An alias's `addrKey` cannot be derived from its text, so for an alias its text is checked, and that its suffix
+    /// is not already held by another alias (other words with a taken suffix can never be registered).
+    async fn could_be_registered(&self, addr_key: &[u8; 32], address: &str) -> Result<bool, DirectoryError> {
+        Ok(self
+            .registrable(address)
+            .await?
+            .is_some_and(|(canonical, key)| canonical == address && key.is_none_or(|key| key == *addr_key)))
+    }
+
+    /// `text` as the registry would write it and, for a mailbox, its `addrKey`, if it could appear in the registry;
+    /// `None` if it never can: not an address of our domain, a reserved name, or an alias whose suffix another alias
+    /// already holds (an alias's `addrKey` cannot be derived from its text).
+    async fn registrable(&self, text: &str) -> Result<Option<(String, Option<[u8; 32]>)>, DirectoryError> {
+        let domain = self.d.config.mail_domain.to_ascii_lowercase();
+        let (canonical, key) = match parse_address(text, &domain) {
+            Ok(LocalPart::Alias(local)) => {
+                // The read `resolve_recipient` has just used (at most a few seconds old).
+                if self.registry(RECHECK_AFTER_S).await?.suffix_taken(&local) {
+                    return Ok(None);
+                }
+                (local, None)
+            }
+            Ok(LocalPart::Mailbox(name)) => match self.mailbox_key(&name).await {
+                Ok((normalized, key)) => (normalized, Some(key)),
+                Err(error) if error.is_registry() => return Err(error),
+                Err(_) => return Ok(None),
+            },
+            Err(_) => return Ok(None),
+        };
+        Ok(Some((format!("{canonical}@{domain}"), key)))
     }
 
     /// Normalised mailbox name and its `addrKey`, hashed by the sidecar (as `check_name` does). A reserved name is

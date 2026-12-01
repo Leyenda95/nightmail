@@ -157,7 +157,7 @@ CREATE INDEX sent_messages_by_sender ON sent_messages(addr_key, sent_at DESC, id
 /// - `e2e_dropped`: envelopes downloaded and not kept as a message (a duplicate, or an unverified copy the verified one
 ///   replaced), so sync does not download them again.
 /// - `e2e_pending`: mail whose sender could not be looked up yet (the registry did not answer), with its plaintext,
-///   to try again later; `next_at` in Unix seconds.
+///   to try again later; `next_at` in Unix seconds. (A sender the registry answered it does not have yet: v7.)
 const MIGRATION_V4: &str = "
 ALTER TABLE messages ADD COLUMN e2e INTEGER NOT NULL DEFAULT 0 CHECK(e2e IN (0, 1));
 ALTER TABLE messages ADD COLUMN sender_verified INTEGER NOT NULL DEFAULT 0 CHECK(sender_verified IN (0, 1));
@@ -195,7 +195,50 @@ const MIGRATION_V5: &str = "
 UPDATE slots SET status = 'burned', pending_name = NULL WHERE status IN ('reserved', 'revealing');
 ";
 
-pub(super) const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5];
+/// v6, additive: addresses the relayer reported as included in a block, before that block was final.
+/// - `addresses.unconfirmed_since`: set while the app has not yet seen the address in the finalized state (Unix
+///   seconds, chain time at the answer: the start of the wait before giving it up). `NULL` = confirmed, which every
+///   address created before v6 was (they were reported only once final).
+/// - `lost_addresses`: addresses that were shown as created and never appeared on the chain, so the user is told until
+///   they close the notice. Only the text shown: the address row itself is gone. `retrying`: its slot went back to
+///   `reserving`, so the app creates it again (1), or the slot was burned and it cannot be created with it (0).
+const MIGRATION_V6: &str = "
+ALTER TABLE addresses ADD COLUMN unconfirmed_since INTEGER;
+CREATE TABLE lost_addresses (
+  id INTEGER PRIMARY KEY,
+  display TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('mailbox','alias')),
+  retrying INTEGER NOT NULL CHECK(retrying IN (0, 1)),
+  lost_at INTEGER NOT NULL
+) STRICT;
+";
+
+/// v7, additive: received end-to-end mail whose sender was not in the registry yet. A new address is shown as ready
+/// once its transaction is in a block, a few seconds before other apps see it (they read finalized blocks), so its
+/// first mail can arrive before its sender can be found. Such a mail is stored unverified, shown as "checking sender",
+/// and looked up again a few times (`mail::sync`) before its verdict is final.
+/// - `sender_checks`: one row per message still being checked (`message_id`, deleted with it), with its plaintext (the
+///   signed mail, to check it again) and the lookups done and due (`next_at`, Unix seconds). Only for `e2e` messages
+///   with `sender_verified = 0`; the store keeps it so.
+/// - `sender_checks_end_when_abandoned`: an abandoned address is no longer synced, so its checks end there (the mail
+///   stays unverified and its plaintext is dropped), whatever path abandons it. A removed address or message takes its
+///   checks with it (cascade).
+const MIGRATION_V7: &str = "
+CREATE TABLE sender_checks (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  plaintext BLOB NOT NULL CHECK(length(plaintext) <= 26214400),
+  attempts INTEGER NOT NULL CHECK(attempts >= 0),
+  next_at INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER sender_checks_end_when_abandoned AFTER UPDATE OF abandoned_at ON addresses
+  WHEN NEW.abandoned_at IS NOT NULL
+BEGIN
+  DELETE FROM sender_checks WHERE message_id IN (SELECT id FROM messages WHERE addr_key = NEW.addr_key);
+END;
+";
+
+pub(super) const MIGRATIONS: &[&str] =
+    &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6, MIGRATION_V7];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)

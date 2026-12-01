@@ -161,6 +161,11 @@ pub struct World {
     pub script_prove: VecDeque<RpcError>,
     pub script_find: VecDeque<RpcError>,
     pub script_snapshot: VecDeque<RpcError>,
+    /// Addresses each next state read (first page) adds to the registry before answering: one created a moment ago
+    /// that reaches the indexer a few reads later.
+    pub script_appear: VecDeque<Vec<AddressEntry>>,
+    /// Errors for the next `contract.hashes` calls.
+    pub script_hashes: VecDeque<RpcError>,
     pub script_buy: VecDeque<RpcError>,
     pub script_open: VecDeque<RpcError>,
     pub script_faucet: VecDeque<RpcError>,
@@ -177,6 +182,9 @@ pub struct World {
     pub register_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// What each successful `registerDust` returned (`registered`).
     pub register_results: Vec<bool>,
+    /// NIGHT and DUST coins the next `wallet.sync` calls show instead of `night` and `dust_coins`, as the SDK's
+    /// available balance does while a transaction holds the NIGHT coins it spends (e.g. a registration in flight).
+    pub script_sync: VecDeque<(u64, u32)>,
     pub script_submit: VecDeque<Result<Submitted, RelayError>>,
     pub script_status: VecDeque<Result<TicketState, RelayError>>,
     pub script_issue: VecDeque<Result<IssueReply, IssuerError>>,
@@ -372,6 +380,11 @@ impl World {
         if self.auto_time && cursor.is_none() {
             self.block_time_ms += AUTO_TIME_STEP_MS;
         }
+        if cursor.is_none()
+            && let Some(appearing) = self.script_appear.pop_front()
+        {
+            self.addresses.extend(appearing);
+        }
         let size = limit.map_or(self.page, |l| l as usize);
         let start = |c: Option<&SnapshotCursor>, f: fn(&SnapshotCursor) -> Option<u32>| c.map_or(Some(0), f);
         let (nullifiers, all_addresses) = self.visible();
@@ -426,7 +439,10 @@ impl Chain for FakeChain {
     }
 
     async fn hashes(&self, p: &ContractHashesParams) -> Result<ContractHashesResult, RpcError> {
-        let w = self.log("contract.hashes");
+        let mut w = self.log("contract.hashes");
+        if let Some(e) = w.script_hashes.pop_front() {
+            return Err(e);
+        }
         let results = p.ops.iter().map(|op| hash_op(&w, op)).collect::<Result<_, _>>()?;
         Ok(ContractHashesResult { ctx: p.contract_address.clone(), results })
     }
@@ -503,13 +519,17 @@ impl Chain for FakeChain {
     }
 
     async fn wallet_sync(&self) -> Result<WalletBalance, RpcError> {
-        let w = self.log("wallet.sync");
+        let mut w = self.log("wallet.sync");
+        let (night, unregistered, dust_coins) = match w.script_sync.pop_front() {
+            Some((night, dust_coins)) => (night, w.unregistered_night.min(night), dust_coins),
+            None => (w.night, w.unregistered_night, w.dust_coins),
+        };
         Ok(WalletBalance {
             synced: true,
-            night: w.night.to_string(),
-            unregistered_night: w.unregistered_night.to_string(),
+            night: night.to_string(),
+            unregistered_night: unregistered.to_string(),
             dust: "0".into(),
-            dust_coins: w.dust_coins,
+            dust_coins,
             tokens: vec![],
         })
     }

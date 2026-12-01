@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-lost-addresses"
+description = "Enables the list_lost_addresses command without any pre-configured scope."
+commands.allow = ["list_lost_addresses"]
+
+[[permission]]
+identifier = "deny-list-lost-addresses"
+description = "Denies the list_lost_addresses command without any pre-configured scope."
+commands.deny = ["list_lost_addresses"]

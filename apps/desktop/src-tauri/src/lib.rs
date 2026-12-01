@@ -257,6 +257,8 @@ pub fn run() {
             commands::abandon_slot,
             commands::forget_pending_bono,
             commands::list_pending_slots,
+            commands::list_lost_addresses,
+            commands::dismiss_lost_addresses,
             commands::resume_now,
             commands::inspect_link,
             commands::open_link,

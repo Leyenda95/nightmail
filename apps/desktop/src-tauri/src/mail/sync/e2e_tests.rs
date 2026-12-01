@@ -89,6 +89,11 @@ impl Fixture {
         self.store.due_e2e_pending(&self.tb.addr_key, i64::MAX, u32::MAX).unwrap().len()
     }
 
+    /// Messages whose sender is still being checked.
+    fn checking(&self) -> usize {
+        self.store.due_sender_checks(&self.tb.addr_key, i64::MAX, u32::MAX).unwrap().len()
+    }
+
     fn cursor(&self) -> Option<String> {
         self.store.get_sync_cursor(&self.tb.addr_key).unwrap()
     }
@@ -132,6 +137,131 @@ async fn mail_that_does_not_check_out_is_stored_unverified() {
     f.deliver(&sender.sign([4; 16], ([9; 32], "otro@nightmail.local"), "para otro", "x"));
     assert_eq!(f.run().await.stored, 4);
     assert_eq!(verdicts(&f), [(true, false); 4]);
+    // Only the address that may still be registered is looked up again (`sender_checks` = 3 times), then final. The
+    // other domain is final at once.
+    assert_eq!(f.checking(), 1);
+    for round in 1..=3 {
+        assert_eq!(f.run().await.stored, 0);
+        assert_eq!(f.directory.lookups(), 4 + round);
+    }
+    assert_eq!(f.checking(), 0);
+    assert_eq!(verdicts(&f), [(true, false); 4]);
+    f.run().await;
+    assert_eq!(f.directory.lookups(), 7, "not looked up any more");
+}
+
+#[tokio::test]
+async fn a_forger_claiming_an_existing_address_shows_the_caution_at_once() {
+    let f = fixture(QUICK).await;
+    ana().register(&f.directory);
+    // Ana's address with the forger's own addrKey: registered to another one, so it can never check out as declared.
+    f.deliver(&TestSender::new(6, "ana@nightmail.local").sign([1; 16], f.me(), "clave ajena", "x"));
+    assert_eq!(f.run().await.stored, 1);
+    let message = &f.messages()[0];
+    assert!(message.e2e && !message.sender_verified && !message.sender_checking);
+    f.run().await;
+    assert_eq!(f.directory.lookups(), 1, "not looked up again");
+}
+
+#[tokio::test]
+async fn a_mail_from_an_address_not_yet_seen_is_shown_checking_and_verified_once_found() {
+    let f = fixture(QUICK).await;
+    // A new address writes before this app's registry read has it (it was shown as ready from a block not yet final).
+    let sender = TestSender::new(2, "nueva@nightmail.local");
+    f.deliver(&sender.sign([1; 16], f.me(), "Hola", "Primer correo"));
+    assert_eq!(f.run().await.stored, 1);
+    let first = &f.messages()[0];
+    assert!(first.e2e && !first.sender_verified && first.sender_checking, "shown at once, as checking");
+    // Still missing on the next lookup.
+    f.run().await;
+    assert_eq!(f.checking(), 1);
+    // The registry does not answer: that lookup is not counted.
+    f.directory.fail_next(1);
+    f.run().await;
+    assert_eq!(f.store.due_sender_checks(&f.tb.addr_key, i64::MAX, u32::MAX).unwrap()[0].attempts, 1);
+    // The block is final and the registry has it: the same message becomes verified, nothing new arrives.
+    sender.register(&f.directory);
+    assert_eq!(f.run().await.stored, 0);
+    let messages = f.messages();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, first.id);
+    assert!(messages[0].sender_verified && !messages[0].sender_checking);
+    let lookups = f.directory.lookups();
+    f.run().await;
+    assert_eq!(f.directory.lookups(), lookups);
+}
+
+#[tokio::test]
+async fn sender_checks_are_capped_per_round_so_new_mail_is_not_held_up() {
+    let f = fixture(SyncConfig { sender_checks_per_round: 1, ..QUICK }).await;
+    for (i, name) in ["una", "dos", "tres"].into_iter().enumerate() {
+        let sender = TestSender::new(2 + i as u8, &format!("{name}@nightmail.local"));
+        f.deliver(&sender.sign([i as u8; 16], f.me(), name, "x"));
+    }
+    assert_eq!(f.run().await.stored, 3);
+    assert_eq!(f.directory.lookups(), 3);
+    // One check this round, and the new mail behind it is downloaded all the same.
+    f.deliver(plain("nuevo", "hola").as_bytes());
+    assert_eq!(f.run().await.stored, 1);
+    assert_eq!(f.directory.lookups(), 4);
+}
+
+#[tokio::test]
+async fn by_default_a_missing_sender_is_looked_up_for_some_ten_minutes() {
+    let f = fixture(QUICK).await;
+    let config = SyncConfig::default();
+    let sync = MailSync::new(client_for(&f.server), f.store.clone(), config);
+    // Each lookup is due `sender_check_wait(done)` after the one before (the first one: after arrival).
+    let mut at = 0;
+    let due: Vec<i64> = (0..config.sender_checks)
+        .map(|done| {
+            at += sync.sender_check_wait(done);
+            at
+        })
+        .collect();
+    assert_eq!(due, [10, 30, 70, 150, 310, 630], "covers slower finality than the devnet's");
+}
+
+#[tokio::test]
+async fn sender_checks_go_on_after_a_restart_and_wait_their_turn() {
+    // Due 2 s after it arrives (whole seconds: not before the next second but one).
+    let config = SyncConfig { sender_check_base: Duration::from_secs(2), ..QUICK };
+    let f = fixture(config).await;
+    let sender = TestSender::new(2, "nueva@nightmail.local");
+    f.deliver(&sender.sign([1; 16], f.me(), "Hola", "x"));
+    f.run().await;
+    f.run().await;
+    assert_eq!((f.directory.lookups(), f.checking()), (1, 1), "not due yet");
+    // Another app session does not look it up early either (unlike mail the registry did not answer for)...
+    f.run_new_session().await;
+    assert_eq!(f.directory.lookups(), 1);
+    // ...but once it is due, it does.
+    sender.register(&f.directory);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    f.run_new_session().await;
+    assert_eq!((f.directory.lookups(), f.checking()), (2, 0));
+    assert_eq!(verdicts(&f), [(true, true)]);
+}
+
+#[tokio::test]
+async fn the_real_mail_wins_over_a_forged_copy_being_checked() {
+    let f = fixture(QUICK).await;
+    let sender = TestSender::new(2, "nueva@nightmail.local");
+    // A forger sends first as the new address, with the real mail's id; then the real mail arrives. Neither sender is
+    // in the registry yet, so both are shown as checking.
+    let forger = TestSender { seed: random_bytes(), addr_key: sender.addr_key, address: sender.address.clone() };
+    f.deliver(&forger.sign([1; 16], f.me(), "falso", "x"));
+    f.deliver(&sender.sign([1; 16], f.me(), "real", "x"));
+    assert_eq!(f.run().await.stored, 2);
+    assert_eq!(f.checking(), 2);
+    // The real address appears with its own key: the real mail is verified, the forged copy goes away.
+    sender.register(&f.directory);
+    f.run().await;
+    let messages = f.messages();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].parsed.subject.as_deref(), Some("real"));
+    assert!(messages[0].sender_verified);
+    assert_eq!(f.checking(), 0);
 }
 
 #[tokio::test]

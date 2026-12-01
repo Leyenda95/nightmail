@@ -155,6 +155,13 @@ impl<C, I, R> Orchestrator<C, I, R> {
     pub(crate) fn dust_setup(&self, balance: &WalletBalance) -> DustSetup {
         setup_view(*self.wallet_share.setup(), balance)
     }
+
+    /// Is a background registration running, or did one succeed in this session? Then the wallet holds NIGHT even if
+    /// its balance reads 0: the SDK leaves out the coins a registration spends until the wallet syncs it (the app
+    /// cannot send NIGHT anywhere else).
+    pub(crate) fn night_registered_in_background(&self) -> bool {
+        matches!(*self.wallet_share.setup(), SetupState::Running | SetupState::Done { failed: false, .. })
+    }
 }
 
 impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {

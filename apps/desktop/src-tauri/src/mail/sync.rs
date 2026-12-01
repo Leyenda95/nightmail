@@ -13,7 +13,10 @@
 //! [`SenderDirectory`] each round is given. If the registry does not answer, the mail is kept aside in the store and
 //! tried again at the start of later rounds for that address: `sender_retry_base` after the first try, doubling up to
 //! `sender_retry_cap`, at most `sender_max_attempts` times per app session (each session starts them again). Mail
-//! waiting this way is not downloaded again and does not hold the cursor back.
+//! waiting this way is not downloaded again and does not hold the cursor back. If the registry answers that it does not
+//! have the sender, the mail is stored unverified and shown as "checking sender": it is looked up again
+//! `sender_checks` times, `sender_check_base` after it arrived and doubling, also at the start of later rounds, and
+//! only then is it unverified for good. These lookups are kept in the store, so they go on after a restart.
 //!
 //! In each pass:
 //! - anything already stored or skipped is not requested again (when relisting, `failed` ones are);
@@ -42,7 +45,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::client::{ListedMessage, MAX_CURSOR, MailError, MailboxClient, MessagePage, Session, local_now};
 use super::directory::DirectoryError;
-use super::e2e::{Address, is_e2e_mail};
+use super::e2e::{Address, Party, is_e2e_mail};
 use super::inbox::{self, Arrival, SenderAnswer, SenderDirectory, Settled};
 use super::parser::{self, Breaker};
 use super::{random_below, random_between};
@@ -78,6 +81,16 @@ pub struct SyncConfig {
     pub sender_retry_cap: Duration,
     /// Tries per app session to look up the sender of one mail.
     pub sender_max_attempts: u32,
+    /// Wait before looking up again the sender of an end-to-end mail that the registry did not have; doubles with
+    /// each lookup (by default 10, 20, 40, 80, 160, 320 s: lookups at 10, 30, 70, 150, 310 and 630 s after arrival,
+    /// some 10 minutes in all). A new address is seen by other apps some 15 s after it is shown as ready on the local
+    /// devnet; finality can be slower on other networks.
+    pub sender_check_base: Duration,
+    /// Lookups after the first one before such a mail stays unverified for good.
+    pub sender_checks: u32,
+    /// Such lookups per address and round, so a backlog of them never holds up downloading new mail; the rest wait
+    /// for the next round.
+    pub sender_checks_per_round: u32,
 }
 
 impl Default for SyncConfig {
@@ -96,6 +109,9 @@ impl Default for SyncConfig {
             sender_retry_base: Duration::from_secs(60),
             sender_retry_cap: Duration::from_secs(60 * 60),
             sender_max_attempts: 8,
+            sender_check_base: Duration::from_secs(10),
+            sender_checks: 6,
+            sender_checks_per_round: 10,
         }
     }
 }
@@ -313,18 +329,26 @@ fn keep_mime(
     Ok(Kept::Stored(new))
 }
 
-/// Stores an end-to-end mail with the registry's answer about its sender, or keeps it aside if there was none (its
-/// first try counted, the next one due at `next_at`). On a blocking thread.
+/// When to look up again: `next_at` for a mail kept aside because the registry did not answer (its first try counted),
+/// `check_at` for one stored while the registry does not have its sender yet.
+#[derive(Debug, Clone, Copy)]
+struct Due {
+    next_at: i64,
+    check_at: i64,
+}
+
+/// Stores an end-to-end mail with the registry's answer about its sender, or keeps it aside if there was none. On a
+/// blocking thread.
 fn keep_e2e(
     store: &LocalStore,
     arrival: &Arrival,
     listed: &ListedMessage,
     plaintext: Zeroizing<Vec<u8>>,
-    declared: &Address,
-    answer: SenderAnswer,
-    next_at: i64,
+    (declared, answer): (&Address, SenderAnswer),
+    due: Due,
 ) -> crate::store::Result<Kept> {
-    match inbox::settle(store, arrival, &plaintext, declared, answer)? {
+    let next_at = due.next_at;
+    match inbox::settle(store, arrival, &plaintext, declared, answer, due.check_at)? {
         Settled::Stored(inserted) => Ok(Kept::Stored(matches!(inserted, E2eInsert::Stored { .. }))),
         Settled::SenderUnavailable => {
             let pending = PendingE2e {
@@ -350,10 +374,10 @@ fn retry_e2e(
     pending: &PendingE2e,
     declared: &Address,
     answer: SenderAnswer,
-    (attempts, next_at): (u32, i64),
+    (attempts, due): (u32, Due),
 ) -> crate::store::Result<Option<bool>> {
-    let (addr_key, id) = (&arrival.addr_key, &arrival.server_id);
-    match inbox::settle(store, arrival, &pending.plaintext, declared, answer)? {
+    let (addr_key, id, next_at) = (&arrival.addr_key, &arrival.server_id, due.next_at);
+    match inbox::settle(store, arrival, &pending.plaintext, declared, answer, due.check_at)? {
         Settled::Stored(inserted) => Ok(Some(matches!(inserted, E2eInsert::Stored { .. }))),
         Settled::SenderUnavailable => store.retry_e2e_pending(addr_key, id, attempts, next_at).map(|()| None),
         Settled::NotE2e => store.drop_e2e_pending(addr_key, id).map(|()| Some(false)),
@@ -674,9 +698,9 @@ impl MailSync {
         if let Kept::E2e { plaintext, declared } = kept {
             let answer = self.lookup(pass.round, &declared).await?;
             let arrival = arrival(pass.target, &listed.id, listed.received_at, listed.size);
-            let (entry, next_at) = (listed.clone(), local_now().saturating_add(self.sender_wait(1)));
+            let (entry, due) = (listed.clone(), self.due_after(1));
             let keeping =
-                move |store: &LocalStore| keep_e2e(store, &arrival, &entry, plaintext, &declared, answer, next_at);
+                move |store: &LocalStore| keep_e2e(store, &arrival, &entry, plaintext, (&declared, answer), due);
             kept = self.store.with(keeping).await?;
         }
         match kept {
@@ -711,6 +735,22 @@ impl MailSync {
         i64::try_from(doubling.min(self.config.sender_retry_cap).as_secs()).unwrap_or(i64::MAX)
     }
 
+    /// Seconds to wait before looking up again a sender the registry did not have, after `attempts` lookups since the
+    /// mail arrived (the first one not counted): `sender_check_base · 2^attempts`.
+    fn sender_check_wait(&self, attempts: u32) -> i64 {
+        let doubling = self.config.sender_check_base.saturating_mul(1 << attempts.min(20));
+        i64::try_from(doubling.as_secs()).unwrap_or(i64::MAX)
+    }
+
+    /// When the next lookups are due for a mail that just had its `attempts`-th try kept aside, or its first lookup.
+    fn due_after(&self, attempts: u32) -> Due {
+        let now = local_now();
+        Due {
+            next_at: now.saturating_add(self.sender_wait(attempts)),
+            check_at: now.saturating_add(self.sender_check_wait(0)),
+        }
+    }
+
     /// Tries again the end-to-end mail of this address that waits for its sender lookup and is due. The first time in
     /// this session, all of it gets its tries back. Once the registry does not answer, the rest waits for a later
     /// round.
@@ -739,7 +779,7 @@ impl MailSync {
             let answer = self.lookup(round, &declared).await?;
             let unavailable = answer.is_err();
             let attempts = entry.attempts.saturating_add(1);
-            let retry = (attempts, local_now().saturating_add(self.sender_wait(attempts)));
+            let retry = (attempts, self.due_after(attempts));
             let retrying = move |store: &LocalStore| retry_e2e(store, &arrival, &pending, &declared, answer, retry);
             if let Some(new) = self.store.with(retrying).await? {
                 report.stored += usize::from(new);
@@ -748,6 +788,43 @@ impl MailSync {
             if unavailable {
                 break;
             }
+        }
+        self.recheck_senders(target, round).await
+    }
+
+    /// Looks up again the senders that the registry did not have yet, for the stored mail of this address that is due
+    /// (at most `sender_checks_per_round`, so new mail is not held up). Once the registry does not answer, the rest
+    /// waits for a later round, with no lookup counted.
+    async fn recheck_senders(&self, target: &SyncTarget, round: &Round<'_>) -> Result<(), Halt> {
+        let (addr_key, limit) = (target.addr_key, self.config.sender_checks_per_round);
+        let due = self.store.with(move |store| store.due_sender_checks(&addr_key, local_now(), limit)).await?;
+        for entry in due {
+            if self.halted(round) {
+                return Err(Halt::Pause);
+            }
+            let id = entry.message_id;
+            let Some(plaintext) = self.store.with(move |store| store.sender_check_plaintext(id)).await? else {
+                continue;
+            };
+            let Some(declared) = inbox::declared_sender(&plaintext) else {
+                // It decoded when it arrived; if a newer app reads it differently, it stays unverified.
+                self.store.with(move |store| store.settle_sender_check(id, &plaintext, false)).await?;
+                continue;
+            };
+            let answer = self.lookup(round, &declared).await?;
+            if answer.is_err() {
+                break;
+            }
+            let attempts = entry.attempts.saturating_add(1);
+            let last = attempts >= self.config.sender_checks;
+            let next = (attempts, local_now().saturating_add(self.sender_check_wait(attempts)), last);
+            let address = target.address.clone();
+            self.store
+                .with(move |store| {
+                    let me = Party { addr_key, address: &address };
+                    inbox::recheck(store, &me, id, &plaintext, (&declared, answer), next)
+                })
+                .await?;
         }
         Ok(())
     }

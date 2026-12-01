@@ -2,10 +2,61 @@
 import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { LostAddressView } from '../src/bindings/LostAddressView.ts';
 import type { OrchError } from '../src/bindings/OrchError.ts';
 import type { ResumeReport } from '../src/bindings/ResumeReport.ts';
 import { errorParts } from '../src/errors.ts';
-import { resumeBusy, resumeTitle, resumeSummary, serverBackText, serverDownText } from '../src/notices.ts';
+import { lostNotice, resumeBusy, resumeTitle, resumeSummary, serverBackText, serverDownText } from '../src/notices.ts';
+
+const lostOne = (id: number, display: string, retrying = true): LostAddressView => ({
+  id,
+  display,
+  kind: display.includes('.verde.') ? 'alias' : 'mailbox',
+  retrying,
+});
+
+test('lostNotice: nothing without lost addresses, otherwise the addresses with singular or plural text', () => {
+  assert.equal(lostNotice([]), null);
+  const one = lostNotice([lostOne(4, 'ana@nightmail.local')]);
+  assert.deepEqual(one, {
+    title: 'Una dirección no ha llegado a crearse.',
+    cause: 'Midnight no llegó a confirmarla y se ha quitado de tus direcciones.',
+    groups: [
+      {
+        key: 'retrying',
+        addresses: ['ana@nightmail.local'],
+        next: 'NightMail vuelve a intentarlo por su cuenta y la verás en «En proceso». No la compartas hasta que vuelva a aparecer.',
+      },
+    ],
+    ids: [4],
+  });
+  const two = lostNotice([lostOne(1, 'ana@nightmail.local'), lostOne(2, 'nube.verde.abc@nightmail.local')]);
+  assert.equal(two?.title, '2 direcciones no han llegado a crearse.');
+  assert.equal(two?.cause, 'Midnight no llegó a confirmarlas y se han quitado de tus direcciones.');
+  assert.equal(two?.groups.length, 1);
+  assert.equal(
+    two?.groups[0]?.next,
+    'NightMail vuelve a intentarlo por su cuenta y las verás en «En proceso». No las compartas hasta que vuelvan a aparecer.',
+  );
+  assert.deepEqual(two?.groups[0]?.addresses, ['ana@nightmail.local', 'nube.verde.abc@nightmail.local']);
+});
+
+test('lostNotice: with both outcomes, one headline for all and a sentence per group, and closing forgets both', () => {
+  const n = lostNotice([lostOne(7, 'nube.verde.abc@nightmail.local', false), lostOne(3, 'ana@nightmail.local')]);
+  assert.equal(n?.title, '2 direcciones no han llegado a crearse.', 'the headline counts all, once');
+  assert.equal(n?.cause, 'Midnight no llegó a confirmarlas y se han quitado de tus direcciones.');
+  assert.deepEqual(n?.groups.map((g) => [g.key, g.addresses, g.next]), [
+    [
+      'retrying',
+      ['ana@nightmail.local'],
+      'NightMail vuelve a intentarlo por su cuenta y la verás en «En proceso». No la compartas hasta que vuelva a aparecer.',
+    ],
+    ['spent', ['nube.verde.abc@nightmail.local'], 'Su hueco en tu plan ya no sirve. Si te quedan huecos, crea otra dirección.'],
+  ]);
+  assert.deepEqual(n?.ids, [7, 3]);
+  const spent = lostNotice([lostOne(1, 'a@nightmail.local', false), lostOne(2, 'b@nightmail.local', false)]);
+  assert.equal(spent?.groups[0]?.next, 'Sus huecos en tu plan ya no sirven. Si te quedan huecos, crea otras direcciones.');
+});
 
 const report = (over: Partial<ResumeReport>): ResumeReport => ({ bonosIncluded: 0, bonosError: null, addresses: 0, needsName: [], failed: [], ...over });
 const failure = (error: OrchError, n = 1) => ({ slot: { n, kind: 'mailbox' as const, j: 1 }, error });
