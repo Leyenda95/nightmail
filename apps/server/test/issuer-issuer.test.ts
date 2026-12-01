@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import crypto, { createPublicKey, verify } from 'node:crypto';
-import { syncBuiltinESMExports } from 'node:module';
+import { createPublicKey, verify } from 'node:crypto';
 import { Issuer, type IssuerDeps } from '../src/issuer/issuer.ts';
 import type { IssueOutcome, IssuePlan, PayerClient } from '../src/issuer/payer-client.ts';
 import { createReceiptSigner, receiptMessage, SPKI_PREFIX, type ReceiptPeriod } from '../src/issuer/receipt.ts';
@@ -35,7 +34,7 @@ function harness(answers: Record<string, IssueOutcome[]> | ((id: string, call: n
     sleeps.push(ms);
     if (ms >= 2_000_000) await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
   };
-  const issuer = new Issuer({ store, payer, signer, log: capturingLogger(logs), now: () => NOW, delayMs: () => 0, sleep, ...over });
+  const issuer = new Issuer({ store, payer, signer, log: capturingLogger(logs), now: () => NOW, sleep, ...over });
   return { issuer, store, signer, calls, sleeps, logs };
 }
 
@@ -73,11 +72,11 @@ test('already-issued also counts as issued, the paid receipt signs the period', 
   assert.equal(h.issuer.lookup(A)?.period, 'monthly');
 });
 
-test('the random delay is applied before requesting issuance', async () => {
-  const h = harness({}, { delayMs: () => 4321 });
+test('issuance starts right away: the first attempt waits 0 ms', async () => {
+  const h = harness({});
   h.issuer.submit(A, 'free', null);
   await h.issuer.idle();
-  assert.deepEqual(h.sleeps, [4321]);
+  assert.deepEqual(h.sleeps, [0]);
 });
 
 test('rejected / not-prepared: own retry with the SAME receipt, up to 5 times with backoff, then failed', async () => {
@@ -281,22 +280,6 @@ test('resume: picks up the pending ones from disk and leaves the others alone', 
   await h.issuer.idle();
   assert.deepEqual(h.calls, [{ id: A, plan: 'free' }]);
   assert.equal(h.issuer.lookup(A)?.state, 'issued');
-});
-
-test('the default random delay comes from randomInt(0, 30 s): from 0 (no delay) up to 30 s', async (t) => {
-  const asked: Array<[number, number]> = [];
-  t.mock.method(crypto, 'randomInt', ((min: number, max: number) => { asked.push([min, max]); return min; }) as unknown as typeof crypto.randomInt);
-  syncBuiltinESMExports();
-  t.after(() => syncBuiltinESMExports());
-  const sleeps: number[] = [];
-  const issuer = new Issuer({
-    store: new IssuerStore(openDatabase(MEMORY)), payer: { issue: async () => ({ status: 'issued' }) },
-    signer: createReceiptSigner(Buffer.alloc(32, 3), CONTRACT), log: capturingLogger([]), now: () => NOW, sleep: async (ms) => { sleeps.push(ms); },
-  });
-  issuer.submit(A, 'free', null);
-  await issuer.idle();
-  assert.deepEqual(asked, [[0, 30_000]]);
-  assert.deepEqual(sleeps, [0]);
 });
 
 test('close with nothing in flight does not warn "in flight" (only warns if the deadline passes)', async () => {

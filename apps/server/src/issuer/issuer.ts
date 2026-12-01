@@ -1,10 +1,9 @@
 // The Issuer stores authorized `bono` requests with a signed receipt and issues them through the payer,
-// serially, after a random delay. Idempotent by id: the payer checks the tree first, so retries never
+// serially, starting right away (no added delay). Idempotent by id: the payer checks the tree first, so retries never
 // create a second leaf.
 // Retries: `pending` waits without blocking others; `unavailable` pauses the whole queue (each attempt
 // costs the payer a proof); free failures retry up to 5 times, `fee-lost` once, then the request stays
 // `failed` until a new POST requeues it.
-import { randomInt } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { errorKind, type Logger } from '../log.ts';
 import type { IssuePlan, PayerClient } from './payer-client.ts';
@@ -13,7 +12,6 @@ import type { BonoRequest, IssuerStore, Period } from './store.ts';
 
 /** Receipt validity: the payer's worst case (~61 min) plus margin. A default, can be changed. */
 export const RECEIPT_VALIDITY_S = 3900;
-const MAX_RANDOM_DELAY_MS = 30_000;
 const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 15 * 60_000;
 const RETRY_AFTER_MAX_MS = 35 * 60_000;
@@ -33,8 +31,6 @@ export type IssuerDeps = {
   log: Logger;
   /** Time in milliseconds. */
   now?: () => number;
-  /** Random delay before each request's first issue attempt. */
-  delayMs?: () => number;
   /** Abortable sleep; does not throw when aborted. */
   sleep?: Sleep;
   /** How long `close()` waits for the issue in progress. */
@@ -67,7 +63,7 @@ export class Issuer {
 
   constructor(deps: IssuerDeps) {
     this.deps = {
-      now: Date.now, delayMs: () => randomInt(0, MAX_RANDOM_DELAY_MS), sleep: defaultSleep, closeTimeoutMs: CLOSE_TIMEOUT_MS, ...deps,
+      now: Date.now, sleep: defaultSleep, closeTimeoutMs: CLOSE_TIMEOUT_MS, ...deps,
     };
   }
 
@@ -95,7 +91,7 @@ export class Issuer {
 
   /** On startup: resumes requests left pending on disk. */
   resume(): void {
-    for (const { id } of this.deps.store.pending()) this.schedule(id, this.deps.delayMs());
+    for (const { id } of this.deps.store.pending()) this.schedule(id, 0);
   }
 
   /** Waits until nothing is queued or waiting (for tests and shutdown). */
@@ -126,17 +122,20 @@ export class Issuer {
     const createdAt = Math.floor(this.deps.now() / HOUR_MS) * HOUR_MS;
     const request: BonoRequest = { id, plan, period, state: 'pending', createdAt, ...this.receipt(id, plan, period) };
     this.deps.store.create(request);
-    this.schedule(id, this.deps.delayMs());
+    this.schedule(id, 0);
     return { ok: true, request };
   }
 
   private requeue({ id, plan, period }: BonoRequest): void {
     const { insertBy, signature } = this.receipt(id, plan, period);
     this.deps.store.requeue(id, insertBy, signature);
-    this.schedule(id, this.deps.delayMs());
+    this.schedule(id, 0);
   }
 
-  /** Waits `ms` (without blocking the queue), then enqueues the id. */
+  /**
+   * Waits `ms` (without blocking the queue), then enqueues the id. First attempts use 0: a random delay hid
+   * nothing (the operator already knows which request produced which leaf) and spending a bono never reveals its position.
+   */
   private schedule(id: string, ms: number): void {
     if (this.closed) return;
     const wait = this.deps.sleep(ms, this.abort.signal).then(() => {

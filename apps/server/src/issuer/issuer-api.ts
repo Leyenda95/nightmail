@@ -24,8 +24,6 @@ import type { IssuePlan } from './payer-client.ts';
 import type { ReceiptSigner } from './receipt.ts';
 import type { BonoRequest } from './store.ts';
 
-const DAY_MS = 86_400_000;
-
 /** Limits. The defaults are provisional. */
 export type IssuerLimits = {
   /** All requests per client. */
@@ -47,8 +45,8 @@ export type IssuerLimits = {
 
 export const DEFAULT_ISSUER_LIMITS: IssuerLimits = {
   perIpAll: { limit: 600, windowMs: 60_000 },
-  freePerIp: { limit: 3, windowMs: DAY_MS },
-  paidPerIp: { limit: 3, windowMs: DAY_MS },
+  freePerIp: { limit: 3, windowMs: 3_600_000 },
+  paidPerIp: { limit: 3, windowMs: 3_600_000 },
   global: { limit: 100, windowMs: 3_600_000 },
   maxPending: 100,
   busyRetryAfterS: 300,

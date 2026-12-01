@@ -35,7 +35,7 @@ async function start(t: TestContext, over: Partial<IssuerApiDeps> = {}, outcomes
       return outcomes[Math.min(calls.length - 1, outcomes.length - 1)]!;
     },
   };
-  const issuer = new Issuer({ store: new IssuerStore(openDatabase(MEMORY)), payer, signer, log, delayMs: () => 0, sleep: quickSleep });
+  const issuer = new Issuer({ store: new IssuerStore(openDatabase(MEMORY)), payer, signer, log, sleep: quickSleep });
   const checks = { captcha: vi(CAPTCHA), card: vi(CARD) };
   const server = createIssuerServer({ issuer, signer, checks, log, ...over });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -196,10 +196,10 @@ test('status of an unknown id: 404', async (t) => {
   assert.deepEqual([r.status, r.body], [404, { error: 'not_found' }]);
 });
 
-test('default limits: global 100/h, per IP 3/day on free and a separate 3/day on paid, 100 pending', () => {
+test('default limits: global 100/h, per IP 3/hour on free and a separate 3/hour on paid, 100 pending', () => {
   assert.deepEqual(DEFAULT_ISSUER_LIMITS.global, { limit: 100, windowMs: 3_600_000 });
-  assert.deepEqual(DEFAULT_ISSUER_LIMITS.freePerIp, { limit: 3, windowMs: 86_400_000 });
-  assert.deepEqual(DEFAULT_ISSUER_LIMITS.paidPerIp, { limit: 3, windowMs: 86_400_000 });
+  assert.deepEqual(DEFAULT_ISSUER_LIMITS.freePerIp, { limit: 3, windowMs: 3_600_000 });
+  assert.deepEqual(DEFAULT_ISSUER_LIMITS.paidPerIp, { limit: 3, windowMs: 3_600_000 });
   assert.equal(DEFAULT_ISSUER_LIMITS.maxPending, 100);
   assert.equal(DEFAULT_ISSUER_LIMITS.maxConnections, 256);
 });
@@ -210,21 +210,21 @@ test('the server caps simultaneous connections', async (t) => {
 });
 
 test('free plan limit per IP: the next one is 429 with Retry-After, paid has its own counter', async (t) => {
-  const s = await start(t, { limits: { freePerIp: { limit: 3, windowMs: 86_400_000 } } });
+  const s = await start(t, { limits: { freePerIp: { limit: 3, windowMs: 3_600_000 } } });
   const [a, b, c, d, e] = ids(5);
   for (const id of [a, b, c]) assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(id))).status, 200);
   const r = await call(s.port, 'POST', '/v1/bono/free', free(d));
-  assert.deepEqual([r.status, r.body, r.headers['retry-after']], [429, { error: 'rate_limited' }, '86400']);
+  assert.deepEqual([r.status, r.body, r.headers['retry-after']], [429, { error: 'rate_limited' }, '3600']);
   assert.equal(s.issuer.lookup(d!), undefined);
   assert.equal((await call(s.port, 'POST', '/v1/bono/fiat', fiat(e))).status, 200);
 });
 
 test('paid plan limit per IP (the demo token is public): 429, free is not affected', async (t) => {
-  const s = await start(t, { limits: { paidPerIp: { limit: 2, windowMs: 86_400_000 } } });
+  const s = await start(t, { limits: { paidPerIp: { limit: 2, windowMs: 3_600_000 } } });
   const [a, b, c, d] = ids(4);
   for (const id of [a, b]) assert.equal((await call(s.port, 'POST', '/v1/bono/fiat', fiat(id))).status, 200);
   const r = await call(s.port, 'POST', '/v1/bono/fiat', fiat(c));
-  assert.deepEqual([r.status, r.body, r.headers['retry-after']], [429, { error: 'rate_limited' }, '86400']);
+  assert.deepEqual([r.status, r.body, r.headers['retry-after']], [429, { error: 'rate_limited' }, '3600']);
   assert.equal(s.issuer.lookup(c!), undefined);
   assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(d))).status, 200);
 });

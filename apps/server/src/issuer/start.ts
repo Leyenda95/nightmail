@@ -76,8 +76,8 @@ export type StartIssuerOptions = {
   log: Logger;
   config: IssuerConfig;
   host?: string;
-  /** Tests only: Issuer delay, sleep, clock and close timeout. */
-  issuerOptions?: Partial<Pick<IssuerDeps, 'delayMs' | 'sleep' | 'now' | 'closeTimeoutMs'>>;
+  /** Tests only: Issuer sleep, clock and close timeout. */
+  issuerOptions?: Partial<Pick<IssuerDeps, 'sleep' | 'now' | 'closeTimeoutMs'>>;
   apiOptions?: Partial<Pick<IssuerApiDeps, 'limits' | 'clientKey'>>;
 };
 

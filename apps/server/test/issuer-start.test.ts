@@ -58,7 +58,7 @@ async function post(port: number, path: string, body: object, headers: Record<st
 
 const options = (dataDir: string, logs: string[], over: Partial<StartIssuerOptions> = {}): StartIssuerOptions => ({
   dataDir, contract: CONTRACT, payer: payerOf([{ status: 'issued' }]).payer, log: capturingLogger(logs), config: CONFIG,
-  issuerOptions: { delayMs: () => 0 }, ...over,
+  issuerOptions: {}, ...over,
 });
 
 test('startIssuer: serves the API, checks the tokens and creates the receipt key (0600) and the database', async (t) => {
