@@ -86,11 +86,11 @@ function asRegistry<T>(state: ContractState, read: (state: ContractState) => T):
 }
 
 /**
- * Where the compiled contract stores the `bonos` tree: field 3 of the first state subarray (fixed by the
+ * Where the compiled contract stores the `bonos` tree: field 3 of the flat state array (fixed by the
  * final field list; see the path test in contracts/test/registry.test.ts). Inside a HistoricMerkleTree
  * the tree is the first element (followed by firstFree and the roots).
  */
-const BONOS_TREE = [0, 3, 0] as const;
+const BONOS_TREE = [3, 0] as const;
 
 /**
  * Leaf (hex) → position index of the `bonos` tree. The contract inserts with insertHash, so the compiled

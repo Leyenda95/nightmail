@@ -2,7 +2,8 @@
 // Each test deploys a fresh contract; witnesses read the call's private state.
 import { randomBytes } from 'node:crypto';
 import {
-  ContractState, CostModel, createCircuitContext, createConstructorContext, QueryContext, sampleContractAddress,
+  ChargedState, ContractState, CostModel, createCircuitContext, createConstructorContext, QueryContext,
+  sampleContractAddress, StateValue,
 } from '@midnight-ntwrk/compact-runtime';
 import { Contract, Kind, ledger, Plan, pureCircuits as pc } from '../managed/registry-sim/contract/index.js';
 
@@ -29,7 +30,7 @@ type PrivateState = { bono: Bono; j: bigint; opSk: Uint8Array; pathOf?: Uint8Arr
 
 const COIN_PK = '0'.repeat(64);
 
-export async function deploy(opts: { color?: Uint8Array; price?: bigint; opPk?: Uint8Array } = {}) {
+export async function deploy(opts: { color?: Uint8Array; price?: bigint; opPk?: Uint8Array; address?: string } = {}) {
   const opSk = rand();
   const paymentColor = opts.color ?? rand();
   const positions = new Map<string, bigint>(); // leaf -> position (insertHash does not look up by value)
@@ -52,7 +53,7 @@ export async function deploy(opts: { color?: Uint8Array; price?: bigint; opPk?: 
     operatorSecret: (c: any) => [c.privateState, c.privateState.opSk],
   };
   const contract = new Contract<PrivateState>(witnesses as any);
-  const address = sampleContractAddress();
+  const address = opts.address ?? sampleContractAddress();
   const ctx = pc.ctxOf({ bytes: Buffer.from(address, 'hex') });
   const blank: PrivateState = { bono: { s: rand(), k: 0n, plan: Plan.free, validUntil: NO_EXPIRY }, j: 0n, opSk };
   const init = await contract.initialState(createConstructorContext(blank, COIN_PK),
@@ -146,8 +147,12 @@ export async function deploy(opts: { color?: Uint8Array; price?: bigint; opPk?: 
       cs.data = state;
       return cs;
     },
-    /** Raw state shape: number of fields in each subarray the compiler splits them into. */
-    stateShape: () => state.state.asArray()!.map((part: any) => part.asArray()!.length),
+    /** Raw state shape: number of entries of the top-level state array (one per field while there are ≤ 15). */
+    stateShape: () => state.state.asArray()!.length,
+    /** Replaces the raw state root (tests that pre-fill large collections without running circuits). */
+    editState(f: (root: StateValue) => StateValue) {
+      state = new ChargedState(f(state.state));
+    },
     /** Block time (Unix seconds) for subsequent calls. */
     time: () => now,
     setTime(t: bigint) {

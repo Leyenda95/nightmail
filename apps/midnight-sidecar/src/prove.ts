@@ -205,7 +205,7 @@ const rejected = (reason: CallProblem) => new AppError(codes.CALL_REJECTED, 'Cal
 
 /**
  * CALL_REJECTED if the error is a contract assert that failed while running the circuit locally. The
- * on-chain reserved names ("Name reserved") come out as NAME_REJECTED `reserved`, like the app's own list
+ * contract's reserved names ("Name reserved", checked in the proof) come out as NAME_REJECTED `reserved`, like the app's own list
  * (a superset, normally checked before proving).
  */
 export function rejectionOf(error: unknown): AppError | undefined {

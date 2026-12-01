@@ -30,11 +30,11 @@ export function registryWitnesses(positionOf: (leafHex: string) => bigint | unde
 
 const LEAF = new CompactTypeBytes(32);
 /**
- * Location of `bonos` in the contract state: the compiler splits the 21 fields into [6, 15] and `bonos`
- * is the fourth of the first group. The field list is final; a contract test pins every field's path and
- * the generated code uses this same one: `state.asArray()[0].asArray()[3]`.
+ * Location of `bonos` in the contract state: the 15 fields sit in one flat array and `bonos` is the
+ * fourth. The field list is final; a contract test pins every field's path and the generated code uses
+ * this same one: `state.asArray()[3]`.
  */
-const BONOS_FIELD = [0, 3] as const;
+const BONOS_FIELD = 3;
 
 /**
  * Whether the leaf is already in the `bonos` tree. `data` is the contract state (`ContractState.data`).
@@ -45,6 +45,6 @@ const BONOS_FIELD = [0, 3] as const;
 export function hasBonoLeaf(data: ChargedState | StateValue, leaf: Uint8Array): boolean {
   if (!(leaf instanceof Uint8Array) || leaf.length !== 32) throw new Error('hasBonoLeaf: expected a leaf of 32 bytes');
   const state = data instanceof StateValue ? data : data.state;
-  const tree = state.asArray()![BONOS_FIELD[0]]!.asArray()![BONOS_FIELD[1]]!.asArray()![0]!.asBoundedMerkleTree()!.rehash();
+  const tree = state.asArray()![BONOS_FIELD]!.asArray()![0]!.asBoundedMerkleTree()!.rehash();
   return tree.findPathForLeaf({ value: LEAF.toValue(leaf), alignment: LEAF.alignment() }, undefined, undefined, true) !== undefined;
 }

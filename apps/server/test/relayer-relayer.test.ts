@@ -109,6 +109,23 @@ test('relayer: parse throws → invalid-tx, checkRelayable rejects → not-relay
   assert.deepEqual(relayer.submit(tx(1, 0xbb), 'k'), { error: 'not-relayable', reason: 'bad-ttl' });
 });
 
+test('relayer: every refusal is logged with its reason, never with the client key or a ticket', () => {
+  const { relayer, logs } = setup();
+  const client = 'client-203.0.113.9';
+  relayer.submit('zz', client);
+  relayer.submit(tx(1, 0xee), client);
+  relayer.submit(tx(1, 0xdd), client);
+  relayer.submit(tx(1, 0xbb), client);
+  const accepted = ticketOf(relayer.submit(tx(2), client));
+  assert.deepEqual(logs.filter((l) => l.includes('refused')), [
+    'info relayer: refused, bad-request',
+    'info relayer: refused, invalid-tx',
+    'info relayer: refused, not-relayable (wrong-circuit)',
+    'info relayer: refused, not-relayable (bad-ttl)',
+  ]);
+  assert.deepEqual(logs.filter((l) => l.includes('203.0.113') || l.includes(accepted)), []);
+});
+
 test('relayer: if the identifiers cannot be read, or there are none → invalid-tx', () => {
   const { relayer } = setup();
   assert.deepEqual(relayer.submit(tx(1, 0xcc), 'k'), { error: 'invalid-tx' });
@@ -346,7 +363,7 @@ test('relayer: attempts per client and hour before deserializing (invalid ones t
 // With broken proofs (free to make) a handful of IPs could exhaust the global quota. A node rejection returns
 // the global quota, counts as a client fault (3/h, then blocked for the rest of the hour) and has its own
 // global cap (beyond it, busy).
-test('relayer A1: a rejected one returns its global quota, an included one does not', async () => {
+test('relayer: a rejected one returns its global quota, an included one does not', async () => {
   const rejected = setup({ limits: { globalPerHour: 1 } }, REJECTED);
   rejected.relayer.submit(tx(1), 'a');
   await flush();
@@ -358,14 +375,14 @@ test('relayer A1: a rejected one returns its global quota, an included one does 
   assert.deepEqual(included.relayer.submit(tx(2), 'b'), RATE_LIMITED);
 });
 
-test('relayer A1: the per-client quota is spent by a rejected one', async () => {
+test('relayer: the per-client quota is spent by a rejected one', async () => {
   const { relayer } = setup({ limits: { perIpPerHour: 1 } }, REJECTED);
   relayer.submit(tx(1), 'a');
   await flush();
   assert.deepEqual(relayer.submit(tx(2), 'a'), RATE_LIMITED);
 });
 
-test('relayer A1: 3 rejections from a client within the hour → blocked (without deserializing) until its hour ends', async () => {
+test('relayer: 3 rejections from a client within the hour → blocked (without deserializing) until its hour ends', async () => {
   const { relayer, clock, parsed } = setup({}, REJECTED);
   for (const n of [1, 2, 3]) {
     assert.ok('ticket' in relayer.submit(tx(n), 'a'), `submission ${n}`);
@@ -381,7 +398,7 @@ test('relayer A1: 3 rejections from a client within the hour → blocked (withou
 
 // If the fault were recorded on completion, a burst would get through entirely (20 per IP) before the first
 // rejection. It is recorded provisionally on acceptance: at most 3 "in progress or rejected" submissions per hour.
-test('relayer B1: a burst from one client without waiting for replies → only 3 accepted, the rest get a short wait', async () => {
+test('relayer: a burst from one client without waiting for replies → only 3 accepted, the rest get a short wait', async () => {
   const hold = gate();
   const { relayer, clock } = setup({ hold: () => hold.promise }, REJECTED);
   const results = Array.from({ length: 20 }, (_, n) => relayer.submit(tx(n + 1), 'a'));
@@ -394,7 +411,7 @@ test('relayer B1: a burst from one client without waiting for replies → only 3
   assert.deepEqual(relayer.submit(tx(31), 'a'), { error: 'rate-limited', retryAfterS: 50 * 60 }, 'confirmed: the rest of its hour');
 });
 
-test('relayer B1: while it has ONE submission in progress, the wait stays short', async () => {
+test('relayer: while it has ONE submission in progress, the wait stays short', async () => {
   const gates = [gate<Reply>(), gate<Reply>()];
   let i = 0;
   const { relayer } = setup({ limits: { faultsPerIpPerHour: 2 }, payer: { relay: () => gates[i++]!.promise } });
@@ -410,7 +427,7 @@ test('relayer B1: while it has ONE submission in progress, the wait stays short'
   assert.deepEqual(relayer.submit(tx(3), 'a'), RATE_LIMITED, 'both confirmed');
 });
 
-test('relayer B1: a confirmed strike counts in the current window even if accepted in the previous one', async () => {
+test('relayer: a confirmed strike counts in the current window even if accepted in the previous one', async () => {
   const hold = gate();
   let calls = 0;
   const { relayer, clock } = setup({ limits: { faultsPerIpPerHour: 2 }, hold: () => (calls++ === 1 ? hold.promise : Promise.resolve()) }, REJECTED);
@@ -430,7 +447,7 @@ test('relayer B1: a confirmed strike counts in the current window even if accept
   assert.ok('ticket' in relayer.submit(tx(4), 'a'), 'pasada esa hora, vuelve a poder');
 });
 
-test('relayer B1: the provisional strike is returned if the result is not a rejection', async () => {
+test('relayer: the provisional strike is returned if the result is not a rejection', async () => {
   for (const reply of [
     INCLUDED, { status: 200, body: { status: 'FailFallible', txHash: 'e' } }, { status: 200, body: { status: 'unknown', txHash: 'u', validUntil: T0 } },
     { status: 503, body: {} },
@@ -442,7 +459,7 @@ test('relayer B1: the provisional strike is returned if the result is not a reje
   }
 });
 
-test('relayer A1: a refused from the payer counts as a rejection (strike, and returns the global quota)', async () => {
+test('relayer: a refused from the payer counts as a rejection (strike, and returns the global quota)', async () => {
   const { relayer } = setup({ limits: { faultsPerIpPerHour: 1, globalPerHour: 1 } }, { status: 422, body: { error: 'fee-over-cap' } });
   relayer.submit(tx(1), 'a');
   await flush();
@@ -488,7 +505,7 @@ test('relayer: exactly 3 min before the ttl it is still sent', async () => {
   assert.deepEqual(sent, [tx(9), tx(1)]);
 });
 
-test('relayer A1: global hourly rejection cap → busy for everyone, without deserializing, until the hour ends', async () => {
+test('relayer: global hourly rejection cap → busy for everyone, without deserializing, until the hour ends', async () => {
   const { relayer, clock, parsed } = setup({ limits: { rejectedPerHour: 2 } }, REJECTED);
   for (const key of ['a', 'b']) {
     relayer.submit(tx(key.charCodeAt(0)), key);

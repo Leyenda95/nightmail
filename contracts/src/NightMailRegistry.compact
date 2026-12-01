@@ -10,8 +10,8 @@ import CompactStandardLibrary;
 // a private input and only its hash addressKey(name) becomes public. Accepted risk: someone watching
 // pending transactions can guess a common name from its addressKey and race to register it first; the
 // loser's transaction is rejected whole (guaranteed part only), so it pays no fee and its slot is not
-// spent. Role names (postmaster, abuse, admin…) are reserved on chain in the constructor; the app's
-// list is a superset, checked before proving. Alias keys are bound to the slot nullifier, so a replayed
+// spent. Role names (postmaster, abuse, admin…) are refused inside the proof (isReservedName); the
+// app's list is a superset, checked before proving. Alias keys are bound to the slot nullifier, so a replayed
 // transaction never blocks the victim. ctx (the contract address, read per circuit because
 // kernel.self() is zero in the constructor) makes nothing valid across deployments.
 // Hash separation: every preimage has a domain except aliasKey's, and all six lengths differ
@@ -26,7 +26,14 @@ import CompactStandardLibrary;
 //
 // The field list and struct shapes are final: circuits added later through the maintenance authority
 // cannot change them, and adding any field moves the state paths of the others (a test pins them).
-// Fields for planned expiry/renewal support and spares are therefore reserved now and left empty.
+// Fields for planned expiry/renewal support are therefore reserved now and left empty.
+//
+// Cost: registerMailbox and createAlias must run entirely in the guaranteed part of the transaction
+// (the relayer only relays those) under the chain's cost model, where every state node a transcript
+// reads or rewrites is expensive. Hence exactly 15 fields: up to 15 the compiler keeps them in one flat
+// array (one level less on every read and write than the former 21 fields in [6, 15] subarrays); a 16th
+// field would nest them again. There are no spare fields left, and the reserved names are checked in
+// the proof instead of in a ledger set (contracts/test/guaranteed.test.ts measures the budget).
 
 export enum Plan { free, paid }      // limits in slotLimit: free 1 mailbox + 2 aliases; paid 5 + 20
 export enum Kind { mailbox, alias }  // mailbox with a chosen name, or random alias
@@ -53,11 +60,6 @@ export ledger price: Uint<64>;                  // exact price of the paid bono 
 export ledger bonos: HistoricMerkleTree<20, Bytes<32>>;  // bono leaves (2^20); accepts past roots
 export ledger slotNullifiers: Set<Bytes<32>>;            // spent slots
 export ledger addresses: Map<Bytes<32>, AddressRecord>;  // addrKey -> address record
-export ledger reservedNames: Set<Bytes<32>>;            // addrKeys of role names nobody can register (fixed
-                                                         // in the constructor; position of the former
-                                                         // two-step reservations, so no path moves)
-export ledger spareCounter2: Counter;                    // spare (held the mailbox round before the
-                                                         // time-based reveal; kept so no path moves)
 // Reserved for expiry and slot recycling, empty for now:
 export ledger priceMonthly: Uint<64>;                     // per-period prices (not sealed)
 export ledger priceAnnual: Uint<64>;
@@ -65,11 +67,6 @@ export ledger period: Counter;                            // current period
 export ledger renewNullifiers: Set<Bytes<32>>;            // renewAddress
 export ledger addressPaidUntil: Map<Bytes<32>, Uint<32>>; // addrKey -> last paid period
 export ledger releasedSlots: HistoricMerkleTree<20, Bytes<32>>; // tree: recycle without revealing the slot
-// Spares (fields cannot be added after deployment):
-export ledger spareTree: HistoricMerkleTree<20, Bytes<32>>;
-export ledger spareSet: Set<Bytes<32>>;
-export ledger spareMap: Map<Bytes<32>, Bytes<32>>;
-export ledger spareCounter: Counter;
 // Price grace windows: a purchase started at the previous price is honoured. Maps a replaced price
 // to the block time (Unix seconds, exclusive) until which it is still accepted; written by setPrice.
 // Entries are never deleted: an expired one is simply invalid and is overwritten if that price is
@@ -88,23 +85,6 @@ constructor(opPk: Bytes<32>, color: Bytes<32>, bonoPrice: Uint<64>) {
   operatorPk = disclose(opPk);
   paymentColor = disclose(color);
   price = disclose(bonoPrice);
-  // Reserved role names (RFC 2142, certificate authority validation, mail system and our own): the app
-  // rejects them earlier with a longer list; these hold even for a client that skips that check.
-  reservedNames.insert(addressKey(pad(64, "postmaster")));
-  reservedNames.insert(addressKey(pad(64, "abuse")));
-  reservedNames.insert(addressKey(pad(64, "admin")));
-  reservedNames.insert(addressKey(pad(64, "administrator")));
-  reservedNames.insert(addressKey(pad(64, "root")));
-  reservedNames.insert(addressKey(pad(64, "hostmaster")));
-  reservedNames.insert(addressKey(pad(64, "webmaster")));
-  reservedNames.insert(addressKey(pad(64, "security")));
-  reservedNames.insert(addressKey(pad(64, "support")));
-  reservedNames.insert(addressKey(pad(64, "soporte")));
-  reservedNames.insert(addressKey(pad(64, "info")));
-  reservedNames.insert(addressKey(pad(64, "noreply")));
-  reservedNames.insert(addressKey(pad(64, "no-reply")));
-  reservedNames.insert(addressKey(pad(64, "mailer-daemon")));
-  reservedNames.insert(addressKey(pad(64, "nightmail")));
 }
 
 // --- Witnesses ---------------------------------------------------------------------------------------
@@ -177,6 +157,17 @@ export pure circuit aliasKey(encPk: Bytes<32>, authPk: Bytes<32>, slotNul: Bytes
   return persistentHash<Vector<3, Bytes<32>>>([encPk, authPk, slotNul]);
 }
 
+// Reserved role names (RFC 2142, certificate authority validation, mail system and our own), checked
+// inside the proof against the private name. The app rejects them earlier with a longer list; these
+// hold even for a client that skips that check.
+export pure circuit isReservedName(name: Bytes<64>): Boolean {
+  return name == pad(64, "postmaster") || name == pad(64, "abuse") || name == pad(64, "admin") ||
+    name == pad(64, "administrator") || name == pad(64, "root") || name == pad(64, "hostmaster") ||
+    name == pad(64, "webmaster") || name == pad(64, "security") || name == pad(64, "support") ||
+    name == pad(64, "soporte") || name == pad(64, "info") || name == pad(64, "noreply") ||
+    name == pad(64, "no-reply") || name == pad(64, "mailer-daemon") || name == pad(64, "nightmail");
+}
+
 // --- Internal --------------------------------------------------------------------------------------
 circuit ctx(): Bytes<32> {
   return ctxOf(kernel.self());
@@ -239,8 +230,8 @@ export circuit buyBono(coin: ShieldedCoinInfo, id: Bytes<32>): [] {
 export circuit registerMailbox(name: Bytes<64>, encPk: Bytes<32>, authPk: Bytes<32>,
                                nameCipher: Bytes<104>): [] {
   const nul = checkSlot(Kind.mailbox);
+  assert(!isReservedName(name), "Name reserved"); // in the proof: no ledger read, nothing disclosed
   const key = disclose(addressKey(name));
-  assert(!reservedNames.member(key), "Name reserved");
   assert(!addresses.member(key), "Address taken");
   slotNullifiers.insert(nul);
   addresses.insert(key, AddressRecord {

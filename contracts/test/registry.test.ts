@@ -252,11 +252,15 @@ test('registering without a bono, with another user path or a leaf from another 
 const RESERVED = ['postmaster', 'abuse', 'admin', 'administrator', 'root', 'hostmaster', 'webmaster', 'security',
   'support', 'soporte', 'info', 'noreply', 'no-reply', 'mailer-daemon', 'nightmail'];
 
-test('the constructor reserves the role names on chain: exactly those, by addressKey', async () => {
-  const c = await deploy();
-  const v = c.view();
-  assert.equal(v.reservedNames.size(), BigInt(RESERVED.length));
-  for (const name of RESERVED) assert.ok(v.reservedNames.member(pc.addressKey(nameBytes(name))), name);
+test('the proof refuses exactly the role names (isReservedName), whatever the client checked before', () => {
+  for (const name of RESERVED) assert.equal(pc.isReservedName(nameBytes(name)), true, name);
+  for (const name of ['postmaster2', 'admins', 'roo', 'info.x', 'nightmai', 'ana', 'Postmaster']) {
+    assert.equal(pc.isReservedName(nameBytes(name)), false, name);
+  }
+  // Only the zero-padded 64-byte form counts: a trailing byte makes it another name.
+  const padded = nameBytes('admin');
+  padded[63] = 1;
+  assert.equal(pc.isReservedName(padded), false);
 });
 
 test('registering a reserved name is rejected and does not spend the slot; another name still works', async () => {
@@ -512,20 +516,20 @@ function fieldPaths(): Record<string, number[]> {
 }
 
 test('the path of each field in the state is the deployment one: adding a field, even at the end, changes them', async () => {
-  // The compiler splits the 21 fields into two subarrays, [6, 15] (with 18 fields it was [3, 15] and
-  // `bonos` sat at [1, 0]). A circuit added later through the maintenance authority must be compiled
-  // with this exact field list; if this test fails, the contract no longer matches the deployed one.
+  // Exactly 15 fields: the compiler keeps up to 15 in one flat array, so every access is one level
+  // shallower (and cheaper) than with the former 21 fields in [6, 15] subarrays. A 16th field would
+  // nest them again. A circuit added later through the maintenance authority must be compiled with this
+  // exact field list; if this test fails, the contract no longer matches the deployed one.
   const c = await deploy();
-  assert.deepEqual(c.stateShape(), [6, 15]);
-  const first = ['operatorPk', 'paymentColor', 'price', 'bonos', 'slotNullifiers', 'addresses'];
-  const second = ['reservedNames', 'spareCounter2', 'priceMonthly', 'priceAnnual', 'period', 'renewNullifiers', 'addressPaidUntil',
-    'releasedSlots', 'spareTree', 'spareSet', 'spareMap', 'spareCounter', 'oldPrices', 'oldPricesMonthly', 'oldPricesAnnual'];
-  const expected = Object.fromEntries([...first.map((f, i) => [f, [0, i]]), ...second.map((f, i) => [f, [1, i]])]);
+  assert.equal(c.stateShape(), 15);
+  const fields = ['operatorPk', 'paymentColor', 'price', 'bonos', 'slotNullifiers', 'addresses', 'priceMonthly', 'priceAnnual',
+    'period', 'renewNullifiers', 'addressPaidUntil', 'releasedSlots', 'oldPrices', 'oldPricesMonthly', 'oldPricesAnnual'];
+  const expected = Object.fromEntries(fields.map((f, i) => [f, [i]]));
   assert.deepEqual(fieldPaths(), expected);
   assert.deepEqual(Object.keys(c.view()).sort(), Object.keys(expected).sort(), 'not one field more or less');
 });
 
-test('the reserved and spare fields exist from deployment and stay empty', async () => {
+test('the reserved fields exist from deployment and stay empty', async () => {
   const c = await deploy();
   const v = c.view();
   assert.equal(v.period, 0n);
@@ -536,9 +540,4 @@ test('the reserved and spare fields exist from deployment and stay empty', async
   assert.equal(v.renewNullifiers.size(), 0n);
   assert.equal(v.addressPaidUntil.size(), 0n);
   assert.equal(v.releasedSlots.firstFree(), 0n);
-  assert.equal(v.spareTree.firstFree(), 0n);
-  assert.equal(v.spareSet.size(), 0n);
-  assert.equal(v.spareMap.size(), 0n);
-  assert.equal(v.spareCounter, 0n);
-  assert.equal(v.spareCounter2, 0n);
 });

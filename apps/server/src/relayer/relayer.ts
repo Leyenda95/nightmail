@@ -97,6 +97,12 @@ const rateLimited = (retryAfterS: number): Refused => ({ error: 'rate-limited', 
 const RATE_LIMITED = rateLimited(HOUR_S);
 const BUSY: Refused = { error: 'busy', retryAfterS: BUSY_RETRY_S };
 const seconds = (ms: number) => Math.max(1, Math.ceil(ms / 1000));
+/** Loggable reason of a refusal: fixed words only (the error, the not-relayable reason, the retry delay). */
+export function refusalText(r: Refused): string {
+  if (r.error === 'not-relayable') return `not-relayable (${r.reason})`;
+  if (r.error === 'rate-limited' || r.error === 'busy') return `${r.error} (retry in ${r.retryAfterS} s)`;
+  return r.error;
+}
 
 /**
  * How an outcome is charged: never sent costs no quota; a rejection (node or payer) refunds the global quota
@@ -234,6 +240,12 @@ export class Relayer {
   }
 
   submit(txHex: string, clientKey: string): SubmitResult {
+    const result = this.decide(txHex, clientKey);
+    if ('error' in result) this.log.info(`relayer: refused, ${refusalText(result)}`); // never the client or the ticket
+    return result;
+  }
+
+  private decide(txHex: string, clientKey: string): SubmitResult {
     const time = this.now();
     this.purge(time);
     if (!wellFormedHex(txHex)) return { error: 'bad-request' };

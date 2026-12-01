@@ -30,7 +30,9 @@ function compile(text: string, file: string, out: string): string | null {
 }
 
 function testsPass(): boolean {
-  return spawnSync('node', ['--test', 'test/*.test.ts'], { cwd: PKG, encoding: 'utf8' }).status === 0;
+  // NIGHTMAIL_MUTANTS: the cost test skips its large registries (minutes per run, and no logic mutant needs them).
+  const env = { ...process.env, NIGHTMAIL_MUTANTS: '1' };
+  return spawnSync('node', ['--test', 'test/*.test.ts'], { cwd: PKG, encoding: 'utf8', env }).status === 0;
 }
 
 let failures = 0;

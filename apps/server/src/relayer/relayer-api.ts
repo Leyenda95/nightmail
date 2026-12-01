@@ -84,7 +84,8 @@ class RelayerApi {
 
   private submit(body: Record<string, unknown>, key: string): Reply {
     const tx = onlyString(body, 'tx');
-    return tx === undefined ? BAD_REQUEST : submitReply(this.deps.relayer.submit(tx, key));
+    if (tx === undefined) this.deps.log.info('relayer: refused, bad-request (body)');
+    return tx === undefined ? BAD_REQUEST : submitReply(this.deps.relayer.submit(tx, key)); // the relayer logs its refusals
   }
 
   private status(body: Record<string, unknown>): Reply {
@@ -96,13 +97,17 @@ class RelayerApi {
 
   private async dispatch(req: IncomingMessage, kind: RouteKind, key: string): Promise<Reply> {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
+    if (!body.ok && kind === 'submit') this.deps.log.info(`relayer: refused, unreadable body (HTTP ${body.reply.status})`);
     if (!body.ok) return body.reply;
     return kind === 'status' ? this.status(body.value) : this.submit(body.value, key);
   }
 
   private async route(req: IncomingMessage): Promise<Reply> {
     const key = this.clientKey(req);
-    if (!this.perIpAll.hit(key, this.now())) return retryReply(429, 'rate-limited', Math.ceil(this.limits.perIpAll.windowMs / 1000));
+    if (!this.perIpAll.hit(key, this.now())) {
+      this.deps.log.info('relayer: refused, rate-limited (all requests)');
+      return retryReply(429, 'rate-limited', Math.ceil(this.limits.perIpAll.windowMs / 1000));
+    }
     const kind = ROUTES.get(req.url ?? '');
     if (!kind) return NOT_FOUND;
     return req.method === 'POST' ? this.dispatch(req, kind, key) : METHOD_NOT_ALLOWED;
