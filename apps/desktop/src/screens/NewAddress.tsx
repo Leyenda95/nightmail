@@ -2,7 +2,7 @@
 // (from `get_plan`), the real stage while it is created and, if none remains, the notice that explains it before
 // failing.
 import { useState } from 'react';
-import { explainAfterSync, slotsLeft, quotaNotice } from '../addresses.ts';
+import { createDisabled, explainAfterSync, slotsLeft, quotaNotice } from '../addresses.ts';
 import { api, nextOp } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import type { NameCheck } from '../bindings/NameCheck.ts';
@@ -120,6 +120,7 @@ export function NewAddress({ events, plan, suffix, onStart, onCreated, onChanged
   }
 
   const now = busy ? doing : null;
+  const creating = now === 'mailbox' || now === 'alias' ? now : null;
   const progress = now !== null && op !== null ? events.progress[op] : undefined;
   const stage = progress ? progressParts(progress) : null;
   const stageView = stage && (
@@ -163,7 +164,7 @@ export function NewAddress({ events, plan, suffix, onStart, onCreated, onChanged
           <button
             type="button"
             className="button button-medium button-solid-norm nm-btn"
-            disabled={mailboxFull || empty}
+            disabled={createDisabled('mailbox', creating, mailboxFull || empty)}
             aria-busy={now === 'mailbox' || undefined}
             onClick={() => void create('mailbox', (o) => api.createMailbox(name, o))}
           >
@@ -184,7 +185,7 @@ export function NewAddress({ events, plan, suffix, onStart, onCreated, onChanged
           <button
             type="button"
             className="button button-medium button-outline-weak nm-btn"
-            disabled={aliasFull}
+            disabled={createDisabled('alias', creating, aliasFull)}
             aria-busy={now === 'alias' || undefined}
             onClick={() => void create('alias', (o) => api.createAlias(o))}
           >

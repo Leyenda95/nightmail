@@ -16,6 +16,7 @@ import { describeError } from '../errors.ts';
 import { formatReceived, formatShortDate } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { stepRow } from '../inbox.ts';
+import { READER_ENTRY, useEntrance } from '../motion.ts';
 import { panes, plainEscape, SENT_TITLE_ID } from '../nav.ts';
 import { classes } from '../pieces.ts';
 import { usePrefs, type Layout } from '../prefs.ts';
@@ -115,8 +116,7 @@ function List({ list, openId, hidden, resizable, onOpen, onRefresh }: ListProps)
   const messages = list.messages ?? [];
   const ids = messages.map((m) => m.id);
   const capped = list.total !== null && list.total > messages.length;
-  // Reading the list again is local and instant: the icon makes its minimum turn. It is decoration, not a wait
-  // indicator, so it stays still with reduced motion.
+  // Reading the list again is local and instant: the icon makes its minimum turn.
   const spin = useSpin();
   return (
     <section className="nm-lista" aria-label={words.listLabel} hidden={hidden}>
@@ -136,7 +136,7 @@ function List({ list, openId, hidden, resizable, onOpen, onRefresh }: ListProps)
             onRefresh();
           }}
         >
-          <Icon name="arrows-rotate" className={classes('nm-ic', spin.spinning && 'nm-fila__gira keep-motion')} />
+          <Icon name="arrows-rotate" className={classes('nm-ic', spin.spinning && 'nm-fila__gira')} />
           <span className="sr-only">{words.refresh}</span>
         </button>
       </header>
@@ -249,6 +249,7 @@ function SentReader({ id, backToList, onClose, onChanged, onDeleted }: ReaderPro
   useEffect(() => {
     lector.current?.focus();
   }, []);
+  const entrance = useEntrance(READER_ENTRY);
 
   async function act<T>(fn: () => Promise<T>): Promise<T | undefined> {
     // The buttons are not disabled meanwhile (focus would be lost): a second press does nothing.
@@ -281,7 +282,13 @@ function SentReader({ id, backToList, onClose, onChanged, onDeleted }: ReaderPro
   const summary = detail?.summary ?? null;
   const loaded = detail !== null || loadError !== null;
   return (
-    <article ref={lector} className="nm-lector" aria-label={words.readerLabel} tabIndex={-1}>
+    <article
+      ref={lector}
+      className={classes('nm-lector', entrance.entering && 'nm-lector--entra')}
+      aria-label={words.readerLabel}
+      tabIndex={-1}
+      onAnimationEnd={entrance.onAnimationEnd}
+    >
       <div className={backToList ? 'nm-lector__barra nm-lector__barra--volver' : 'nm-lector__barra'}>
         {loaded && (
           <button type="button" className="button button-small button-outline-weak nm-btn" onClick={() => setConfirming(true)}>

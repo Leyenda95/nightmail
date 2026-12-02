@@ -2,9 +2,10 @@
 // to the control by `htmlFor` and the messages by `aria-describedby`; an error also marks the control with
 // `aria-invalid` and carries an icon, so it does not depend on colour alone. The base stylesheet draws the error border on
 // `.field`; `.textarea` lacks it and `styles/app.css` supplies it.
-import { useId, useState } from 'react';
+import { useId, useState, type AnimationEvent } from 'react';
 import { t } from '../i18n/index.ts';
-import { describedBy } from '../pieces.ts';
+import { SHAKE_ANIMATION } from '../motion.ts';
+import { classes, describedBy } from '../pieces.ts';
 import { Icon } from './Icon.tsx';
 
 interface ControlProps {
@@ -31,6 +32,8 @@ interface Props extends ControlProps {
   error?: string | null;
   /** Confirmation ("... está disponible"). */
   ok?: string | null;
+  /** Each new value shakes the field once (a wrong password: `wrongPasswordShake`); `undefined`, still. */
+  shake?: number;
 }
 
 /** What ties the control to its label and messages. */
@@ -69,12 +72,18 @@ function Control({ value, onChange, type = 'text', multiline = false, suffix, pl
   );
 }
 
-export function Campo({ label, id: fixedId, help, error, ok, ...control }: Props) {
+export function Campo({ label, id: fixedId, help, error, ok, shake, ...control }: Props) {
   const generated = useId();
   const id = fixedId ?? generated;
   const ids = { help: `${id}-ayuda`, error: `${id}-error`, ok: `${id}-ok` };
+  // The shake plays for each value it has not played yet; the value it had on mounting does not shake.
+  const [played, setPlayed] = useState(shake);
+  const shaking = shake !== undefined && shake !== played;
+  const onAnimationEnd = (e: AnimationEvent<HTMLDivElement>) => {
+    if (e.target === e.currentTarget && e.animationName === SHAKE_ANIMATION) setPlayed(shake);
+  };
   return (
-    <div className="nm-campo">
+    <div className={classes('nm-campo', shaking && 'nm-campo--sacude')} onAnimationEnd={shaking ? onAnimationEnd : undefined}>
       <label className="nm-campo__label" htmlFor={id}>
         {label}
       </label>

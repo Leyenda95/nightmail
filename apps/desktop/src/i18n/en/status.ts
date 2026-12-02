@@ -119,7 +119,6 @@ export default {
     bonoTitle: (paid: boolean): string => `${paid ? PAID_PLAN : 'Free'} voucher`,
     confirmed: 'Confirmed.',
     pending: 'pending',
-    usableFrom: (at: string): string => `Can be used from ${at}`,
     cancel: 'Cancel',
     cancelPaid: {
       label: (title: string): string => `Cancel the pending payment for the ${bonoInSentence(title)}`,
@@ -154,7 +153,7 @@ export default {
       no: 'Cancel',
     },
     abandonButton: 'Abandon',
-    seeMail: (address: string): string => `See mail for ${inSentence(address)}`,
+    copyAddress: (address: string): string => `Copy ${inSentence(address)}`,
     abandonAddress: (address: string): string => `Abandon ${inSentence(address)}`,
     abandoned: 'Address abandoned.',
     abandonNote: "When you abandon an address, the slot in your plan isn't freed.",

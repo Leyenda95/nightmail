@@ -125,7 +125,7 @@ test('app.css: endless pulsing is smooth (no steps) and stops with data-quieto',
   assert.deepEqual(loops.sort(), ['.nm-espera__gira', '.nm-fila__gira', '.nm-luz--late', '.nm-luz--trabaja', '.nm-noche__luz', '.nm-noche__tuya']);
   const still = /:root\[data-quieto\] \.nm-luz:not\(\.nm-luz--trabaja\),\s*:root\[data-quieto\] \.nm-noche__luz,\s*:root\[data-quieto\] \.nm-noche__tuya \{ animation-play-state: paused; \}/;
   assert.match(css, still);
-  // The working light (pending dot): continuous curve, not steps; always moves (keep-motion).
+  // The working light (pending dot): continuous curve, not steps; always moves.
   assert.match(css, /^\.nm-luz--trabaja \{ animation: nm-latido-fluido 1\.4s ease-in-out infinite; will-change: opacity; \}/m);
   // The wait icon's smooth spin: continuous (no steps).
   assert.match(css, /^\.nm-espera__gira \{ animation: nm-gira 1s linear infinite; \}/m);
@@ -159,32 +159,20 @@ test('reduced motion is not honoured anywhere: no @media in app.css and the base
   // Windows without "Efectos de animación" turns into `prefers-reduced-motion` in WebView2; the motion stays.
   const css = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   assert.doesNotMatch(css, /prefers-reduced-motion/);
-  // The base stylesheet's `_media.scss` block (every animation and transition at ~0 except `.keep-motion`) is removed
+  // The base stylesheet's `_media.scss` block (every animation and transition at ~0) is removed
   // from base.scss's output at build time, next to its @font-face rules.
   const vite = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8');
   assert.match(vite, /root\.walkAtRules\('media', \(rule\) => \{\s*if \(rule\.params\.includes\('prefers-reduced-motion'\)\) rule\.remove\(\)/);
   assert.match(vite, /postcss: \{ plugins: \[trimBase\] \}/);
 });
 
-test('the wait indicators carry keep-motion (harmless now, kept consistent) and no decorative one', () => {
+test('no file carries the inert keep-motion class any more (reduced motion is never honoured)', () => {
   const read = (f: string) => readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8');
-  const icon = read('components/Icon.tsx');
-  assert.ok(icon.includes("name === 'espera' ? 'nm-espera__gira keep-motion '"), 'wait icon');
-  assert.ok(read('components/Sidebar.tsx').includes("spinning && 'nm-fila__gira keep-motion'"), 'Actualizar spinner');
-  const luz = read('components/Luz.tsx');
-  assert.ok(luz.includes("mode === 'trabaja' ? ' keep-motion' : ''"), 'working light');
-  assert.ok(luz.includes('luzClass(mode, rhythm) + keep'), 'the class is added to the light');
-  // The front screen's slogans also fade with reduced motion (only the slogan).
-  const welcome = read('screens/Welcome.tsx');
-  assert.ok(welcome.includes("className={i === index ? 'nm-lema keep-motion nm-lema--visible' : 'nm-lema keep-motion'}"), 'lema');
-  assert.equal((welcome.match(/keep-motion/g) ?? []).length, 2, 'in Welcome only the slogan (visible and not visible)');
-  // Only those files carry it: no light or decorative ornament.
   const all = ['components', 'screens'].flatMap((d) => readdirSync(new URL(`../src/${d}`, import.meta.url)).map((f) => `${d}/${f}`)).concat(['App.tsx', 'pieces.ts']);
-  const withKeep = all.filter((f) => /\.tsx?$/.test(f) && read(f).includes('keep-motion')).sort();
-  // The refresh buttons of the lists turn like the sidebar's while they work (spin.test.ts).
-  assert.deepEqual(withKeep, ['components/Icon.tsx', 'components/Luz.tsx', 'components/Sidebar.tsx', 'screens/Inbox.tsx', 'screens/Sent.tsx', 'screens/Welcome.tsx']);
-  assert.ok(read('screens/Sent.tsx').includes("spin.spinning && 'nm-fila__gira keep-motion'"), 'Enviados spinner, like the others');
-  assert.equal((icon.match(/keep-motion/g) ?? []).length, 1);
+  assert.deepEqual(all.filter((f) => /\.tsx?$/.test(f) && read(f).includes('keep-motion')), []);
+  assert.ok(read('components/Icon.tsx').includes("name === 'espera' ? 'nm-espera__gira ' : ''"), 'wait icon');
+  assert.ok(read('components/Sidebar.tsx').includes("spinning && 'nm-fila__gira'"), 'Actualizar spinner');
+  assert.ok(read('screens/Sent.tsx').includes("spin.spinning && 'nm-fila__gira'"), 'Enviados spinner, like the others');
 });
 
 test('app.css: the slogan fades with a transition', () => {
@@ -203,7 +191,7 @@ function keyframes() {
 
 test('app.css motion: entries move only transform and opacity, once (no loop), with the brand tokens', () => {
   const { css, frames } = keyframes();
-  const entries = ['nm-vista-entra', 'nm-dialogo-entra', 'nm-fundido-entra', 'nm-menu-entra', 'nm-aviso-baja', 'nm-num-salta', 'nm-num-onda', 'nm-noche-asoma', 'nm-noche-llega'];
+  const entries = ['nm-vista-entra', 'nm-dialogo-entra', 'nm-fundido-entra', 'nm-menu-entra', 'nm-aviso-baja', 'nm-num-salta', 'nm-num-onda', 'nm-noche-asoma', 'nm-noche-llega', 'nm-brota', 'nm-fundido-sale', 'nm-sacude', 'nm-fila-baja'];
   for (const name of entries) {
     const body = frames.get(name);
     assert.ok(body, `@keyframes ${name}`);
@@ -245,15 +233,45 @@ test('app.css motion: entries move only transform and opacity, once (no loop), w
   assert.match(css, /animation: nm-num-onda 600ms var\(--nm-curva-sale\) 110ms;/);
 });
 
+test('app.css motion: the polish batch (copy, reader, notices, fresh address, shake, arrivals, first rows)', () => {
+  const { css, frames } = keyframes();
+  // #6 the check springs in, the status fades in; #12 the box's mark springs in, the radio ring and the row box fade.
+  assert.equal(frames.get('nm-brota'), ' from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: none; } ');
+  assert.match(css, /^\.nm-copiar__hecho \{ animation: nm-brota 220ms var\(--nm-curva-muelle\); \}/m);
+  assert.match(css, /^\.nm-copiar__dice \{ animation: nm-fundido-entra /m);
+  assert.match(css, /^\.nm-casilla__caja > \.nm-ic \{ animation: nm-brota var\(--nm-mov-rapido\) var\(--nm-curva-muelle\); \}/m);
+  // The radio's ring narrows from covering it whole to the checked 3 px: the dot grows from the centre.
+  assert.match(css, /^\.nm-eleccion input \{ box-shadow: inset 0 0 0 0\.5rem var\(--background-norm\); transition: box-shadow var\(--nm-mov-rapido\) var\(--nm-curva-suave\); \}/m);
+  assert.match(css, /\.nm-eleccion input:checked \{[^}]*box-shadow: inset 0 0 0 3px var\(--background-norm\);/);
+  assert.match(css, /^\.nm-casilla--fila \{ transition: opacity var\(--nm-mov-rapido\) var\(--nm-curva-suave\); \}/m);
+  // #7 the reader enters like a view.
+  assert.match(css, /^\.nm-lector--entra \{ animation: nm-vista-entra var\(--nm-mov-vista\) var\(--nm-curva-vista\); \}/m);
+  // #8 event notices come down and fade out (180 ms, like the sent card), and stay gone (forwards) until removed.
+  assert.match(css, /^\.nm-aviso--evento \{ animation: nm-aviso-baja var\(--nm-mov-medio\) var\(--nm-curva-sale\); \}/m);
+  assert.match(css, /^\.nm-aviso--evento\.nm-aviso--sale \{ animation: nm-fundido-sale 180ms var\(--nm-curva-va\) forwards; \}/m);
+  // #9 the fresh address: the tag after 150 ms, the row's glow only on the opacity of a layer.
+  assert.match(css, /^\.nm-tag--brota \{ animation: nm-brota 220ms var\(--nm-curva-muelle\) 150ms backwards; \}/m);
+  assert.match(css, /\.nm-filas > li\.nm-filas--recien::after \{[^}]*background: rgb\(var\(--nm-luz-rgb\) \/ 0\.12\);[^}]*opacity: 0;[^}]*animation: nm-fundido-sale 1200ms/);
+  // #10 the shake: sideways, smaller each time.
+  assert.match(css, /^\.nm-campo--sacude \{ animation: nm-sacude 400ms /m);
+  assert.deepEqual([...(frames.get('nm-sacude') ?? '').matchAll(/translateX\((-?\d+)px\)/g)].map((m) => Number(m[1])), [-6, 6, -4, 4, -2, 2]);
+  // #11 arrivals drop 6 px and the dot flashes like the light.
+  assert.equal(frames.get('nm-fila-baja'), ' from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } ');
+  assert.match(css, /^\.nm-msgs__fila--llega \{ animation: nm-fila-baja 260ms var\(--nm-curva-sale\); \}/m);
+  assert.match(css, /^\.nm-msgs__fila--llega > \.nm-msg--nuevo::before \{ animation: nm-destello /m);
+  // #13 the first rows, one step (`--nm-escalon`) after another.
+  assert.match(css, /^\.nm-escalona > li \{ animation: nm-menu-entra var\(--nm-mov-medio\) var\(--nm-curva-sale\) calc\(var\(--nm-i, 0\) \* var\(--nm-escalon\)\) backwards; \}/m);
+});
+
 test('app.css motion: every motion token of the brand is used (no dead tokens)', () => {
   const { css } = keyframes();
   const tokens = readFileSync(new URL('../../../design/brand/tokens.css', import.meta.url), 'utf8');
   const motion = [...tokens.matchAll(/(--nm-(?:mov|curva|escalon)[\w-]*):/g)].map((m) => m[1]);
-  assert.deepEqual(motion, ['--nm-mov-pulsar', '--nm-mov-rapido', '--nm-mov-medio', '--nm-mov-vista', '--nm-mov-escena', '--nm-curva-sale', '--nm-curva-vista', '--nm-curva-va', '--nm-curva-suave', '--nm-curva-muelle']);
+  assert.deepEqual(motion, ['--nm-mov-pulsar', '--nm-mov-rapido', '--nm-mov-medio', '--nm-mov-vista', '--nm-mov-escena', '--nm-escalon', '--nm-curva-sale', '--nm-curva-vista', '--nm-curva-va', '--nm-curva-suave', '--nm-curva-muelle']);
   for (const token of motion) assert.ok(css.includes(`var(${token})`), `${token} is used`);
   // And the other way round: every motion token used exists. An undefined one makes the whole `animation` declaration
   // invalid, and the animation silently does not run (it happened to the sent card's fade-out, `--nm-curva-entra`).
-  const used = new Set([...css.matchAll(/var\((--nm-(?:mov|curva)[\w-]*)\)/g)].map((m) => m[1]));
+  const used = new Set([...css.matchAll(/var\((--nm-(?:mov|curva|escalon)[\w-]*)\)/g)].map((m) => m[1]));
   for (const token of used) assert.ok(motion.includes(token), `${token} is defined in tokens.css`);
 });
 

@@ -74,7 +74,6 @@ export default {
   addresses: {
     new: 'nuevo',
     createdOn: (day: string): string => `Creado el ${day}`,
-    seeMail: 'Ver correo',
     createdBold: 'Dirección creada.',
     createdRest: ' Ya puede recibir correo. Nadie puede relacionarla con tus otras direcciones.',
   },

@@ -9,12 +9,13 @@ import type { PlanView } from '../bindings/PlanView.ts';
 import type { Quota } from '../bindings/Quota.ts';
 import type { WalletView } from '../bindings/WalletView.ts';
 import { Aviso } from '../components/Aviso.tsx';
+import { Cifra } from '../components/Cifra.tsx';
 import { Dialogo } from '../components/Dialogo.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { Progreso } from '../components/Progreso.tsx';
 import { Tag } from '../components/Tag.tsx';
 import { useMidnightGate, type Needs } from '../health.ts';
-import { bonoParts, cannotPay, offerTitle, planKind, type BonoParts, type PlanKind } from '../payment.ts';
+import { bonoParts, cannotPay, offerTitle, planKind, shownBonos, type BonoParts, type PlanKind } from '../payment.ts';
 import { stillPendingText } from '../pending.ts';
 import { progressParts } from '../progress.ts';
 import { quotaPercent } from '../sidebar.ts';
@@ -45,31 +46,11 @@ function AbandonDialog({ text, disabled, onYes, onNo }: { text: NonNullable<Bono
   );
 }
 
-const nowSecs = () => Math.floor(Date.now() / 1000);
-/** The longest delay `setTimeout` accepts (~24.8 days); beyond it, it is scheduled again. */
-const MAX_DELAY_MS = 2 ** 31 - 1;
-
-/**
- * The current time (in seconds), re-read when `target` arrives: "Se podrá usar a partir del..." disappears
- * on time without remounting the row. A single timer, up to that time and no further.
- */
-function useNowUntil(target: number | null): number {
-  const [now, setNow] = useState(nowSecs);
-  useEffect(() => {
-    if (target == null || now >= target) return;
-    const ms = Math.min(Math.max(0, target * 1000 - Date.now()) + 250, MAX_DELAY_MS);
-    const id = setTimeout(() => setNow(nowSecs()), ms);
-    return () => clearTimeout(id);
-  }, [target, now]);
-  return now;
-}
-
 /** A bono; if it did not reach the tree, it can be abandoned to pay another way. */
 function BonoRow({ b, disabled, onChanged }: { b: BonoView; disabled: boolean; onChanged: () => void }) {
   const [confirming, setConfirming] = useState(false);
   const { busy, error, code, run } = useAction();
-  const now = useNowUntil(b.usableAt);
-  const parts = bonoParts(b, now);
+  const parts = bonoParts(b);
 
   async function forget() {
     setConfirming(false);
@@ -90,7 +71,6 @@ function BonoRow({ b, disabled, onChanged }: { b: BonoView; disabled: boolean; o
           <span>{parts.title}</span>
           {parts.state && <Tag tone={parts.tone}>{parts.state}</Tag>}
         </div>
-        {parts.wait && <div className="nm-filas__sub">{parts.wait}</div>}
       </div>
       {parts.abandon && (
         <button
@@ -149,7 +129,7 @@ function PlanCard({ plan, kind, disabled, onChanged }: { plan: PlanView; kind: P
       </div>
       <hr className="nm-separador" />
       <ul className="nm-filas">
-        {plan.bonos.map((b) => (
+        {shownBonos(plan.bonos).map((b) => (
           <BonoRow key={`${b.n}/${b.k}`} b={b} disabled={disabled} onChanged={onChanged} />
         ))}
       </ul>
@@ -179,7 +159,9 @@ function QuoteBox({ quote, busy, disabled, onConfirm, onCancel }: QuoteBoxProps)
         <dt>{t().screensPlan.plan.price}</dt>
         <dd className="text-monospace">{t().screensPlan.plan.amount(quote.price)}</dd>
         <dt>{t().screensPlan.plan.balance}</dt>
-        <dd className="text-monospace">{t().screensPlan.plan.amount(quote.wallet.token)}</dd>
+        <dd className="text-monospace">
+          <Cifra value={quote.wallet.token} format={(units) => t().screensPlan.plan.amount(units)} />
+        </dd>
       </dl>
       {blocked ? (
         <Aviso tone="atencion">
@@ -248,7 +230,8 @@ function PaidOption({ quote, busy, disabled, onAskPrice, onConfirm, onCancel, on
   );
 }
 
-function FreeOption({ disabled, onFree }: { disabled: boolean; onFree: () => void }) {
+/** The free plan. `status` (progress and error) is shown here only when the free plan is the one requested. */
+function FreeOption({ disabled, onFree, status }: { disabled: boolean; onFree: () => void; status: ReactNode }) {
   return (
     <div className="nm-opcion">
       <div className="nm-opcion__cab">
@@ -259,6 +242,7 @@ function FreeOption({ disabled, onFree }: { disabled: boolean; onFree: () => voi
           {t().screensPlan.plan.requestFree}
         </button>
       </div>
+      {status}
     </div>
   );
 }
@@ -310,6 +294,8 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
   /** Contract price the user is looking at to confirm (only that amount is paid) and the wallet. */
   const [quote, setQuote] = useState<Quote | null>(null);
   const [usesWallet, setUsesWallet] = useState(false);
+  /** The plan last requested: the progress and errors are shown under it. */
+  const [requested, setRequested] = useState<'free' | 'paid'>('paid');
   const { busy, error, code, run, setError } = useAction(onBusy);
   const midnight = useMidnightGate();
   const disabled = busy || otherBusy;
@@ -355,8 +341,9 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
 
   /** Can it start? Before calling `api.*` it is checked that Midnight answers; if not, nothing starts and the
    *  price being viewed stays valid. */
-  async function canStart(needs: Needs): Promise<boolean> {
+  async function canStart(needs: Needs, target: 'free' | 'paid'): Promise<boolean> {
     if (disabled || midnight.checking) return false;
+    setRequested(target);
     const cancelsBefore = cancels.current;
     const ok = await midnight.gate(needs);
     if (!ok) setError(null);
@@ -368,8 +355,8 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
     setQuote(null);
   }
 
-  async function buy(action: (op: number) => Promise<unknown>, needs: Needs) {
-    if (!(await canStart(needs))) return;
+  async function buy(action: (op: number) => Promise<unknown>, needs: Needs, target: 'free' | 'paid') {
+    if (!(await canStart(needs, target))) return;
     const myOp = nextOp();
     setOp(myOp);
     let wasBusy = false;
@@ -391,7 +378,7 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
   }
 
   async function askPrice() {
-    if (!(await canStart('red'))) return;
+    if (!(await canStart('red', 'paid'))) return;
     const myOp = nextOp();
     setOp(myOp);
     const got = await run(async () => ({ price: await api.getPrice(), wallet: await api.walletInfo(myOp) }));
@@ -420,19 +407,23 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
       <ErrorAviso message={error} code={code} />
     </>
   );
+  // Under the free plan only while it is on screen (with no plan yet); otherwise where the paid plan's status goes.
+  const underFree = kind === 'none' && requested === 'free';
   return (
     <>
       {plan && plan.bonos.length > 0 && <PlanCard plan={plan} kind={kind} disabled={disabled} onChanged={load} />}
-      <Offer kind={kind} status={status}>
-        {kind === 'none' && <FreeOption disabled={disabled} onFree={() => buy((o) => api.getFreePlan(o), 'red')} />}
+      <Offer kind={kind} status={underFree ? null : status}>
+        {kind === 'none' && (
+          <FreeOption disabled={disabled} onFree={() => buy((o) => api.getFreePlan(o), 'red', 'free')} status={underFree ? status : null} />
+        )}
         <PaidOption
           quote={quote}
           busy={busy}
           disabled={disabled}
           onAskPrice={() => withWallet(askPrice)}
-          onConfirm={(price) => withWallet(() => buy((o) => api.payShielded(price, o), 'pruebas'))}
+          onConfirm={(price) => withWallet(() => buy((o) => api.payShielded(price, o), 'pruebas', 'paid'))}
           onCancel={cancelQuote}
-          onFiat={() => buy((o) => api.payFiat(o), 'red')}
+          onFiat={() => buy((o) => api.payFiat(o), 'red', 'paid')}
         />
       </Offer>
     </>

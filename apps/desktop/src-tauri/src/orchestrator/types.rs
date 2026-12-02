@@ -38,7 +38,8 @@ pub enum OrchError {
     /// No bono has a free slot of that kind.
     NoFreeSlot,
     /// There is a slot, but the bono cannot be used yet: until `usable_at` (Unix seconds) or, if `null`, until the
-    /// tree has the required later insertions. The orchestrator does not wait (provisional).
+    /// tree has the required later insertions. Creating an address waits for a bono's short privacy wait by itself,
+    /// so this only reaches the user with `null`, a time further away than that wait, or from other operations.
     BonoNotReady {
         #[ts(type = "number | null")]
         usable_at: Option<i64>,

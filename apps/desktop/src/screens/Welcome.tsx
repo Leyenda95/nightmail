@@ -30,7 +30,7 @@ import type { CoreEvents } from '../useCoreEvents.ts';
 import { AccountChooser, NewProfile } from './Accounts.tsx';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
-import { mismatchText, pairMismatch, pairReady } from './password.ts';
+import { mismatchText, pairMismatch, pairReady, wrongPasswordShake } from './password.ts';
 import { RecoveryResult, RecoveryRetry } from './Recovery.tsx';
 import { useAction } from './useAction.ts';
 
@@ -77,7 +77,7 @@ function Slogans() {
         <span className="sr-only">{list[first]}</span>
         <span className="nm-lemas" aria-hidden="true">
           {list.map((slogan, i) => (
-            <span key={i} className={i === index ? 'nm-lema keep-motion nm-lema--visible' : 'nm-lema keep-motion'}>
+            <span key={i} className={i === index ? 'nm-lema nm-lema--visible' : 'nm-lema'}>
               {slogan}
             </span>
           ))}
@@ -145,7 +145,7 @@ function Back({ onBack, disabled, label }: { onBack: () => void; disabled: boole
 
 function Unlock({ onDone, onAccounts }: { onDone: () => void; onAccounts: () => void }) {
   const [password, setPassword] = useState('');
-  const { busy, error, code, run } = useAction();
+  const { busy, error, code, failures, run } = useAction();
   const ready = !busy && password !== '';
   async function submit() {
     const ok = await run(async () => {
@@ -165,7 +165,7 @@ function Unlock({ onDone, onAccounts }: { onDone: () => void; onAccounts: () => 
       <h1 className="nm-portada__titulo">{s.title}</h1>
       <p>{s.text}</p>
       <form className="nm-pila nm-pila--l" onSubmit={onSubmitWith(() => ready && void submit())}>
-        <Campo label={s.password} type="password" value={password} onChange={setPassword} error={fieldError} autoFocus />
+        <Campo label={s.password} type="password" value={password} onChange={setPassword} error={fieldError} shake={wrongPasswordShake(code, failures)} autoFocus />
         <button type="submit" className={PRIMARY} disabled={!ready}>
           {busy ? s.busy : s.submit}
         </button>

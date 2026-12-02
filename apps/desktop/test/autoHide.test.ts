@@ -3,7 +3,7 @@ import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
-import { NOTICE_HIDE_MS, startAutoHide } from '../src/autoHide.ts';
+import { NOTICE_HIDE_MS, NOTICE_LEAVE_ANIMATION, NOTICE_LEAVE_MS, startAutoHide, startLeave } from '../src/autoHide.ts';
 
 test('hides after 5 seconds, once', () => {
   mock.timers.enable({ apis: ['setTimeout'] });
@@ -78,4 +78,54 @@ test('which notices hide themselves: the event ones; errors and those with an ac
   assert.doesNotMatch(main, /<Aviso tone="error" strip autoHide/);
   assert.doesNotMatch(read('../src/screens/Recovery.tsx'), /autoHide/);
   assert.doesNotMatch(read('../src/screens/ResumeNotices.tsx'), /autoHide/);
+});
+
+test('the fade-out: the notice goes when its animation ends, once, and never stays half gone', () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let gone = 0;
+    const leave = startLeave(() => gone++);
+    mock.timers.tick(100);
+    assert.equal(gone, 0);
+    leave.ended();
+    assert.equal(gone, 1, 'on the end of the animation');
+    leave.ended();
+    mock.timers.tick(10000);
+    assert.equal(gone, 1, 'once');
+    // No animation end (the notice is not painted): it goes anyway, a little after the fade's time.
+    let late = 0;
+    startLeave(() => late++);
+    mock.timers.tick(NOTICE_LEAVE_MS);
+    assert.equal(late, 0, 'not before the fade could end');
+    mock.timers.tick(1000);
+    assert.equal(late, 1, 'the fallback');
+    // Unmounted during the fade: nothing runs.
+    let stopped = 0;
+    const s = startLeave(() => stopped++);
+    s.stop();
+    s.ended();
+    mock.timers.tick(10000);
+    assert.equal(stopped, 0);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('the fade-out is the one in app.css, with the same time, and only event notices carry it', () => {
+  const read = (f: string) => readFileSync(new URL(f, import.meta.url), 'utf8');
+  const css = read('../src/styles/app.css');
+  assert.match(css, new RegExp(`\\.nm-aviso--sale \\{ animation: ${NOTICE_LEAVE_ANIMATION} ${NOTICE_LEAVE_MS}ms `));
+  const aviso = read('../src/components/Aviso.tsx');
+  assert.match(aviso, /event && 'nm-aviso--evento', leaving && 'nm-aviso--sale'/);
+  assert.match(aviso, /const event = autoHide !== undefined;/);
+  // The hook calls `onHide` from the fade's end (or its fallback), not straight from the countdown.
+  const hook = read('../src/autoHide.ts');
+  assert.match(hook, /leave\.current = startLeave\(\(\) => latest\.current\?\.\(\)\);/);
+  assert.match(hook, /e\.target === e\.currentTarget && e\.animationName === NOTICE_LEAVE_ANIMATION\) leave\.current\?\.ended\(\)/);
+});
+
+test('a notice whose auto-hide goes and comes back starts a new countdown, not already faded', () => {
+  const hook = readFileSync(new URL('../src/autoHide.ts', import.meta.url), 'utf8');
+  assert.match(hook, /if \(wasEnabled !== enabled\) \{\s*setWasEnabled\(enabled\);\s*setLeft\(null\);\s*\}/);
+  assert.match(hook, /const leaving = enabled && wasEnabled && left !== null && Object\.is\(left\.key, restartKey\);/);
 });

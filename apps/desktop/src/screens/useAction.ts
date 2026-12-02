@@ -33,6 +33,8 @@ export function failureWhat(failure: Failure | null): string | null {
 export function useAction(onBusy?: (busy: boolean) => void) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
+  // How many times it has failed: a new failure with the same text is still a new one (the wrong password shakes again).
+  const [failures, setFailures] = useState(0);
   /** Only to clear the error (`setError(null)`): a loose text would not change language. */
   const setError = useCallback((cleared: null) => setFailure(cleared), []);
   const run = useCallback(
@@ -48,6 +50,7 @@ export function useAction(onBusy?: (busy: boolean) => void) {
         // moment). So an `explain` with side effects (noting something) must return `null`, like PlanSection's: then
         // it is not stored and its effect happens only here.
         setFailure(explain?.(errorCode(e)) != null ? { error: e, explain } : { error: e });
+        setFailures((n) => n + 1);
         return undefined;
       } finally {
         setBusy(false);
@@ -58,5 +61,5 @@ export function useAction(onBusy?: (busy: boolean) => void) {
   );
   // "What happened" is used by notices that already carry their own "what is safe" and "what you can do".
   const code = failure === null ? null : errorCode(failure.error);
-  return { busy, error: failureText(failure), code, what: failureWhat(failure), run, setError };
+  return { busy, error: failureText(failure), code, failures, what: failureWhat(failure), run, setError };
 }

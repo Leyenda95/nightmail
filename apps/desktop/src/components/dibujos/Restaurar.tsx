@@ -1,7 +1,7 @@
 // 4. "La luz vuelve": restoring from the 24 words. Your lantern starts unlit; six sparks arrive from the edges of the
 // night one by one, each giving it more strength, and with the last it is whole and lets go a ring. Loop of 10 s.
-// Arriving flying from the picture before (`lanternGlide.ts`), its light goes out during the flight: it lands unlit,
-// as the loop starts.
+// Arriving flying from the picture before (`lanternGlide.ts`), its light starts going out as it flies and finishes
+// about a second after it lands (`LIGHT_OUT_MS`), before the loop's first spark arrives.
 import type { CSSProperties } from 'react';
 import { Entra, Hierba, Lienzo, Punto, Tuya, type DrawingProps } from './piezas.tsx';
 

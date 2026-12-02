@@ -44,6 +44,7 @@
   --nm-mov-medio: 200ms;
   --nm-mov-vista: 220ms;
   --nm-mov-escena: 550ms;
+  --nm-escalon: 40ms;
   --nm-curva-sale: cubic-bezier(0.2, 0.8, 0.2, 1);
   --nm-curva-vista: cubic-bezier(0.3, 0.7, 0.4, 1);
   --nm-curva-va: cubic-bezier(0.4, 0, 1, 1);

@@ -5,6 +5,7 @@ import { api, nextOp } from '../api.ts';
 import type { Progress } from '../bindings/Progress.ts';
 import type { WalletView } from '../bindings/WalletView.ts';
 import { Aviso } from '../components/Aviso.tsx';
+import { Cifra } from '../components/Cifra.tsx';
 import { Copiable } from '../components/Copiable.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { InfoTip } from '../components/InfoTip.tsx';
@@ -23,18 +24,23 @@ import { useAction } from './useAction.ts';
 
 const MEDIUM = 'button button-medium button-outline-weak nm-btn';
 
-function WalletDetails({ wallet }: { wallet: WalletView }) {
+/** `hidden`: the page is not in view, so a new balance is shown at once instead of counting (`Cifra`). */
+function WalletDetails({ wallet, hidden }: { wallet: WalletView; hidden: boolean }) {
   const setup = dustSetupLine(wallet.dustSetup);
   return (
     <>
       <dl className="nm-datos">
         <dt>NIGHT</dt>
-        <dd className="text-monospace">{formatNight(wallet.night)}</dd>
+        <dd className="text-monospace">
+          <Cifra value={wallet.night} format={formatNight} still={hidden} />
+        </dd>
         <dt>
           DUST <InfoTip label={t().screensPlan.wallet.dustInfoLabel} text={t().screensPlan.wallet.dustInfo} />
         </dt>
         <dd>
-          <span className="text-monospace">{formatDust(wallet.dust)}</span>
+          <span className="text-monospace">
+            <Cifra value={wallet.dust} format={formatDust} still={hidden} />
+          </span>
           {/* The registration the app does by itself: when it finishes `walletChanged` arrives and the wallet is re-read. */}
           {setup && (
             <span className="nm-pista nm-dust-setup">
@@ -244,7 +250,7 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
     <section className="nm-tarjeta">
       <h2 className="nm-tarjeta__titulo">{t().screensPlan.wallet.title}</h2>
       <p className="nm-suave">{t().screensPlan.wallet.intro}</p>
-      {wallet && <WalletDetails wallet={wallet} />}
+      {wallet && <WalletDetails wallet={wallet} hidden={hidden} />}
       {otherBusy && !busy && <p className="nm-pista">{t().screensPlan.wallet.waitForPlan}</p>}
       {busy && <Progreso stage={shown.stage} note={shown.note ?? undefined} />}
       <MidnightWaiting show={busy && midnight.waiting} />

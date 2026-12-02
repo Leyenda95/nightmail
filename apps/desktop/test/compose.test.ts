@@ -21,6 +21,7 @@ import {
   mailSize,
   pickFrom,
   problemText,
+  recipientAddress,
   recipientProblem,
   replyBlockedText,
   replySubject,
@@ -31,9 +32,11 @@ import {
   sentActionText,
   sentFailureText,
   sentSubject,
+  showsDomain,
   statusIcon,
   statusText,
   subjectOk,
+  toFieldText,
   utf8Length,
   type ComposeKey,
 } from '../src/compose.ts';
@@ -88,6 +91,45 @@ test('the size counts UTF-8 bytes of the whole mail', () => {
   const draft = { fromKey: 'k', to: 'ana@nightmail.local', subject: '', body: 'a'.repeat(fits) };
   assert.deepEqual(checkDraft(draft, DOMAIN, from), {});
   assert.deepEqual(checkDraft({ ...draft, body: `${draft.body}a` }, DOMAIN, from), { body: 'messageTooLarge' });
+});
+
+test('"Para" with the domain fixed at its end: the name alone gets the domain, a whole address goes as it is', () => {
+  assert.equal(recipientAddress('ana', DOMAIN), 'ana@nightmail.local');
+  assert.equal(recipientAddress('  ana  ', DOMAIN), 'ana@nightmail.local');
+  // A whole address (pasted, or a reply) is not given the domain twice, nor one of another service.
+  assert.equal(recipientAddress('Ana@NightMail.Local', DOMAIN), 'Ana@NightMail.Local');
+  assert.equal(recipientAddress('ana@gmail.com', DOMAIN), 'ana@gmail.com');
+  assert.equal(recipientAddress('ana@', DOMAIN), 'ana@');
+  assert.equal(recipientAddress('', DOMAIN), '');
+  assert.equal(recipientAddress('   ', DOMAIN), '');
+  // Without a known domain, the text as it is (only its form is checked).
+  assert.equal(recipientAddress('ana', null), 'ana');
+  // The suffix shows while no "@" is typed, and only with a known domain.
+  assert.equal(showsDomain('', DOMAIN), true);
+  assert.equal(showsDomain('ana', DOMAIN), true);
+  assert.equal(showsDomain('ana@', DOMAIN), false);
+  assert.equal(showsDomain('ana', null), false);
+  // A reply opens with only the name when the sender is of the domain.
+  assert.equal(toFieldText('ana@nightmail.local', DOMAIN), 'ana');
+  assert.equal(toFieldText('Ana@NightMail.Local', DOMAIN), 'Ana');
+  assert.equal(toFieldText('ana@gmail.com', DOMAIN), 'ana@gmail.com');
+  assert.equal(toFieldText('@nightmail.local', DOMAIN), '@nightmail.local');
+  assert.equal(toFieldText('ana@nightmail.local', null), 'ana@nightmail.local');
+});
+
+test('checkDraft reads "Para" as the address it stands for: the name alone is enough, a foreign address is refused', () => {
+  const from = 'yo@nightmail.local';
+  const draft = { fromKey: 'k', to: 'ana', subject: 'Hola', body: 'Texto' };
+  assert.deepEqual(checkDraft(draft, DOMAIN, from), {});
+  assert.deepEqual(checkDraft({ ...draft, to: 'ana@nightmail.local' }, DOMAIN, from), {});
+  assert.deepEqual(checkDraft({ ...draft, to: 'ana@gmail.com' }, DOMAIN, from), { to: 'recipientForeignDomain' });
+  assert.deepEqual(checkDraft({ ...draft, to: 'an a' }, DOMAIN, from), { to: 'recipientInvalid' });
+  assert.deepEqual(checkDraft({ ...draft, to: ' ' }, DOMAIN, from), { to: 'empty' });
+  // The size counts the whole address, domain included, as the core does.
+  const fits = MAIL_LIMIT - mailSize({ to: 'ana@nightmail.local', subject: '', body: '' }, from);
+  const full = { fromKey: 'k', to: 'ana', subject: '', body: 'a'.repeat(fits) };
+  assert.deepEqual(checkDraft(full, DOMAIN, from), {});
+  assert.deepEqual(checkDraft({ ...full, body: `${full.body}a` }, DOMAIN, from), { body: 'messageTooLarge' });
 });
 
 test('checkDraft: each field with its problem, and focus goes to the first one in view', () => {
@@ -264,8 +306,8 @@ test('shortcuts: Ctrl+Enter or Cmd+Enter send, Esc discards', () => {
 test('the texts of writing and "Enviados" say the same in English and carry their data', () => {
   const en = DICTIONARIES.en.screensMail;
   const es = DICTIONARIES.es.screensMail;
-  assert.equal(es.compose.toHelp(DOMAIN), 'Una dirección de NightMail, por ejemplo nombre@nightmail.local.');
-  assert.equal(en.compose.toHelp(DOMAIN), 'A NightMail address, for example name@nightmail.local.');
+  assert.equal(es.compose.toHelp(DOMAIN), 'Escribe solo el nombre. El dominio @nightmail.local ya está puesto.');
+  assert.equal(en.compose.toHelp(DOMAIN), 'Type just the name. The @nightmail.local domain is already filled in.');
   assert.equal(es.compose.size('1.2 KB', '25 MB'), 'Tamaño: 1.2 KB de 25 MB');
   assert.equal(en.compose.size('1.2 KB', '25 MB'), 'Size: 1.2 KB of 25 MB');
   assert.equal(es.sent.count(1), '1 mensaje');

@@ -85,9 +85,9 @@ export const ADDRESSES_TITLE_ID = 'nm-direcciones-titulo';
 
 /** The button of each row of "Your addresses". */
 export const abandonButton = (): string => t().status.addresses.abandonButton;
-/** Accessible name of "See mail" and "Abandon" in a row: the button says which address it belongs to (every row
- *  repeats the same visible texts). `address`: the address as shown in the row. */
-export const seeMailLabel = (address: string): string => t().status.addresses.seeMail(address);
+/** Accessible name of the copy icon and "Abandon" in a row: each says which address it belongs to (every row
+ *  repeats the same icons and texts). `address`: the address as shown in the row. */
+export const copyAddressLabel = (address: string): string => t().status.addresses.copyAddress(address);
 export const abandonLabel = (address: string): string => t().status.addresses.abandonAddress(address);
 /** The notice after abandoning. */
 export const abandonedText = (): string => t().status.addresses.abandoned;
@@ -101,4 +101,13 @@ export const abandonNote = (): string => t().status.addresses.abandonNote;
 export function abandonedNote(count: number): string | null {
   if (count <= 0) return null;
   return t().status.addresses.abandonedCount(count);
+}
+
+/** Which address creation runs now (`null`: none). */
+export type CreatingKind = 'mailbox' | 'alias' | null;
+
+/** A creation button is disabled when its kind is used up (or, for the mailbox, no name typed) or while the OTHER kind
+ *  is being created: the core does one address operation at a time. The running one stays enabled so focus is kept. */
+export function createDisabled(kind: 'mailbox' | 'alias', creating: CreatingKind, unavailable: boolean): boolean {
+  return unavailable || (creating !== null && creating !== kind);
 }

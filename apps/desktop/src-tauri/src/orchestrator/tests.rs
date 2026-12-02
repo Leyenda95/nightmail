@@ -1654,19 +1654,73 @@ async fn snapshot_expired_restarts_the_walk() {
 
 // --- Pacing -----------------------------------------------------------------------------------------------
 
+/// Creating waits by itself for a bono in its privacy wait (no error, no second click), with the lock released, and
+/// only that long. Missing later insertions (no time) or a time beyond the longest wait are reported at once.
 #[tokio::test]
-async fn a_bono_not_yet_usable_is_reported_not_awaited() {
+async fn creating_waits_for_a_bono_in_its_privacy_wait() {
+    use std::sync::atomic::Ordering::SeqCst;
     let mut cfg = config();
     cfg.pacing.usable_delay = (Duration::from_secs(60), Duration::from_secs(60));
     cfg.pacing.later_issuances = 1;
     let h = harness_on(world(), cfg).await;
     let bono = free_bono(&h).await;
-    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady { usable_at: Some(bono.usable_at) }));
-    assert!(!h.env.slept.lock().unwrap().contains(&Duration::from_secs(60)), "does not wait while holding the lock");
-    h.env.now.fetch_add(60, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady { usable_at: None }), "issuances missing");
+    h.env.slept.lock().unwrap().clear();
+    h.env.hold_sleep.store(true, SeqCst);
+    let (created, ()) = tokio::join!(h.orch.create_alias(), async {
+        let asleep = tokio::time::timeout(Duration::from_secs(10), h.env.sleeping.notified()).await;
+        asleep.expect("it waits");
+        assert!(h.orch.ops.try_lock().is_ok(), "the lock is released while it waits");
+        h.env.hold_sleep.store(false, SeqCst);
+        h.env.wake.notify_one();
+    });
+    assert_eq!(created, Err(OrchError::BonoNotReady { usable_at: None }), "issuances missing");
+    assert_eq!(*h.env.slept.lock().unwrap(), [Duration::from_secs(60)], "waited until usable_at, once");
     set(&h, |w| w.issue(&"ee".repeat(32), crate::protocol::Plan::Free));
     assert!(h.orch.create_alias().await.is_ok());
+    assert_eq!(h.env.now.load(SeqCst), bono.usable_at, "never past usable_at");
+
+    // A clock that stepped back: usable_at is further away than any privacy wait, so it is not waited for.
+    let h = harness().await;
+    let bono = free_bono(&h).await;
+    h.env.now.fetch_sub(10, SeqCst);
+    h.env.slept.lock().unwrap().clear();
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady { usable_at: Some(bono.usable_at) }));
+    assert!(h.env.slept.lock().unwrap().is_empty());
+}
+
+/// While the NIGHT Plus bono of the same `n` is still being issued (its leaf `requested`), the free bono's slots are
+/// used at once: a leaf not yet included does not count in `spends`.
+#[tokio::test]
+async fn the_free_quota_is_used_while_the_paid_bono_is_being_issued() {
+    let h = harness().await;
+    free_bono(&h).await;
+    set(&h, |w| w.issue_delay = 1000);
+    assert_eq!(h.orch.pay_fiat().await, Err(OrchError::StillPending));
+    assert_eq!(h.store.get_bono(0, 1).unwrap().unwrap().status, BonoStatus::Requested);
+    let slept = h.env.slept.lock().unwrap().len();
+    assert!(h.orch.create_alias().await.is_ok());
+    assert!(h.orch.create_mailbox("ana").await.is_ok());
+    assert_eq!(h.env.slept.lock().unwrap().len(), slept, "nothing waited");
+    assert_eq!(h.store.get_bono(0, 1).unwrap().unwrap().status, BonoStatus::Requested);
+}
+
+/// Once the NIGHT Plus bono is included, `spends` shows only it for that `n`, so during its privacy wait the free
+/// bono's still-free slots are not picked: creating waits for the paid one instead (before `when_usable` this was
+/// `BonoNotReady`).
+#[tokio::test]
+async fn the_paid_bono_in_its_wait_hides_the_free_slots() {
+    let mut cfg = config();
+    cfg.pacing.usable_delay = (Duration::from_secs(5), Duration::from_secs(5));
+    let h = harness_on(world(), cfg).await;
+    free_bono(&h).await;
+    h.env.now.fetch_add(5, std::sync::atomic::Ordering::SeqCst);
+    let paid = h.orch.pay_fiat().await.unwrap();
+    assert_eq!(paid.usable_at, h.env.now.load(std::sync::atomic::Ordering::SeqCst) + 5);
+    h.env.slept.lock().unwrap().clear();
+    h.orch.create_alias().await.unwrap();
+    h.orch.create_mailbox("ana").await.unwrap();
+    assert_eq!(*h.env.slept.lock().unwrap(), [Duration::from_secs(5)], "one short wait, then both are created");
+    assert_eq!(h.env.now.load(std::sync::atomic::Ordering::SeqCst), paid.usable_at);
 }
 
 // --- Payment and reservation edge cases ---------------------------------------------------------------------

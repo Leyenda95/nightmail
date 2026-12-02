@@ -117,6 +117,27 @@ export function recipientProblem(text: string, domain: string | null): Problem |
   return null;
 }
 
+/** The address "Para" stands for. The field carries `@domain` fixed at its end (as when creating an address), so only
+ *  the name is typed and the domain is added to it. A text that already has an "@" (a whole address, pasted or from a
+ *  reply) goes as it is, and so does any text while the domain is not known. Surrounding spaces do not count. */
+export function recipientAddress(to: string, domain: string | null): string {
+  const text = to.trim();
+  if (text === '' || domain === null || text.includes('@')) return text;
+  return `${text}@${domain}`;
+}
+
+/** Does "Para" show its fixed `@domain`? With a known domain, while what is typed has no "@" of its own. */
+export const showsDomain = (to: string, domain: string | null): domain is string => domain !== null && !to.includes('@');
+
+/** What "Para" holds when it opens with an address already (a reply): only the name if the address is of `domain`
+ *  (the field puts the domain), otherwise the address as it is. */
+export function toFieldText(address: string, domain: string | null): string {
+  if (domain === null) return address;
+  const suffix = `@${domain.toLowerCase()}`;
+  const lower = address.toLowerCase();
+  return lower.endsWith(suffix) && lower.length > suffix.length ? address.slice(0, -suffix.length) : address;
+}
+
 /** The size of the whole mail as the core counts it: the fixed part, both addresses, the subject and the body. */
 export function mailSize(draft: Pick<Draft, 'to' | 'subject' | 'body'>, from: string): number {
   return MAIL_FIXED + utf8Length(from) + utf8Length(draft.to.trim().toLowerCase()) + utf8Length(draft.subject) + utf8Length(draft.body);
@@ -125,15 +146,16 @@ export function mailSize(draft: Pick<Draft, 'to' | 'subject' | 'body'>, from: st
 /** "25 MB": the limit, as the size counter says it. */
 export const limitText = (): string => `${MAIL_LIMIT / (1024 * 1024)} MB`;
 
-/** What is wrong in each field (nothing if it can be sent). `from`: the address chosen, or `null` if it is not one of
- *  ours that can send. */
+/** What is wrong in each field (nothing if it can be sent), with "Para" read as the address it stands for
+ *  (`recipientAddress`). `from`: the address chosen, or `null` if it is not one of ours that can send. */
 export function checkDraft(draft: Draft, domain: string | null, from: string | null): Problems {
   const problems: Problems = {};
   if (from === null) problems.from = 'senderUnavailable';
-  const to = recipientProblem(draft.to, domain);
+  const recipient = recipientAddress(draft.to, domain);
+  const to = recipientProblem(recipient, domain);
   if (to !== null) problems.to = to;
   if (!subjectOk(draft.subject)) problems.subject = 'subjectInvalid';
-  if (mailSize(draft, from ?? '') > MAIL_LIMIT) problems.body = 'messageTooLarge';
+  if (mailSize({ ...draft, to: recipient }, from ?? '') > MAIL_LIMIT) problems.body = 'messageTooLarge';
   else if (!bodyOk(draft.body)) problems.body = 'bodyInvalid';
   return problems;
 }

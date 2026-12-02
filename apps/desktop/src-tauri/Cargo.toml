@@ -1,6 +1,6 @@
 [package]
 name = "nightmail-desktop"
-version = "0.1.3"
+version = "0.1.4"
 description = "NightMail: private email provider on Midnight (desktop app)"
 authors = ["NightMail"]
 publish = false
@@ -60,9 +60,9 @@ httpdate = "1.0.3"
 mail-parser = { version = "0.11.9", features = ["full_encoding"] }
 rustls-platform-verifier = "0.7.1"
 
-# Private profile directory permissions on Windows (DACL, see `fsutil`), and the filter for the minimized window's move
-# (`minimized`). 0.61 was already in the lockfile via tokio/mio, so no new crate is pulled in. Windows only: nothing
-# extra builds on Linux or macOS.
+# Private profile directory permissions on Windows (DACL, see `fsutil`), the filter for the minimized window's move
+# (`minimized`) and the wipe of the copied recovery phrase from the clipboard (`clipboard_wipe`). 0.61 was already in
+# the lockfile via tokio/mio, so no new crate is pulled in. Windows only: nothing extra builds on Linux or macOS.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
@@ -70,6 +70,8 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

@@ -136,7 +136,7 @@ export default {
     to: 'Para',
     subject: 'Asunto',
     body: 'Mensaje',
-    toHelp: (domain: string): string => `Una dirección de NightMail, por ejemplo nombre@${domain}.`,
+    toHelp: (domain: string): string => `Escribe solo el nombre. El dominio @${domain} ya está puesto.`,
     toHelpPlain: 'Una dirección de NightMail.',
     toEmpty: 'Escribe la dirección de destino.',
     size: (used: string, limit: string): string => `Tamaño: ${used} de ${limit}`,

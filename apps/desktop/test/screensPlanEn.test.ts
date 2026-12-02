@@ -20,7 +20,6 @@ test('en screensPlan: texts with data', () => {
 });
 
 test('en screensPlan: the fixed glossary', () => {
-  assert.equal(en.addresses.seeMail, 'See mail');
   assert.equal(en.pending.title, 'In progress');
   assert.equal(en.service.title, 'Service status');
   assert.equal(en.service.midnightNetwork, 'Midnight network');
@@ -43,7 +42,7 @@ test('en screensPlan: the fixed glossary', () => {
 
 test('en screensPlan: what it says about payment matches the Spanish', () => {
   // The amount and balance are shown in the test token, payment is with shielded tokens of the Midnight network
-  // (Midnight's own term, owner 2026-11-26) and
+  // (Midnight's own term) and
   // the operator does not know who pays. No promise beyond that (no "leaves no trace"). The wallet intro is checked apart below: it says "fully privately".
   for (const text of [en.plan.paidFromWallet, en.plan.shieldedHint]) {
     assert.match(text, /shielded tokens on the Midnight network/);
@@ -102,7 +101,6 @@ test('es screensPlan: the usual Spanish', () => {
   assert.equal(es.newAddress.available('ana'), '«ana» está disponible');
   assert.equal(es.service.down(1), 'caído (1 intento fallido)');
   assert.equal(es.service.down(3), 'caído (3 intentos fallidos)');
-  assert.equal(es.addresses.seeMail, 'Ver correo');
   assert.equal(es.wallet.addressUnavailable, 'Ahora no está disponible. Pulsa Actualizar más tarde.');
   assert.equal(es.wallet.faucetDone, 'Se han pedido NightMail tokens. Si aún no aparecen, pulsa Actualizar en unos segundos.');
   assert.equal(es.wallet.faucetBlocked, 'Necesitas NIGHT. Envíalo a la dirección de arriba y pulsa Actualizar.');

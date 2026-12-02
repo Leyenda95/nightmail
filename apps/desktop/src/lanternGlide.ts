@@ -5,7 +5,8 @@
 // scene enters around it. The startup drawing ("Abriendo NightMail...") hands its lantern over too, so the first
 // picture of the front screen receives it flying from the middle of the window.
 // If the new picture's lantern is in another state (unlit, hidden in the grass), it changes while it flies: it lands
-// already as the new picture has it, and that picture's loop goes on from there. Also when the picture changes because
+// already as the new picture has it (a light going out, on the restore step, finishes about a second after landing),
+// and that picture's loop goes on from there. Also when the picture changes because
 // another profile opened (a switch fades no box, but the lantern still flies). Never inside the mailbox (its drawings
 // do not take part). Only transform and opacity, played once with the Web Animations API.
 import { useLayoutEffect, useState, type RefObject } from 'react';
@@ -14,6 +15,13 @@ import { useLayoutEffect, useState, type RefObject } from 'react';
 export const GLIDE_MS = 360;
 /** Eases in and out: it leaves gently and lands gently (it is the same lantern moving, not something arriving). */
 export const GLIDE_EASING = 'cubic-bezier(0.45,0,0.25,1)';
+/** A light that goes out while flying (the restore step's lantern lands unlit) dims much more slowly than the flight:
+ *  it leaves fully lit, is still mostly lit when it lands, and goes out over the next second, so the eye sees it go out.
+ *  At 550 ms with the flight's curve it was nearly out on landing and read as switched off at once.
+ *  It ends well before the restore loop's first spark arrives (2.5 s). */
+export const LIGHT_OUT_MS = 1400;
+/** Its curve: a gentle start and a soft end, even in the middle (the flight's curve bunches the change up). */
+export const LIGHT_OUT_EASING = 'cubic-bezier(0.4,0,0.4,1)';
 /** The old picture leaves faster than the new one enters, speeding up as it goes. */
 export const FADE_MS = 160;
 const FADE_EASING = 'cubic-bezier(0.4,0,1,1)';
@@ -96,6 +104,12 @@ export function lightChanges(from: readonly number[], to: readonly number[]): nu
   return to.flatMap((now, i) => (Math.abs((from[i] ?? 1) - now) > 0.02 ? [i] : []));
 }
 
+/** How a light part changes during the flight: going out (lit, landing unlit: only the restore step) in `LIGHT_OUT_MS`
+ *  with its own curve, any other change (lighting up, the halo dimming in the grass) with the flight's time and curve. */
+export function lightTiming(from: number, to: number): { duration: number; easing: string } {
+  return to <= 0.02 && from > to ? { duration: LIGHT_OUT_MS, easing: LIGHT_OUT_EASING } : { duration: GLIDE_MS, easing: GLIDE_EASING };
+}
+
 /** The last picture that went (one at a time: the front screen shows one). */
 let last: Handover | null = null;
 
@@ -167,10 +181,12 @@ function arrive(svg: SVGSVGElement, prev: Handover, opts: GlideOptions) {
     { duration: GLIDE_MS, easing: GLIDE_EASING },
   );
   // Lit or unlit as it left, and as the new picture has it on landing: only the first keyframe, so it ends on
-  // whatever that picture's own animation gives at each moment (no jump when the flight ends).
+  // whatever that picture's own animation gives at each moment (no jump when the flight ends). A light going out
+  // takes much longer (`lightTiming`).
   const now = lightOf(svg, opts);
   for (const i of lightChanges(prev.light, now)) {
-    svg.querySelector(opts.light[i])?.animate([{ opacity: String(prev.light[i] ?? 1), offset: 0 }], { duration: GLIDE_MS, easing: GLIDE_EASING });
+    const timing = lightTiming(prev.light[i] ?? 1, now[i]);
+    svg.querySelector(opts.light[i])?.animate([{ opacity: String(prev.light[i] ?? 1), offset: 0 }], timing);
   }
   const host = svg.parentElement;
   if (prev.copy && host) {

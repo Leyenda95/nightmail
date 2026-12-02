@@ -3,9 +3,9 @@ import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { BonoView } from '../src/bindings/BonoView.ts';
-import { bonoParts, offerTitle, planKind } from '../src/payment.ts';
+import { bonoParts, offerTitle, planKind, shownBonos } from '../src/payment.ts';
 
-const bono = (paid: boolean, included: boolean, usableAt: number | null = null): BonoView => ({ n: 1, k: paid ? 1 : 0, paid, included, usableAt });
+const bono = (paid: boolean, included: boolean, usableAt: number | null = null, n = 1): BonoView => ({ n, k: paid ? 1 : 0, paid, included, usableAt });
 
 test('without confirmed bonos there is no plan, a pending payment does not change it yet', () => {
   assert.equal(planKind([]), 'none');
@@ -16,6 +16,31 @@ test('without confirmed bonos there is no plan, a pending payment does not chang
   assert.equal(planKind([bono(false, true), bono(true, true)]), 'paid');
 });
 
+test('shownBonos: with a confirmed Night Plus bono the confirmed free one is not listed, pending ones always are', () => {
+  const free = bono(false, true);
+  const paid = bono(true, true);
+  const paidPending = bono(true, false);
+  const freePending = bono(false, false);
+  assert.deepEqual(shownBonos([free]), [free]);
+  assert.deepEqual(shownBonos([free, paidPending]), [free, paidPending]);
+  assert.deepEqual(shownBonos([free, paid]), [paid]);
+  assert.deepEqual(shownBonos([freePending, paid]), [freePending, paid]);
+  assert.deepEqual(shownBonos([]), []);
+});
+
+test('shownBonos: several confirmed Night Plus bonos list only the latest one', () => {
+  const p1 = bono(true, true, null, 1);
+  const p2 = bono(true, true, null, 2);
+  const p3 = bono(true, true, null, 3);
+  const free = bono(false, true, null, 0);
+  assert.deepEqual(shownBonos([p1, p2]), [p2]);
+  assert.deepEqual(shownBonos([p2, p3, p1]), [p3]);
+  assert.deepEqual(shownBonos([free, p1, p3, p2]), [p3]);
+  const pending = bono(true, false, null, 4);
+  assert.deepEqual(shownBonos([p1, p2, pending]), [p2, pending]);
+  assert.deepEqual(shownBonos([pending, p1]), [pending, p1]);
+});
+
 test('the offer: choose without a plan, switch to paid with the free one and, with the paid one, folded (no title)', () => {
   assert.equal(offerTitle('none'), 'Elige un plan');
   assert.equal(offerTitle('free'), 'Pasar a Night Plus');
@@ -23,7 +48,7 @@ test('the offer: choose without a plan, switch to paid with the free one and, wi
 });
 
 test('a confirmed bono: title without counters, no tag and nothing to abandon', () => {
-  const p = bonoParts(bono(true, true), 1000);
+  const p = bonoParts(bono(true, true));
   assert.equal(p.kind, 'de pago');
   assert.equal(p.title, 'Bono Night Plus');
   assert.equal(p.state, null);
@@ -35,7 +60,7 @@ test('a confirmed bono: title without counters, no tag and nothing to abandon', 
 
 // The button says "Cancelar". The dialog says what is cancelled.
 test('a pending bono: "pendiente", the "Cancelar" button and its dialog depending on payment or request', () => {
-  const paid = bonoParts(bono(true, false), 1000);
+  const paid = bonoParts(bono(true, false));
   assert.equal(paid.state, 'pendiente');
   assert.equal(paid.tone, 'atencion');
   assert.equal(paid.icon, 'espera');
@@ -46,7 +71,7 @@ test('a pending bono: "pendiente", the "Cancelar" button and its dialog dependin
     note: 'Si ya se pagó y aún puede completarse, no se podrá cancelar.',
     yes: 'Sí, cancelar el pago',
   });
-  const free = bonoParts(bono(false, false), 1000);
+  const free = bonoParts(bono(false, false));
   assert.equal(free.kind, 'gratis');
   assert.equal(free.title, 'Bono gratis');
   assert.deepEqual(free.abandon, {
@@ -58,8 +83,3 @@ test('a pending bono: "pendiente", the "Cancelar" button and its dialog dependin
   });
 });
 
-test('"se podrá usar a partir del…" only if the time is in the future', () => {
-  assert.equal(bonoParts(bono(false, true, 900), 1000).wait, null);
-  assert.equal(bonoParts(bono(false, true, null), 1000).wait, null);
-  assert.match(bonoParts(bono(false, true, 2000), 1000).wait ?? '', /^Se podrá usar a partir del \d{2}\/\d{2}\/\d{4}, \d{2}:\d{2}$/);
-});

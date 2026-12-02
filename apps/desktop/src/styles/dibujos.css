@@ -27,8 +27,9 @@
 /* Yours is one and the same on every picture of the front screen (lanternGlide.ts): when the picture changes it flies
    from where it was to its place here. `.dn-viaje` is the group that flies (its transform is the flight, in the user
    units of its parent, from the origin like the svg attribute). `.dn--viaja`: yours arrived flying, so its own
-   entrance does not run. It lands as this picture has it (unlit on the restore step, hidden in the grass on the
-   unlock step: its light and its height change during the flight) and the loop goes on from there. The scene
+   entrance does not run. It lands as this picture has it (hidden in the grass on the unlock step: its light and its
+   height change during the flight; on the restore step its light goes out slowly, ending about a second after it
+   lands) and the loop goes on from there. The scene
    around it still enters. */
 .dn .dn-viaje { transform-box: view-box; transform-origin: 0 0; }
 /* Stillness (stillness.ts): unfocused or hidden, nothing in a drawing paints. It goes on from where it was. */

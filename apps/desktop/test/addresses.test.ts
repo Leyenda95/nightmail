@@ -2,7 +2,7 @@
 import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { abandonButton, abandonNote, abandonedText, abandonedNote, abandonLabel, abandonTexts, explainAfterSync, NO_PENDING_VIEW, nextPendingView, pendingTag, quotaNotice, seeMailLabel, slotsLeft } from '../src/addresses.ts';
+import { createDisabled, abandonButton, abandonNote, abandonedText, abandonedNote, abandonLabel, abandonTexts, explainAfterSync, NO_PENDING_VIEW, nextPendingView, pendingTag, quotaNotice, copyAddressLabel, slotsLeft } from '../src/addresses.ts';
 import type { BonoView } from '../src/bindings/BonoView.ts';
 import type { PendingSlot } from '../src/bindings/PendingSlot.ts';
 import type { PlanView } from '../src/bindings/PlanView.ts';
@@ -109,8 +109,8 @@ test('abandonedNote: how many are abandoned in a plan quota, masculine like "buz
   assert.equal(abandonedNote(2), '(2 abandonados)');
 });
 
-test('seeMailLabel and abandonLabel: each row button says which address it belongs to', () => {
-  assert.equal(seeMailLabel('ana@nightmail.test'), 'Ver correo de ana@nightmail.test');
+test('copyAddressLabel and abandonLabel: each row button says which address it belongs to', () => {
+  assert.equal(copyAddressLabel('ana@nightmail.test'), 'Copiar ana@nightmail.test');
   assert.equal(abandonLabel('ana@nightmail.test'), 'Abandonar ana@nightmail.test');
 });
 
@@ -125,4 +125,18 @@ test('nextPendingView: count and slots of the list, without changes the same vie
   assert.deepEqual(nextPendingView(one, null), NO_PENDING_VIEW);
   assert.equal(nextPendingView(NO_PENDING_VIEW, null), NO_PENDING_VIEW);
   assert.deepEqual(nextPendingView(NO_PENDING_VIEW, []), { count: { total: 0, stopped: 0 }, slots: [] });
+});
+
+test('createDisabled: the other creation kind is blocked while one runs, then everything re-enables', () => {
+  assert.equal(createDisabled('mailbox', null, false), false);
+  assert.equal(createDisabled('alias', null, false), false);
+  // An alias being created blocks the mailbox button, and a mailbox being created blocks the alias button.
+  assert.equal(createDisabled('mailbox', 'alias', false), true);
+  assert.equal(createDisabled('alias', 'mailbox', false), true);
+  // The running one stays enabled (focus is kept).
+  assert.equal(createDisabled('alias', 'alias', false), false);
+  assert.equal(createDisabled('mailbox', 'mailbox', false), false);
+  // Used-up slots (or no name) still disable it.
+  assert.equal(createDisabled('alias', null, true), true);
+  assert.equal(createDisabled('mailbox', 'mailbox', true), true);
 });

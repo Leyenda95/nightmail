@@ -23,9 +23,11 @@ import {
   limitText,
   mailSize,
   problemText,
+  recipientAddress,
   sendErrorField,
   senderAddresses,
   sendingText,
+  showsDomain,
   type ComposeField,
   type Draft,
 } from '../compose.ts';
@@ -100,6 +102,20 @@ function wiring(id: string, help: boolean, error: string | null) {
   };
 }
 
+/** "Para" with the mail domain fixed at its end, as when creating an address (`Campo`'s suffix): only the name is
+ *  typed. Once what is typed has an "@" of its own (a whole address pasted), the suffix steps aside. The input stays the
+ *  same element either way (focus and cursor are not lost). Without a known domain, the plain input. */
+function ToInput({ domain, text, children }: { domain: string | null; text: string; children: ReactNode }) {
+  if (domain === null) return children;
+  const shown = showsDomain(text, domain);
+  return (
+    <span className={classes('nm-con-sufijo', !shown && 'nm-con-sufijo--sin')}>
+      {children}
+      {shown && <span className="nm-con-sufijo__sufijo">@{domain}</span>}
+    </span>
+  );
+}
+
 /** Confirms discarding what was written: on its own ("Descartar", Esc) or to answer another message. Destructive:
  *  "Seguir escribiendo" comes first and receives focus. */
 export function DiscardDialog({ replace = false, onYes, onNo }: { replace?: boolean; onYes: () => void; onNo: () => void }) {
@@ -140,8 +156,10 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
   const titleId = `${base}titulo`;
   const senders = senderAddresses(addresses ?? []);
   const from = senders.find((a) => a.addrKey === draft.fromKey) ?? null;
+  // "Para" holds the name (the domain is fixed at its end) or a whole address: this is where the mail goes.
+  const recipient = recipientAddress(draft.to, domain);
   const problems = checkDraft(draft, domain, from?.display ?? null);
-  const size = mailSize(draft, from?.display ?? '');
+  const size = mailSize({ ...draft, to: recipient }, from?.display ?? '');
   // A field's problem is shown once it has been left (or after trying to send), and from then on it follows the typing.
   const [touched, setTouched] = useState<Partial<Record<ComposeField, true>>>({});
   const [submitted, setSubmitted] = useState(false);
@@ -188,7 +206,7 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
     const myOp = nextOp();
     setOp(myOp);
     try {
-      const view = await api.sendMail(draft.fromKey, draft.to, draft.subject, draft.body, myOp);
+      const view = await api.sendMail(draft.fromKey, recipient, draft.subject, draft.body, myOp);
       onSent(view);
     } catch (e) {
       const field = sendErrorField(errorCode(e));
@@ -277,20 +295,22 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
           <label className="nm-campo__label" htmlFor={ids.to}>
             {words.to}
           </label>
-          <input
-            {...wiring(ids.to, true, errors.to)}
-            className="field w-full nm-redactar__para"
-            type="text"
-            inputMode="email"
-            autoComplete="off"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            value={draft.to}
-            readOnly={sending}
-            onChange={(e) => change('to', e.target.value)}
-            onBlur={() => leave('to')}
-          />
+          <ToInput domain={domain} text={draft.to}>
+            <input
+              {...wiring(ids.to, true, errors.to)}
+              className={classes('field nm-redactar__para', domain === null && 'w-full')}
+              type="text"
+              inputMode="email"
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              value={draft.to}
+              readOnly={sending}
+              onChange={(e) => change('to', e.target.value)}
+              onBlur={() => leave('to')}
+            />
+          </ToInput>
           <Notes id={ids.to} help={toHelp} error={errors.to} />
         </div>
         <div className="nm-campo">

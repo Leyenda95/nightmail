@@ -4,7 +4,8 @@
 //! [`Orchestrator::drive`] resumes any half-done slot (also after an app restart). Each turn checks the chain first
 //! (`settle.rs`), since an earlier proof may have landed; only if nothing is there is the proof cap checked (the slot
 //! is paused) and a new proof made. One address operation at a time (`ops`; `Queued` if it has to wait). A bono that
-//! is not usable yet is not waited for while holding the lock: `BonoNotReady { usable_at }`.
+//! is not usable yet is not waited for while holding the lock: the picker answers `BonoNotReady { usable_at }`, and
+//! `create_*` sleep until then with the lock released and try again (`when_usable`).
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -134,6 +135,11 @@ const MAX_STEPS: u32 = 32;
 // A slot can use up its proof cap in a single call (one turn per proof), so `MAX_STEPS` must not cut in before it.
 const _: () = assert!(MAX_STEPS > super::MAX_PROOFS);
 
+/// Waits for a bono in its privacy wait in one creation (another bono may come next in line after the first).
+const USABLE_WAITS: u32 = 2;
+/// Seconds beyond the longest privacy wait still worth waiting for (clock steps).
+const USABLE_MARGIN: u64 = 2;
+
 impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Is the name valid and free in the contract state?
     /// One of our own addresses counts too: right after it lands the indexer (which follows finalized blocks) may not
@@ -161,21 +167,58 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
 
     /// Mailbox with a chosen name in one transaction (`registerMailbox`). The name is checked again right before
     /// proving. A half-done mailbox with that name is resumed. Syncs again on its own first
-    /// (`sync_for_user_address_op`).
+    /// (`sync_for_user_address_op`). Waits for a bono in its privacy wait ([`Self::when_usable`]).
     pub async fn create_mailbox(&self, name: &str) -> Result<AddressView> {
         let check = self.check_name(name).await?;
         if !check.available {
             return Err(OrchError::NameTaken);
         }
+        self.when_usable(|| self.create_mailbox_now(&check.normalized)).await
+    }
+
+    async fn create_mailbox_now(&self, normalized: &str) -> Result<AddressView> {
         let _guard = self.address_lock().await;
         self.sync_for_user_address_op().await?;
-        let key = self.mailbox_slot(check.normalized).await?;
+        let key = self.mailbox_slot(normalized.to_owned()).await?;
         self.run_slot(key).await
     }
 
     /// Random alias in one step. A half-done alias is resumed. Syncs again on its own first
-    /// (`sync_for_user_address_op`).
+    /// (`sync_for_user_address_op`). Waits for a bono in its privacy wait ([`Self::when_usable`]).
     pub async fn create_alias(&self) -> Result<AddressView> {
+        self.when_usable(|| self.create_alias_now()).await
+    }
+
+    /// Runs a creation the user asked for. If it fails only because a bono is in its short privacy wait after being
+    /// confirmed (`BonoNotReady` with a time no further away than that wait can last), it sleeps until that time,
+    /// without holding the lock, and tries again. A missing time (later insertions) or one too far away is reported.
+    async fn when_usable<F, Fut>(&self, mut attempt: F) -> Result<AddressView>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<AddressView>>,
+    {
+        for _ in 0..USABLE_WAITS {
+            let result = attempt().await;
+            let Err(OrchError::BonoNotReady { usable_at: Some(at) }) = result else {
+                return result;
+            };
+            let Some(wait) = self.wait_until(at) else {
+                return result;
+            };
+            self.sleep(wait).await;
+        }
+        attempt().await
+    }
+
+    /// How long until `at`, if it is within the longest privacy wait plus [`USABLE_MARGIN`]. `now` counts whole
+    /// seconds and a bono is usable once `usable_at <= now`, so sleeping the difference is enough.
+    fn wait_until(&self, at: i64) -> Option<std::time::Duration> {
+        let left = u64::try_from(at.saturating_sub(self.now())).unwrap_or(0);
+        let longest = self.d.config.pacing.usable_delay.1.as_secs() + USABLE_MARGIN;
+        (left <= longest).then_some(std::time::Duration::from_secs(left))
+    }
+
+    async fn create_alias_now(&self) -> Result<AddressView> {
         let _guard = self.address_lock().await;
         self.sync_for_user_address_op().await?;
         let pending = self.db(|s| s.slots_by_status(SlotStatus::Reserving)).await?;

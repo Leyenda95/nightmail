@@ -14,9 +14,9 @@ const nightmailIcons = fileURLToPath(new URL('../../design/icons/icons.ts', impo
 // need not be distributed.
 // Motion ignores the system's "reduce motion": WebView2 turns Windows without
 // "Animation effects" into `prefers-reduced-motion`, and the base stylesheet (`base/_media.scss`) then sets every
-// animation and transition of the document to ~0, except on `.keep-motion`. That `@media` block is dropped here too,
-// so the app's motion (styles/app.css: short entries of transform and opacity, and the slow beats of the lights,
-// paused with the window in the background) always runs. `.keep-motion` stays and is harmless.
+// animation and transition of the document to ~0 (except on its `.keep-motion` class, which the app does not use).
+// That `@media` block is dropped here too, so the app's motion (styles/app.css: short entries of transform and
+// opacity, and the slow beats of the lights, paused with the window in the background) always runs.
 type AtRule = { params: string; remove: () => void }
 const trimBase = {
   postcssPlugin: 'nightmail-trim-base',

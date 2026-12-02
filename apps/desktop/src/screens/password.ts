@@ -48,3 +48,9 @@ export function changeErrorPlace(
   if (code === 'emptyPassword') return { field: 'next', message };
   return { field: null, message: `${notChangedText()} ${message}` };
 }
+
+/** The field shakes once for each wrong password (`Campo`, `shake`): the failure count while the core says the password
+ *  is wrong (`wrongPassword`), nothing otherwise (an empty field or another error does not shake). */
+export function wrongPasswordShake(code: string | null, failures: number): number | undefined {
+  return code === 'wrongPassword' ? failures : undefined;
+}

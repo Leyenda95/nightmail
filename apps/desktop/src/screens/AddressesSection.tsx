@@ -1,14 +1,16 @@
-// "Direcciones" page: on the left "En proceso" (if any) and your addresses, with their kind, their date, "Ver correo"
-// and "Abandonar", and the missing name of a restored mailbox; on the right, "Nueva dirección".
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { abandonButton, abandonedText, abandonLabel, abandonNote, ADDRESSES_TITLE_ID, seeMailLabel } from '../addresses.ts';
+// "Direcciones" page: on the left "En proceso" (if any) and your addresses, each with its copy icon, its kind (its
+// creation date on hover or focus) and "Abandonar", and the missing name of a restored mailbox; on the right, "Nueva dirección".
+import { useCallback, useEffect, useRef, useState, type AnimationEvent, type CSSProperties, type ReactNode } from 'react';
+import { abandonButton, abandonedText, abandonLabel, abandonNote, ADDRESSES_TITLE_ID, copyAddressLabel } from '../addresses.ts';
 import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import type { PlanView } from '../bindings/PlanView.ts';
 import { Aviso } from '../components/Aviso.tsx';
+import { CopyIconButton } from '../components/Copiable.tsx';
 import { Luz } from '../components/Luz.tsx';
 import { Tag } from '../components/Tag.tsx';
 import { formatDay, mailDomain, slotKindName, slotKindTitle } from '../format.ts';
+import { STAGGER_ANIMATION, staggerEnds, staggerStyle, useStagger } from '../motion.ts';
 import { classes } from '../pieces.ts';
 import { t } from '../i18n/index.ts';
 import { neighbor, NEW_NAME_ID, type NavAction } from '../nav.ts';
@@ -36,11 +38,12 @@ interface Props {
 interface RowProps {
   a: AddressView;
   fresh: boolean;
+  /** Its place while the list enters the first time (`useStagger`); `undefined` otherwise. */
+  style?: CSSProperties;
   suffix?: string;
   /** An abandon is in progress: no "Abandonar" responds until it finishes. */
   abandonBusy: boolean;
   onNamed: () => void;
-  onSee: (addrKey: string) => void;
   onAbandon: (a: AddressView) => void;
 }
 
@@ -50,25 +53,29 @@ const abandonSelector = (addrKey: string) => `[data-nm-abandon="${addrKey}"]`;
 /** The address as shown in its row (no name yet: "alias sin nombre"). */
 const shownAddress = (a: AddressView) => (a.display !== '' ? a.display : t().mail.unnamedAddress(a.slot.kind));
 
-function AddressRow({ a, fresh, suffix, abandonBusy, onNamed, onSee, onAbandon }: RowProps) {
+function AddressRow({ a, fresh, style, suffix, abandonBusy, onNamed, onAbandon }: RowProps) {
   const named = a.display !== '';
   const shown = shownAddress(a);
+  // Just created: the row lights up once and its tag springs in (app.css, `nm-filas--recien`).
   return (
-    <li>
+    <li className={fresh ? 'nm-filas--recien' : undefined} style={style}>
       <Luz mode={fresh ? 'destello' : named ? 'encendida' : 'apagada'} />
       <div className="nm-filas__principal">
-        <div className={classes('nm-filas__dir', named && 'text-monospace')}>{shown}</div>
+        <div className={classes('nm-filas__dir', named && 'text-monospace')}>
+          {shown}
+          {named && <CopyIconButton text={a.display} label={copyAddressLabel(shown)} className="nm-copiar__boton" />}
+        </div>
         <div className="nm-filas__sub nm-fila">
-          <Tag>{slotKindTitle(a.slot)}</Tag>
+          <Tag tip={named ? t().screensPlan.addresses.createdOn(formatDay(a.createdAt)) : undefined}>{slotKindTitle(a.slot)}</Tag>
           {/* They agree with the kind next to them: "buzón" and "alias" are masculine. */}
-          {fresh && <Tag tone="exito">{t().screensPlan.addresses.new}</Tag>}
-          {named && <span>{t().screensPlan.addresses.createdOn(formatDay(a.createdAt))}</span>}
+          {fresh && (
+            <Tag tone="exito" className="nm-tag--brota">
+              {t().screensPlan.addresses.new}
+            </Tag>
+          )}
         </div>
       </div>
       <div className="nm-fila">
-        <button type="button" className="button button-small button-ghost-weak nm-btn" aria-label={seeMailLabel(shown)} onClick={() => onSee(a.addrKey)}>
-          {t().screensPlan.addresses.seeMail}
-        </button>
         <button
           type="button"
           className="button button-small button-ghost-weak nm-btn"
@@ -140,7 +147,6 @@ export function AddressesSection({ events, onLoaded, reloadKey, onNav, onChanged
     },
     [load],
   );
-  const onSee = (addrKey: string) => onNav({ type: 'filter', addrKey });
 
   // Abandoning: the dialog closes, the mark is set, the list is re-read and focus goes to the "Abandonar" of the row that takes its
   // place or, if none remains, to the card title. Main removes its filter and its open message (`dropped`).
@@ -183,6 +189,11 @@ export function AddressesSection({ events, onLoaded, reloadKey, onNav, onChanged
   );
   const domain = mailDomain(addresses);
   const suffix = domain === null ? undefined : `@${domain}`;
+  // The first time the list is shown in the session, its rows enter one after another.
+  const stagger = useStagger('direcciones', addresses.length > 0);
+  const onListAnimationEnd = (e: AnimationEvent<HTMLUListElement>) => {
+    if (staggerEnds(e, addresses.length)) stagger.end();
+  };
   return (
     <>
       {abandoned && (
@@ -213,16 +224,26 @@ export function AddressesSection({ events, onLoaded, reloadKey, onNav, onChanged
             {addresses.length === 0 ? (
               <p className="nm-suave">{addressesNote(0)}</p>
             ) : (
-              <ul className="nm-filas">
-                {addresses.map((a) => (
+              <ul
+                className={classes('nm-filas', stagger.on && 'nm-escalona')}
+                onAnimationStart={
+                  stagger.on
+                    ? (e) => {
+                        if (e.animationName === STAGGER_ANIMATION) stagger.started();
+                      }
+                    : undefined
+                }
+                onAnimationEnd={stagger.on ? onListAnimationEnd : undefined}
+              >
+                {addresses.map((a, i) => (
                   <AddressRow
                     key={a.addrKey}
                     a={a}
                     fresh={a.addrKey === fresh}
+                    style={staggerStyle(stagger.on, i)}
                     suffix={suffix}
                     abandonBusy={abandonAction.busy || abandonPending}
                     onNamed={load}
-                    onSee={onSee}
                     onAbandon={setAbandoning}
                   />
                 ))}

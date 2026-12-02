@@ -27,14 +27,15 @@ test('on mount there is no notice, even if mail had arrived before', () => {
   assert.equal(nextNotice(n, 5, false), n);
 });
 
-test('outside the inbox, arrivals show in the notice and play the sound, in the inbox neither notice nor sound', () => {
+test('outside the inbox, arrivals show in the notice and play the sound, in the inbox the sound plays but there is no notice', () => {
   const start = noticeStart(0);
   const away = nextNotice(start, 1, false);
   assert.equal(away.count, 1);
   assert.equal(away.chimes, 1);
   const inInbox = nextNotice(start, 1, true);
   assert.equal(inInbox.count, 0);
-  assert.equal(inInbox.chimes, 0);
+  assert.equal(inInbox.chimes, 1);
+  assert.equal(nextNotice(inInbox, 1, true), inInbox, 'the same arrival does not sound twice');
   assert.equal(nextNotice(inInbox, 1, false), inInbox, 'leaving the inbox does not notify about what was already seen there');
 });
 
@@ -381,14 +382,31 @@ test('the Inbox is only watched with the window visible and focused', () => {
   assert.equal(watchingInbox(false, true), false);
 });
 
-test('in the Inbox with the window still a notice arrives (and plays), with the window in view it does not', () => {
+test('in the Inbox with the window still a notice arrives (and plays), with the window in view it only plays', () => {
   const start = noticeStart(0);
   const still = nextNotice(start, 1, watchingInbox(true, true));
   assert.equal(still.count, 1);
   assert.equal(still.chimes, 1);
   const seen = nextNotice(start, 1, watchingInbox(true, false));
   assert.equal(seen.count, 0);
-  assert.equal(seen.chimes, 0);
+  assert.equal(seen.chimes, 1);
+});
+
+test('in the Inbox, each arrival batch sounds once, mail already there does not, and a later arrival elsewhere still sounds', () => {
+  let n = noticeStart(3);
+  assert.equal(nextNotice(n, 3, true), n, 'what was there at unlock does not sound');
+  n = nextNotice(n, 5, true);
+  assert.equal(n.chimes, 1);
+  assert.equal(n.count, 0);
+  n = nextNotice(n, 6, true);
+  assert.equal(n.chimes, 2);
+  n = nextNotice(n, 7, false);
+  assert.equal(n.chimes, 3);
+  assert.equal(n.count, 1);
+  const shown = nextNotice(noticeStart(0), 1, false);
+  const back = nextNotice(shown, 2, true);
+  assert.equal(back.count, 0, 'a notice open when returning to the inbox is cleared');
+  assert.equal(back.chimes, 2);
 });
 
 // --- The inbox badge jumps once per arrival (app.css, "MOTION")

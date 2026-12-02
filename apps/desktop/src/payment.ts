@@ -1,7 +1,6 @@
 // Pure rules of the shielded payment (no DOM).
 import type { BonoView } from './bindings/BonoView.ts';
 import type { WalletView } from './bindings/WalletView.ts';
-import { formatDateTime } from './format.ts';
 import { t } from './i18n/index.ts';
 
 const isUnits = (text: string): boolean => /^\d+$/.test(text);
@@ -83,6 +82,16 @@ export function planKind(bonos: readonly Pick<BonoView, 'paid' | 'included'>[]):
   return confirmed.some((b) => b.paid) ? 'paid' : 'free';
 }
 
+/** The bonos listed in "Tu plan": with a confirmed Night Plus bono the confirmed free ones are left out (the paid plan
+ *  is the one in force) and of several confirmed Night Plus bonos only the latest one is listed (highest `n`, then
+ *  highest `k`: the most recently bought, the one the user cares about). Pending ones always stay: they can still be cancelled. */
+export function shownBonos<B extends Pick<BonoView, 'n' | 'k' | 'paid' | 'included'>>(bonos: readonly B[]): B[] {
+  if (planKind(bonos) !== 'paid') return [...bonos];
+  const confirmedPaid = bonos.filter((b) => b.paid && b.included);
+  const latest = confirmedPaid.reduce((a, b) => (b.n > a.n || (b.n === a.n && b.k > a.k) ? b : a));
+  return bonos.filter((b) => b === latest || !b.included);
+}
+
 /** Title of the purchase card; `null` with the paid plan: buying another bono is folded away. */
 export function offerTitle(kind: PlanKind): string | null {
   if (kind === 'none') return t().status.payment.offerNone;
@@ -101,8 +110,6 @@ export interface BonoParts {
   readonly icon: 'checkmark-circle' | 'espera';
   /** Text for screen readers only (the confirmed icon has no visible label). */
   readonly srOnly: string | null;
-  /** "Se podrá usar a partir del...", only if that time has not arrived yet. */
-  readonly wait: string | null;
   /** Cancelling it: the button, and the title, text and "yes" of its confirmation dialog. */
   readonly abandon: {
     readonly button: string;
@@ -114,14 +121,13 @@ export interface BonoParts {
   } | null;
 }
 
-export function bonoParts(b: Pick<BonoView, 'paid' | 'included' | 'usableAt'>, nowSecs: number): BonoParts {
+export function bonoParts(b: Pick<BonoView, 'paid' | 'included'>): BonoParts {
   const words = t().status.payment;
   const kind = b.paid ? 'de pago' : 'gratis';
   const title = words.bonoTitle(b.paid);
-  const wait = b.usableAt != null && b.usableAt > nowSecs ? words.usableFrom(formatDateTime(b.usableAt)) : null;
-  if (b.included) return { kind, title, state: null, tone: 'exito', icon: 'checkmark-circle', srOnly: words.confirmed, wait, abandon: null };
+  if (b.included) return { kind, title, state: null, tone: 'exito', icon: 'checkmark-circle', srOnly: words.confirmed, abandon: null };
   // A real button that says only "Cancelar". What is cancelled is said by the row (and the dialog).
   const dialog = b.paid ? words.cancelPaid : words.cancelFree;
   const abandon = { button: words.cancel, label: dialog.label(title), title: dialog.title, note: dialog.note, yes: dialog.yes };
-  return { kind, title, state: words.pending, tone: 'atencion', icon: 'espera', srOnly: null, wait, abandon };
+  return { kind, title, state: words.pending, tone: 'atencion', icon: 'espera', srOnly: null, abandon };
 }

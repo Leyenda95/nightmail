@@ -561,6 +561,36 @@ pub async fn play_chime(state: State<'_>) -> Reply<bool> {
     Ok(crate::chime::play())
 }
 
+// ---------- Copy of the recovery phrase and its wipe ----------
+
+/// Windows: copies the recovery phrase to the clipboard, out of the clipboard history (Win+V) and the cloud
+/// clipboard, and wipes it from there 30 seconds later or when the app closes, if it is still there
+/// (`crate::clipboard_wipe`). Only its fingerprint is kept, and `text` is zeroed here (best effort: not the IPC
+/// message it came in, nor its decoding). Without a session too: the phrase is shown when creating a profile. Returns
+/// whether it was copied. `false` outside Windows, where the UI never calls it (it copies and wipes the phrase itself).
+/// Not `async`: it runs on the main thread, which owns the window the clipboard needs, and in order with
+/// [`cancel_clipboard_wipe`]. That thread waits a quarter of a second at most if another program holds the clipboard.
+#[tauri::command]
+pub fn copy_secret(window: tauri::WebviewWindow, text: String) -> bool {
+    let text = zeroize::Zeroizing::new(text);
+    #[cfg(windows)]
+    {
+        let owner = window.hwnd().map_or(std::ptr::null_mut(), |hwnd| hwnd.0);
+        crate::clipboard_wipe::copy_secret(owner, text)
+    }
+    #[cfg(not(windows))]
+    {
+        drop((window, text));
+        false
+    }
+}
+
+/// After any other copy in the app: the pending wipe is dropped, the clipboard no longer holds the phrase.
+#[tauri::command]
+pub fn cancel_clipboard_wipe() {
+    crate::clipboard_wipe::cancel();
+}
+
 // ---------- Accounts ----------
 // They work without a core too (account open in another window, incomplete settings): they only touch the profile
 // folder's account list, never an account's files.
@@ -853,6 +883,8 @@ pub const COMMANDS: &[&str] = &[
     "open_link",
     "set_taskbar_badge",
     "play_chime",
+    "copy_secret",
+    "cancel_clipboard_wipe",
     "list_accounts",
     "switch_account",
     "new_account",

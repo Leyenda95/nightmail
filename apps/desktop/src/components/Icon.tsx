@@ -1,7 +1,6 @@
 // NightMail's own icon set (design/icons, generated from its SVG files by design/icons/tools/build.py). Each icon is
 // inline markup on a 16 grid that carries its own stroke and fill and takes the text colour (`currentColor`).
-// `espera` always spins: `Icon` adds `nm-espera__gira` (continuous, smooth spin), also with reduced motion (see
-// app.css).
+// `espera` always spins: `Icon` adds `nm-espera__gira` (continuous, smooth spin).
 import { ICONS, type IconName } from '@nightmail/icons';
 
 export type { IconName };
@@ -10,7 +9,7 @@ export function Icon({ name, size = 16, className = '' }: { name: IconName; size
   const icon = ICONS[name];
   return (
     <svg
-      className={`${name === 'espera' ? 'nm-espera__gira keep-motion ' : ''}${className}`}
+      className={`${name === 'espera' ? 'nm-espera__gira ' : ''}${className}`}
       width={size}
       height={size}
       viewBox={icon.viewBox}

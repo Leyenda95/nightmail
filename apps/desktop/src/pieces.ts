@@ -99,7 +99,7 @@ export const SECRET_CLEAR_SECONDS = 30;
 
 /** What `clearClipboard` needs from the environment: injected so it can be tested without a browser. */
 export interface ClearEnv {
-  /** `navigator.clipboard.writeText`, if it exists. */
+  /** `navigator.clipboard.writeText`, if it exists and may be used now (see `secretWipe`). */
   writeText?: (text: string) => Promise<void>;
   /** Plan B: `execCommand('copy')` with an empty text. Usually refused without a click, but it costs nothing to try. */
   copyEmpty: () => boolean;
@@ -128,21 +128,25 @@ export async function clearClipboard(env: ClearEnv): Promise<boolean> {
 export interface WipeEnv extends ClearEnv {
   setTimer: (fn: () => void, ms: number) => number;
   clearTimer: (id: number) => void;
-  /** Calls `fn` once, the next time the window gets focus. Returns how to stop waiting. */
-  onNextFocus: (fn: () => void) => () => void;
+  /** Whether the person is acting on the window right now (a click or key press of the last few seconds). */
+  hasGesture: () => boolean;
+  /** Calls `fn` once, inside the next click or key press in the window. Returns how to stop waiting. */
+  onNextGesture: (fn: () => void) => () => void;
   /** Calls `fn` on every copy made in this window (Ctrl+C or a copy button's plan B). Returns how to stop listening. */
   onCopy: (fn: () => void) => () => void;
 }
 
 /** The wipe of a copied secret (the recovery phrase), `SECRET_CLEAR_SECONDS` after copying it. `schedule` after copying
  *  the secret (it starts the count again). `cancel` after any other copy in the app: that copy already replaced the
- *  secret in the clipboard and must not be wiped. The webview refuses to write while the window has no focus (the
- *  person went to paste the phrase elsewhere): then it tries again each time the window gets focus back, until it works.
- *  On purpose with no time limit (accepted by the owner): coming back hours later still wipes the clipboard, whatever
- *  another app put in it by then. */
+ *  secret in the clipboard and must not be wiped. `navigator.clipboard` is only used during a click or key press:
+ *  WebView2 treats a write without one (the 30-second timer) like a read and asks the person for permission to "see
+ *  text and images copied to the clipboard". So at 30 seconds it writes only if the person is acting on the window
+ *  then, and otherwise tries plan B (it never asks) and wipes inside their next click or key press in the window, until
+ *  it works. On purpose with no time limit: coming back hours later still wipes the clipboard,
+ *  whatever another app put in it by then. */
 export function secretWipe(env: WipeEnv): { schedule: () => void; cancel: () => void } {
   let timer: number | null = null;
-  let stopFocus: (() => void) | null = null;
+  let stopGesture: (() => void) | null = null;
   let stopCopy: (() => void) | null = null;
   // Each `cancel` starts a new generation: an attempt still running from an older one does not wait for focus again.
   let generation = 0;
@@ -153,17 +157,17 @@ export function secretWipe(env: WipeEnv): { schedule: () => void; cancel: () => 
     generation++;
     if (timer !== null) env.clearTimer(timer);
     timer = null;
-    stopFocus?.();
-    stopFocus = null;
+    stopGesture?.();
+    stopGesture = null;
     stopCopy?.();
     stopCopy = null;
   }
 
-  async function wipe(mine: number) {
+  async function wipe(mine: number, gesture: boolean) {
     wiping = true;
     let ok: boolean;
     try {
-      ok = await clearClipboard(env);
+      ok = await clearClipboard({ writeText: gesture ? env.writeText : undefined, copyEmpty: env.copyEmpty });
     } finally {
       wiping = false;
     }
@@ -172,9 +176,9 @@ export function secretWipe(env: WipeEnv): { schedule: () => void; cancel: () => 
       cancel();
       return;
     }
-    stopFocus = env.onNextFocus(() => {
-      stopFocus = null;
-      void wipe(mine);
+    stopGesture = env.onNextGesture(() => {
+      stopGesture = null;
+      void wipe(mine, true);
     });
   }
 
@@ -186,11 +190,60 @@ export function secretWipe(env: WipeEnv): { schedule: () => void; cancel: () => 
     });
     timer = env.setTimer(() => {
       timer = null;
-      void wipe(mine);
+      void wipe(mine, env.hasGesture());
     }, SECRET_CLEAR_SECONDS * 1000);
   }
 
   return { schedule, cancel };
+}
+
+/** What `secretCopy` needs: whether the core copies the phrase (Windows), the core's copy and the UI's own wipe. */
+export interface SecretCopyEnv {
+  /** On Windows (`isWindows`) the core copies it. Known before copying, so elsewhere nothing waits for the core. */
+  bySystem: boolean;
+  /** `api.copySecret`: the system copies `text` out of the clipboard history and the cloud clipboard and wipes it in
+   *  `SECRET_CLEAR_SECONDS`, or when the app closes, if it is still there. Whether it was copied. */
+  copy: (text: string) => Promise<boolean>;
+  /** `api.cancelClipboardWipe`. */
+  cancel: () => Promise<void>;
+  /** The UI's own wipe (`secretWipe`), where the system does not copy it. */
+  fallback: { schedule: () => void; cancel: () => void };
+}
+
+/** The copy of the recovery phrase and its wipe. On Windows the core does both, outside the webview
+ *  (`clipboard_wipe.rs`): the phrase stays out of the clipboard history (Win+V) and the cloud clipboard, which a copy
+ *  from the webview cannot do, and it is wiped exactly at 30 seconds, or when the app closes, without a click and
+ *  without WebView2 asking for clipboard permission, and only if the clipboard still holds it. If the core cannot copy
+ *  it, it is not copied by the webview either (it would go to the history): the copy fails. Elsewhere the UI copies it
+ *  (`copyHere`, as any copy) and wipes it itself (`secretWipe`). `copy` returns whether it was copied. `cancel` after
+ *  any other copy in the app, as `secretWipe`. Never throws. */
+export function secretCopy(env: SecretCopyEnv): {
+  copy: (text: string, copyHere: () => Promise<boolean>) => Promise<boolean>;
+  cancel: () => void;
+} {
+  // A `cancel` while the copy is under way wins: the UI's wipe is not started after it.
+  let generation = 0;
+  return {
+    async copy(text, copyHere) {
+      const mine = ++generation;
+      env.fallback.cancel();
+      if (env.bySystem) {
+        try {
+          return await env.copy(text);
+        } catch {
+          return false;
+        }
+      }
+      const ok = await copyHere();
+      if (ok && mine === generation) env.fallback.schedule();
+      return ok;
+    },
+    cancel() {
+      generation++;
+      env.fallback.cancel();
+      env.cancel().catch(() => undefined);
+    },
+  };
 }
 
 /** What the "Copiar" notice (`role="status"`) says for the result; nothing until it has been pressed. `secret`: the

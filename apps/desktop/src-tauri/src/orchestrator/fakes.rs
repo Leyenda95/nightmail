@@ -4,7 +4,7 @@
 //! advances on sleep. Each double accepts scripted answers (`script_*`) for the error paths.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -684,12 +684,16 @@ impl Issuer for FakeIssuer {
     }
 }
 
-/// Clock that advances on sleep; fixed randomness (`random`, 0 by default).
+/// Clock that advances on sleep; fixed randomness (`random`, 0 by default). With `hold_sleep`, each sleep signals
+/// `sleeping` and stays asleep until `wake`, so a test can look at the orchestrator during it.
 #[derive(Default)]
 pub struct FakeEnv {
     pub now: AtomicI64,
     pub random: AtomicI64,
     pub slept: Mutex<Vec<Duration>>,
+    pub hold_sleep: AtomicBool,
+    pub sleeping: tokio::sync::Notify,
+    pub wake: tokio::sync::Notify,
 }
 
 impl Env for FakeEnv {
@@ -700,7 +704,13 @@ impl Env for FakeEnv {
     fn sleep(&self, duration: Duration) -> BoxFuture<'_, ()> {
         self.slept.lock().unwrap().push(duration);
         self.now.fetch_add(duration.as_secs() as i64, Ordering::SeqCst);
-        Box::pin(async {})
+        if !self.hold_sleep.load(Ordering::SeqCst) {
+            return Box::pin(async {});
+        }
+        Box::pin(async {
+            self.sleeping.notify_one();
+            self.wake.notified().await;
+        })
     }
 
     fn random_below(&self, bound: u64) -> u64 {

@@ -9,6 +9,7 @@ import { seedWords } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
+import { wrongPasswordShake } from './password.ts';
 import { useAction } from './useAction.ts';
 
 const OK = 'button button-medium button-solid-norm nm-btn';
@@ -17,7 +18,7 @@ const CANCEL = 'button button-medium button-outline-weak nm-btn';
 export function SeedReveal({ onClose }: { onClose: () => void }) {
   const [password, setPassword] = useState('');
   const [phrase, setPhrase] = useState<string | null>(null);
-  const { busy, error, code, run } = useAction();
+  const { busy, error, code, failures, run } = useAction();
   const [empty, setEmpty] = useState(false);
   const formId = useId();
   const s = t().onboarding.seedReveal;
@@ -79,7 +80,7 @@ export function SeedReveal({ onClose }: { onClose: () => void }) {
         <Campo label={s.password} type="password" value={password} onChange={(v) => {
             setPassword(v);
             setEmpty(false);
-          }} error={fieldError} autoFocus />
+          }} error={fieldError} shake={wrongPasswordShake(code, failures)} autoFocus />
       </form>
       <ErrorAviso message={fieldError ? null : error} />
     </Dialogo>

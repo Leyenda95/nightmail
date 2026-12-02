@@ -52,6 +52,8 @@ fn main() {
         "open_link",
         "set_taskbar_badge",
         "play_chime",
+        "copy_secret",
+        "cancel_clipboard_wipe",
         "list_accounts",
         "switch_account",
         "new_account",

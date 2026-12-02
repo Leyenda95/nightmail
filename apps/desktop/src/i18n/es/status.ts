@@ -117,7 +117,6 @@ export default {
     bonoTitle: (paid: boolean): string => `Bono ${paid ? PAID_PLAN : 'gratis'}`,
     confirmed: 'Confirmado.',
     pending: 'pendiente',
-    usableFrom: (at: string): string => `Se podrá usar a partir del ${at}`,
     cancel: 'Cancelar',
     cancelPaid: {
       label: (title: string): string => `Cancelar el pago pendiente del ${bonoInSentence(title)}`,
@@ -153,7 +152,7 @@ export default {
       no: 'Cancelar',
     },
     abandonButton: 'Abandonar',
-    seeMail: (address: string): string => `Ver correo de ${address}`,
+    copyAddress: (address: string): string => `Copiar ${address}`,
     abandonAddress: (address: string): string => `Abandonar ${address}`,
     abandoned: 'Dirección abandonada.',
     abandonNote: 'Al abandonar una dirección, el hueco de tu plan no se libera.',

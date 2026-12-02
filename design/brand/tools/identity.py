@@ -231,6 +231,7 @@ STATIC = {
     "mov-medio": "200ms",  # dialogs and their dark background, a notice entering
     "mov-vista": "220ms",  # changing view or front-screen step: fade in and grow from 97 %
     "mov-escena": "550ms",  # the front screen's night: yours arriving (once)
+    "escalon": "40ms",  # stagger between rows appearing one after another (first time a list is shown)
     "curva-sale": "cubic-bezier(0.2, 0.8, 0.2, 1)",  # entries: fast, braking on arrival
     "curva-vista": "cubic-bezier(0.3, 0.7, 0.4, 1)",  # a view entering: braking too, spread over the whole time
     "curva-va": "cubic-bezier(0.4, 0, 1, 1)",  # leaving: starts slow, speeds up as it goes

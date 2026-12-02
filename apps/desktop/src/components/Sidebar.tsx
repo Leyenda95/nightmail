@@ -1,7 +1,7 @@
 // Sidebar of the main view: "Nuevo mensaje", the menu (with "Enviados"), your addresses as an inbox filter and, at the foot, the quota,
 // the Midnight line, "Ajustes" (with "Cerrar sesión") and "Bloquear".
 import { useEffect, useState } from 'react';
-import { pendingTag, type PendingCount } from '../addresses.ts';
+import { copyAddressLabel, pendingTag, type PendingCount } from '../addresses.ts';
 import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import { NEW_MESSAGE_ID } from '../compose.ts';
@@ -14,6 +14,7 @@ import { classes } from '../pieces.ts';
 import { ServiceStatus } from '../screens/ServiceStatus.tsx';
 import { addressesNote, planName, quotaPercent, sideAddress, unreadBadge, type StatusLineView } from '../sidebar.ts';
 import { usePopup } from '../usePopup.ts';
+import { CopyIconButton } from './Copiable.tsx';
 import { Icon, type IconName } from './Icon.tsx';
 import { Logo } from './Logo.tsx';
 import { Luz } from './Luz.tsx';
@@ -86,7 +87,7 @@ function InboxRow({ unread, on, syncing, spinning, bump, onGo, onSync }: { unrea
           aria-busy={syncing || undefined}
           onClick={onSync}
         >
-          <Icon name="arrows-rotate" className={classes('nm-ic', spinning && 'nm-fila__gira keep-motion')} />
+          <Icon name="arrows-rotate" className={classes('nm-ic', spinning && 'nm-fila__gira')} />
         </button>
         {unread > 0 && (
           <span
@@ -160,7 +161,7 @@ function Addresses({ nav, addresses, unread, onNav }: Pick<Props, 'nav' | 'addre
             const fresh = unread.byAddr[a.addrKey] ?? 0;
             const on = nav.view === 'bandeja' && nav.addrKey === a.addrKey;
             return (
-              <li key={a.addrKey}>
+              <li key={a.addrKey} className="nm-dir-fila">
                 <button
                   type="button"
                   className={classes('nm-dir', !shown.named && 'nm-dir--sin-nombre')}
@@ -173,6 +174,13 @@ function Addresses({ nav, addresses, unread, onNav }: Pick<Props, 'nav' | 'addre
                   <span className="nm-dir__txt">{shown.text}</span>
                   <UnreadNum n={fresh} />
                 </button>
+                {/* Its copy icon: a sibling of the row's button (never inside it), so copying does not filter the inbox.
+                    It shows while the mouse is over the row or focus is inside it (app.css, `nm-dir-fila`). */}
+                {shown.named && (
+                  <span className="nm-fila__fin">
+                    <CopyIconButton text={a.display} label={copyAddressLabel(a.display)} className="nm-fila__act" />
+                  </span>
+                )}
               </li>
             );
           })}

@@ -15,6 +15,8 @@ import { t } from '../i18n/index.ts';
 import { useLocale } from '../i18n/locale.ts';
 import { citedImages, decodableImages, decodeInBrowser, remoteImagesNote } from '../images.ts';
 import { extractTextLinks, type LinkList } from '../links.ts';
+import { READER_ENTRY, useEntrance } from '../motion.ts';
+import { classes } from '../pieces.ts';
 import { bodyKind, canToggle, focusTarget, usableText, type BodyKind } from '../reader.ts';
 import { senderSeal } from '../seal.ts';
 import { cleanToSrcDoc, sanitizeHtml } from '../sanitize.ts';
@@ -495,6 +497,7 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
   const view = useView(detail, asText);
   const { lector, setBody } = useReaderFocus(view.kind);
   const [confirming, setConfirming] = useState(false);
+  const entrance = useEntrance(READER_ENTRY);
   // It closes before deleting: focus returns to "Borrar" and, if it succeeds, Main sends it to the neighbouring row.
   const deleteNow = () => {
     setConfirming(false);
@@ -502,7 +505,13 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
   };
 
   return (
-    <article ref={lector} className="nm-lector" aria-label={t().screensMail.reader.openMessage} tabIndex={-1}>
+    <article
+      ref={lector}
+      className={classes('nm-lector', entrance.entering && 'nm-lector--entra')}
+      aria-label={t().screensMail.reader.openMessage}
+      tabIndex={-1}
+      onAnimationEnd={entrance.onAnimationEnd}
+    >
       <Bar reply={detail && <ReplyButton detail={detail} domain={domain} onReply={onReply} />} loaded={detail !== null || failed} archived={archived} toggle={view.toggle} asText={asText} onMark={mark} onDelete={() => setConfirming(true)} onToggle={() => setAsText((v) => !v)} backToList={backToList} onClose={onClose} />
       {detail && <Header detail={detail} />}
       {detail && view.kind !== 'ilegible' && <DevNotice />}

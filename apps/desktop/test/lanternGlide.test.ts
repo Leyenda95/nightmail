@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { STARTUP_DRAWING_MS } from '../src/dibujos.ts';
-import { FADE_MS, FLIGHT_STEPS, flightFrames, GLIDE_MS, HANDOVER_MS, lightChanges, takesOver, toLocal, type Matrix } from '../src/lanternGlide.ts';
+import { FADE_MS, FLIGHT_STEPS, flightFrames, GLIDE_EASING, GLIDE_MS, HANDOVER_MS, LIGHT_OUT_EASING, LIGHT_OUT_MS, lightChanges, lightTiming, takesOver, toLocal, type Matrix } from '../src/lanternGlide.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -67,9 +67,24 @@ test('a lantern in another state changes during the flight: only the parts that 
   assert.deepEqual(lightChanges([], [0, 1]), [0], 'a lantern with no light parts counts as lit');
   const glide = read('../src/lanternGlide.ts');
   // Only the first keyframe (offset 0): it ends on whatever the new picture's own animation gives (no jump at the end).
-  assert.match(glide, /\.animate\(\[\{ opacity: String\(prev\.light\[i\] \?\? 1\), offset: 0 \}\], \{ duration: GLIDE_MS, easing: GLIDE_EASING \}\)/);
+  assert.match(glide, /\.animate\(\[\{ opacity: String\(prev\.light\[i\] \?\? 1\), offset: 0 \}\], timing\)/);
+  assert.match(glide, /const timing = lightTiming\(prev\.light\[i\] \?\? 1, now\[i\]\);/);
   assert.match(read('../src/components/dibujos/piezas.tsx'), /light: \['\.dn-farol-w', '\.dn-halo-w'\]/);
   assert.match(read('../src/components/Noche.tsx'), /light: \['\.nm-noche__tuya > circle:last-of-type', '\.nm-noche__tuya > circle:first-of-type'\]/);
+});
+
+test('a light going out (the restore step) dims slowly and visibly, any other change keeps the time of the flight', () => {
+  const out = { duration: LIGHT_OUT_MS, easing: LIGHT_OUT_EASING };
+  const flight = { duration: GLIDE_MS, easing: GLIDE_EASING };
+  assert.deepEqual(lightTiming(1, 0), out, 'lit to unlit');
+  assert.deepEqual(lightTiming(0.6, 0.01), out, 'half lit to unlit');
+  assert.deepEqual(lightTiming(0, 1), flight, 'lighting up (the startup drawing, leaving the restore step)');
+  assert.deepEqual(lightTiming(1, 0.6), flight, 'only the halo dims (hidden in the grass)');
+  // 550 ms read as switched off at once. Roughly 1.2 to 1.5 s, and over before the restore loop's
+  // first spark arrives (2.5 s, its light is at 0 until then).
+  assert.ok(LIGHT_OUT_MS >= 1200 && LIGHT_OUT_MS <= 1500, String(LIGHT_OUT_MS));
+  assert.match(read('../src/styles/dibujos.css'), /@keyframes dn-restaurar-farol\{0%\{opacity:0\}25%\{opacity:0;/);
+  assert.notEqual(LIGHT_OUT_EASING, GLIDE_EASING);
 });
 
 test('the times of the flight: a short glide, and the old picture leaves faster than it', () => {

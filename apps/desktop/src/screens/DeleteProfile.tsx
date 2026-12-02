@@ -18,6 +18,7 @@ import { t } from '../i18n/index.ts';
 import { profileOpened } from '../profileSwitch.ts';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
+import { wrongPasswordShake } from './password.ts';
 import { useAction } from './useAction.ts';
 
 const CANCEL = 'button button-medium button-outline-weak nm-btn';
@@ -35,7 +36,7 @@ interface Props {
 export function DeleteProfileDialog({ id, name, onClose, onDeleted }: Props) {
   const [password, setPassword] = useState('');
   const [empty, setEmpty] = useState(false);
-  const { busy: running, error, code, run } = useAction();
+  const { busy: running, error, code, failures, run } = useAction();
   // `switched`: the next profile is being read and mounted in place of this one, which stays busy until replaced
   // (as the profile list does), so it cannot be sent again meanwhile. Only `deleted` or an error free it.
   const [switching, setSwitching] = useState(false);
@@ -101,6 +102,7 @@ export function DeleteProfileDialog({ id, name, onClose, onDeleted }: Props) {
             setEmpty(false);
           }}
           error={fieldError}
+          shake={wrongPasswordShake(code, failures)}
           autoFocus
         />
       </form>

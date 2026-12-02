@@ -9,7 +9,7 @@ import type { PlanView } from '../src/bindings/PlanView.ts';
 import type { Progress } from '../src/bindings/Progress.ts';
 import type { ResumeReport } from '../src/bindings/ResumeReport.ts';
 import type { WalletView } from '../src/bindings/WalletView.ts';
-import { abandonButton, abandonedNote, abandonedText, abandonLabel, abandonNote, abandonTexts, pendingTag, quotaNotice, seeMailLabel } from '../src/addresses.ts';
+import { abandonButton, abandonedNote, abandonedText, abandonLabel, abandonNote, abandonTexts, pendingTag, quotaNotice, copyAddressLabel } from '../src/addresses.ts';
 import { midnightBlocker, midnightWaitingText, noNetworkText, noProofServerText } from '../src/health.ts';
 import { DICTIONARIES } from '../src/i18n/index.ts';
 import { lostNotice, resumeBusy, resumeSummary, resumeTitle, retryNowButton, serverBackText, serverDownText } from '../src/notices.ts';
@@ -114,10 +114,10 @@ test('en payment: balance, DUST line, offer and voucher rows', () => {
   assert.deepEqual(dustSetupLine('activating'), { icon: 'espera', text: 'Activating DUST generation' });
   assert.equal(offerTitle('none'), 'Choose a plan');
   assert.equal(offerTitle('free'), 'Switch to Night Plus');
-  const confirmed = bonoParts({ paid: true, included: true, usableAt: null }, 1000);
+  const confirmed = bonoParts({ paid: true, included: true });
   assert.equal(confirmed.title, 'Night Plus voucher');
   assert.equal(confirmed.srOnly, 'Confirmed.');
-  const pending = bonoParts({ paid: false, included: false, usableAt: null }, 1000);
+  const pending = bonoParts({ paid: false, included: false });
   assert.equal(pending.state, 'pending');
   assert.deepEqual(pending.abandon, {
     button: 'Cancel',
@@ -126,11 +126,7 @@ test('en payment: balance, DUST line, offer and voucher rows', () => {
     note: "If the request has already been accepted and can still complete, it can't be canceled.",
     yes: 'Yes, cancel the request',
   });
-  assert.equal(bonoParts({ paid: true, included: false, usableAt: null }, 1000).abandon?.label, 'Cancel the pending payment for the Night Plus voucher');
-  // The date goes in English's format, with no Spanish leftovers.
-  const wait = bonoParts({ paid: false, included: true, usableAt: 2000 }, 1000).wait!;
-  assert.match(wait, /^Can be used from /);
-  assert.doesNotMatch(wait, /[áéíóúñ]| del | a partir/);
+  assert.equal(bonoParts({ paid: true, included: false }).abandon?.label, 'Cancel the pending payment for the Night Plus voucher');
 });
 
 test('en addresses: quota notice with plurals, menu tag, abandon texts', () => {
@@ -155,9 +151,9 @@ test('en addresses: quota notice with plurals, menu tag, abandon texts', () => {
   });
   assert.equal(abandonButton(), 'Abandon');
   assert.equal(abandonLabel('ana@nightmail.test'), 'Abandon ana@nightmail.test');
-  assert.equal(seeMailLabel('ana@nightmail.test'), 'See mail for ana@nightmail.test');
+  assert.equal(copyAddressLabel('ana@nightmail.test'), 'Copy ana@nightmail.test');
   // Without a name: standalone it is capitalised ("Unnamed alias"), mid-sentence lowercase.
-  assert.equal(seeMailLabel('Unnamed alias'), 'See mail for unnamed alias');
+  assert.equal(copyAddressLabel('Unnamed alias'), 'Copy unnamed alias');
   assert.equal(abandonLabel('Unnamed mailbox'), 'Abandon unnamed mailbox');
   assert.equal(abandonedText(), 'Address abandoned.');
   assert.equal(abandonNote(), "When you abandon an address, the slot in your plan isn't freed.");

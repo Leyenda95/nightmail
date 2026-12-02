@@ -1,6 +1,6 @@
 // Inbox: the message list for all addresses or the one chosen in the sidebar, and what replaces it when empty.
 // Data comes from `useMessages`; the rules, from `inbox.ts`.
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import type { MessageView } from '../bindings/MessageView.ts';
@@ -11,6 +11,7 @@ import { emptyDrawing } from '../dibujos.ts';
 import { formatReceived, formatShortDate, senderAddress } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { cappedNote, firstUseSteps, focusOrphaned, recipientText, stepRow, type EmptyState, type ListHeading } from '../inbox.ts';
+import { ARRIVAL_FALLBACK_MS, arrivalEnds, onceOrAfter, STAGGER_ANIMATION, staggerEnds, staggerStyle, useStagger, type Once, type StaggerList } from '../motion.ts';
 import { LIST_TITLE_ID } from '../nav.ts';
 import { planKind, type PlanKind } from '../payment.ts';
 import { classes } from '../pieces.ts';
@@ -75,6 +76,12 @@ interface RowProps {
   recipient: string | null;
   /** Chosen for a bulk action. */
   selected: boolean;
+  /** It arrived while the inbox was open in the session: it drops in (`isArrival`, motion.ts). Read when it mounts. */
+  arrives: boolean;
+  /** Its arrival was shown (it does not play again if the row mounts anew). */
+  onArrived?: (id: number) => void;
+  /** Its place while the list enters the first time (`useStagger`); `undefined` otherwise. */
+  style?: CSSProperties;
   onOpen: (id: number) => void;
   onPick: Pick;
 }
@@ -98,12 +105,33 @@ function SealMark({ message }: { message: MessageView }) {
   );
 }
 
-function Row({ m, current, recipient, selected, onOpen, onPick }: RowProps) {
+function Row({ m, current, recipient, selected, arrives, onArrived, style, onOpen, onPick }: RowProps) {
   const fresh = !m.isRead && !current;
   const words = t().screensMail.inbox;
   const subject = m.subject ?? words.noSubject;
+  // The arrival plays once: it counts as shown when the row mounts (a row mounted again does not drop in twice) and
+  // the class goes when its last animation ends (the dot's flash, if it was unread on mounting), so showing the view
+  // again does not play it a second time. If that end never comes (the row is opened during the flash and the dot
+  // goes), it goes anyway after `ARRIVAL_FALLBACK_MS`.
+  const [arriving, setArriving] = useState(arrives);
+  const [flashes] = useState(fresh);
+  const ending = useRef<Once | null>(null);
+  const { id } = m;
+  useEffect(() => {
+    if (!arriving) return undefined;
+    onArrived?.(id);
+    const once = onceOrAfter(() => setArriving(false), ARRIVAL_FALLBACK_MS);
+    ending.current = once;
+    return () => {
+      once.stop();
+      ending.current = null;
+    };
+  }, [arriving, id, onArrived]);
+  const onAnimationEnd = (e: AnimationEvent<HTMLLIElement>) => {
+    if (arrivalEnds(e.animationName, flashes)) ending.current?.now();
+  };
   return (
-    <li className="nm-msgs__fila">
+    <li className={classes('nm-msgs__fila', arriving && 'nm-msgs__fila--llega')} style={style} onAnimationEnd={arriving ? onAnimationEnd : undefined}>
       {/* Out of the Tab order (the row is already a stop): with the keyboard, Space on the row. */}
       <Casilla
         state={selected ? 'all' : 'none'}
@@ -298,6 +326,11 @@ interface InboxProps extends SyncProps {
   archived?: boolean;
   /** After a successful bulk action: `removed` are no longer in the list; `ids`, the list as it was shown. */
   onBulkDone: (removed: number[], ids: number[]) => void;
+  /** Only the inbox: does the row of this id enter as mail that just arrived (`isArrival`)? And it was shown. */
+  arrives?: (id: number) => boolean;
+  onArrived?: (id: number) => void;
+  /** Only the inbox: its first rows enter one after another the first time it is shown in the session. */
+  stagger?: StaggerList;
 }
 
 /** What was done in bulk, without text: the action and to how many. */
@@ -411,7 +444,7 @@ function SelectBar({ picked, total, allId, archived, onAll, onNone, onArchive, o
   );
 }
 
-export function Inbox({ messages, heading, addresses, openId, error, hidden, syncing, spinning, onSync, onOpen, label, titleId = LIST_TITLE_ID, empty, resizable = false, scope, archived = false, capped = false, onBulkDone }: InboxProps) {
+export function Inbox({ messages, heading, addresses, openId, error, hidden, syncing, spinning, onSync, onOpen, label, titleId = LIST_TITLE_ID, empty, resizable = false, scope, archived = false, capped = false, onBulkDone, arrives, onArrived, stagger: staggerList }: InboxProps) {
   useRescueFocus(titleId);
   const list = useMemo(() => messages ?? [], [messages]);
   const ids = useMemo(() => list.map((m) => m.id), [list]);
@@ -420,6 +453,8 @@ export function Inbox({ messages, heading, addresses, openId, error, hidden, syn
   const pickedSet = useMemo(() => new Set(picked), [picked]);
   const allId = useId();
   const shownError = error ?? bulk.error;
+  // A list without `stagger` (the archive) claims nothing: its `ready` stays false.
+  const stagger = useStagger(staggerList ?? 'bandeja', staggerList !== undefined && list.length > 0);
 
   // Ctrl/Cmd+A and Esc with focus in the list (rows, region or its bar). Not inside a dialog opened from here.
   function onListKey(e: KeyboardEvent<HTMLElement>) {
@@ -445,7 +480,7 @@ export function Inbox({ messages, heading, addresses, openId, error, hidden, syn
           title={syncLabel(syncing)}
           onClick={onSync}
         >
-          <Icon name="arrows-rotate" className={classes('nm-ic', spinning && 'nm-fila__gira keep-motion')} />
+          <Icon name="arrows-rotate" className={classes('nm-ic', spinning && 'nm-fila__gira')} />
           <span className="sr-only">{syncLabel(syncing)}</span>
         </button>
       </header>
@@ -481,7 +516,7 @@ export function Inbox({ messages, heading, addresses, openId, error, hidden, syn
       </p>
       {/* Region with its own scroll: Page Down moves it with focus in it or in a row. */}
       <ul
-        className={classes('nm-msgs', picked.length > 0 && 'nm-msgs--eligiendo')}
+        className={classes('nm-msgs', picked.length > 0 && 'nm-msgs--eligiendo', stagger.on && 'nm-escalona')}
         tabIndex={list.length > 0 ? 0 : undefined}
         // The arrows send focus to the rows: it counts as a control for the focus ring (modality.ts).
         data-nm-flechas=""
@@ -490,14 +525,31 @@ export function Inbox({ messages, heading, addresses, openId, error, hidden, syn
           // The row's button is pressed on releasing Space: Space belongs to selection (`onRowKey`).
           if (e.key === ' ' && (e.target as HTMLElement).dataset.nmMsg !== undefined) e.preventDefault();
         }}
+        onAnimationStart={
+          stagger.on
+            ? (e) => {
+                if (e.animationName === STAGGER_ANIMATION) stagger.started();
+              }
+            : undefined
+        }
+        onAnimationEnd={
+          stagger.on
+            ? (e) => {
+                if (staggerEnds(e, list.length)) stagger.end();
+              }
+            : undefined
+        }
       >
-        {list.map((m) => (
+        {list.map((m, i) => (
           <Row
             key={m.id}
             m={m}
             current={m.id === openId}
             recipient={addresses && recipientText(m.addrKey, addresses)}
             selected={pickedSet.has(m.id)}
+            arrives={arrives?.(m.id) ?? false}
+            onArrived={onArrived}
+            style={staggerStyle(stagger.on, i)}
             onOpen={onOpen}
             onPick={onPick}
           />
@@ -630,7 +682,7 @@ export function InboxEmpty({ state, error, syncing, spinning, onSync, onPlan, on
             className="button button-medium button-outline-weak nm-btn"
             onClick={onSync}
           >
-            <Icon name="arrows-rotate" className={classes('nm-ic', spinning && 'nm-fila__gira keep-motion')} />
+            <Icon name="arrows-rotate" className={classes('nm-ic', spinning && 'nm-fila__gira')} />
             {syncLabel(syncing)}
           </button>
         </>

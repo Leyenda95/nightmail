@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cancel-clipboard-wipe"
+description = "Enables the cancel_clipboard_wipe command without any pre-configured scope."
+commands.allow = ["cancel_clipboard_wipe"]
+
+[[permission]]
+identifier = "deny-cancel-clipboard-wipe"
+description = "Denies the cancel_clipboard_wipe command without any pre-configured scope."
+commands.deny = ["cancel_clipboard_wipe"]

@@ -1,6 +1,5 @@
 // A refresh icon that turns from the press (or from when `busy` starts) until the work ends, with the minimum and the
-// whole turns of `spin.ts`. While `spinning` the icon carries the sidebar's turning class (`nm-fila__gira`). Each
-// caller decides whether it also keeps moving under reduced motion (only real waits do).
+// whole turns of `spin.ts`. While `spinning` the icon carries the sidebar's turning class (`nm-fila__gira`).
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { spinStopDelay } from '../spin.ts';
 

@@ -77,8 +77,8 @@ async fn wait_for_mail(session: &Session, count: usize) -> Vec<MessageView> {
     }
 }
 
-/// Repeats `op` while the bono is not usable yet (`BonoNotReady` with `usable_at`): the orchestrator does not wait,
-/// so the caller does, as the UI will.
+/// Repeats `op` while the bono is not usable yet (`BonoNotReady` with `usable_at`). Creating already waits for a
+/// bono's short privacy wait by itself; this only covers a `usable_at` further away than that.
 pub(super) async fn when_usable<T, F, Fut>(mut op: F) -> Result<T>
 where
     F: FnMut() -> Fut,

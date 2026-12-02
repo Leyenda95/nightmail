@@ -8,7 +8,7 @@ import { Dialogo } from '../components/Dialogo.tsx';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
 import { t } from '../i18n/index.ts';
-import { changeErrorPlace, changeProblem, mismatchText, pairMismatch, type ChangeField, type ChangeFields } from './password.ts';
+import { changeErrorPlace, changeProblem, mismatchText, pairMismatch, wrongPasswordShake, type ChangeField, type ChangeFields } from './password.ts';
 import { useAction } from './useAction.ts';
 
 const OK = 'button button-medium button-solid-norm nm-btn';
@@ -28,7 +28,7 @@ export function PasswordChange({ onClose, onChanged }: Props) {
   // does not change until edited, and editing clears it): so the text follows the language.
   const [checked, setChecked] = useState(false);
   const problem = checked ? changeProblem(fields) : null;
-  const { busy, error, code, run } = useAction();
+  const { busy, error, code, failures, run } = useAction();
   const formId = useId();
   const ids = { current: useId(), next: useId(), repeat: useId() };
 
@@ -94,6 +94,7 @@ export function PasswordChange({ onClose, onChanged }: Props) {
           value={fields.current}
           onChange={(v) => edit('current', v)}
           error={fieldError('current')}
+          shake={wrongPasswordShake(code, failures)}
           autoFocus
         />
         <Campo

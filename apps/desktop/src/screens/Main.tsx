@@ -15,12 +15,13 @@ import type { RecoveryReport } from '../bindings/RecoveryReport.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Sidebar } from '../components/Sidebar.tsx';
-import { afterSend, EMPTY_DRAFT, hasContent, NEW_MESSAGE_ID, pickFrom, type Draft, type ReplySeed } from '../compose.ts';
+import { afterSend, EMPTY_DRAFT, hasContent, NEW_MESSAGE_ID, pickFrom, toFieldText, type Draft, type ReplySeed } from '../compose.ts';
 import { showSentDrawing } from '../dibujos.ts';
 import { errorParts } from '../errors.ts';
 import { mailDomain } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { emptyState, headingFor, inAddress, isCapped, unreadCounts, type Unread } from '../inbox.ts';
+import { isArrival, nextArrivals, NO_ARRIVALS } from '../motion.ts';
 import { useMailNotice } from '../newMail.ts';
 import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocusSelectors, openHere, panes, quietSwap, START, type List, type SwapState, type Nav, type NavAction, type View } from '../nav.ts';
 import { classes } from '../pieces.ts';
@@ -86,6 +87,8 @@ interface InboxViewProps {
   onGone: (id: number) => void;
   domain: string | null;
   onReply: (seed: ReplySeed) => void;
+  /** The core's count of new mail in the session (`mailArrived`): only that mail drops into the list (`useArrivals`). */
+  arrived: number;
 }
 
 /** The messages of the chosen address (all without a filter), and reports with `onLoaded` how the list ends up. */
@@ -97,9 +100,24 @@ function useShown(messages: MessageView[] | null, addrKey: string | null, onLoad
   return shown;
 }
 
+/** Which inbox rows arrived in the session (`isArrival`): the mark is taken the first time the inbox is shown with its
+ *  list read (then, what is there is not new to the eye) and follows each read, so only mail the core counted as new
+ *  (`arrived`, the badge's and the notice's count) drops in (`nextArrivals`). Each arrival plays once (`played`). */
+function useArrivals(inbox: MessageView[] | null, archived: MessageView[] | null, arrived: number, hidden: boolean) {
+  const [state, setState] = useState(NO_ARRIVALS);
+  // State that follows its data: adjusted while rendering (no effect that renders twice).
+  const next = nextArrivals(state, inbox, archived, arrived, !hidden);
+  if (next !== state) setState(next);
+  const { mark } = next;
+  const [played] = useState(() => new Set<number>());
+  const arrives = useCallback((id: number) => isArrival(id, mark, played), [mark, played]);
+  const onArrived = useCallback((id: number) => void played.add(id), [played]);
+  return { arrives, onArrived };
+}
+
 /** Inbox: the list and the reader according to the layout (`panes`). With two panels the list is hidden, still mounted. With no
  *  messages (and none open), an empty state at full width in their place. */
-function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, unread, archived, restoring, planKey, onNav, onFlags, onLoaded, onGone, domain, onReply }: InboxViewProps) {
+function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, unread, archived, restoring, planKey, onNav, onFlags, onLoaded, onGone, domain, onReply, arrived }: InboxViewProps) {
   // Only the message opened from the inbox (the archive's is shown by `ArchiveView`).
   const openId = openHere(nav, 'bandeja');
   const show = panes({ openId }, layout);
@@ -115,6 +133,7 @@ function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, un
     [onFlags, onNav],
   );
   const shown = useShown(inbox.messages, nav.addrKey, onLoaded);
+  const { arrives, onArrived } = useArrivals(inbox.messages, archived, arrived, hidden);
   const empty = shown && openId === null ? emptyState(shown.length, addresses, nav.addrKey, { restoring, read: inbox.messages?.length, archived }) : null;
   // Swapping the empty state for the list (or back) while in view is not a change of view: no entrance (`quietSwap`).
   const [swap, setSwap] = useState<SwapState>(() => ({ hidden, empty: empty !== null, quiet: false }));
@@ -147,6 +166,9 @@ function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, un
         scope={`${hidden}|${nav.addrKey ?? ''}`}
         capped={isCapped(inbox.messages?.length)}
         onBulkDone={onBulkDone}
+        arrives={arrives}
+        onArrived={onArrived}
+        stagger="bandeja"
       />
       {show.reader === 'hueco' && (
         <div className="nm-lector">
@@ -241,7 +263,9 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
     else show(fresh({ ...EMPTY_DRAFT, fromKey: pickFrom(addresses ?? [], nav.addrKey) }, false));
   };
   const onReply = (seed: ReplySeed) => {
-    const next = fresh({ fromKey: pickFrom(addresses ?? [], seed.addrKey), to: seed.to, subject: seed.subject, body: '' }, true);
+    // "Para" carries the domain fixed at its end: the reply opens with only the sender's name in it.
+    const to = toFieldText(seed.to, mailDomain(addresses ?? []));
+    const next = fresh({ fromKey: pickFrom(addresses ?? [], seed.addrKey), to, subject: seed.subject, body: '' }, true);
     if (written) setWaiting(next);
     else show(next);
   };
@@ -470,6 +494,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
             addresses={addresses}
             unread={unread}
             archived={archive.messages}
+            arrived={events.mailArrived}
             restoring={events.recoverFailed !== null && !late}
             planKey={planTick + events.syncTick}
             onNav={onNav}

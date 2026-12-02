@@ -56,6 +56,8 @@
     "allow-open-link",
     "allow-set-taskbar-badge",
     "allow-play-chime",
+    "allow-copy-secret",
+    "allow-cancel-clipboard-wipe",
     "allow-list-accounts",
     "allow-switch-account",
     "allow-new-account",

@@ -95,6 +95,11 @@ export const api = {
     invoke<boolean>('set_taskbar_badge', { unread, locked, showCount }),
   // New-mail sound played by the system, outside the webview (`chime.ts`). `false` outside Windows.
   playChime: () => invoke<boolean>('play_chime'),
+  // Windows: the system copies the recovery phrase, out of the clipboard history (Win+V) and the cloud clipboard, and
+  // wipes it 30 seconds later or when the app closes, only if it is still there (`pieces.ts` `secretCopy`). Whether it
+  // was copied. Outside Windows the UI copies and wipes it. Any other copy cancels the wipe.
+  copySecret: (text: string) => invoke<boolean>('copy_secret', { text }),
+  cancelClipboardWipe: () => invoke<void>('cancel_clipboard_wipe'),
   // Accounts on this device (`accounts.ts`). They answer without a core too (account open in another window).
   // Switching or creating opens that account in this same window, only with the session locked.
   listAccounts: () => invoke<AccountView[]>('list_accounts'),

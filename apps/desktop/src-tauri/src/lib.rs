@@ -13,6 +13,9 @@ mod badge;
 // Outside Windows only the WAV tests use it.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod chime;
+// Outside Windows only the tests use it (the UI copies the recovery phrase and wipes it there).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod clipboard_wipe;
 mod commands;
 mod crypto;
 // Some helpers are only used by tests.
@@ -264,6 +267,8 @@ pub fn run() {
             commands::open_link,
             commands::set_taskbar_badge,
             commands::play_chime,
+            commands::copy_secret,
+            commands::cancel_clipboard_wipe,
             commands::list_accounts,
             commands::switch_account,
             commands::new_account,
@@ -283,6 +288,9 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
+            // First, and whatever the shutdown below does: the recovery phrase copied less than 30 seconds ago does not
+            // outlive the app in the clipboard (closing the window or any other exit ends here).
+            clipboard_wipe::wipe_at_exit();
             let state = handle.state::<AppState>();
             tauri::async_runtime::block_on(state.shutdown());
         }

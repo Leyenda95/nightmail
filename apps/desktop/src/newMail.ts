@@ -27,11 +27,14 @@ export const noticeStart = (arrived: number): MailNotice => ({ seen: arrived, co
 
 const hidden = (notice: MailNotice, seen: number): MailNotice => ({ ...notice, seen, count: 0, held: false });
 
-/** With `arrived` up to date: in the inbox there is no notice (and what arrived is already visible). Elsewhere, what arrives
- *  is added to any notice there was and it sounds. Returns the same object if nothing changes. */
+/** With `arrived` up to date: in the inbox there is no notice (and what arrived is already visible) but a new arrival still sounds. Elsewhere,
+ *  what arrives is added to any notice there was and it sounds. Returns the same object if nothing changes. */
 export function nextNotice(notice: MailNotice, arrived: number, inInbox: boolean): MailNotice {
-  if (inInbox) return notice.count === 0 && notice.seen === arrived ? notice : hidden(notice, arrived);
   const fresh = arrived - notice.seen;
+  if (inInbox) {
+    if (fresh > 0) return { ...hidden(notice, arrived), chimes: notice.chimes + 1 };
+    return notice.count === 0 && fresh === 0 ? notice : hidden(notice, arrived);
+  }
   if (fresh === 0) return notice;
   if (fresh < 0) return { ...notice, seen: arrived };
   return { ...notice, seen: arrived, count: notice.count + fresh, chimes: notice.chimes + 1 };
