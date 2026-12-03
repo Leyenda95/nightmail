@@ -7,8 +7,8 @@
 //! - A leaf is paid by exactly one method: the method is claimed in the store (with the leaf, in one transaction)
 //!   before any external call; another method on the same leaf gets `StillPending`. Only inclusion or
 //!   `forget_pending_bono` release it. One bono operation at a time (`bono_lock`).
-//! - After issuance: `findBonos` → position → `include_bono` (marks it, raises the ratchet with a backed value and
-//!   sets `usable_at` = now + random wait, all in one transaction).
+//! - After issuance: `findBonos` → position → `mark_bono_included_and_raise` (marks it and raises the ratchet with a
+//!   backed value, in one transaction). The bono is usable at once.
 
 use serde::Serialize;
 use ts_rs::TS;
@@ -54,9 +54,6 @@ pub struct BonoInfo {
     pub plan: WirePlan,
     #[serde(skip)]
     pub position: u32,
-    /// Unix seconds from which it can be used.
-    #[ts(type = "number")]
-    pub usable_at: i64,
 }
 
 /// `Debug` of a bono leaf without `id` or position (they identify the leaf): only `(n, k, plan)`.
@@ -181,7 +178,6 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             status: BonoStatus::Requested,
             position: None,
             requested_at: self.now(),
-            usable_at: None,
         };
         let method = method.as_bytes().to_vec();
         if self.db(move |s| s.claim_bono_leaf(&leaf, &method_key(n, k), &method)).await? {
@@ -320,8 +316,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Err(OrchError::StillPending)
     }
 
-    /// Leaf included at `position`: a single transaction (mark, ratchet, `usable_at` if unset, journal); then the
-    /// claimed method is released.
+    /// Leaf included at `position`: a single transaction (mark, ratchet, journal); then the claimed method is released.
     pub(crate) async fn settle_leaf(
         &self,
         n: u32,
@@ -330,17 +325,15 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         position: u32,
         journal: Option<String>,
     ) -> Result<BonoInfo> {
-        let usable = self.now() + self.random_between(self.d.config.pacing.usable_delay).as_secs() as i64;
         let closes_journal = journal.is_some();
-        self.db(move |s| s.include_bono(n, k, position, usable, journal.as_deref())).await?;
+        self.db(move |s| s.mark_bono_included_and_raise(n, k, position, journal.as_deref())).await?;
         if closes_journal {
             // The purchase is resolved: none of its buyBono calls is still in flight.
             self.wallet_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
         }
-        let stored = self.db(move |s| s.get_bono(n, k)).await?.and_then(|b| b.usable_at);
         self.db(move |s| s.set_meta(&method_key(n, k), &[])).await?;
         self.emit(Progress::BonoReady { n });
-        Ok(BonoInfo { n, k, plan: to_protocol_plan(plan), position, usable_at: stored.unwrap_or(usable) })
+        Ok(BonoInfo { n, k, plan: to_protocol_plan(plan), position })
     }
 
     /// Current paid plan price in token units (decimal): what the UI shows and the user accepts.
@@ -354,7 +347,7 @@ mod tests {
     use super::*;
 
     fn leaf(n: u32, k: u32, plan: Plan, status: BonoStatus) -> BonoLeaf {
-        BonoLeaf { n, k, plan, id: [n as u8; 32], status, position: None, requested_at: 0, usable_at: None }
+        BonoLeaf { n, k, plan, id: [n as u8; 32], status, position: None, requested_at: 0 }
     }
 
     #[test]
@@ -393,7 +386,7 @@ mod tests {
         assert!(is_card_method(METHOD_FIAT));
         assert!(is_card_method("fiat:monthly") && is_card_method("fiat:annual"), "claimed before Night Plus");
         assert!(!is_card_method(METHOD_SHIELDED) && !is_card_method(METHOD_FREE));
-        let info = BonoInfo { n: 1, k: 0, plan: WirePlan::Free, position: 777, usable_at: 0 };
+        let info = BonoInfo { n: 1, k: 0, plan: WirePlan::Free, position: 777 };
         assert!(!format!("{info:?}").contains("777"));
         assert!(serde_json::to_value(info).unwrap().get("position").is_none());
     }

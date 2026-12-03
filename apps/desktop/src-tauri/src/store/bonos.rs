@@ -15,8 +15,6 @@ pub struct BonoLeaf {
     /// Leaf position in the tree (< 2^20); only once included.
     pub position: Option<u32>,
     pub requested_at: i64,
-    /// Instant (Unix seconds) from which the bono can be used, if known.
-    pub usable_at: Option<i64>,
 }
 
 opaque_debug!(BonoLeaf {
@@ -25,11 +23,12 @@ opaque_debug!(BonoLeaf {
     plan,
     status,
     position,
-    requested_at,
-    usable_at
+    requested_at
 });
 
-const BONO_COLUMNS: &str = "n, k, plan, id, status, position, requested_at, usable_at";
+/// The table still has a `usable_at` column (published migration v1) that nothing reads or writes any more: a bono is
+/// usable as soon as it is included.
+const BONO_COLUMNS: &str = "n, k, plan, id, status, position, requested_at";
 
 fn map_bono(row: &Row<'_>) -> rusqlite::Result<BonoLeaf> {
     Ok(BonoLeaf {
@@ -40,7 +39,6 @@ fn map_bono(row: &Row<'_>) -> rusqlite::Result<BonoLeaf> {
         status: row.get(4)?,
         position: row.get(5)?,
         requested_at: row.get(6)?,
-        usable_at: row.get(7)?,
     })
 }
 
@@ -64,18 +62,9 @@ fn insert(conn: &Connection, b: &BonoLeaf) -> Result<bool> {
         return Err(StoreError::InvalidTransition);
     }
     let rows = conn.execute(
-        "INSERT INTO bonos (n, k, plan, id, status, position, requested_at, usable_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO bonos (n, k, plan, id, status, position, requested_at) VALUES (?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(n, k) DO NOTHING",
-        params![
-            b.n,
-            b.k,
-            b.plan,
-            b.id,
-            b.status,
-            b.position,
-            b.requested_at,
-            b.usable_at
-        ],
+        params![b.n, b.k, b.plan, b.id, b.status, b.position, b.requested_at],
     )?;
     if rows == 1 {
         return Ok(true);
@@ -168,31 +157,6 @@ impl LocalStore {
             }
             Ok(())
         })
-    }
-
-    /// Like [`mark_bono_included_and_raise`](Self::mark_bono_included_and_raise), and in the same transaction sets
-    /// `usable_at` if not set yet (an existing `usable_at` is never moved earlier or later).
-    pub fn include_bono(&self, n: u32, k: u32, position: u32, usable_at: i64, journal_id: Option<&str>) -> Result<()> {
-        self.write(|tx| {
-            mark_included(tx, n, k, position)?;
-            cursors::raise(tx, position + 1)?;
-            tx.execute(
-                "UPDATE bonos SET usable_at = COALESCE(usable_at, ?3) WHERE n = ?1 AND k = ?2",
-                params![n, k, usable_at],
-            )?;
-            if let Some(id) = journal_id {
-                cursors::remove_journal_row(tx, id)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Sets the instant from which bono (n, k) can be used.
-    pub fn set_bono_usable_at(&self, n: u32, k: u32, usable_at: i64) -> Result<()> {
-        self.run_found(
-            "UPDATE bonos SET usable_at = ?3 WHERE n = ?1 AND k = ?2",
-            params![n, k, usable_at],
-        )
     }
 
     pub fn get_bono(&self, n: u32, k: u32) -> Result<Option<BonoLeaf>> {

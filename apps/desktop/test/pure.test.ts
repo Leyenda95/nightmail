@@ -41,9 +41,8 @@ test('describeError: variants with data', () => {
   assert.match(describeError({ code: 'nameRejected', reason: 'reserved' }), /reservado/);
   assert.match(describeError({ code: 'insufficientFunds', asset: 'dust' }), /DUST/);
   assert.match(describeError({ code: 'midnightError', rpcCode: -32000 }), /-32000/);
-  assert.match(describeError({ code: 'bonoNotReady', usableAt: null }), /aún no/);
+  assert.match(describeError({ code: 'bonoNotReady' }), /aún no/);
   assert.match(describeError({ code: 'insufficientFunds', asset: 'token' }), /saldo/);
-  assert.ok(describeError({ code: 'bonoNotReady', usableAt: 1_800_000_000 }).includes(formatDateTime(1_800_000_000)));
   assert.match(describeError({ code: 'callRejected', reason: 'address-taken' }), /otra dirección/);
   assert.match(describeError({ code: 'wallet', reason: 'not-synced' }), /sincroniz/);
 });
@@ -105,7 +104,6 @@ const ASSETS = union('FundsAsset');
 function samples(code: string): Record<string, unknown>[] {
   if (Object.hasOwn(REASONS, code)) return [...REASONS[code], 'motivo-nuevo'].map((reason) => ({ code, reason }));
   if (code === 'insufficientFunds') return [...ASSETS, 'saldo-nuevo'].map((asset) => ({ code, asset }));
-  if (code === 'bonoNotReady') return [null, 1_800_000_000].map((usableAt) => ({ code, usableAt }));
   if (code === 'rateLimited') return [30, 3600].map((retryAfterS) => ({ code, retryAfterS }));
   if (code === 'midnightError') return [{ code, rpcCode: -32000 }, { code }];
   return [{ code }];
@@ -215,9 +213,8 @@ test('errorParts: `stillPending` talks about the pending operation, not yours, a
 });
 
 test('errorParts: what the core does not guarantee is not promised', () => {
-  // The time is not enough: the core may also require later issues.
-  const at = formatDateTime(1_800_000_000);
-  assert.equal(errorParts({ code: 'bonoNotReady', usableAt: 1_800_000_000 }).what, `Tu bono no se puede usar antes del ${at}.`);
+  // No time is promised: the core waits for other bonos to land after yours.
+  assert.equal(errorParts({ code: 'bonoNotReady' }).action, 'Vuelve a intentarlo más tarde.');
   // It also appears with no plan at all.
   assert.equal(errorParts({ code: 'noFreeSlot' }).what, 'No tienes huecos libres para crear direcciones.');
   // It can arrive on finishing an already reserved mailbox: it does not say that no slot was used.
@@ -326,8 +323,7 @@ test('English errors: waits, reasons and values are said with their grammar', ()
     assert.equal(errorParts({ code: 'wallet', reason: 'motivo-nuevo' }).what, "The payment wallet isn't available: unknown reason.");
     assert.equal(describeError({ code: 'midnightError', rpcCode: -32000 }), 'Midnight returned an error (code -32000). Try again.');
     assert.equal(describeError({ code: 'midnightError', rpcCode: 1.5 }), 'Midnight returned an error. Try again.');
-    const at = formatDateTime(1_800_000_000);
-    assert.equal(errorParts({ code: 'bonoNotReady', usableAt: 1_800_000_000 }).what, `Your voucher can't be used before ${at}.`);
+    assert.equal(errorParts({ code: 'bonoNotReady' }).what, "Your voucher can't be used yet.");
     assert.equal(describeError(new Error('internal secret')), 'An unexpected error occurred. Try again.');
     assert.equal(describeError({ code: 'internal' }), 'An unexpected error occurred. Try again.');
   });
@@ -700,8 +696,7 @@ test('cidImage: only delivered cid:, with the list type and clean base64', () =>
   assert.equal(isCidSrc('data:image/png;base64,AA'), false);
 });
 
-test('formatDateTime: date and time without seconds, and it is the one the bono error uses', () => {
+test('formatDateTime: date and time without seconds', () => {
   // "dd/mm/yyyy, hh:mm": two hour groups, without a third (seconds).
   assert.match(formatDateTime(1_800_000_000), /^\d{2}\/\d{2}\/\d{4}, \d{2}:\d{2}$/);
-  assert.match(describeError({ code: 'bonoNotReady', usableAt: 1_800_000_000 }), /antes del \d{2}\/\d{2}\/\d{4}, \d{2}:\d{2}\./);
 });

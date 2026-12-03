@@ -103,12 +103,10 @@ impl ResumeReport {
             || self.failed.iter().any(|f| f.error.may_clear_by_itself())
     }
 
-    /// Seconds from `now` before which retrying is pointless: the larger of what the relayer asked for (429) and the
-    /// time until a bono becomes usable.
-    pub(crate) fn not_before_s(&self, now: i64) -> u64 {
+    /// Seconds before which retrying is pointless: the longest wait the relayer asked for (429).
+    pub(crate) fn not_before_s(&self) -> u64 {
         let wait = |error: OrchError| match error {
             OrchError::RateLimited { retry_after_s } => retry_after_s,
-            OrchError::BonoNotReady { usable_at: Some(at) } => secs_until(now, at),
             _ => 0,
         };
         self.failed.iter().map(|f| wait(f.error)).max().unwrap_or(0)
@@ -132,7 +130,7 @@ impl OrchError {
         match self {
             OrchError::MidnightUnavailable
             | OrchError::Busy
-            | OrchError::BonoNotReady { .. }
+            | OrchError::BonoNotReady
             | OrchError::RateLimited { .. }
             | OrchError::ServiceUnavailable
             | OrchError::ServerUnreachable
@@ -311,7 +309,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         let buys = self.journal_buys().await?;
         let due_in_s = buys.iter().map(|t| secs_until(now, t + BUY_CLEANUP_S + CLEANUP_MARGIN_S)).min();
         let pending = !buys.is_empty() || self.receipt_in_window(now).await?;
-        Ok(RetryHint { pending, not_before_s: report.not_before_s(now), due_in_s, server: report.server_down() })
+        Ok(RetryHint { pending, not_before_s: report.not_before_s(), due_in_s, server: report.server_down() })
     }
 
     /// Is there a payment that may resolve itself (journal purchase or a leaf with a valid receipt)? Lets the app

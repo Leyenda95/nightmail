@@ -137,7 +137,6 @@ fn leaf(n: u32, k: u32, plan: Plan) -> BonoLeaf {
         status: BonoStatus::Requested,
         position: None,
         requested_at: 5,
-        usable_at: None,
     }
 }
 
@@ -604,15 +603,6 @@ fn bono_included_failure_changes_nothing() {
         Err(StoreError::OutOfRange)
     );
     assert_eq!(s.get_bono(9, 9).unwrap(), None);
-}
-
-#[test]
-fn bono_usable_at_is_stored() {
-    let (_d, s) = fresh();
-    s.insert_bono(&leaf(1, 0, Plan::Paid)).unwrap();
-    s.set_bono_usable_at(1, 0, 999).unwrap();
-    assert_eq!(s.get_bono(1, 0).unwrap().unwrap().usable_at, Some(999));
-    assert_eq!(s.set_bono_usable_at(7, 0, 1), Err(StoreError::NotFound));
 }
 
 // ---------- slots ----------
@@ -1244,6 +1234,20 @@ fn scope_is_normalized_and_validated() {
     assert_eq!(open_err(&dir, &KEY, &empty), Some(StoreError::InvalidScope));
 }
 
+/// A network without a contract yet has a scope of its own, which no real contract (hex) can be confused with.
+#[test]
+fn a_network_without_a_contract_has_its_own_scope() {
+    let none = StoreScope::new("preprod", NO_CONTRACT).unwrap();
+    assert_eq!(none.contract, NO_CONTRACT);
+    assert_eq!(StoreScope::new("preprod", " NONE ").unwrap().contract, NO_CONTRACT, "normalized like the rest");
+    assert_eq!(StoreScope::new("preprod", "nonea"), Err(StoreError::InvalidScope), "only that exact word");
+    let dir = tempfile::tempdir().unwrap();
+    LocalStore::open(&db_path(&dir), &KEY, &none).unwrap().close().unwrap();
+    let real = StoreScope::new("preprod", "ab").unwrap();
+    assert_eq!(open_err(&dir, &KEY, &real), Some(StoreError::ScopeMismatch));
+    assert!(LocalStore::open(&db_path(&dir), &KEY, &none).is_ok());
+}
+
 #[test]
 fn scope_is_checked_before_migrating() {
     let (dir, store) = fresh();
@@ -1390,22 +1394,6 @@ fn every_skip_reason_is_accepted_by_the_schema() {
 }
 
 // ---------- orchestrator operations ----------
-
-#[test]
-fn include_bono_sets_usable_at_only_once_and_closes_the_journal() {
-    let (_d, s) = fresh();
-    s.insert_bono(&leaf(0, 0, Plan::Paid)).unwrap();
-    s.put_journal(&entry("buy-bono/0/0", 1)).unwrap();
-    s.include_bono(0, 0, 4, 100, Some("buy-bono/0/0")).unwrap();
-    let b = s.get_bono(0, 0).unwrap().unwrap();
-    assert_eq!((b.status, b.position, b.usable_at), (BonoStatus::Included, Some(4), Some(100)));
-    assert!(s.list_journal().unwrap().is_empty());
-    assert_eq!(s.get_chain_cursor().unwrap().min_leaf_count, 5);
-    s.include_bono(0, 0, 4, 999, None).unwrap(); // repeat: harmless, does not move usable_at
-    assert_eq!(s.get_bono(0, 0).unwrap().unwrap().usable_at, Some(100));
-    assert_eq!(s.include_bono(0, 0, 5, 1, None), Err(StoreError::Conflict));
-    assert_eq!(s.include_bono(9, 0, 5, 1, None), Err(StoreError::NotFound));
-}
 
 #[test]
 fn reset_slot_attempts_only_for_open_slots() {

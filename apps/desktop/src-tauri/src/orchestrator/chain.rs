@@ -22,11 +22,16 @@ const LAST_BEHIND_KEY: &str = "behind.last";
 const BEHIND_FORGET_S: i64 = 24 * 3600;
 /// Maximum operations or leaves per call (`contract.hashes`, `contract.findBonos`).
 const BATCH: usize = 1024;
+/// Walks of the whole state ([`Orchestrator::chain_view`]) before giving up when each one's cursor expires (a newer
+/// state replaced it midway). Not a network failure, so not `max_transient`.
+const MAX_VIEW_WALKS: u32 = 5;
 
 /// Retries already made within one call.
 #[derive(Default)]
 pub(crate) struct Tries {
     transient: u32,
+    /// Of `transient`, the sidecar call timeouts (`RetryPolicy::max_timeouts`).
+    timeouts: u32,
     behind: u32,
 }
 
@@ -130,7 +135,14 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Decides what to do on an error: `Ok(())` means the wait is done and a retry may follow.
     pub(crate) async fn on_rpc_error(&self, error: RpcError, tries: &mut Tries) -> Result<()> {
         match error {
-            RpcError::Timeout | RpcError::Closed => self.transient(tries).await,
+            RpcError::Timeout => {
+                tries.timeouts += 1;
+                if tries.timeouts > self.d.config.retry.max_timeouts {
+                    return Err(OrchError::MidnightUnavailable);
+                }
+                self.transient(tries).await
+            }
+            RpcError::Closed => self.transient(tries).await,
             RpcError::Remote { code: codes::UPSTREAM_UNAVAILABLE | codes::PROVER_UNAVAILABLE, .. } => {
                 self.transient(tries).await
             }
@@ -146,7 +158,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             return Err(OrchError::MidnightUnavailable);
         }
         self.emit(Progress::Retrying);
-        self.sleep(self.d.config.retry.transient_wait).await;
+        self.sleep(self.d.config.retry.transient_delay(tries.transient)).await;
         Ok(())
     }
 
@@ -276,7 +288,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// The whole state (one walk at a time: the sidecar only keeps the latest). An expired cursor starts over, with a
     /// cap.
     pub(crate) async fn chain_view(&self) -> Result<ChainView> {
-        for _ in 0..=self.d.config.retry.max_transient {
+        for _ in 0..MAX_VIEW_WALKS {
             if let Some(view) = self.try_chain_view().await? {
                 return Ok(view);
             }

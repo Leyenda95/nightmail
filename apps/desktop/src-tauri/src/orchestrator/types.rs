@@ -37,13 +37,9 @@ pub enum OrchError {
     NameTaken,
     /// No bono has a free slot of that kind.
     NoFreeSlot,
-    /// There is a slot, but the bono cannot be used yet: until `usable_at` (Unix seconds) or, if `null`, until the
-    /// tree has the required later insertions. Creating an address waits for a bono's short privacy wait by itself,
-    /// so this only reaches the user with `null`, a time further away than that wait, or from other operations.
-    BonoNotReady {
-        #[ts(type = "number | null")]
-        usable_at: Option<i64>,
-    },
+    /// There is a slot, but the bono cannot be spent yet: the tree does not have the required later insertions
+    /// ([`super::Pacing::later_issuances`]).
+    BonoNotReady,
     /// The contract rejected the call locally (nothing was proved or sent).
     CallRejected {
         reason: CallProblem,
@@ -258,7 +254,7 @@ mod tests {
         let view = AddressView::from(&address);
         assert_eq!((view.addr_key.as_str(), view.slot), ("ab".repeat(32).as_str(), SlotId::from(key)));
         assert!(!format!("{view:?}").contains("juan"));
-        let json = serde_json::to_value(OrchError::BonoNotReady { usable_at: Some(9) }).unwrap();
-        assert_eq!(json, serde_json::json!({ "code": "bonoNotReady", "usableAt": 9 }));
+        let json = serde_json::to_value(OrchError::BonoNotReady).unwrap();
+        assert_eq!(json, serde_json::json!({ "code": "bonoNotReady" }));
     }
 }

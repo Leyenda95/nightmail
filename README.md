@@ -283,7 +283,7 @@ Copy the template and fill in what you need:
 cp .env.example .env
 ```
 
-- `.env` only holds secrets and is not versioned. Today there is just one: `BLOCKFROST_PROJECT_ID`, needed on preprod.
+- `.env` only holds secrets and is not versioned. Today there is just one: `BLOCKFROST_PROJECT_ID`, needed on preprod. The server reads it at startup and the desktop app embeds it when it is built (without it the app still builds, and preprod stays offline).
 - The remaining options (ports, domain, relayer and payer limits, plan issuer and app options) are read from the shell environment. `.env.example` lists them all with their default values.
 - The desktop app needs `NIGHTMAIL_ISSUER_RECEIPT_KEY`, the fingerprint of the key the server signs receipts with. The server prints it on startup and the `tools/dev` scripts pass it automatically.
 

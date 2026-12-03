@@ -1,38 +1,52 @@
-//! Core settings. For now only the local devnet, and only in debug builds (see `lib.rs`): environment variables
-//! with devnet defaults. How preprod/production will be configured (app file, per-network compiled values…) is open.
+//! Core settings for one profile: its network's record (`crate::network`) and, on the local network in debug
+//! builds, what the environment and the local deployment's `contracts.json` change (see `NetworkSpec::dev_overrides`).
+//!
+//! What a network's record does not have yet (its contract, the issuer's key, the servers' addresses: a network whose
+//! NightMail is not published) stays absent and the profile opens all the same: its servers answer nothing
+//! ([`BaseUrl::unset`]) and whatever needs the contract or the key answers "no connection with the server", the same
+//! state as a server that is down. On a network whose values come from its deployment (`dev_overrides`, the local
+//! one), a missing contract or key means the deployment is not there: an error, as before.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::mail::sync::SyncConfig;
+use crate::network::NetworkSpec;
 use crate::orchestrator::Pacing;
 use crate::orchestrator::http::parse_fingerprint;
+use crate::protocol::Network;
+use crate::store::NO_CONTRACT;
 use crate::transport::BaseUrl;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
-    /// The registry address is missing (`NIGHTMAIL_REGISTRY_ADDRESS` or the deployment's `contracts.json`).
+    /// The local deployment has no registry address (`NIGHTMAIL_REGISTRY_ADDRESS` or its `contracts.json`).
     MissingContract,
-    /// `NIGHTMAIL_REGISTRY_ADDRESS` is set but is not an address (32-byte hex).
+    /// `NIGHTMAIL_REGISTRY_ADDRESS` (or the record) is not an address (32-byte hex).
     BadContract,
-    /// The receipt key fingerprint is missing or invalid (`NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:…`).
+    /// The receipt key fingerprint is invalid, or missing on the local deployment
+    /// (`NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:…`).
     IssuerKey,
     /// Invalid URL (only `https` or loopback).
     BadUrl,
+    /// The network's record has no mail domain yet.
+    MissingMailDomain,
 }
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Profile directory: the seed and, per network and contract, the database and the wallet.
     pub profile_dir: PathBuf,
-    pub network: String,
-    /// Registry address in lowercase hex.
-    pub contract: String,
+    pub network: Network,
+    /// Registry address in lowercase hex. `None`: the network has no contract yet (see the module docs).
+    pub contract: Option<String>,
     pub mail_domain: String,
+    /// The servers. One the network has no address for yet is [`BaseUrl::unset`]: it never answers.
     pub mail_api: BaseUrl,
     pub issuer: BaseUrl,
     pub relayer: BaseUrl,
-    pub issuer_key: [u8; 32],
+    /// `None`: the network's issuer key is not known yet, so no bono can be checked (see the module docs).
+    pub issuer_key: Option<[u8; 32]>,
     pub captcha_token: String,
     pub card_token: String,
     pub pacing: Pacing,
@@ -75,48 +89,93 @@ fn is_hex32(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn url(text: Option<String>, default: &str) -> Result<BaseUrl, ConfigError> {
-    BaseUrl::parse(text.as_deref().unwrap_or(default)).map_err(|_| ConfigError::BadUrl)
+/// A server's address, or [`BaseUrl::unset`] if there is none yet.
+fn url(text: Option<String>, written: Option<&str>) -> Result<BaseUrl, ConfigError> {
+    match text.as_deref().or(written) {
+        Some(text) => BaseUrl::parse(text).map_err(|_| ConfigError::BadUrl),
+        None => Ok(BaseUrl::unset()),
+    }
+}
+
+fn registry(text: &str) -> Result<String, ConfigError> {
+    is_hex32(text).then(|| text.to_ascii_lowercase()).ok_or(ConfigError::BadContract)
 }
 
 impl AppConfig {
-    /// Local devnet. `env` reads a variable; `deployment` is the `contracts.json` text, if any.
-    pub fn devnet(
+    /// Settings for a profile on `network`. `env` reads a variable; `deployment` is the local deployment's
+    /// `contracts.json` text, if any. Both only count on a network with `dev_overrides`.
+    pub fn new(
+        network: Network,
         profile_dir: PathBuf,
         env: impl Fn(&str) -> Option<String>,
         deployment: Option<&str>,
     ) -> Result<Self, ConfigError> {
+        Self::from_spec(network.spec(), profile_dir, env, deployment)
+    }
+
+    /// Precedence, for each value: the environment, then `contracts.json` (registry and test token), then the
+    /// record. A value missing from all three is never made up: it stays absent (see the module docs), or it is an
+    /// error on a network whose values come from its deployment. A value that is there but malformed is always an
+    /// error.
+    pub(crate) fn from_spec(
+        spec: &NetworkSpec,
+        profile_dir: PathBuf,
+        env: impl Fn(&str) -> Option<String>,
+        deployment: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        let env = |name: &str| if spec.dev_overrides { env(name) } else { None };
+        let deployment = deployment.filter(|_| spec.dev_overrides);
         let contract = match env("NIGHTMAIL_REGISTRY_ADDRESS") {
-            Some(a) if is_hex32(&a) => a.to_ascii_lowercase(),
-            Some(_) => return Err(ConfigError::BadContract),
-            None => deployment.and_then(contract_from_deployment).ok_or(ConfigError::MissingContract)?,
+            Some(a) => Some(registry(&a)?),
+            None => match deployment.and_then(contract_from_deployment) {
+                Some(a) => Some(a),
+                None => spec.registry.map(registry).transpose()?,
+            },
         };
-        let issuer_key = env("NIGHTMAIL_ISSUER_RECEIPT_KEY")
-            .and_then(|k| parse_fingerprint(&k))
-            .ok_or(ConfigError::IssuerKey)?;
-        let test_token = deployment.and_then(|json| token_from_deployment(json, &contract));
+        let issuer_key = match env("NIGHTMAIL_ISSUER_RECEIPT_KEY").as_deref().or(spec.issuer_receipt_key) {
+            Some(text) => Some(parse_fingerprint(text).ok_or(ConfigError::IssuerKey)?),
+            None => None,
+        };
+        if spec.dev_overrides {
+            contract.as_ref().ok_or(ConfigError::MissingContract)?;
+            issuer_key.ok_or(ConfigError::IssuerKey)?;
+        }
+        let test_token = contract.as_deref().and_then(|c| deployment.and_then(|json| token_from_deployment(json, c)));
+        let servers = spec.servers;
         Ok(Self {
             profile_dir,
-            network: "undeployed".into(),
+            network: spec.network,
             contract,
-            mail_domain: env("NIGHTMAIL_MAIL_DOMAIN").unwrap_or_else(|| "nightmail.local".into()),
-            mail_api: url(env("NIGHTMAIL_API_URL"), "http://127.0.0.1:8787")?,
-            issuer: url(env("NIGHTMAIL_ISSUER_URL"), "http://127.0.0.1:8788")?,
-            relayer: url(env("NIGHTMAIL_RELAYER_URL"), "http://127.0.0.1:8789")?,
+            mail_domain: env("NIGHTMAIL_MAIL_DOMAIN")
+                .or_else(|| spec.mail_domain.map(str::to_owned))
+                .ok_or(ConfigError::MissingMailDomain)?,
+            mail_api: url(env("NIGHTMAIL_API_URL"), servers.mail_api)?,
+            issuer: url(env("NIGHTMAIL_ISSUER_URL"), servers.issuer)?,
+            relayer: url(env("NIGHTMAIL_RELAYER_URL"), servers.relayer)?,
             issuer_key,
-            captcha_token: env("NIGHTMAIL_ISSUER_CAPTCHA_TOKEN").unwrap_or_else(|| "nightmail-demo-captcha".into()),
-            card_token: env("NIGHTMAIL_ISSUER_CARD_TOKEN").unwrap_or_else(|| "tok_nightmail_demo".into()),
+            captcha_token: env("NIGHTMAIL_ISSUER_CAPTCHA_TOKEN").unwrap_or_else(|| spec.issuer_tokens.captcha.into()),
+            card_token: env("NIGHTMAIL_ISSUER_CARD_TOKEN").unwrap_or_else(|| spec.issuer_tokens.card.into()),
+            // Pacing and sync timings are shared by every network on purpose: one set for
+            // all. Sync talks to our mail server, never to the chain, so a slower network
+            // does not change it. Provisional.
             pacing: Pacing::default(),
-            // Short pauses between addresses on the devnet so demos do not wait.
+            // Random pause between two addresses of 0 to 1 s (SyncConfig's default is 1 to 10 s). Kept as it is, since without Tor every address arrives from the same IP
+            // anyway.
             sync: SyncConfig { pause_min: Duration::ZERO, pause_max: Duration::from_secs(1), ..SyncConfig::default() },
             sync_interval: Duration::from_secs(10),
             test_token,
         })
     }
 
+    /// The contract part of the database's scope and folder: the registry address, or [`NO_CONTRACT`] while the
+    /// network has none (never mixed with a real one, which is hex).
+    pub fn scope_contract(&self) -> &str {
+        self.contract.as_deref().unwrap_or(NO_CONTRACT)
+    }
+
     /// Directory for the network and contract, so another deployment's database and wallet never mix.
     pub fn scope_dir(&self) -> PathBuf {
-        self.profile_dir.join(crate::accounts::NETWORKS_DIR).join(&self.network).join(&self.contract)
+        self.profile_dir.join(crate::accounts::NETWORKS_DIR).join(self.network.id()).join(self.scope_contract())
     }
 
     pub fn store_path(&self) -> PathBuf {
@@ -133,8 +192,9 @@ impl AppConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::network::Servers;
 
     const R: &str = "0a739f66e79db0e112edf84dd6569ad674f2c60f6f116d72d2de37f14bf41587";
     const KEY: &str = "sha256:2fbf047edf2f486015d47830036fdf78399dee92327208228329e63403590892";
@@ -164,40 +224,175 @@ mod tests {
         assert_eq!(token_from_deployment(&bad_color, R), None);
         assert_eq!(token_from_deployment("no es json", R), None);
         let key = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY)]);
-        assert_eq!(AppConfig::devnet("/p".into(), key, Some(&json)).unwrap().test_token, Some(token));
+        assert_eq!(local(key, Some(&json)).unwrap().test_token, Some(token));
         let other = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY), ("NIGHTMAIL_REGISTRY_ADDRESS", C)]);
-        assert_eq!(AppConfig::devnet("/p".into(), other, Some(&json)).unwrap().test_token, None);
+        assert_eq!(local(other, Some(&json)).unwrap().test_token, None);
+    }
+
+    fn local(env: impl Fn(&str) -> Option<String>, deployment: Option<&str>) -> Result<AppConfig, ConfigError> {
+        AppConfig::new(Network::Undeployed, "/p".into(), env, deployment)
+    }
+
+    fn deployment(registry: &str) -> String {
+        format!(r#"{{"registry":{{"address":"{registry}"}}}}"#)
     }
 
     #[test]
-    fn devnet_defaults_and_overrides() {
-        let config = AppConfig::devnet("/p".into(), env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY)]), Some(
-            &format!(r#"{{"registry":{{"address":"{R}"}}}}"#),
-        ))
-        .unwrap();
-        assert_eq!(config.contract, R);
+    fn local_takes_the_table_and_the_deployment() {
+        let config = local(env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY)]), Some(&deployment(R))).unwrap();
+        assert_eq!(config.network, Network::Undeployed);
+        assert_eq!(config.contract.as_deref(), Some(R));
+        assert_eq!(config.mail_domain, "nightmail.local");
+        assert_eq!(config.mail_api.host(), "127.0.0.1:8787");
         assert_eq!(config.issuer.host(), "127.0.0.1:8788");
+        assert_eq!(config.relayer.host(), "127.0.0.1:8789");
+        assert_eq!(config.issuer_key, parse_fingerprint(KEY));
         assert_eq!(config.store_path(), PathBuf::from(format!("/p/networks/undeployed/{R}/mail.db")));
         assert_eq!(config.wallet_dir(), PathBuf::from(format!("/p/networks/undeployed/{R}/wallet")));
         let env = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY), ("NIGHTMAIL_REGISTRY_ADDRESS", R)]);
-        assert_eq!(AppConfig::devnet("/p".into(), env, None).unwrap().contract, R);
+        assert_eq!(local(env, None).unwrap().contract.as_deref(), Some(R));
+    }
+
+    #[test]
+    fn on_local_the_environment_wins_over_the_deployment_and_the_table() {
+        const OTHER: &str = "0358e4093215dd04e251882f4385a7eecfc34675dd5ae4c073f0a525d6cd0906";
+        let env = env_of(&[
+            ("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY),
+            ("NIGHTMAIL_REGISTRY_ADDRESS", OTHER),
+            ("NIGHTMAIL_API_URL", "http://127.0.0.1:1001"),
+            ("NIGHTMAIL_ISSUER_URL", "http://127.0.0.1:1002"),
+            ("NIGHTMAIL_RELAYER_URL", "https://relayer.example"),
+            ("NIGHTMAIL_MAIL_DOMAIN", "example.org"),
+            ("NIGHTMAIL_ISSUER_CAPTCHA_TOKEN", "captcha"),
+            ("NIGHTMAIL_ISSUER_CARD_TOKEN", "card"),
+        ]);
+        let config = local(env, Some(&deployment(R))).unwrap();
+        assert_eq!(config.contract.as_deref(), Some(OTHER), "the environment wins over contracts.json");
+        assert_eq!(config.mail_api.host(), "127.0.0.1:1001");
+        assert_eq!(config.issuer.host(), "127.0.0.1:1002");
+        assert_eq!(config.relayer.host(), "relayer.example");
+        assert_eq!(config.mail_domain, "example.org");
+        assert_eq!((config.captcha_token.as_str(), config.card_token.as_str()), ("captcha", "card"));
+    }
+
+    /// A network whose record is complete, as preprod will be once it is filled in.
+    pub(crate) const FILLED: NetworkSpec = NetworkSpec {
+        network: Network::Preprod,
+        registry: Some("0A739F66E79DB0E112EDF84DD6569AD674F2C60F6F116D72D2DE37F14BF41587"),
+        issuer_receipt_key: Some(KEY),
+        mail_domain: Some("mail.example"),
+        servers: Servers {
+            mail_api: Some("https://api.mail.example"),
+            issuer: Some("https://issuer.mail.example"),
+            relayer: Some("https://relayer.mail.example"),
+        },
+        ..*Network::Preprod.spec()
+    };
+
+    #[test]
+    fn other_networks_only_use_their_record() {
+        let everything = env_of(&[
+            ("NIGHTMAIL_ISSUER_RECEIPT_KEY", "sha256:00"),
+            ("NIGHTMAIL_REGISTRY_ADDRESS", "0a"),
+            ("NIGHTMAIL_API_URL", "http://example.com"),
+            ("NIGHTMAIL_ISSUER_URL", "http://127.0.0.1:1002"),
+            ("NIGHTMAIL_RELAYER_URL", "http://127.0.0.1:1003"),
+            ("NIGHTMAIL_MAIL_DOMAIN", "nightmail.local"),
+        ]);
+        let other = "1a652961d6e647ee5577e1d7418e7f7b807921877c3075818dd3f8e192ea1e26";
+        let config = AppConfig::from_spec(&FILLED, "/p".into(), everything, Some(&deployment(other))).unwrap();
+        assert_eq!(config.network, Network::Preprod);
+        let why = "the record, in lowercase, never the environment or contracts.json";
+        assert_eq!(config.contract.as_deref(), Some(R), "{why}");
+        assert_eq!(config.issuer_key, parse_fingerprint(KEY));
+        assert_eq!(config.mail_domain, "mail.example");
+        let hosts = (config.mail_api.host(), config.issuer.host(), config.relayer.host());
+        assert_eq!(hosts, ("api.mail.example", "issuer.mail.example", "relayer.mail.example"));
+        assert_eq!(config.test_token, None, "no faucet token from the local deployment");
+        assert_eq!(config.store_path(), PathBuf::from(format!("/p/networks/preprod/{R}/mail.db")));
+    }
+
+    fn fails(spec: &NetworkSpec) -> ConfigError {
+        AppConfig::from_spec(spec, "/p".into(), |_| None, None).unwrap_err()
+    }
+
+    #[test]
+    fn preprod_opens_without_what_is_not_published_yet() {
+        // Even with the local deployment in the environment (the development scripts put it there): never mixed in.
+        let key = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY), ("NIGHTMAIL_REGISTRY_ADDRESS", R)]);
+        let config = AppConfig::new(Network::Preprod, "/p".into(), key, Some(&deployment(R))).unwrap();
+        assert_eq!(config.network, Network::Preprod);
+        assert_eq!((config.contract.as_deref(), config.issuer_key), (None, None), "no contract and no issuer key yet");
+        for server in [&config.mail_api, &config.issuer, &config.relayer] {
+            assert!(!server.is_set(), "no server address yet: it never answers");
+        }
+        assert_eq!(config.mail_domain, "nightmail-test.com");
+        assert_eq!(config.test_token, None);
+        // Its database and wallet go apart, under a folder that no real contract (hex) can name.
+        assert_eq!(config.scope_contract(), NO_CONTRACT);
+        assert_eq!(config.store_path(), PathBuf::from(format!("/p/networks/preprod/{NO_CONTRACT}/mail.db")));
+        assert_eq!(config.wallet_dir(), PathBuf::from(format!("/p/networks/preprod/{NO_CONTRACT}/wallet")));
+        assert!(!is_hex32(NO_CONTRACT) && !NO_CONTRACT.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn a_record_filled_in_part_keeps_what_it_has_and_leaves_the_rest_absent() {
+        let spec = NetworkSpec { issuer_receipt_key: None, ..FILLED };
+        let no_key = AppConfig::from_spec(&spec, "/p".into(), |_| None, None).unwrap();
+        assert_eq!((no_key.contract.as_deref(), no_key.issuer_key), (Some(R), None));
+        let no_contract = NetworkSpec { registry: None, ..FILLED };
+        let config = AppConfig::from_spec(&no_contract, "/p".into(), |_| None, None).unwrap();
+        assert_eq!((config.contract.as_deref(), config.issuer_key), (None, parse_fingerprint(KEY)));
+        for (servers, which) in [
+            (Servers { mail_api: None, ..FILLED.servers }, 0),
+            (Servers { issuer: None, ..FILLED.servers }, 1),
+            (Servers { relayer: None, ..FILLED.servers }, 2),
+        ] {
+            let config = AppConfig::from_spec(&NetworkSpec { servers, ..FILLED }, "/p".into(), |_| None, None).unwrap();
+            let set = [config.mail_api.is_set(), config.issuer.is_set(), config.relayer.is_set()];
+            assert_eq!(set.iter().filter(|s| !**s).count(), 1);
+            assert!(!set[which], "only the missing one is unset");
+        }
+    }
+
+    #[test]
+    fn what_is_written_but_malformed_is_an_error_not_a_guess() {
+        let no_domain = NetworkSpec { mail_domain: None, ..FILLED };
+        assert_eq!(fails(&no_domain), ConfigError::MissingMailDomain);
+        let bad_registry = NetworkSpec { registry: Some("0a"), ..FILLED };
+        assert_eq!(fails(&bad_registry), ConfigError::BadContract);
+        let bad_key = NetworkSpec { issuer_receipt_key: Some("sha256:00"), ..FILLED };
+        assert_eq!(fails(&bad_key), ConfigError::IssuerKey);
+        let servers = Servers { relayer: Some("http://example.com"), ..FILLED.servers };
+        let bad_url = NetworkSpec { servers, ..FILLED };
+        assert_eq!(fails(&bad_url), ConfigError::BadUrl);
+    }
+
+    #[test]
+    fn on_local_a_missing_deployment_is_still_an_error() {
+        // Its contract and key come from the local deployment: without them, the deployment is not there.
+        let only_key = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY)]);
+        assert_eq!(local(only_key, None).unwrap_err(), ConfigError::MissingContract);
+        let only_contract = env_of(&[("NIGHTMAIL_REGISTRY_ADDRESS", R)]);
+        assert_eq!(local(only_contract, None).unwrap_err(), ConfigError::IssuerKey);
+        assert_eq!(local(|_| None, Some(&deployment(R))).unwrap_err(), ConfigError::IssuerKey);
     }
 
     #[test]
     fn missing_or_bad_settings_are_errors() {
         let only_key = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY)]);
-        assert_eq!(AppConfig::devnet("/p".into(), only_key, None).unwrap_err(), ConfigError::MissingContract);
+        assert_eq!(local(only_key, None).unwrap_err(), ConfigError::MissingContract);
         let bad_key = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", "sha256:00"), ("NIGHTMAIL_REGISTRY_ADDRESS", R)]);
-        assert_eq!(AppConfig::devnet("/p".into(), bad_key, None).unwrap_err(), ConfigError::IssuerKey);
+        assert_eq!(local(bad_key, None).unwrap_err(), ConfigError::IssuerKey);
         let bad_contract = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY), ("NIGHTMAIL_REGISTRY_ADDRESS", "0a")]);
         let deployment = format!(r#"{{"registry":{{"address":"{R}"}}}}"#);
-        let err = AppConfig::devnet("/p".into(), bad_contract, Some(&deployment)).unwrap_err();
+        let err = local(bad_contract, Some(&deployment)).unwrap_err();
         assert_eq!(err, ConfigError::BadContract, "does not silently fall back to contracts.json");
         let bad_url = env_of(&[
             ("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY),
             ("NIGHTMAIL_REGISTRY_ADDRESS", R),
             ("NIGHTMAIL_API_URL", "http://example.com"),
         ]);
-        assert_eq!(AppConfig::devnet("/p".into(), bad_url, None).unwrap_err(), ConfigError::BadUrl);
+        assert_eq!(local(bad_url, None).unwrap_err(), ConfigError::BadUrl);
     }
 }

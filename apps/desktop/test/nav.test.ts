@@ -264,7 +264,7 @@ test('addressesNote: that only you know it', () => {
 });
 
 test('planName and quotaPercent: the footer quota', () => {
-  const bono = { n: 1, k: 0, paid: false, included: true, usableAt: null };
+  const bono = { n: 1, k: 0, paid: false, included: true };
   assert.equal(planName({ bonos: [] }), null);
   assert.equal(planName({ bonos: [bono] }), 'Plan gratis');
   assert.equal(planName({ bonos: [bono, { ...bono, k: 1, paid: true }] }), 'Night Plus');

@@ -17,8 +17,17 @@
 //!
 //! Ids coming from the UI are only accepted with that exact shape (or `main`), so no path is ever taken from the UI
 //! and `..`, `/` or `\` cannot reach the file system. Only accounts with a `seed.v1` are listed: a folder prepared for
-//! a new account that was then abandoned stays hidden, and if it holds nothing but `instance.lock` it is removed at
-//! the next startup.
+//! a new account that was then abandoned stays hidden, and if it holds nothing but `instance.lock` (and its
+//! `account-network`) it is removed at the next startup.
+//!
+//! Each account works on one network, chosen on "Nuevo perfil" before it has a seed and never changed afterwards:
+//! `account-network` in its folder (for account 1, the profile folder) holds the network's id
+//! ([`Network::id`](crate::protocol::Network)). Missing, with a seed (every account created before this file existed):
+//! the local network, exactly as those accounts always opened ([`crate::network::LEGACY`], frozen). Missing, without a
+//! seed (account 1 of a first run): [`crate::network::FIRST_RUN`].
+//! Anything else in it (an unknown id, not a plain file, unreadable) is never guessed: the account does not open
+//! ([`read_network`]). Each network keeps its data apart under `networks/<network>/`, so the same seed on two networks
+//! never mixes them.
 //!
 //! An account may have a name, chosen when creating or restoring it or later in Settings: `account-name` in its folder
 //! (for account 1, the profile folder). It is stored without encryption, because the list shows it before unlocking. It
@@ -51,6 +60,7 @@ use crate::crypto::random_bytes;
 use crate::fsutil;
 use crate::instance::{LOCK_FILE_NAME, LockError, ProfileLock};
 use crate::keys::{self, ATTEMPTS_FILE_NAME, KeyError, SEED_FILE_NAME};
+use crate::protocol::Network;
 
 /// Folder, inside the profile, that holds the accounts after the first.
 pub const ACCOUNTS_DIR: &str = "accounts";
@@ -62,6 +72,8 @@ pub const LAST_ENTERED_FILE: &str = "last-entered-account";
 pub const NAME_FILE: &str = "account-name";
 /// File, inside an account's folder, with the number of its automatic name ("Perfil 4"), fixed once written.
 pub const NUMBER_FILE: &str = "account-number";
+/// File, inside an account's folder, with the id of the network it works on (see the module docs).
+pub const NETWORK_FILE: &str = "account-network";
 /// Longest name, in characters (Unicode scalar values) after cleaning.
 pub const MAX_NAME_CHARS: usize = 40;
 /// Longer input is refused before looking at it (40 characters of 4 bytes each, with room for spaces to trim).
@@ -80,7 +92,7 @@ pub const SHOW_ACCOUNTS_FILE: &str = "show-accounts";
 /// What belongs to account 1 in the profile folder (plus the temp files of those files, and its `instance.lock`, which
 /// stays). Everything else there (`accounts/`, `current-account`, `last-entered-account`, anything unknown) is left
 /// alone.
-pub const MAIN_OWNED: &[&str] = &[SEED_FILE_NAME, ATTEMPTS_FILE_NAME, NAME_FILE, NUMBER_FILE, NETWORKS_DIR];
+pub const MAIN_OWNED: &[&str] = &[SEED_FILE_NAME, ATTEMPTS_FILE_NAME, NAME_FILE, NUMBER_FILE, NETWORK_FILE, NETWORKS_DIR];
 
 /// An account: the profile folder itself or one under `accounts/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +124,7 @@ impl AccountId {
 }
 
 /// An account as the UI sees it: no address, only the name chosen for it (if any), its number, when it was created,
-/// whether it is the one this window has open and whether it is the one entered most recently.
+/// whether it is the one this window has open, whether it is the one entered most recently and its network.
 #[derive(Serialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../desktop/src/bindings/")]
@@ -133,6 +145,9 @@ pub struct AccountView {
     /// The account entered most recently, unlocked or created or restored (marked "Usado recientemente"). Choosing or
     /// opening an account does not move it. At most one account has it (`last-entered-account`).
     pub recent: bool,
+    /// The network it works on (`account-network`; missing: the local one). `None`: that file cannot be read, so the
+    /// account does not open.
+    pub network: Option<Network>,
 }
 
 /// The accounts of a profile folder and the one open now.
@@ -226,7 +241,37 @@ impl Accounts {
             },
             None => (None, fixed()),
         };
-        AccountView { id: id.as_str().to_owned(), name, number, auto_number, created_at, current, recent }
+        let network = read_network(&dir);
+        AccountView { id: id.as_str().to_owned(), name, number, auto_number, created_at, current, recent, network }
+    }
+
+    /// The network account `id` works on (see [`read_network`]).
+    pub fn network(&self, id: &AccountId) -> Option<Network> {
+        read_network(&self.dir(id))
+    }
+
+    /// "Nuevo perfil" on `network`, before closing the open account: what to open next. With a seed, a new account
+    /// is prepared (and opens next). Still empty, the open account itself is the one used: on the same network nothing
+    /// changes, on another one its network is changed and it must open again.
+    pub fn prepare_new(&self, network: Network) -> io::Result<NewAccount> {
+        let current = self.current.clone();
+        if self.has_seed(&current) {
+            return Ok(NewAccount::Created(self.create(network)?));
+        }
+        if self.network(&current) == Some(network) {
+            return Ok(NewAccount::AlreadyOpen);
+        }
+        self.set_network(&current, network)?;
+        Ok(NewAccount::Changed)
+    }
+
+    /// Changes the network of an account that has no seed yet: the open account is still empty when "Nuevo perfil"
+    /// is chosen, so it is the one used, on the network chosen there. With a seed: `AlreadyExists`, nothing changes.
+    pub fn set_network(&self, id: &AccountId, network: Network) -> io::Result<()> {
+        if self.has_seed(id) {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        write_small_file(&self.dir(id), NETWORK_FILE, network.id().as_bytes())
     }
 
     /// Whether a cold start shows the profile list first: some account has a seed, so there is one to choose (even a
@@ -289,14 +334,16 @@ impl Accounts {
         write_small_file(&self.root, CURRENT_FILE, id.as_str().as_bytes())
     }
 
-    /// Prepares an empty, private folder for a new account and makes it the one to open next.
-    pub fn create(&self) -> io::Result<AccountId> {
+    /// Prepares a private folder for a new account on `network`, empty but for that choice, and makes it the one to
+    /// open next.
+    pub fn create(&self, network: Network) -> io::Result<AccountId> {
         let id = AccountId::generate();
         let dir = self.dir(&id);
         if dir.symlink_metadata().is_ok() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
         fsutil::ensure_private_dir(&dir)?;
+        write_small_file(&dir, NETWORK_FILE, network.id().as_bytes())?;
         write_small_file(&self.root, CURRENT_FILE, id.as_str().as_bytes())?;
         Ok(id)
     }
@@ -352,7 +399,8 @@ impl Accounts {
                 }
                 continue;
             };
-            let keep_for_now = [SEED_FILE_NAME, ATTEMPTS_FILE_NAME, LOCK_FILE_NAME].contains(&name);
+            // Its network goes with the seed: an account left with its seed after a failure opens on its own network.
+            let keep_for_now = [SEED_FILE_NAME, ATTEMPTS_FILE_NAME, NETWORK_FILE, LOCK_FILE_NAME].contains(&name);
             if keep_for_now || (main && !main_owned(name)) {
                 continue;
             }
@@ -373,6 +421,10 @@ impl Accounts {
             // Emptied, not removed: missing would mark the open account again, as before the file existed.
             let _ = write_small_file(&self.root, LAST_ENTERED_FILE, b"");
         }
+        // Without the seed it is no longer listed; its network goes now. Not ignored: left behind under account 1, an
+        // account created there later would start on that network instead of the local one, so the failure is
+        // reported (and "Nuevo perfil" can still choose the network of that empty account 1).
+        remove_file_if_present(&dir.join(NETWORK_FILE))?;
         if main {
             return Ok(());
         }
@@ -412,6 +464,17 @@ impl Accounts {
     }
 }
 
+/// What "Nuevo perfil" prepared ([`Accounts::prepare_new`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewAccount {
+    /// A new, empty account on the chosen network: it opens next.
+    Created(AccountId),
+    /// The open account is still empty and already on that network: nothing changes.
+    AlreadyOpen,
+    /// The open account is still empty and is now on the chosen network: it must open again.
+    Changed,
+}
+
 /// An account being deleted: its folder checked and its lock held (see [`Accounts::prepare_delete`]).
 #[derive(Debug)]
 pub struct Deletion {
@@ -447,7 +510,9 @@ fn is_real_dir(path: &Path) -> bool {
 /// Whether `name`, in the profile folder, belongs to account 1: [`MAIN_OWNED`] and the temp files of its files.
 fn main_owned(name: &str) -> bool {
     MAIN_OWNED.contains(&name)
-        || ([SEED_FILE_NAME, ATTEMPTS_FILE_NAME, NAME_FILE, NUMBER_FILE].iter().any(|base| name.starts_with(&format!("{base}.")))
+        || ([SEED_FILE_NAME, ATTEMPTS_FILE_NAME, NAME_FILE, NUMBER_FILE, NETWORK_FILE]
+            .iter()
+            .any(|base| name.starts_with(&format!("{base}.")))
             && name.ends_with(".tmp"))
 }
 
@@ -581,18 +646,21 @@ fn read_current(root: &Path) -> AccountId {
     }
 }
 
-/// Removes folders of other accounts that hold nothing but `instance.lock` (a new account that was abandoned before
-/// creating or restoring it). One that another window has open is left alone. Best effort: errors are ignored.
+/// Removes folders of other accounts that hold nothing but `instance.lock` and the network chosen for them (a new
+/// account that was abandoned before creating or restoring it). One that another window has open is left alone. Best
+/// effort: errors are ignored.
 fn remove_abandoned(root: &Path, current: &AccountId) {
     let Ok(dirs) = extra_dirs(root) else { return };
     for (id, dir) in dirs {
-        if AccountId::Extra(id) == *current || !only_lock_file(&dir) {
+        if AccountId::Extra(id) == *current || !only_new_account_files(&dir) {
             continue;
         }
-        match ProfileLock::acquire(&dir) {
-            Ok(lock) => drop(lock),
+        let lock = match ProfileLock::acquire(&dir) {
+            Ok(lock) => lock,
             Err(_) => continue,
-        }
+        };
+        let _ = fs::remove_file(dir.join(NETWORK_FILE));
+        drop(lock);
         let _ = fs::remove_file(dir.join(LOCK_FILE_NAME));
         // Fails, and keeps the folder, if anything appeared in it meanwhile.
         if fs::remove_dir(&dir).is_ok() {
@@ -601,9 +669,31 @@ fn remove_abandoned(root: &Path, current: &AccountId) {
     }
 }
 
-fn only_lock_file(dir: &Path) -> bool {
+/// Whether the folder holds nothing but what a new account has before its seed: its lock and its network.
+fn only_new_account_files(dir: &Path) -> bool {
     let Ok(mut entries) = fs::read_dir(dir) else { return false };
-    entries.all(|e| e.is_ok_and(|e| e.file_name() == LOCK_FILE_NAME))
+    entries.all(|e| e.is_ok_and(|e| e.file_name() == LOCK_FILE_NAME || e.file_name() == NETWORK_FILE))
+}
+
+/// The network an account works on: `account-network` in its folder. Missing, with a seed: an account created before
+/// that file existed, always local ([`network::LEGACY`](crate::network::LEGACY)). Missing, without a seed: account 1
+/// of a first run ([`network::FIRST_RUN`](crate::network::FIRST_RUN)). An unknown id, a file that is not plain or
+/// cannot be read: `None`, never a guess.
+pub fn read_network(dir: &Path) -> Option<Network> {
+    network_in(dir, crate::network::FIRST_RUN)
+}
+
+/// [`read_network`] with the first-run network given, so a test can prove that changing it moves no old account.
+fn network_in(dir: &Path, first_run: Network) -> Option<Network> {
+    let path = dir.join(NETWORK_FILE);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Some(if has_seed(dir) { crate::network::LEGACY } else { first_run });
+        }
+        Ok(m) if m.is_file() => {}
+        _ => return None,
+    }
+    Network::from_id(read_small_file(&path)?.trim())
 }
 
 fn read_small_file(path: &Path) -> Option<String> {
@@ -754,7 +844,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path());
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
-        let id = accounts.create().unwrap();
+        let id = accounts.create(Network::Undeployed).unwrap();
         assert!(matches!(&id, AccountId::Extra(hex) if AccountId::parse(hex) == Some(id.clone())));
         let folder = accounts.dir(&id);
         assert!(folder.is_dir());
@@ -779,7 +869,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path());
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
-        let id = accounts.create().unwrap();
+        let id = accounts.create(Network::Undeployed).unwrap();
         let folder = accounts.dir(&id);
         // Opened (lock taken) and then abandoned: back to account 1.
         let lock = ProfileLock::acquire(&folder).unwrap();
@@ -816,7 +906,7 @@ mod tests {
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
         let mut created = Vec::new();
         for _ in 0..3 {
-            let id = accounts.create().unwrap();
+            let id = accounts.create(Network::Undeployed).unwrap();
             seed(&accounts.dir(&id));
             created.push(id.as_str().to_owned());
             // Creation times in whole seconds: the order must not hang on the id when they differ.
@@ -847,7 +937,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path());
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
-        let id = accounts.create().unwrap();
+        let id = accounts.create(Network::Undeployed).unwrap();
         seed(&accounts.dir(&id));
         accounts.set_name(&AccountId::Main, "  Trabajo  ").unwrap();
         accounts.set_name(&id, "Personal ñ 😀").unwrap();
@@ -857,7 +947,7 @@ mod tests {
         assert_eq!(fs::read_to_string(accounts.dir(&id).join(NAME_FILE)).unwrap(), "Personal ñ 😀");
         let mut files: Vec<_> = fs::read_dir(accounts.dir(&id)).unwrap().map(|e| e.unwrap().file_name()).collect();
         files.sort();
-        assert_eq!(files, [NAME_FILE, NUMBER_FILE, SEED_FILE_NAME]);
+        assert_eq!(files, [NAME_FILE, NETWORK_FILE, NUMBER_FILE, SEED_FILE_NAME]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -878,7 +968,7 @@ mod tests {
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
         assert_eq!(accounts.set_name(&AccountId::Main, "x").unwrap_err().kind(), io::ErrorKind::NotFound);
         seed(dir.path());
-        let id = accounts.create().unwrap();
+        let id = accounts.create(Network::Undeployed).unwrap();
         assert_eq!(accounts.set_name(&id, "x").unwrap_err().kind(), io::ErrorKind::NotFound);
         // So an abandoned new account still holds nothing but its lock and is removed.
         assert!(!accounts.dir(&id).join(NAME_FILE).exists());
@@ -1164,7 +1254,7 @@ mod tests {
         // A valid id without a folder, or a folder without a seed.
         let missing = AccountId::Extra("d".repeat(32));
         assert!(matches!(accounts.prepare_delete(&missing, false), Err(DeleteError::NotFound)));
-        let empty = accounts.create().unwrap();
+        let empty = accounts.create(Network::Undeployed).unwrap();
         fs::write(accounts.dir(&empty).join("algo"), b"x").unwrap();
         assert!(matches!(accounts.prepare_delete(&empty, false), Err(DeleteError::NotFound)));
         assert!(accounts.dir(&empty).join("algo").exists());
@@ -1367,6 +1457,221 @@ mod tests {
         assert_eq!(Accounts::at_startup(dir.path().to_path_buf()).current(), &AccountId::Main);
     }
 
+    // ---------- Network ----------
+
+    fn networks(accounts: &Accounts) -> Vec<Option<Network>> {
+        accounts.list().unwrap().into_iter().map(|a| a.network).collect()
+    }
+
+    #[test]
+    fn accounts_from_before_the_network_was_saved_stay_on_the_local_network_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        let old = AccountId::Extra("a".repeat(32));
+        real_account(&dir.path().join(ACCOUNTS_DIR).join(old.as_str()));
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        assert_eq!(networks(&accounts), [Some(Network::Undeployed), Some(Network::Undeployed)]);
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
+        assert_eq!(accounts.network(&old), Some(Network::Undeployed));
+        // Nothing is written for them: reading them never migrates anything.
+        assert!(!dir.path().join(NETWORK_FILE).exists());
+        assert!(!accounts.dir(&old).join(NETWORK_FILE).exists());
+        // An empty account 1 (a first run) too.
+        let empty = tempfile::tempdir().unwrap();
+        let first_run = Accounts::at_startup(empty.path().to_path_buf());
+        assert_eq!(first_run.network(&AccountId::Main), Some(Network::Undeployed));
+    }
+
+    /// The first-run network may change one day; the accounts from before saving the network must not move
+    /// with it. With any first-run network, an account with a seed and no `account-network` stays local, and only an
+    /// empty one takes the first-run network.
+    #[test]
+    fn changing_the_first_run_network_never_moves_an_old_account() {
+        let old = tempfile::tempdir().unwrap();
+        real_account(old.path());
+        let empty = tempfile::tempdir().unwrap();
+        for first_run in Network::ALL {
+            assert_eq!(network_in(old.path(), first_run), Some(Network::Undeployed), "{first_run:?}");
+            assert_eq!(network_in(empty.path(), first_run), Some(first_run));
+        }
+        assert!(!old.path().join(NETWORK_FILE).exists(), "reading writes nothing");
+        assert_eq!(read_network(empty.path()), Some(crate::network::FIRST_RUN));
+        assert_eq!(read_network(old.path()), Some(crate::network::LEGACY));
+    }
+
+    #[test]
+    fn a_new_account_keeps_the_network_chosen_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let preprod = accounts.create(Network::Preprod).unwrap();
+        assert_eq!(fs::read_to_string(accounts.dir(&preprod).join(NETWORK_FILE)).unwrap(), "preprod");
+        // It opens on preprod after a restart, as soon as it is the current one.
+        let reopened = Accounts::at_startup(dir.path().to_path_buf());
+        assert_eq!(reopened.current(), &preprod);
+        assert_eq!(reopened.network(reopened.current()), Some(Network::Preprod));
+        real_account(&accounts.dir(&preprod));
+        assert_eq!(networks(&reopened), [Some(Network::Undeployed), Some(Network::Preprod)]);
+        let local = accounts.create(Network::Undeployed).unwrap();
+        assert_eq!(fs::read_to_string(accounts.dir(&local).join(NETWORK_FILE)).unwrap(), "undeployed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(accounts.dir(&preprod).join(NETWORK_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_network_file_that_cannot_be_read_is_never_guessed() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let path = dir.path().join(NETWORK_FILE);
+        let long = "x".repeat(300);
+        for bytes in [&b""[..], b"mainnet", b"Preprod", b"local", b"\xff\xfe", b"preprod\0", long.as_bytes()] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(accounts.network(&AccountId::Main), None, "{bytes:?}");
+            assert_eq!(networks(&accounts), [None], "the list shows it too");
+        }
+        // Written by hand with a line break: still the network.
+        fs::write(&path, "preprod\n").unwrap();
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Preprod));
+        // A folder in its place is not read.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(accounts.network(&AccountId::Main), None);
+    }
+
+    #[test]
+    fn the_network_changes_only_before_the_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        // Account 1 still empty (a first run): it takes the network chosen on "Nuevo perfil".
+        accounts.set_network(&AccountId::Main, Network::Preprod).unwrap();
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Preprod));
+        accounts.set_network(&AccountId::Main, Network::Undeployed).unwrap();
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
+        // With a seed it never changes: its data and addresses belong to that network.
+        real_account(dir.path());
+        let error = accounts.set_network(&AccountId::Main, Network::Preprod).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
+    }
+
+    #[test]
+    fn new_profile_creates_an_account_when_the_open_one_has_a_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let NewAccount::Created(id) = accounts.prepare_new(Network::Preprod).unwrap() else { panic!("not created") };
+        assert_ne!(id, AccountId::Main);
+        let next = Accounts::at_startup(dir.path().to_path_buf());
+        assert_eq!((next.current(), next.network(&id)), (&id, Some(Network::Preprod)));
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed), "the open one is untouched");
+    }
+
+    #[test]
+    fn new_profile_on_the_network_of_the_empty_open_account_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        assert_eq!(accounts.prepare_new(Network::Undeployed).unwrap(), NewAccount::AlreadyOpen);
+        assert!(!dir.path().join(NETWORK_FILE).exists(), "nothing written");
+        assert!(!dir.path().join(ACCOUNTS_DIR).exists(), "no other account prepared");
+    }
+
+    #[test]
+    fn new_profile_on_another_network_changes_the_empty_open_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        assert_eq!(accounts.prepare_new(Network::Preprod).unwrap(), NewAccount::Changed);
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Preprod));
+        assert!(!dir.path().join(ACCOUNTS_DIR).exists(), "the same account, not another one");
+        // Asked again on that network: nothing more changes.
+        assert_eq!(accounts.prepare_new(Network::Preprod).unwrap(), NewAccount::AlreadyOpen);
+        assert_eq!(accounts.prepare_new(Network::Undeployed).unwrap(), NewAccount::Changed);
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
+    }
+
+    #[test]
+    fn a_network_that_cannot_be_removed_when_deleting_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        // Something that cannot be removed as a file in its place.
+        fs::create_dir(dir.path().join(NETWORK_FILE)).unwrap();
+        fs::write(dir.path().join(NETWORK_FILE).join("x"), b"x").unwrap();
+        let error = delete_with(&accounts, &AccountId::Main, PASSWORD, false).unwrap_err();
+        assert!(matches!(error, DeleteError::Io(_)), "{error:?}");
+        // The seed went first: the account is no longer listed, and its network is not guessed until chosen again.
+        assert!(!accounts.has_seed(&AccountId::Main));
+        assert_eq!(accounts.network(&AccountId::Main), None);
+    }
+
+    #[test]
+    fn an_abandoned_new_account_with_its_network_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let id = accounts.create(Network::Preprod).unwrap();
+        drop(ProfileLock::acquire(&accounts.dir(&id)).unwrap());
+        accounts.choose(&AccountId::Main).unwrap();
+        Accounts::at_startup(dir.path().to_path_buf());
+        assert!(!accounts.dir(&id).exists());
+        // With anything else in it, it stays.
+        let kept = accounts.create(Network::Preprod).unwrap();
+        fs::write(accounts.dir(&kept).join(ATTEMPTS_FILE_NAME), b"x").unwrap();
+        accounts.choose(&AccountId::Main).unwrap();
+        Accounts::at_startup(dir.path().to_path_buf());
+        assert!(accounts.dir(&kept).join(NETWORK_FILE).exists());
+    }
+
+    #[test]
+    fn deleting_an_account_removes_its_network_after_its_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        save_network(dir.path(), Network::Preprod);
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let other = AccountId::Extra("3".repeat(32));
+        real_account(&accounts.dir(&other));
+        write_small_file(&accounts.dir(&other), NETWORK_FILE, b"preprod").unwrap();
+        delete_with(&accounts, &other, PASSWORD, false).unwrap();
+        assert!(!accounts.dir(&other).exists());
+        // Account 1: its network is its own and goes too, so an account 1 created there later starts on the local one.
+        delete_with(&accounts, &AccountId::Main, PASSWORD, false).unwrap();
+        assert!(!dir.path().join(NETWORK_FILE).exists());
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
+        assert!(main_owned(NETWORK_FILE) && main_owned(&format!("{NETWORK_FILE}.0011223344556677.tmp")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn if_deleting_fails_midway_the_account_keeps_its_network() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let id = AccountId::Extra("4".repeat(32));
+        real_account(&accounts.dir(&id));
+        write_small_file(&accounts.dir(&id), NETWORK_FILE, b"preprod").unwrap();
+        // A folder whose contents cannot be removed: the deletion stops before the seed.
+        let stuck = accounts.dir(&id).join("atascada");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(stuck.join("f"), b"x").unwrap();
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = delete_with(&accounts, &id, PASSWORD, false);
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).unwrap();
+        if failed.is_ok() {
+            return; // Running as root: nothing can be made to fail this way.
+        }
+        assert!(accounts.has_seed(&id));
+        assert_eq!(accounts.network(&id), Some(Network::Preprod), "it still opens on its own network");
+    }
+
+    fn save_network(dir: &Path, network: Network) {
+        write_small_file(dir, NETWORK_FILE, network.id().as_bytes()).unwrap();
+    }
+
     fn recent(accounts: &Accounts) -> Vec<bool> {
         accounts.list().unwrap().iter().map(|a| a.recent).collect()
     }
@@ -1392,7 +1697,7 @@ mod tests {
         assert_eq!(recent(&switched), [false, true]);
         assert_eq!(fs::read_to_string(dir.path().join(LAST_ENTERED_FILE)).unwrap(), other.as_str());
         // An account without a seed cannot be marked.
-        let empty = switched.create().unwrap();
+        let empty = switched.create(Network::Undeployed).unwrap();
         assert_eq!(switched.mark_entered(&empty).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(recent(&switched), [false, true]);
     }

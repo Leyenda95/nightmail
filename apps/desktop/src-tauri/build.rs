@@ -1,4 +1,64 @@
+use std::path::PathBuf;
+use std::{env, fs, io};
+
+/// The key file format, shared with the core (`src/blockfrost.rs`), which tests it.
+#[path = "src/blockfrost_key_file.rs"]
+mod blockfrost_key_file;
+
+/// Embeds the app's Blockfrost project key (preprod): `BLOCKFROST_PROJECT_ID` from the file named by
+/// `NIGHTMAIL_BLOCKFROST_KEY_FILE`, or else from the repository's `.env` (not in git, the server's own key file).
+/// The key goes to `$OUT_DIR/blockfrost-key`, which the core includes; it is never printed: no `cargo:rustc-env`
+/// (`cargo -vv` shows a build script's output and rustc's environment) and no error carries it.
+/// Without a key the build still succeeds and preprod works offline (CI, fresh clones), unless
+/// `NIGHTMAIL_REQUIRE_BLOCKFROST_KEY=1` (the release build, `tools/dev/build.ps1 -ForRelease`).
+fn embed_blockfrost_key() {
+    println!("cargo:rerun-if-env-changed=NIGHTMAIL_BLOCKFROST_KEY_FILE");
+    println!("cargo:rerun-if-env-changed=NIGHTMAIL_REQUIRE_BLOCKFROST_KEY");
+    let named = env::var_os("NIGHTMAIL_BLOCKFROST_KEY_FILE").filter(|path| !path.is_empty());
+    let path = match &named {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../../../.env"),
+    };
+    let required = env::var("NIGHTMAIL_REQUIRE_BLOCKFROST_KEY").is_ok_and(|value| value == "1");
+
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => {
+            println!("cargo:rerun-if-changed={}", path.display());
+            Some(text)
+        }
+        // A missing default .env is the normal keyless build. Not watched: cargo treats a watched path that does not
+        // exist as always changed, so it would rerun this script and recompile the whole core on every build. The
+        // warning below says to touch build.rs after creating it (a release build cannot go stale: it requires a key).
+        Err(err) if err.kind() == io::ErrorKind::NotFound && named.is_none() => None,
+        Err(err) => panic!("cannot read the Blockfrost key file {}: {err}", path.display()),
+    };
+    let key = match text.as_deref().map(blockfrost_key_file::key_from_env_file) {
+        Some(Ok(key)) => key,
+        None => None,
+        Some(Err(err)) => panic!("{}, {err}. The value is not shown.", path.display()),
+    };
+    if key.is_none() {
+        let var = blockfrost_key_file::VARIABLE;
+        if required {
+            panic!("NIGHTMAIL_REQUIRE_BLOCKFROST_KEY=1 but there is no {var} in {}", path.display());
+        }
+        println!(
+            "cargo:warning=no Blockfrost key ({var} in {}): preprod will stay offline. To add it, write it there, then \
+             touch apps/desktop/src-tauri/build.rs and build again",
+            path.display()
+        );
+    }
+
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("blockfrost-key");
+    let value = key.unwrap_or_default();
+    // Rewritten only when it changes, so the core is not recompiled for nothing.
+    if fs::read_to_string(&out).ok().as_deref() != Some(value) {
+        fs::write(&out, value).unwrap_or_else(|err| panic!("cannot write {}: {err}", out.display()));
+    }
+}
+
 fn main() {
+    embed_blockfrost_key();
     // App commands go through the capability system too (`allow-<command>` in capabilities/default.json).
     // A test checks this list matches `commands::COMMANDS`.
     const COMMANDS: &[&str] = &[

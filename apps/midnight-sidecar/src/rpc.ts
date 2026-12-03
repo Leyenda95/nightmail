@@ -1,6 +1,6 @@
 // JSON-RPC 2.0 server over stdio, one message per line (NDJSON).
 //
-// - stdout belongs to the protocol (see stdio.ts); logs go to stderr.
+// - stdout belongs to the protocol (see stdio.ts); logs go to stderr. No line carries the Blockfrost key.
 // - Errors carry only a code and a public message. The detail of an unexpected
 //   error goes to stderr only when `isDebug()` (debug builds).
 // - Notifications (messages without `id`) are never answered. `$/cancel {id}`
@@ -8,6 +8,7 @@
 // - When input closes, pending requests are answered (within a grace period)
 //   and `onClose` is called.
 import { AppError, codes } from './codes.ts';
+import { redact } from './secrets.ts';
 
 export type HandlerContext = {
   /** Aborted when the core cancels the request or the process shuts down. */
@@ -199,8 +200,9 @@ export function serve(handlers: Record<string, Handler>, options: ServeOptions =
   const onClose = options.onClose ?? (() => process.exit(0));
   const graceMs = options.closeGraceMs ?? 5000;
 
+  // Every line leaves through here: none may carry the Blockfrost key (secrets.ts).
   const writeLine = (line: string): void => {
-    output.write(line + '\n');
+    output.write(redact(line) + '\n');
   };
   const session: Session = {
     handlers,

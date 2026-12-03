@@ -661,6 +661,16 @@ test('deriveKeystore gives a network address, deterministic and different per se
   assert.notEqual(other.address, a.address);
 });
 
+test('deriveKeystore addresses carry the network of the profile, the same seed gives another address on each', () => {
+  const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+  const local = deriveKeystore(seed, 'undeployed').address;
+  const preprod = deriveKeystore(seed, 'preprod').address;
+  assert.ok(preprod.startsWith('mn_addr_preprod1'), preprod);
+  assert.ok(!preprod.includes('undeployed'), preprod);
+  assert.notEqual(preprod, local);
+  assert.equal(deriveKeystore(seed, 'preprod').address, preprod);
+});
+
 // --- configuration -------------------------------------------------------------------------------
 
 test('configuration translates the endpoints of initialize', () => {

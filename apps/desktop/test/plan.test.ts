@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import type { BonoView } from '../src/bindings/BonoView.ts';
 import { bonoParts, offerTitle, planKind, shownBonos } from '../src/payment.ts';
 
-const bono = (paid: boolean, included: boolean, usableAt: number | null = null, n = 1): BonoView => ({ n, k: paid ? 1 : 0, paid, included, usableAt });
+const bono = (paid: boolean, included: boolean, n = 1): BonoView => ({ n, k: paid ? 1 : 0, paid, included });
 
 test('without confirmed bonos there is no plan, a pending payment does not change it yet', () => {
   assert.equal(planKind([]), 'none');
@@ -29,14 +29,14 @@ test('shownBonos: with a confirmed Night Plus bono the confirmed free one is not
 });
 
 test('shownBonos: several confirmed Night Plus bonos list only the latest one', () => {
-  const p1 = bono(true, true, null, 1);
-  const p2 = bono(true, true, null, 2);
-  const p3 = bono(true, true, null, 3);
-  const free = bono(false, true, null, 0);
+  const p1 = bono(true, true, 1);
+  const p2 = bono(true, true, 2);
+  const p3 = bono(true, true, 3);
+  const free = bono(false, true, 0);
   assert.deepEqual(shownBonos([p1, p2]), [p2]);
   assert.deepEqual(shownBonos([p2, p3, p1]), [p3]);
   assert.deepEqual(shownBonos([free, p1, p3, p2]), [p3]);
-  const pending = bono(true, false, null, 4);
+  const pending = bono(true, false, 4);
   assert.deepEqual(shownBonos([p1, p2, pending]), [p2, pending]);
   assert.deepEqual(shownBonos([pending, p1]), [pending, p1]);
 });

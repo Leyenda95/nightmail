@@ -116,7 +116,7 @@ fn orchestrator_futures_are_send() {
 #[test]
 fn one_pacing_for_every_network() {
     let p = Pacing::default();
-    assert_eq!((p.usable_delay, p.later_issuances), ((Duration::ZERO, Duration::from_secs(5)), 0));
+    assert_eq!(p.later_issuances, 0);
     assert_eq!((p.poll, p.max_polls), (Duration::from_secs(2), 150));
 }
 
@@ -129,10 +129,7 @@ async fn free_plan_is_issued_included_and_raises_the_ratchet() {
     let bono = free_bono(&h).await;
     assert_eq!((bono.n, bono.k, bono.plan, bono.position), (0, 0, crate::protocol::Plan::Free, 0));
     let stored = h.store.get_bono(0, 0).unwrap().unwrap();
-    assert_eq!(
-        (stored.status, stored.position, stored.usable_at),
-        (BonoStatus::Included, Some(0), Some(bono.usable_at))
-    );
+    assert_eq!((stored.status, stored.position), (BonoStatus::Included, Some(0)));
     assert_eq!(h.store.get_chain_cursor().unwrap().min_leaf_count, 1);
     assert!(h.store.get_meta("receipt/0/0").unwrap().is_some(), "the receipt is stored locally");
     let progress = h.progress();
@@ -140,12 +137,22 @@ async fn free_plan_is_issued_included_and_raises_the_ratchet() {
     assert_eq!(h.orch.request_free_plan().await, Err(OrchError::AlreadyHasPlan), "one free plan per seed");
 }
 
+/// A bono can be spent as soon as it is included: there is no wait between paying for it and creating addresses,
+/// also when the free plan is upgraded to NIGHT Plus (the paid leaf takes over that `n` at once).
 #[tokio::test]
-async fn usable_at_uses_the_random_delay() {
+async fn a_bono_is_usable_as_soon_as_it_is_included() {
     let h = harness().await;
-    h.env.random.store(3000, std::sync::atomic::Ordering::SeqCst);
-    let bono = free_bono(&h).await;
-    assert_eq!(bono.usable_at, h.env.now() + 3, "3000 ms random wait (without sleeping)");
+    // Even with maximum randomness nothing waits.
+    h.env.random.store(5000, std::sync::atomic::Ordering::SeqCst);
+    free_bono(&h).await;
+    let paid = h.orch.pay_fiat().await.unwrap();
+    assert_eq!((paid.n, paid.k), (0, 1), "upgrade of the free bono");
+    let paid_at = h.env.now();
+    h.env.slept.lock().unwrap().clear();
+    h.orch.create_alias().await.unwrap();
+    h.orch.create_mailbox("ana").await.unwrap();
+    assert!(h.env.slept.lock().unwrap().is_empty(), "nothing waited");
+    assert_eq!(h.env.now(), paid_at, "no time passed");
 }
 
 #[tokio::test]
@@ -926,7 +933,8 @@ async fn create_mailbox_resumes_the_same_name() {
 async fn a_failure_before_sending_releases_the_slot() {
     let h = harness().await;
     free_bono(&h).await;
-    set(&h, |w| w.script_prove.extend((0..4).map(|_| unavailable())));
+    let failures = RetryPolicy::default().max_transient + 1;
+    set(&h, |w| w.script_prove.extend((0..failures).map(|_| unavailable())));
     assert_eq!(h.orch.create_alias().await, Err(OrchError::MidnightUnavailable));
     assert!(slot(&h, SlotKind::Alias, 0).is_none(), "neither ghost nor duplicate");
     assert_eq!(h.orch.create_alias().await.unwrap().slot.j, 0);
@@ -1417,20 +1425,18 @@ async fn a_rate_limited_relayer_gets_no_proof_until_it_allows_one() {
 
 #[test]
 fn the_report_says_how_long_a_retry_is_pointless() {
-    let now = 1_000;
     let failure = |j, error| SlotFailure { slot: key(SlotKind::Alias, j).into(), error };
     let report = ResumeReport {
         failed: vec![
             failure(0, OrchError::RateLimited { retry_after_s: 60 }),
-            failure(1, OrchError::BonoNotReady { usable_at: Some(now + 500) }),
-            failure(2, OrchError::BonoNotReady { usable_at: None }),
+            failure(1, OrchError::RateLimited { retry_after_s: 500 }),
+            failure(2, OrchError::BonoNotReady),
             failure(3, OrchError::ServiceUnavailable),
         ],
         ..Default::default()
     };
-    assert_eq!(report.not_before_s(now), 500);
-    assert_eq!(report.not_before_s(now + 600), 60, "an already usable bono delays nothing");
-    assert_eq!(ResumeReport::default().not_before_s(now), 0);
+    assert_eq!(report.not_before_s(), 500, "the longest wait asked for");
+    assert_eq!(ResumeReport::default().not_before_s(), 0);
 }
 
 /// Pending work without an error (journal purchase, leaf with a valid receipt) is looked at again, and the turn that
@@ -1572,6 +1578,46 @@ async fn sidecar_errors_policy() {
     assert_eq!(h.orch.create_alias().await, Err(OrchError::CallRejected { reason: CallProblem::NoSlotsLeft }));
 }
 
+/// A real network has hiccups longer than a few seconds (a remote indexer answering 429 or 5xx, a finality pause):
+/// transient failures are retried with a doubling wait, `max_transient` times (3 + 6 + 12 + 24 s), then given up.
+#[test]
+fn transient_waits_double_up_to_the_cap() {
+    let retry = RetryPolicy::default();
+    let waits: Vec<u64> = (1..=retry.max_transient).map(|n| retry.transient_delay(n).as_secs()).collect();
+    assert_eq!(waits, [3, 6, 12, 24]);
+    assert_eq!(retry.transient_delay(30), retry.transient_wait_cap, "capped, no overflow");
+    assert_eq!(retry.transient_delay(0), retry.transient_wait, "the first wait");
+}
+
+#[tokio::test]
+async fn transient_failures_are_retried_with_growing_waits() {
+    let h = harness().await;
+    free_bono(&h).await;
+    let retry = RetryPolicy::default();
+    set(&h, |w| w.script_prove.extend((0..retry.max_transient).map(|_| unavailable())));
+    h.env.slept.lock().unwrap().clear();
+    assert!(h.orch.create_alias().await.is_ok(), "the last retry goes through");
+    let slept = h.env.slept.lock().unwrap().clone();
+    let expected: Vec<Duration> = (1..=retry.max_transient).map(|n| retry.transient_delay(n)).collect();
+    assert_eq!(slept, expected, "exactly these waits, in order");
+}
+
+/// A sidecar call that times out (a proof or a registry read that took its whole deadline) keeps the old limit of
+/// `max_timeouts` retries, so it takes no longer than before; other transient failures get `max_transient`.
+#[tokio::test]
+async fn timeouts_keep_their_own_retry_limit() {
+    let h = harness().await;
+    free_bono(&h).await;
+    let retry = RetryPolicy::default();
+    assert_eq!(retry.max_timeouts, 3);
+    let before = h.calls("contract.proveCall");
+    set(&h, |w| w.script_prove.extend((0..retry.max_timeouts + 1).map(|_| RpcError::Timeout)));
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::MidnightUnavailable));
+    assert_eq!(h.calls("contract.proveCall") - before, retry.max_timeouts as usize + 1, "no extra retry");
+    set(&h, |w| w.script_prove.clear());
+    assert!(h.orch.create_alias().await.is_ok());
+}
+
 #[tokio::test]
 async fn not_a_bono_counts_as_an_attempt() {
     let h = harness().await;
@@ -1654,38 +1700,19 @@ async fn snapshot_expired_restarts_the_walk() {
 
 // --- Pacing -----------------------------------------------------------------------------------------------
 
-/// Creating waits by itself for a bono in its privacy wait (no error, no second click), with the lock released, and
-/// only that long. Missing later insertions (no time) or a time beyond the longest wait are reported at once.
+/// Missing later insertions are reported at once (`BonoNotReady`, nothing waited); once the tree has them, the bono is
+/// spent.
 #[tokio::test]
-async fn creating_waits_for_a_bono_in_its_privacy_wait() {
-    use std::sync::atomic::Ordering::SeqCst;
+async fn a_bono_without_its_later_insertions_is_not_spent() {
     let mut cfg = config();
-    cfg.pacing.usable_delay = (Duration::from_secs(60), Duration::from_secs(60));
     cfg.pacing.later_issuances = 1;
     let h = harness_on(world(), cfg).await;
-    let bono = free_bono(&h).await;
+    free_bono(&h).await;
     h.env.slept.lock().unwrap().clear();
-    h.env.hold_sleep.store(true, SeqCst);
-    let (created, ()) = tokio::join!(h.orch.create_alias(), async {
-        let asleep = tokio::time::timeout(Duration::from_secs(10), h.env.sleeping.notified()).await;
-        asleep.expect("it waits");
-        assert!(h.orch.ops.try_lock().is_ok(), "the lock is released while it waits");
-        h.env.hold_sleep.store(false, SeqCst);
-        h.env.wake.notify_one();
-    });
-    assert_eq!(created, Err(OrchError::BonoNotReady { usable_at: None }), "issuances missing");
-    assert_eq!(*h.env.slept.lock().unwrap(), [Duration::from_secs(60)], "waited until usable_at, once");
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady), "insertions missing");
+    assert!(h.env.slept.lock().unwrap().is_empty(), "nothing waited");
     set(&h, |w| w.issue(&"ee".repeat(32), crate::protocol::Plan::Free));
     assert!(h.orch.create_alias().await.is_ok());
-    assert_eq!(h.env.now.load(SeqCst), bono.usable_at, "never past usable_at");
-
-    // A clock that stepped back: usable_at is further away than any privacy wait, so it is not waited for.
-    let h = harness().await;
-    let bono = free_bono(&h).await;
-    h.env.now.fetch_sub(10, SeqCst);
-    h.env.slept.lock().unwrap().clear();
-    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady { usable_at: Some(bono.usable_at) }));
-    assert!(h.env.slept.lock().unwrap().is_empty());
 }
 
 /// While the NIGHT Plus bono of the same `n` is still being issued (its leaf `requested`), the free bono's slots are
@@ -1702,25 +1729,6 @@ async fn the_free_quota_is_used_while_the_paid_bono_is_being_issued() {
     assert!(h.orch.create_mailbox("ana").await.is_ok());
     assert_eq!(h.env.slept.lock().unwrap().len(), slept, "nothing waited");
     assert_eq!(h.store.get_bono(0, 1).unwrap().unwrap().status, BonoStatus::Requested);
-}
-
-/// Once the NIGHT Plus bono is included, `spends` shows only it for that `n`, so during its privacy wait the free
-/// bono's still-free slots are not picked: creating waits for the paid one instead (before `when_usable` this was
-/// `BonoNotReady`).
-#[tokio::test]
-async fn the_paid_bono_in_its_wait_hides_the_free_slots() {
-    let mut cfg = config();
-    cfg.pacing.usable_delay = (Duration::from_secs(5), Duration::from_secs(5));
-    let h = harness_on(world(), cfg).await;
-    free_bono(&h).await;
-    h.env.now.fetch_add(5, std::sync::atomic::Ordering::SeqCst);
-    let paid = h.orch.pay_fiat().await.unwrap();
-    assert_eq!(paid.usable_at, h.env.now.load(std::sync::atomic::Ordering::SeqCst) + 5);
-    h.env.slept.lock().unwrap().clear();
-    h.orch.create_alias().await.unwrap();
-    h.orch.create_mailbox("ana").await.unwrap();
-    assert_eq!(*h.env.slept.lock().unwrap(), [Duration::from_secs(5)], "one short wait, then both are created");
-    assert_eq!(h.env.now.load(std::sync::atomic::Ordering::SeqCst), paid.usable_at);
 }
 
 // --- Payment and reservation edge cases ---------------------------------------------------------------------
@@ -1818,7 +1826,6 @@ fn requested(n: u32, id: &str) -> crate::store::BonoLeaf {
         status: BonoStatus::Requested,
         position: None,
         requested_at: 0,
-        usable_at: None,
     }
 }
 
@@ -1876,9 +1883,9 @@ async fn a_waiting_address_operation_says_queued() {
 }
 
 #[test]
-fn the_free_quota_is_used_while_the_paid_leaf_is_not_usable() {
+fn an_included_paid_leaf_spends_every_slot_of_its_bono() {
     use crate::store::BonoLeaf;
-    let leaf = |k, plan, usable_at| BonoLeaf {
+    let leaf = |k, plan| BonoLeaf {
         n: 0,
         k,
         plan,
@@ -1886,15 +1893,14 @@ fn the_free_quota_is_used_while_the_paid_leaf_is_not_usable() {
         status: BonoStatus::Included,
         position: Some(k),
         requested_at: 0,
-        usable_at: Some(usable_at),
     };
-    let bonos = [leaf(0, Plan::Free, 0), leaf(1, Plan::Paid, 100)];
-    let at = |j, now| addresses::spend_now(&bonos, key(SlotKind::Alias, j), now);
-    assert_eq!(at(0, 50).unwrap().plan, Plan::Free);
-    assert_eq!(at(5, 50), Err(OrchError::BonoNotReady { usable_at: Some(100) }));
-    assert_eq!(at(5, 100).unwrap().plan, Plan::Paid);
-    assert_eq!(addresses::spend_now(&bonos[..1], key(SlotKind::Alias, 5), 50), Err(OrchError::NoFreeSlot));
-    assert_eq!(addresses::spend_now(&[], key(SlotKind::Alias, 0), 50), Err(OrchError::Internal));
+    let bonos = [leaf(0, Plan::Free), leaf(1, Plan::Paid)];
+    let spend = |bonos: &[BonoLeaf], j| addresses::spend_for(bonos, key(SlotKind::Alias, j));
+    assert_eq!(spend(&bonos, 0).unwrap().plan, Plan::Paid, "within the free quota too");
+    assert_eq!(spend(&bonos, 5).unwrap().plan, Plan::Paid);
+    assert_eq!(spend(&bonos[..1], 0).unwrap().plan, Plan::Free);
+    assert_eq!(spend(&bonos[..1], 5), Err(OrchError::NoFreeSlot));
+    assert_eq!(spend(&[], 0), Err(OrchError::Internal));
 }
 
 // --- Abandoning requested leaves ----------------------------------------------------------------------------

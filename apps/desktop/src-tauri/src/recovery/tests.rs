@@ -219,12 +219,3 @@ async fn sent_messages_are_not_restored_and_survive_a_restore_on_the_same_profil
     assert!(b.store.list_sent(&SentFilter::default()).unwrap().is_empty());
     assert_eq!(b.store.count_sent(None).unwrap(), 0);
 }
-
-#[tokio::test]
-async fn recover_keeps_an_existing_usable_at() {
-    let a = harness().await;
-    let bono = a.orch.request_free_plan().await.unwrap();
-    a.store.set_bono_usable_at(0, 0, bono.usable_at + 9999).unwrap();
-    a.orch.recover().await.unwrap();
-    assert_eq!(a.store.get_bono(0, 0).unwrap().unwrap().usable_at, Some(bono.usable_at + 9999));
-}

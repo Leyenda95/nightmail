@@ -10,7 +10,15 @@
 // Deleting another one reads the list again (none left: back to the front screen, the welcome); deleting the open one
 // opens another one in its place.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { accountRows, deleteFailureText, deleteProfileLabel, networkChoices, type AccountRow } from '../accounts.ts';
+import {
+  accountRows,
+  coreNetwork,
+  deleteFailureText,
+  deleteProfileLabel,
+  networkChoices,
+  type AccountRow,
+  type Network,
+} from '../accounts.ts';
 import { api } from '../api.ts';
 import type { AccountView } from '../bindings/AccountView.ts';
 import type { SwitchOutcome } from '../bindings/SwitchOutcome.ts';
@@ -73,16 +81,19 @@ function Back({ onBack }: { onBack: () => void }) {
   );
 }
 
-/** "Nuevo perfil", from the "+" of the list: first the network. Only the local one can be chosen for now and the choice
- *  is not sent to the core (`networkChoices`). "Continuar" does what the list's button did before: the core prepares an
- *  empty profile and opens it in this window, where the front screen offers to create or restore. If the open
- *  profile is itself still empty, that is the one used (`alreadyOpen`, `onDone`). `onBack`: back to the list. */
+/** "Nuevo perfil", from the "+" of the list: first the network, Local checked at first (Mainnet is shown off, with
+ *  "Pronto"). "Continuar" sends the chosen one: the core prepares an empty profile on that network, saved with it for
+ *  good, and opens it in this window, where the front screen offers to create or restore. If the open profile is
+ *  itself still empty, that is the one used, on the chosen network (`alreadyOpen` and `onDone` if it already was on
+ *  it). `onBack`: back to the list. */
 export function NewProfile({ onBack, onDone }: { onBack: () => void; onDone: () => void }) {
   const { failed, opening, open, idle } = useOpen(onDone);
+  const [network, setNetwork] = useState<Network>('local');
   const title = useRef<HTMLHeadingElement>(null);
   // The "+" that opened it is gone: focus goes to the title.
   useEffect(() => title.current?.focus(), []);
   const s = t().onboarding.accounts;
+  const chosen = coreNetwork(network);
   return (
     <>
       <Back onBack={idle(onBack)} />
@@ -95,7 +106,14 @@ export function NewProfile({ onBack, onDone }: { onBack: () => void; onDone: () 
         <div className="nm-elecciones nm-elecciones--una">
           {networkChoices().map((c) => (
             <label key={c.value} className={classes('nm-eleccion', c.available ? 'nm-eleccion--activa' : 'nm-eleccion--inactiva')}>
-              <input type="radio" name="red" value={c.value} defaultChecked={c.available} disabled={!c.available} />
+              <input
+                type="radio"
+                name="red"
+                value={c.value}
+                checked={network === c.value}
+                disabled={!c.available}
+                onChange={() => setNetwork(c.value)}
+              />
               <span className="nm-eleccion__cuerpo">
                 <span className="nm-eleccion__titulo">
                   {c.title} {!c.available && <Tag>{s.soon}</Tag>}
@@ -110,7 +128,9 @@ export function NewProfile({ onBack, onDone }: { onBack: () => void; onDone: () 
         type="button"
         className={PRIMARY}
         aria-busy={opening !== null || undefined}
-        onClick={() => void open('new', api.newAccount)}
+        onClick={() => {
+          if (chosen !== null) void open('new', () => api.newAccount(chosen));
+        }}
       >
         {s.continue}
       </button>
@@ -225,7 +245,12 @@ export function AccountChooser({
                   <span className="nm-cuenta__nombre">{row.name}</span>
                   {row.created !== null && <span className="nm-cuenta__fecha">{row.created}</span>}
                 </span>
-                {row.recent && <Tag>{s.recentlyUsed}</Tag>}
+                {(row.network !== null || row.recent) && (
+                  <span className="nm-cuenta__marcas">
+                    {row.network !== null && <Tag>{row.network}</Tag>}
+                    {row.recent && <Tag>{s.recentlyUsed}</Tag>}
+                  </span>
+                )}
               </button>
               <button
                 type="button"

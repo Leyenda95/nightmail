@@ -2,7 +2,7 @@
 //! of the Issuer's signed receipt.
 //!
 //! - Issuer (`apps/server/src/issuer/issuer-api.ts`): `POST /v1/bono/free {id, captchaToken}`,
-//!   `POST /v1/bono/fiat {id, cardToken, period}`, `POST /v1/bono/status {id}`. The `id` never goes in the URL.
+//!   `POST /v1/bono/fiat {id, cardToken}`, `POST /v1/bono/status {id}`. The `id` never goes in the URL.
 //!   On the local devnet also `POST /v1/faucet/night {address}` → 202 (test NIGHT on its way) | 409 already sent.
 //! - Relayer (`apps/server/src/relayer/relayer-api.ts`): `POST /v1/relay {tx}` → 202 `{ticket}` | 503 busy |
 //!   422 `{reason}`; `POST /v1/relay/status {ticket}`.
@@ -46,7 +46,8 @@ async fn post(transport: &Transport, base: &BaseUrl, path: &str, body: &Value) -
 
 fn no_reply(error: TransportError) -> NoReply {
     match error {
-        TransportError::Network | TransportError::Timeout => NoReply::Unanswered,
+        // No address yet on this network: nobody answers, as a server that is down.
+        TransportError::Network | TransportError::Timeout | TransportError::NoServer => NoReply::Unanswered,
         TransportError::Interrupted | TransportError::TooLarge => NoReply::Partial,
         TransportError::BadUrl => NoReply::BadUrl,
     }
@@ -125,10 +126,7 @@ impl Issuer for HttpIssuer {
                 self.send("/v1/bono/free", json!({ "id": id, "captchaToken": captcha_token })).await
             }
             IssueRequest::Fiat { card_token } => {
-                // Night Plus has no period. Issuers from before the change require the field and the current one
-                // ignores it, so a fixed value is sent until every backend is rebuilt.
-                let body = json!({ "id": id, "cardToken": card_token, "period": LEGACY_WIRE_PERIOD });
-                self.send("/v1/bono/fiat", body).await
+                self.send("/v1/bono/fiat", json!({ "id": id, "cardToken": card_token })).await
             }
         }
     }
@@ -137,9 +135,6 @@ impl Issuer for HttpIssuer {
         self.send("/v1/bono/status", json!({ "id": id })).await
     }
 }
-
-/// The `period` that issuers from before Night Plus still require on `/v1/bono/fiat` (the current one ignores it).
-const LEGACY_WIRE_PERIOD: &str = "monthly";
 
 // --- Receipt ---------------------------------------------------------------------------------------------
 
@@ -480,6 +475,8 @@ mod tests {
         assert_eq!(relayer.status("00").await, Ok(TicketState::Queued));
         let targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
         assert_eq!(targets, ["/v1/bono/free", "/v1/bono/fiat", "/v1/bono/status", "/v1/relay", "/v1/relay/status"]);
+        let fiat_body: Value = serde_json::from_slice(&server.requests()[1].body).unwrap();
+        assert_eq!(fiat_body, json!({ "id": "aa", "cardToken": "c" }), "Night Plus sends no period");
         assert!(server.requests().iter().all(|r| r.header("content-type") == Some("application/json")));
         assert!(relayer.reachable().await);
         let probe = server.requests().pop().unwrap();
@@ -526,6 +523,15 @@ mod tests {
         assert_eq!(no_reply(TransportError::Interrupted), NoReply::Partial, "the headers arrived");
         assert_eq!(no_reply(TransportError::TooLarge), NoReply::Partial);
         assert_eq!(no_reply(TransportError::BadUrl), NoReply::BadUrl);
+        assert_eq!(no_reply(TransportError::NoServer), NoReply::Unanswered, "no address yet: as a server that is down");
+    }
+
+    #[tokio::test]
+    async fn a_server_without_an_address_yet_is_unreachable() {
+        let unset = BaseUrl::unset();
+        assert_eq!(HttpIssuer::new(transport(), unset.clone()).status("aa").await, Err(IssuerError::Unreachable));
+        assert!(!HttpRelayer::new(transport(), unset.clone()).reachable().await);
+        assert_eq!(HttpRelayer::new(transport(), unset).submit("aa").await, Err(RelayError::Unreachable));
     }
 
     #[tokio::test]

@@ -153,6 +153,11 @@ export default {
       null,
       'To create more, see the options in “Plan & wallet”.',
     ),
+    bonoNotReady: parts(
+      "Your voucher can't be used yet.",
+      'The voucher is confirmed. You only need to wait.',
+      'Try again later.',
+    ),
     attemptsExhausted: parts(
       'The address has stopped after several attempts.',
       null,
@@ -249,14 +254,6 @@ export default {
       reserved: 'is reserved',
     },
     unknown: "isn't allowed",
-  },
-
-  bonoNotReady: {
-    safe: 'The voucher is confirmed. You only need to wait.',
-    what: "Your voucher can't be used yet.",
-    action: 'Try again later.',
-    whatBefore: (at: string) => `Your voucher can't be used before ${at}.`,
-    actionAfter: 'Try again after that time.',
   },
 
   callRejected: {

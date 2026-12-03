@@ -2,13 +2,16 @@
 // apps/desktop/src-tauri/src/protocol.rs (single source, exported with ts-rs).
 //
 // `initialize` must run before any other method: it fixes the protocol version,
-// the network and the endpoints, which only the core decides.
+// the network and the endpoints, which only the core decides. On preprod it also
+// brings the Blockfrost project key, which the sidecar adds to the indexer and
+// node URLs (net.ts) and redacts from all its output (secrets.ts).
 import pkg from '../package.json' with { type: 'json' };
 import { AppError, codes } from './codes.ts';
 import { contractHandlers } from './contract.ts';
 import { headHandlers } from './head.ts';
-import { net, validateEndpoints } from './net.ts';
+import { net, validateEndpoints, withProjectKey } from './net.ts';
 import { proveHandlers } from './prove.ts';
+import { PROJECT_KEY, registerSecret } from './secrets.ts';
 import { walletHandlers } from './walletHandlers.ts';
 import type { Handler } from './rpc.ts';
 import type { InitializeParams } from './protocol/InitializeParams.ts';
@@ -38,6 +41,8 @@ function parseInitialize(params: unknown): InitializeParams {
   if (!strings.every((s) => typeof s === 'string')) throw bad();
   if (params.network !== 'undeployed' && params.network !== 'preprod') throw bad();
   if (typeof params.debug !== 'boolean') throw bad();
+  const key = params.blockfrostKey;
+  if (key !== undefined && (typeof key !== 'string' || !PROJECT_KEY.test(key))) throw bad();
   return params as unknown as InitializeParams;
 }
 
@@ -65,11 +70,15 @@ export function createHandlers(state: SidecarState): Record<string, Handler> {
 
   const handlers: Record<string, Handler> = {
     initialize: async (params): Promise<InitializeResult> => {
-      const init = parseInitialize(params);
+      const { blockfrostKey, ...init } = parseInitialize(params);
+      // Before anything else: from here on no output of the process may carry the key.
+      if (blockfrostKey !== undefined) registerSecret(blockfrostKey);
       if (major(init.protocolVersion) !== major(PROTOCOL_VERSION)) {
         throw new AppError(codes.PROTOCOL_MISMATCH, 'Protocol version mismatch');
       }
-      state.initialized = { ...init, endpoints: validateEndpoints(init.endpoints) };
+      const endpoints = validateEndpoints(init.endpoints);
+      // The key is only kept inside the authenticated URLs (never next to the params).
+      state.initialized = { ...init, endpoints: blockfrostKey === undefined ? endpoints : withProjectKey(endpoints, blockfrostKey) };
       return { protocolVersion: PROTOCOL_VERSION, sidecarVersion: SIDECAR_VERSION, methods: Object.keys(handlers) };
     },
 

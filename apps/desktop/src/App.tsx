@@ -194,6 +194,14 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
   }, [clearResume, refresh, showChooser]);
 
   const s = t().onboarding.startup;
+  // The way out of a startup screen that only concerns the open profile: another profile opens without a core
+  // (`list_accounts`, `switch_account`, `new_account`), and "Nuevo perfil" can move an empty one to another network.
+  const chooserScreen = <AccountsScreen onBack={() => setChooser(false)} notice={notice} initial={chooserList} />;
+  const chooseOther = (
+    <button type="button" className="button button-medium button-solid-norm nm-btn" onClick={() => void showChooser(true)}>
+      {s.chooseOther}
+    </button>
+  );
   switch (load.kind) {
     case 'loading':
       return (
@@ -204,37 +212,43 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
         </Startup>
       );
     case 'badConfig':
+      // Incomplete configuration belongs to the open profile's network (a local profile with no local deployment, or
+      // a network that cannot be read): another profile, or a new one on another network, can still be opened.
+      if (chooser) return chooserScreen;
       return (
         <Startup>
           <h1 className="nm-centro__titulo">{s.badConfigTitle}</h1>
           <p>{s.badConfigText}</p>
+          {chooseOther}
         </Startup>
       );
     case 'profileInUse':
       // No "Reintentar": this window will not take the account even if the other closes. Another account can be opened.
-      if (chooser) return <AccountsScreen onBack={() => setChooser(false)} notice={notice} initial={chooserList} />;
+      if (chooser) return chooserScreen;
       return (
         <Startup>
           <h1 className="nm-centro__titulo">{s.profileInUseTitle}</h1>
           <p>{s.profileInUseText}</p>
-          <button type="button" className="button button-medium button-solid-norm nm-btn" onClick={() => void showChooser(true)}>
-            {s.chooseOther}
-          </button>
+          {chooseOther}
         </Startup>
       );
     case 'error':
       // The error is translated when painting (`describeError`): on changing the language here, its text changes.
+      // Without "Reintentar" (the profile's folder could not be taken), another profile can still be opened.
+      if (chooser) return chooserScreen;
       return (
         <Startup>
           <h1 className="nm-centro__titulo">{s.failedTitle}</h1>
           <Aviso tone="error">
             <p>{describeError(load.error)}</p>
           </Aviso>
-          {load.retriable && (
+          {load.retriable ? (
             <button type="button" className="button button-medium button-solid-norm nm-btn" onClick={retry}>
               <Icon name="arrows-rotate" className="nm-ic" />
               {s.retry}
             </button>
+          ) : (
+            chooseOther
           )}
         </Startup>
       );

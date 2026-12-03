@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use zeroize::Zeroizing;
-use crate::protocol::InitializeParams;
+use crate::protocol::{InitializeParams, Network};
 use crate::store::{Address, NewMessage, ParsedFields, SlotKind};
 use crate::transport::TransportConfig;
 
@@ -52,10 +52,149 @@ fn build_app_on(dir: &std::path::Path, sink: EventSink, server: &str) -> App {
         "NIGHTMAIL_API_URL" | "NIGHTMAIL_RELAYER_URL" | "NIGHTMAIL_ISSUER_URL" => Some(server.to_string()),
         _ => None,
     };
-    let config = AppConfig::devnet(dir.to_path_buf(), env, None).unwrap();
-    let sidecar = Arc::new(SidecarSupervisor::new(Err("no sidecar in tests".into()), InitializeParams::devnet(false)));
+    app_with(AppConfig::new(Network::Undeployed, dir.to_path_buf(), env, None).unwrap(), sink)
+}
+
+/// App with these settings, on their network, with the sidecar unavailable.
+fn app_with(config: AppConfig, sink: EventSink) -> App {
+    let init = InitializeParams::new(config.network, false);
+    let sidecar = Arc::new(SidecarSupervisor::new(Err("no sidecar in tests".into()), init));
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
     App::new(config, sidecar, transport, sink)
+}
+
+/// A profile on a network whose NightMail is not published yet (preprod today: no contract, no issuer key, no server
+/// addresses). It is created and opens like any other; its servers never answer, which the UI shows as "no connection
+/// with the server", and whatever needs the contract says the same, without asking Midnight or anyone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_on_a_network_not_published_yet_opens_without_a_server() {
+    let dir = private_tempdir();
+    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let app = app_with(config, Arc::new(|_| {}));
+    app.create_seed_now(secret("contraseña")).await.unwrap();
+    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: true });
+    let started = Instant::now();
+    assert_eq!(app.server_health().await, ServerHealth { mailbox: false, relayer: false, issuer: false });
+    assert!(started.elapsed() < SERVER_PING_WAIT, "nothing is dialled: no waiting for an answer");
+    let session = app.session().await.unwrap();
+    assert!(session.plan().await.unwrap().bonos.is_empty(), "what is on this device still shows");
+    assert_eq!(session.price().await.unwrap_err(), AppError::Orch(OrchError::ServerUnreachable));
+    assert_eq!(session.free_plan(1).await.unwrap_err(), AppError::Orch(OrchError::ServerUnreachable));
+    assert!(session.addresses().await.unwrap().is_empty());
+    assert!(session.messages(MessageQuery::default()).await.unwrap().is_empty());
+    // Its data stays apart from any local profile and from a future preprod contract.
+    assert!(dir.path().join("networks/preprod/none/mail.db").is_file());
+    app.lock().await.unwrap();
+    app.unlock(secret("contraseña")).await.unwrap();
+    app.shutdown().await;
+}
+
+/// A restore needs a chain to restore from: while the network has no contract, `restore_seed` says "no connection with
+/// the server" before anything is written. Otherwise its "restore pending" mark would stay in the `none` database,
+/// which the profile leaves for a new one when the contract is published, and the chain would never be scanned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_is_refused_while_the_network_has_no_contract() {
+    let source = private_tempdir();
+    let (local, _) = make_app(source.path());
+    let phrase = local.create_seed_now(secret("uno")).await.unwrap();
+    local.shutdown().await;
+
+    let dir = private_tempdir();
+    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let app = app_with(config, Arc::new(|_| {}));
+    let err = app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap_err();
+    assert_eq!(err, AppError::Orch(OrchError::ServerUnreachable));
+    assert_eq!(app.status().await, AppStatus { has_seed: false, unlocked: false });
+    assert!(!dir.path().join(keys::SEED_FILE_NAME).exists(), "the seed is not written");
+    assert!(!dir.path().join("networks").exists(), "no database, so no restore pending mark");
+    // The network decides before the phrase is read, so even an invalid phrase gets the same answer.
+    let err = app.restore_seed(secret("no es una frase"), secret("dos")).await.unwrap_err();
+    assert_eq!(err, AppError::Orch(OrchError::ServerUnreachable));
+    app.shutdown().await;
+}
+
+/// What publishing preprod does to every profile created before preprod is published: the same profile opens first with the
+/// record unfilled (`none`) and then with the contract in it. It still opens, on a new, empty database under the
+/// contract's scope, and the `none` database stays where it was. The servers point to a closed local port, so nothing
+/// leaves the machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preprod_profile_opens_again_once_its_contract_is_published() {
+    use crate::network::{NetworkSpec, Servers};
+
+    let dir = private_tempdir();
+    let unpublished = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let app = app_with(unpublished, Arc::new(|_| {}));
+    app.create_seed_now(secret("contraseña")).await.unwrap();
+    app.shutdown().await;
+    let none_db = dir.path().join("networks/preprod/none/mail.db");
+    assert!(none_db.is_file());
+
+    let servers = Servers { mail_api: Some(CLOSED), issuer: Some(CLOSED), relayer: Some(CLOSED) };
+    let filled = NetworkSpec { servers, ..config::tests::FILLED };
+    let published = AppConfig::from_spec(&filled, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let contract = published.contract.clone().expect("the record has its contract");
+    assert_eq!(published.scope_contract(), contract);
+    let app = app_with(published, Arc::new(|_| {}));
+    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: false });
+    app.unlock(secret("contraseña")).await.unwrap();
+    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: true });
+    let session = app.session().await.unwrap();
+    assert!(session.plan().await.unwrap().bonos.is_empty());
+    assert!(session.addresses().await.unwrap().is_empty());
+    assert!(session.messages(MessageQuery::default()).await.unwrap().is_empty());
+    let contract_db = dir.path().join(format!("networks/preprod/{contract}/mail.db"));
+    assert!(contract_db.is_file(), "a database of its own under the contract's scope");
+    app.lock().await.unwrap();
+    app.unlock(secret("contraseña")).await.unwrap();
+    app.shutdown().await;
+    assert!(none_db.is_file(), "the `none` database is left where it was");
+}
+
+/// The same preprod profile with the real sidecar, as a build without the Blockfrost key starts it: the sidecar
+/// accepts preprod's `initialize` and answers the Midnight check (the UI's `sidecar_ping`) without the indexer, the
+/// servers show "no connection with the server", and the profile keeps working. Blockfrost's addresses are swapped
+/// for a closed local port, so the test makes no request outside the machine: the indexer is down, never an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preprod_profile_starts_the_real_sidecar_and_shows_no_server() {
+    use crate::protocol::PingResult;
+    use crate::supervisor::{SidecarConfig, SidecarStatus};
+
+    let dir = private_tempdir();
+    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let mut init = InitializeParams::with_key(Network::Preprod, false, None);
+    init.endpoints.indexer = CLOSED.into();
+    init.endpoints.indexer_ws = CLOSED.replace("http:", "ws:");
+    init.endpoints.node = CLOSED.replace("http:", "ws:");
+    let sidecar = Arc::new(SidecarSupervisor::new(Ok(SidecarConfig::dev()), init));
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let app = App::new(config, Arc::clone(&sidecar), transport, Arc::new(|_| {}));
+    app.create_seed_now(secret("contraseña")).await.unwrap();
+
+    let client = sidecar.client().await.expect("the sidecar takes preprod's initialize");
+    let ping: PingResult = client.call("ping", &serde_json::Value::Null, Duration::from_secs(10)).await.unwrap();
+    assert!(ping.pong);
+    assert!(!ping.indexer, "the indexer is down");
+    assert!(matches!(sidecar.status().await, SidecarStatus::Ready { .. }));
+
+    assert_eq!(app.server_health().await, ServerHealth { mailbox: false, relayer: false, issuer: false });
+    let session = app.session().await.unwrap();
+    assert_eq!(session.price().await.unwrap_err(), AppError::Orch(OrchError::ServerUnreachable));
+    assert!(session.messages(MessageQuery::default()).await.unwrap().is_empty());
+    assert!(matches!(sidecar.status().await, SidecarStatus::Ready { .. }), "nothing above broke the sidecar");
+    app.shutdown().await;
+}
+
+/// The test NIGHT request exists only on the local network: the core refuses it on any other, called directly, before
+/// reaching Midnight or any server (the sidecar is unavailable here, so reaching it would be a different error).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_night_is_refused_off_the_local_network() {
+    let dir = private_tempdir();
+    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let app = app_with(config, Arc::new(|_| {}));
+    app.create_seed_now(secret("contraseña")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert_eq!(session.request_night(1).await.unwrap_err(), AppError::Core(CoreError::NoTestToken));
+    app.shutdown().await;
 }
 
 /// Private (0700) temp directory, like the profile's.
@@ -555,7 +694,7 @@ async fn an_operation_failure_waits_for_the_ladder_and_never_advances_it() {
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
     half_done_alias(&session).await;
-    for error in [OrchError::Busy, OrchError::BonoNotReady { usable_at: None }, OrchError::NameTaken] {
+    for error in [OrchError::Busy, OrchError::BonoNotReady, OrchError::NameTaken] {
         session.retry_later_if_needed::<()>(&Err(AppError::Orch(error)));
     }
     assert!(!session.resume_state().running, "busy, bonoNotReady or a taken name leave nothing half-done");
@@ -951,8 +1090,9 @@ async fn server_health_says_which_service_answers() {
         "NIGHTMAIL_ISSUER_URL" => Some(closed.clone()),
         _ => None,
     };
-    let config = AppConfig::devnet(dir.path().to_path_buf(), env, None).unwrap();
-    let sidecar = Arc::new(SidecarSupervisor::new(Err("no sidecar".into()), InitializeParams::devnet(false)));
+    let config = AppConfig::new(Network::Undeployed, dir.path().to_path_buf(), env, None).unwrap();
+    let init = InitializeParams::new(Network::Undeployed, false);
+    let sidecar = Arc::new(SidecarSupervisor::new(Err("no sidecar".into()), init));
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
     let app = App::new(config, sidecar, transport, Arc::new(|_| {}));
     // No session: the check does not need one.

@@ -104,7 +104,8 @@ export const api = {
   // Switching or creating opens that account in this same window, only with the session locked.
   listAccounts: () => invoke<AccountView[]>('list_accounts'),
   switchAccount: (id: string) => invoke<SwitchOutcome>('switch_account', { id }),
-  newAccount: () => invoke<SwitchOutcome>('new_account'),
+  /** `network`: the one chosen on "Nuevo perfil", saved with the new profile for good. */
+  newAccount: (network: NonNullable<AccountView['network']>) => invoke<SwitchOutcome>('new_account', { network }),
   // The open account's name, when creating or restoring it or from Settings (session open). Empty: the automatic name,
   // keeping its number. Answers the account as listed now.
   setAccountName: (name: string) => invoke<AccountView>('set_account_name', { name }),

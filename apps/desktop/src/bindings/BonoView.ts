@@ -4,4 +4,4 @@ export type BonoView = { n: number, k: number, paid: boolean,
 /**
  * Already in the contract's tree.
  */
-included: boolean, usableAt: number | null, };
+included: boolean, };

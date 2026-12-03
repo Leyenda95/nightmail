@@ -978,6 +978,8 @@
 .nm-cuenta__txt { display: grid; gap: 0.125rem; min-inline-size: 0; }
 .nm-cuenta__nombre { font-weight: var(--nm-font-weight-semibold); overflow-wrap: anywhere; }
 .nm-cuenta__fecha { color: var(--text-weak); font-size: 0.8125rem; }
+/* Its network (only when it is not the local one) and "Usado recientemente", together on the right. */
+.nm-cuenta__marcas { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 0.375rem; }
 /* The box is the row itself (border and hover on it): the choose button fills it and the trash can sits to the right,
    inside, in its own space after the button, so the two clickable areas never overlap (deleting that profile from this computer). */
 .nm-cuentas__fila {

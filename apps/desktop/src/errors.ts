@@ -13,7 +13,6 @@ import type { CoreError } from './bindings/CoreError.ts';
 import type { LinkError } from './bindings/LinkError.ts';
 import type { OrchError } from './bindings/OrchError.ts';
 import type { SendError } from './bindings/SendError.ts';
-import { formatDateTime } from './format.ts';
 import { DICTIONARIES, t } from './i18n/index.ts';
 import { errorCode } from './pending.ts';
 
@@ -23,7 +22,6 @@ type ByCode<C extends Code> = Extract<AnyError, { code: C }>;
 type Parametric =
   | 'tooManyAttempts'
   | 'nameRejected'
-  | 'bonoNotReady'
   | 'callRejected'
   | 'rateLimited'
   | 'insufficientFunds'
@@ -72,14 +70,6 @@ function waitText(secs: unknown): string {
   return secs < 90 ? wait.seconds(Math.ceil(secs)) : wait.minutes(Math.ceil(secs / 60));
 }
 
-/** The bono is on chain (confirmed) but the core does not let it be used yet. The time is a minimum, not a promise:
- *  the core may also require other bonos to land after yours. */
-function bonoNotReady(usableAt: unknown): ErrorParts {
-  const text = t().errors.bonoNotReady;
-  if (typeof usableAt !== 'number' || !Number.isFinite(usableAt)) return parts(text.what, text.safe, text.action);
-  return parts(text.whatBefore(formatDateTime(usableAt)), text.safe, text.actionAfter);
-}
-
 /** Funds are missing. With a balance this version does not know, which step lacked them is unknown, so nothing is claimed to be safe. */
 function insufficientFunds(asset: unknown): ErrorParts {
   const funds = t().errors.insufficientFunds;
@@ -98,7 +88,6 @@ const PARAMETRIC: { [C in Parametric]: (e: ByCode<C>) => ErrorParts } = {
     const problems: Record<ByCode<'nameRejected'>['reason'], string> = errors.nameRejected.problem;
     return parts(errors.nameRejected.what(pick(problems, e.reason, errors.nameRejected.unknown)), null, errors.otherName);
   },
-  bonoNotReady: (e) => bonoNotReady(e.usableAt),
   callRejected: (e) => {
     const { errors } = t();
     const problems: Record<ByCode<'callRejected'>['reason'], string> = errors.callRejected.problem;

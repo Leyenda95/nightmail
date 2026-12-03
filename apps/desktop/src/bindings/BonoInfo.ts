@@ -4,8 +4,4 @@ import type { Plan } from "../../../midnight-sidecar/src/protocol/Plan.ts";
 /**
  * A ready bono. Neither `Debug` nor the UI sees the position (it identifies the leaf in the tree).
  */
-export type BonoInfo = { n: number, k: number, plan: Plan, 
-/**
- * Unix seconds from which it can be used.
- */
-usableAt: number, };
+export type BonoInfo = { n: number, k: number, plan: Plan, };

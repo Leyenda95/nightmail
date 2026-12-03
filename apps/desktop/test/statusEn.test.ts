@@ -131,7 +131,7 @@ test('en payment: balance, DUST line, offer and voucher rows', () => {
 
 test('en addresses: quota notice with plurals, menu tag, abandon texts', () => {
   const plan = (paid: boolean, m: number, a: number): PlanView => ({
-    bonos: [{ n: 1, k: 0, paid, included: true, usableAt: null }],
+    bonos: [{ n: 1, k: 0, paid, included: true }],
     mailboxes: { used: m, limit: m },
     aliases: { used: a, limit: a },
     mailboxesAbandoned: 0,

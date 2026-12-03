@@ -105,6 +105,21 @@ async fn answers_is_a_reply_below_500_in_time() {
     assert_eq!((request.method.as_str(), request.target.as_str()), ("GET", "/v1/relay"));
 }
 
+/// A server the network has no address for yet: nothing is ever sent, every request fails as `NoServer` and it never
+/// answers, as a server that is down.
+#[tokio::test]
+async fn an_unset_server_sends_nothing_and_never_answers() {
+    let unset = BaseUrl::unset();
+    assert!(!unset.is_set() && unset.host().is_empty());
+    assert!(BaseUrl::parse("https://mail.example").unwrap().is_set());
+    let t = quick_transport();
+    assert_eq!(t.get(&unset, "/v1/time", &[], 64).await, Err(TransportError::NoServer));
+    assert_eq!(t.post_json(&unset, "/v1/relay", b"{}".to_vec(), 64).await, Err(TransportError::NoServer));
+    assert_eq!(t.post_bytes(&unset, "/v1/deliver", vec![1], 64).await, Err(TransportError::NoServer));
+    assert!(!t.answers(&unset, "/v1/time", Duration::from_secs(1)).await);
+    assert_eq!(BaseUrl::unset(), unset);
+}
+
 #[tokio::test]
 async fn post_json_sends_the_body() {
     let server = TestServer::start(|_| Reply::new(202).body("{}")).await;

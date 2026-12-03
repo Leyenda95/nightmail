@@ -7,7 +7,7 @@
 //! - `initialize` handshake with a protocol version and its own startup timeout.
 //! - Restart with growing backoff if the process dies or the channel closes. Restarting is cheap because the sidecar
 //!   holds no secrets.
-//! - stderr is captured and only logged in debug builds.
+//! - stderr is captured and only logged in debug builds, without the Blockfrost key (`crate::redact`).
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -29,6 +29,9 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STDERR_LINE_MAX: usize = 8 * 1024;
+/// A stderr line is kept this much longer than shown, so a key cut at the edge is still whole when redacted (a
+/// Blockfrost key is at most 64 characters).
+const REDACT_MARGIN: usize = 128;
 
 /// Environment variables passed to the sidecar; everything else is dropped.
 // Never HTTP(S)_PROXY, NODE_USE_ENV_PROXY or NODE_OPTIONS: they would divert requests to the local proof server,
@@ -321,8 +324,31 @@ impl SidecarSupervisor {
     }
 }
 
-/// Reads the sidecar's stderr. Logged (truncated) in debug builds; discarded in release, since it may contain
-/// library error details.
+/// A stderr line as it may be logged: without the Blockfrost key, even if the sidecar wrote it outside its own redaction
+/// (Node prints an uncaught exception straight to the file descriptor).
+/// Redacted first, then cut to `STDERR_LINE_MAX`.
+fn stderr_line(line: &[u8]) -> String {
+    // A line that hit the cap may end in a key cut short, which no longer matches: that trailing run of letters and
+    // digits is dropped first (redacting earlier keys shortens the text and would bring it under the cut).
+    let line = if line.len() >= STDERR_LINE_MAX + REDACT_MARGIN {
+        let end = line.iter().rposition(|b| !b.is_ascii_alphanumeric()).map_or(0, |i| i + 1);
+        &line[..end]
+    } else {
+        line
+    };
+    let mut shown = crate::redact::redact(&String::from_utf8_lossy(line)).into_owned();
+    if shown.len() > STDERR_LINE_MAX {
+        let mut end = STDERR_LINE_MAX;
+        while !shown.is_char_boundary(end) {
+            end -= 1;
+        }
+        shown.truncate(end);
+    }
+    shown
+}
+
+/// Reads the sidecar's stderr. Logged (truncated, redacted) in debug builds; discarded in release, since it may
+/// contain library error details.
 async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
     let mut buf = vec![0u8; 4096];
     let mut line: Vec<u8> = Vec::new();
@@ -335,9 +361,9 @@ async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
                 }
                 for &b in &buf[..n] {
                     if b == b'\n' {
-                        log::info!("[sidecar stderr] {}", String::from_utf8_lossy(&line));
+                        log::info!("[sidecar stderr] {}", stderr_line(&line));
                         line.clear();
-                    } else if line.len() < STDERR_LINE_MAX {
+                    } else if line.len() < STDERR_LINE_MAX + REDACT_MARGIN {
                         line.push(b);
                     }
                 }
@@ -349,11 +375,11 @@ async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{InitializeParams, PingResult};
+    use crate::protocol::{InitializeParams, Network, PingResult};
 
     fn supervisor() -> SidecarSupervisor {
         // Endpoints on closed ports: tests do not depend on the devnet.
-        let mut init = InitializeParams::devnet(false);
+        let mut init = InitializeParams::new(Network::Undeployed, false);
         init.endpoints.proof_server = "http://127.0.0.1:9".into();
         init.endpoints.indexer = "http://127.0.0.1:9/graphql".into();
         SidecarSupervisor::new(Ok(SidecarConfig::dev()), init)
@@ -389,7 +415,7 @@ mod tests {
     #[tokio::test]
     async fn missing_program_errors_and_waits_before_retrying() {
         let cfg = SidecarConfig { program: "/no/existe/node".into(), args: vec![], working_dir: std::env::temp_dir() };
-        let sup = SidecarSupervisor::new(Ok(cfg), InitializeParams::devnet(false));
+        let sup = SidecarSupervisor::new(Ok(cfg), InitializeParams::new(Network::Undeployed, false));
         assert!(matches!(sup.client().await, Err(SidecarError::Spawn(_))));
         assert!(matches!(sup.client().await, Err(SidecarError::Backoff { .. })));
         assert_eq!(sup.status().await, SidecarStatus::Down { failures: 1 });
@@ -397,14 +423,14 @@ mod tests {
 
     #[tokio::test]
     async fn no_config_means_no_sidecar() {
-        let sup = SidecarSupervisor::new(Err("no".into()), InitializeParams::devnet(false));
+        let sup = SidecarSupervisor::new(Err("no".into()), InitializeParams::new(Network::Undeployed, false));
         assert_eq!(sup.status().await, SidecarStatus::Unavailable);
         assert!(matches!(sup.client().await, Err(SidecarError::NotAvailable(_))));
     }
 
     #[tokio::test]
     async fn different_major_version_is_rejected() {
-        let mut init = InitializeParams::devnet(false);
+        let mut init = InitializeParams::new(Network::Undeployed, false);
         init.protocol_version = "99.0".into();
         let sup = SidecarSupervisor::new(Ok(SidecarConfig::dev()), init);
         // The sidecar rejects the version in initialize: remote PROTOCOL_MISMATCH error.
@@ -493,6 +519,31 @@ mod tests {
         eprintln!("[timing] kill during start-up: {} ms", took.as_millis());
         assert!(took < Duration::from_secs(2), "{took:?}");
         assert!(starting.await.unwrap().is_err(), "the start was cut off");
+    }
+
+    #[test]
+    fn stderr_lines_are_logged_without_the_blockfrost_key() {
+        const KEY: &str = "preprodFAKEfakeFAKEfake0123456789abcd";
+        crate::redact::register(KEY);
+        let line = format!("Uncaught TypeError: fetch failed wss://rpc.midnight-preprod.blockfrost.io/?project_id={KEY} ({KEY})");
+        let shown = stderr_line(line.as_bytes());
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(shown.starts_with("Uncaught TypeError: fetch failed"));
+        // A key cut by the length limit: redacted while whole, then cut.
+        for pad in [STDERR_LINE_MAX - 30, STDERR_LINE_MAX - 1, STDERR_LINE_MAX] {
+            let long = format!("{} {KEY} tail", "x".repeat(pad));
+            let kept = &long.as_bytes()[..long.len().min(STDERR_LINE_MAX + REDACT_MARGIN)];
+            let shown = stderr_line(kept);
+            assert!(shown.len() <= STDERR_LINE_MAX && !shown.contains(&KEY[..8]), "pad {pad}");
+        }
+        // A capped line full of keys ending in one cut short: redacting the whole ones shortens the text, so the cut
+        // one would land under the limit if it were not dropped.
+        let many = format!("{KEY} ").repeat((STDERR_LINE_MAX + REDACT_MARGIN) / (KEY.len() + 1) + 2);
+        let kept = &many.as_bytes()[..STDERR_LINE_MAX + REDACT_MARGIN];
+        assert!(!kept.ends_with(b" "), "the kept part ends inside a key");
+        let shown = stderr_line(kept);
+        assert!(!shown.contains(&KEY[..8]), "{}", &shown[shown.len().saturating_sub(60)..]);
+        assert!(shown.starts_with("*** *** "));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use super::e2e::{PASSWORD, fresh_name, real_app, when_usable};
+use super::e2e::{PASSWORD, fresh_name, real_app};
 use super::send::{SentQuery, SentStatusView};
 use super::tests::private_tempdir;
 use super::*;
@@ -90,7 +90,7 @@ async fn profile(label: &str) -> (Profile, Option<Duration>) {
     let name = fresh_name();
     let mut attempts = 0;
     let mailbox = loop {
-        match when_usable(|| session.create_mailbox(name.clone(), 2)).await {
+        match session.create_mailbox(name.clone(), 2).await {
             // The relayer spaces out the addresses created from one IP: both profiles share it.
             Err(AppError::Orch(OrchError::RateLimited { retry_after_s })) if attempts < 5 => {
                 attempts += 1;

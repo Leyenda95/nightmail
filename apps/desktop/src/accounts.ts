@@ -1,6 +1,6 @@
 // The accounts on this device, as the "Elige un perfil" list shows them (the screens call them "perfiles"). Pure functions: the screen is
 // `screens/Accounts.tsx` and the core keeps the list (`list_accounts`). Nothing personal is shown: no name, no address,
-// only "Perfil N", its creation day and which one is open.
+// only "Perfil N", its creation day, its network when it is not the local one and which one is open.
 // Exception: the name the user wrote for the profile (`AccountView.name`) replaces "Perfil N" (see `profileName`).
 import type { AccountView } from './bindings/AccountView.ts';
 import { describeError } from './errors.ts';
@@ -20,6 +20,8 @@ export interface AccountRow {
   /** The account entered most recently (unlocked, created or restored): marked "Usado recientemente". Merely choosing
    *  or opening an account does not move it. */
   recent: boolean;
+  /** The profile's network ("Preprod"), or `null` for the local one: the list looks as before for those. */
+  network: string | null;
 }
 
 export function accountRows(list: readonly AccountView[]): AccountRow[] {
@@ -30,7 +32,26 @@ export function accountRows(list: readonly AccountView[]): AccountRow[] {
     created: a.createdAt === null ? null : s.created(formatDay(a.createdAt)),
     current: a.current,
     recent: a.recent,
+    network: networkTag(a.network),
   }));
+}
+
+/** The tag a profile's network gets in the list: none for the local one (it looks as before) nor for one the core
+ *  cannot read. Exhaustive: a new network in the core does not compile until it is decided here. */
+function networkTag(network: AccountView['network']): string | null {
+  switch (network) {
+    case 'undeployed':
+      return null;
+    case 'preprod':
+      return t().onboarding.accounts.networks.preprod.title;
+    case null:
+      return null;
+    default: {
+      // Unreachable while every network has its case: a new one makes this assignment fail to compile.
+      const unknown: never = network;
+      return unknown;
+    }
+  }
 }
 
 /** The name shown for a profile: the one the user wrote, always as written, or else the automatic one with its fixed
@@ -53,9 +74,24 @@ export function hasOtherAccounts(list: readonly AccountView[] | null): boolean {
   return list !== null && list.some((a) => !a.current);
 }
 
-/** The networks offered on "Nuevo perfil". Only the local one can be chosen for now: the choice is shown but not sent
- *  to the core, which in this build only knows the local network (`AppConfig` in `config.rs`). */
+/** The networks offered on "Nuevo perfil". The chosen one is sent to the core (`new_account`), which saves it with the
+ *  profile for good. Mainnet is shown but cannot be chosen yet ("Pronto"): the core does not know it. */
 export type Network = 'local' | 'preprod' | 'mainnet';
+
+/** A network as the core names it (`protocol::Network`). */
+export type CoreNetwork = NonNullable<AccountView['network']>;
+
+/** The network as the core names it, or `null` if the core does not know it yet (Mainnet). */
+export function coreNetwork(network: Network): CoreNetwork | null {
+  switch (network) {
+    case 'local':
+      return 'undeployed';
+    case 'preprod':
+      return 'preprod';
+    case 'mainnet':
+      return null;
+  }
+}
 
 export interface NetworkChoice {
   value: Network;
@@ -67,7 +103,11 @@ export interface NetworkChoice {
 
 export function networkChoices(): NetworkChoice[] {
   const s = t().onboarding.accounts.networks;
-  return (['local', 'preprod', 'mainnet'] as const).map((value) => ({ value, ...s[value], available: value === 'local' }));
+  return (['local', 'preprod', 'mainnet'] as const).map((value) => ({
+    value,
+    ...s[value],
+    available: coreNetwork(value) !== null,
+  }));
 }
 
 /** Longest name, in characters, the same as the core's (`MAX_NAME_CHARS` in `accounts.rs`). */

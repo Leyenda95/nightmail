@@ -24,8 +24,8 @@ param(
 )
 
 # Prebuilt app (debug build from build.ps1) published with the release, pinned by its SHA-256.
-$AppUrl = 'https://github.com/Leyenda95/nightmail/releases/download/v0.1.5-alpha/nightmail-desktop-windows-x64.exe'
-$AppSha256 = 'EAE1A9DA894B692E2408AEB4B2ED23273ED82CCAD0AFE890B360C46E0A5A5EBC'
+$AppUrl = 'https://github.com/Leyenda95/nightmail/releases/download/v0.2.0-alpha/nightmail-desktop-windows-x64.exe'
+$AppSha256 = 'A90DEEF51CBF28BEAAC250EEAEE909714E7D9D44555AFA28BDFD43FA6CD0ED0B'
 
 if (-not $RepoRoot) { $RepoRoot = Join-Path $PSScriptRoot '..\..' }
 $Repo = (Resolve-Path $RepoRoot).Path

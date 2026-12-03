@@ -3,9 +3,8 @@
 //! A slot is recorded as `reserving` before anything is proved and becomes `used` once its address lands, so
 //! [`Orchestrator::drive`] resumes any half-done slot (also after an app restart). Each turn checks the chain first
 //! (`settle.rs`), since an earlier proof may have landed; only if nothing is there is the proof cap checked (the slot
-//! is paused) and a new proof made. One address operation at a time (`ops`; `Queued` if it has to wait). A bono that
-//! is not usable yet is not waited for while holding the lock: the picker answers `BonoNotReady { usable_at }`, and
-//! `create_*` sleep until then with the lock released and try again (`when_usable`).
+//! is paused) and a new proof made. One address operation at a time (`ops`; `Queued` if it has to wait). A bono is
+//! usable as soon as it is included, once the tree has its later insertions.
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -97,20 +96,17 @@ pub(crate) fn spends(bonos: &[BonoLeaf]) -> Vec<(Spend, &BonoLeaf)> {
     out
 }
 
-/// Which leaf spends slot `key` right now: the paid one if already usable; otherwise the free one if the slot fits its
-/// quota; otherwise `BonoNotReady` until the paid one is (a not-yet-usable leaf is never used for a proof).
-pub(crate) fn spend_now(bonos: &[BonoLeaf], key: SlotKey, now: i64) -> Result<Spend> {
+/// Which leaf spends slot `key`: the paid one if included; otherwise the free one if the slot fits its quota.
+pub(crate) fn spend_for(bonos: &[BonoLeaf], key: SlotKey) -> Result<Spend> {
     let included = |plan: Plan| {
         bonos.iter().filter(|b| b.n == key.n && b.plan == plan && b.status == BonoStatus::Included).max_by_key(|b| b.k)
     };
-    let usable = |b: &BonoLeaf| b.usable_at.is_none_or(|t| t <= now);
     let as_spend = |b: &BonoLeaf| Spend { n: b.n, k: b.k, plan: b.plan };
     match (included(Plan::Paid), included(Plan::Free)) {
-        (Some(paid), _) if usable(paid) => Ok(as_spend(paid)),
-        (_, Some(free)) if key.j < slot_limit(Plan::Free, key.kind) => Ok(as_spend(free)),
-        (Some(paid), _) => Err(OrchError::BonoNotReady { usable_at: paid.usable_at }),
-        (None, None) => Err(OrchError::Internal),
+        (Some(paid), _) => Ok(as_spend(paid)),
+        (None, Some(free)) if key.j < slot_limit(Plan::Free, key.kind) => Ok(as_spend(free)),
         (None, Some(_)) => Err(OrchError::NoFreeSlot),
+        (None, None) => Err(OrchError::Internal),
     }
 }
 
@@ -134,11 +130,6 @@ fn suffix(alias_text: &str) -> &str {
 const MAX_STEPS: u32 = 32;
 // A slot can use up its proof cap in a single call (one turn per proof), so `MAX_STEPS` must not cut in before it.
 const _: () = assert!(MAX_STEPS > super::MAX_PROOFS);
-
-/// Waits for a bono in its privacy wait in one creation (another bono may come next in line after the first).
-const USABLE_WAITS: u32 = 2;
-/// Seconds beyond the longest privacy wait still worth waiting for (clock steps).
-const USABLE_MARGIN: u64 = 2;
 
 impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Is the name valid and free in the contract state?
@@ -167,58 +158,21 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
 
     /// Mailbox with a chosen name in one transaction (`registerMailbox`). The name is checked again right before
     /// proving. A half-done mailbox with that name is resumed. Syncs again on its own first
-    /// (`sync_for_user_address_op`). Waits for a bono in its privacy wait ([`Self::when_usable`]).
+    /// (`sync_for_user_address_op`).
     pub async fn create_mailbox(&self, name: &str) -> Result<AddressView> {
         let check = self.check_name(name).await?;
         if !check.available {
             return Err(OrchError::NameTaken);
         }
-        self.when_usable(|| self.create_mailbox_now(&check.normalized)).await
-    }
-
-    async fn create_mailbox_now(&self, normalized: &str) -> Result<AddressView> {
         let _guard = self.address_lock().await;
         self.sync_for_user_address_op().await?;
-        let key = self.mailbox_slot(normalized.to_owned()).await?;
+        let key = self.mailbox_slot(check.normalized).await?;
         self.run_slot(key).await
     }
 
     /// Random alias in one step. A half-done alias is resumed. Syncs again on its own first
-    /// (`sync_for_user_address_op`). Waits for a bono in its privacy wait ([`Self::when_usable`]).
+    /// (`sync_for_user_address_op`).
     pub async fn create_alias(&self) -> Result<AddressView> {
-        self.when_usable(|| self.create_alias_now()).await
-    }
-
-    /// Runs a creation the user asked for. If it fails only because a bono is in its short privacy wait after being
-    /// confirmed (`BonoNotReady` with a time no further away than that wait can last), it sleeps until that time,
-    /// without holding the lock, and tries again. A missing time (later insertions) or one too far away is reported.
-    async fn when_usable<F, Fut>(&self, mut attempt: F) -> Result<AddressView>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<AddressView>>,
-    {
-        for _ in 0..USABLE_WAITS {
-            let result = attempt().await;
-            let Err(OrchError::BonoNotReady { usable_at: Some(at) }) = result else {
-                return result;
-            };
-            let Some(wait) = self.wait_until(at) else {
-                return result;
-            };
-            self.sleep(wait).await;
-        }
-        attempt().await
-    }
-
-    /// How long until `at`, if it is within the longest privacy wait plus [`USABLE_MARGIN`]. `now` counts whole
-    /// seconds and a bono is usable once `usable_at <= now`, so sleeping the difference is enough.
-    fn wait_until(&self, at: i64) -> Option<std::time::Duration> {
-        let left = u64::try_from(at.saturating_sub(self.now())).unwrap_or(0);
-        let longest = self.d.config.pacing.usable_delay.1.as_secs() + USABLE_MARGIN;
-        (left <= longest).then_some(std::time::Duration::from_secs(left))
-    }
-
-    async fn create_alias_now(&self) -> Result<AddressView> {
         let _guard = self.address_lock().await;
         self.sync_for_user_address_op().await?;
         let pending = self.db(|s| s.slots_by_status(SlotStatus::Reserving)).await?;
@@ -357,31 +311,29 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok(key)
     }
 
-    /// The first free slot of the kind in a bono usable now and with the required later insertions. If none:
-    /// `BonoNotReady` with the earliest known time (or `null` if insertions are missing), or `NoFreeSlot`.
+    /// The first free slot of the kind (lowest `n` first) in a bono with the required later insertions. If none:
+    /// `BonoNotReady` (insertions missing) or `NoFreeSlot`.
     async fn pick_slot(&self, kind: SlotKind) -> Result<SlotKey> {
         let bonos = self.db(|s| s.list_bonos()).await?;
-        let now = self.now();
         let mut candidates = Vec::new();
         for (spend, leaf) in spends(&bonos) {
             let n = spend.n;
             let slots = self.db(move |s| s.list_slots(n)).await?;
             let used: Vec<u32> = slots.iter().filter(|s| s.key.kind == kind).map(|s| s.key.j).collect();
             if let Some(j) = (0..slot_limit(spend.plan, kind)).find(|j| !used.contains(j)) {
-                candidates.push((leaf.usable_at.unwrap_or(now).max(now), SlotKey { n, kind, j }, leaf.clone()));
+                candidates.push((SlotKey { n, kind, j }, leaf.clone()));
             }
         }
-        candidates.sort_by_key(|(ready, key, _)| (*ready, key.n));
-        let earliest = candidates.iter().map(|(ready, _, _)| *ready).find(|ready| *ready > now);
+        candidates.sort_by_key(|(key, _)| key.n);
         if candidates.is_empty() {
             return Err(OrchError::NoFreeSlot);
         }
-        for (ready, key, leaf) in candidates {
-            if ready <= now && self.later_issuances_ok(&leaf).await? {
+        for (key, leaf) in candidates {
+            if self.later_issuances_ok(&leaf).await? {
                 return Ok(key);
             }
         }
-        Err(OrchError::BonoNotReady { usable_at: earliest })
+        Err(OrchError::BonoNotReady)
     }
 
     /// Do not spend a bono until the tree has N insertions after its leaf (so the spend is not linked to the purchase).
@@ -406,7 +358,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
 
     async fn witnesses(&self, key: SlotKey) -> Result<SlotWitnesses> {
         let bonos = self.db(|s| s.list_bonos()).await?;
-        let spend = spend_now(&bonos, key, self.now())?;
+        let spend = spend_for(&bonos, key)?;
         Ok(SlotWitnesses {
             s: self.bono_secret(key.n),
             k: spend.k,

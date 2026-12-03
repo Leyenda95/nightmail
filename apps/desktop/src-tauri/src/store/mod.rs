@@ -57,6 +57,9 @@ pub const MAX_MIN_LEAF_COUNT: u32 = 1 << 20;
 
 const SCOPE_NETWORK_KEY: &str = "scope.network";
 const SCOPE_CONTRACT_KEY: &str = "scope.contract";
+/// The contract of the scope on a network that has no contract yet (`app::config`). Not hex, so it can never be a
+/// real contract's scope.
+pub const NO_CONTRACT: &str = "none";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -133,8 +136,8 @@ pub struct StoreScope {
 }
 
 impl StoreScope {
-    /// Normalised scope: lowercase network (`[a-z0-9-]`) and lowercase hex contract (no `0x`). Empty or other
-    /// characters: `InvalidScope`. (The network should become an enum once the list is fixed.)
+    /// Normalised scope: lowercase network (`[a-z0-9-]`) and lowercase hex contract (no `0x`), or [`NO_CONTRACT`].
+    /// Empty or other characters: `InvalidScope`. (The network should become an enum once the list is fixed.)
     pub fn new(network: &str, contract: &str) -> Result<Self> {
         Self {
             network: network.into(),
@@ -151,7 +154,8 @@ impl StoreScope {
             && network
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        let contract_ok = !contract.is_empty() && contract.bytes().all(|b| b.is_ascii_hexdigit());
+        let contract_ok =
+            contract == NO_CONTRACT || (!contract.is_empty() && contract.bytes().all(|b| b.is_ascii_hexdigit()));
         if network_ok && contract_ok {
             Ok(Self { network, contract })
         } else {

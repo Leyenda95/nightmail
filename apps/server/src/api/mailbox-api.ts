@@ -81,8 +81,11 @@ export const DEFAULT_API_LIMITS: ApiLimits = {
   responseTimeoutMs: 120_000,
   // Well above the delivery slots (64 + 8) and downloads, still a small amount of sockets and memory.
   maxConnections: 512,
-  // Finality (~13 s on the devnet) plus the indexer and the registry sync, with room to spare.
-  newAddressWaitMs: 25_000,
+  // Finality (~13 s on the devnet) plus the indexer and the registry sync, with room to spare. Provisional: 45 s, not 25 s, for a public network, where finality runs over many validators and
+  // the indexer and node are a remote service (Blockfrost) whose latency adds up. The wait ends as soon as the
+  // address is known, so a quicker network answers just as fast. The settling window (registry/settling.ts, 60 s)
+  // covers the same lag and stays longer.
+  newAddressWaitMs: 45_000,
   newAddressWaiters: 32,
   // The app syncs addresses one at a time; 2 leaves room for a retry still open. Behind Tor, see the top of the file.
   newAddressWaitersPerIp: 2,

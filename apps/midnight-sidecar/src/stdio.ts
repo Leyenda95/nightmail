@@ -1,8 +1,12 @@
-// Guards stdout. Must be the first import of index.ts.
+// Guards stdout and stderr. Must be the first import of index.ts.
 //
 // stdout belongs to the JSON-RPC protocol. Anything a dependency writes to it
 // (the SDK's console.log, WASM modules...) is diverted to stderr so it does
-// not mix with the replies.
+// not mix with the replies. Everything written to stderr goes through
+// `redact` (secrets.ts), so no log carries the Blockfrost key.
+import { redactStderr } from './secrets.ts';
+
+redactStderr();
 
 const realWrite = process.stdout.write.bind(process.stdout);
 

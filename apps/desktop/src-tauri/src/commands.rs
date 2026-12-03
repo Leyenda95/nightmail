@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::accounts::{AccountId, AccountView, Accounts, DeleteError, Deletion};
+use crate::accounts::{AccountId, AccountView, Accounts, DeleteError, Deletion, NewAccount};
 use crate::app::{
     App, AppError, AppStatus, CoreError, FlagsInput, LostAddressView, MessageDetail, MessageQuery, MessageView,
     PlanView, Secret, SeedDraft, SeedPhrase, SentDetail, SentQuery, SentView, ServerHealth, WalletView,
@@ -19,7 +19,7 @@ use crate::instance::ProfileLock;
 use crate::keys;
 use crate::link::LinkInfo;
 use crate::orchestrator::{AddressView, BonoInfo, NameCheck, PendingSlot, SlotId};
-use crate::protocol::PingResult;
+use crate::protocol::{Network, PingResult};
 use crate::recovery::RecoveryReport;
 use crate::rpc::RpcError;
 use crate::supervisor::{SidecarError, SidecarStatus, SidecarSupervisor};
@@ -689,16 +689,16 @@ pub async fn switch_account(handle: tauri::AppHandle, state: State<'_>, id: Stri
     Ok(SwitchOutcome::Switched)
 }
 
-/// "Nuevo perfil": prepares an empty account and opens it in this window, where the front screen offers to create or
-/// restore. If the open account is itself still empty, that is the one to use: nothing changes.
+/// "Nuevo perfil": prepares an empty account on `network`, saved with it for good, and opens it in this window, where
+/// the front screen offers to create or restore. If the open account is itself still empty, that is the one to use: on
+/// the same network nothing changes, on another one it opens again on the chosen network.
 #[tauri::command]
-pub async fn new_account(handle: tauri::AppHandle, state: State<'_>) -> Reply<SwitchOutcome> {
+pub async fn new_account(handle: tauri::AppHandle, state: State<'_>, network: Network) -> Reply<SwitchOutcome> {
     let mut profile = hold_locked(&state).await?;
     let accounts = profile.accounts()?.clone();
-    if !accounts.has_seed(accounts.current()) {
+    if accounts.prepare_new(network).map_err(account_error)? == NewAccount::AlreadyOpen {
         return Ok(SwitchOutcome::AlreadyOpen);
     }
-    accounts.create().map_err(account_error)?;
     close_profile(&profile).await;
     reopen(&handle, &state, &mut profile);
     Ok(SwitchOutcome::Switched)

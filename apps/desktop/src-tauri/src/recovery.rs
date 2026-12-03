@@ -134,7 +134,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok(out)
     }
 
-    /// Records the leaf (as requested if missing) and marks it included, usable now if it had no `usable_at`. Idempotent.
+    /// Records the leaf (as requested if missing) and marks it included. Idempotent.
     async fn store_found(&self, f: &Found) -> Result<()> {
         let leaf = BonoLeaf {
             n: f.n,
@@ -144,12 +144,11 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             status: BonoStatus::Requested,
             position: None,
             requested_at: self.now(),
-            usable_at: None,
         };
-        let (n, k, position, now) = (f.n, f.k, f.position, self.now());
+        let (n, k, position) = (f.n, f.k, f.position);
         self.db(move |s| {
             s.insert_bono(&leaf)?;
-            s.include_bono(n, k, position, now, None)
+            s.mark_bono_included_and_raise(n, k, position, None)
         })
         .await
     }

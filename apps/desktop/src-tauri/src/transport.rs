@@ -40,6 +40,8 @@ pub enum TransportError {
     /// The response started but the body was cut off (e.g. the server hit its own timeout) or did not finish
     /// within the total deadline. The server did answer.
     Interrupted,
+    /// The network has no address for this server yet ([`BaseUrl::unset`]): nothing was sent.
+    NoServer,
 }
 
 impl fmt::Display for TransportError {
@@ -50,6 +52,7 @@ impl fmt::Display for TransportError {
             Self::Timeout => "the server did not answer in time",
             Self::TooLarge => "response too large",
             Self::Interrupted => "response cut short",
+            Self::NoServer => "no server address on this network yet",
         })
     }
 }
@@ -57,10 +60,12 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 /// Base URL of an operator service: `https://`, or `http://` only to the local machine (devnet). No user, path, query
-/// or fragment, and an authority that can be signed (it is the `host` of signed requests).
+/// or fragment, and an authority that can be signed (it is the `host` of signed requests). Or [`BaseUrl::unset`]: a
+/// server the network has no address for yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseUrl {
-    origin: String,
+    /// `None`: unset.
+    origin: Option<String>,
     host: String,
 }
 
@@ -90,17 +95,32 @@ impl BaseUrl {
         if !(secure_enough && is_bare(&url)) {
             return Err(TransportError::BadUrl);
         }
-        Ok(Self { origin: format!("{}://{host}", url.scheme()), host })
+        Ok(Self { origin: Some(format!("{}://{host}", url.scheme())), host })
     }
 
-    /// Signable authority (the `host` in the signed message).
+    /// A server whose address the network does not have yet (`crate::network`): every request to it fails with
+    /// `NoServer` before anything is sent, and it never answers ([`Transport::answers`]), exactly as a server that is
+    /// down. Release builds do not configure the app yet (`lib.rs`), so nothing uses it there.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn unset() -> Self {
+        Self { origin: None, host: String::new() }
+    }
+
+    /// Whether it has an address (see [`Self::unset`]).
+    #[cfg(test)]
+    pub fn is_set(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    /// Signable authority (the `host` in the signed message). Empty if unset.
     pub fn host(&self) -> &str {
         &self.host
     }
 
     /// URL for a path, sent exactly as written: no normalisation, since this is what gets signed.
     fn join(&self, path: &str) -> Result<Url, TransportError> {
-        let url = Url::parse(&format!("{}{path}", self.origin)).map_err(|_| TransportError::BadUrl)?;
+        let origin = self.origin.as_deref().ok_or(TransportError::NoServer)?;
+        let url = Url::parse(&format!("{origin}{path}")).map_err(|_| TransportError::BadUrl)?;
         if path.starts_with('/') && url.fragment().is_none() && &url[Position::BeforePath..] == path {
             Ok(url)
         } else {

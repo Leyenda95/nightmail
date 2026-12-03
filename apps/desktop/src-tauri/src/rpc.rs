@@ -26,6 +26,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::protocol::codes;
+use crate::redact::{redact, redact_value};
 
 /// Maximum protocol line length (large responses such as `contract.snapshot`).
 pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
@@ -339,11 +340,15 @@ fn handle_line(bytes: &[u8], pending: &Pending, notifications: &broadcast::Sende
                 log::warn!("[sidecar] response with an invalid id");
                 return;
             };
+            // Error text reaches logs and the UI: redacted here, where it enters the core (`crate::redact`).
             let reply = match msg.get("error") {
                 Some(err) => Err(RpcError::Remote {
                     code: err.get("code").and_then(Value::as_i64).unwrap_or(codes::INTERNAL_ERROR),
-                    message: err.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
-                    data: err.get("data").cloned(),
+                    message: redact(err.get("message").and_then(Value::as_str).unwrap_or("")).into_owned(),
+                    data: err.get("data").cloned().map(|mut data| {
+                        redact_value(&mut data);
+                        data
+                    }),
                 }),
                 None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
             };
@@ -358,7 +363,8 @@ fn handle_line(bytes: &[u8], pending: &Pending, notifications: &broadcast::Sende
         }
         None => {
             if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let mut params = msg.get("params").cloned().unwrap_or(Value::Null);
+                redact_value(&mut params);
                 let _ = notifications.send(Notification { method: method.to_string(), params });
             }
         }
@@ -567,6 +573,32 @@ mod tests {
         let mut rest = String::new();
         let n = tokio::time::timeout(T, peer_in.read_line(&mut rest)).await.unwrap().unwrap();
         assert_eq!(n, 0, "the sidecar must receive EOF");
+    }
+
+    /// Library errors quote the authenticated URL: whatever the sidecar sends in an error or a notification, the key
+    /// does not get past the client (into logs or the UI).
+    #[tokio::test]
+    async fn the_blockfrost_key_never_gets_past_the_client() {
+        const KEY: &str = "preprodFAKEfakeFAKEfake0123456789abcd";
+        crate::redact::register(KEY);
+        let url = format!("https://midnight-preprod.blockfrost.io/api/v0?project_id={KEY}");
+        let (client, mut peer_in, mut peer_out) = pair(RpcOptions::default(), 64 * 1024);
+        let mut notes = client.subscribe();
+        let call = client.call_value("x", &json!(null), T);
+        let responder = async {
+            let req = read_request(&mut peer_in).await;
+            reply(&mut peer_out, json!({"jsonrpc":"2.0","method":"progress","params":{"stage": url.clone()}})).await;
+            let error = json!({"code": -32000, "message": format!("fetch failed {url}"), "data": {"cause": [url.clone()]}});
+            reply(&mut peer_out, json!({"jsonrpc":"2.0","id":req["id"],"error":error})).await;
+        };
+        let (res, _) = tokio::join!(call, responder);
+        let err = res.unwrap_err();
+        let RpcError::Remote { message, data, .. } = &err else { panic!("expected a remote error") };
+        for shown in [message.clone(), data.clone().unwrap().to_string(), err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains(KEY), "{shown}");
+        }
+        let note = notes.recv().await.unwrap();
+        assert!(!note.params.to_string().contains(KEY), "{}", note.params);
     }
 
     #[test]

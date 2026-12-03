@@ -43,8 +43,9 @@ function envProxyEnabled(): boolean {
 
 const isEnvProxyOption = (arg: string) => arg.replace(/^["']|["']$/g, '').split('=')[0].replaceAll('_', '-') === '--use-env-proxy';
 
-/** Does the URL carry more than its origin (credentials, path, query or fragment)? */
-const beyondOrigin = (url: URL) => [url.username, url.password, url.search, url.hash].some((part) => part !== '') || url.pathname !== '/';
+/** Does the URL carry credentials, a query or a fragment, or (unless `path` allows it) a path beyond `/`? */
+const beyondOrigin = (url: URL, path = false) =>
+  [url.username, url.password, url.search, url.hash].some((part) => part !== '') || (!path && url.pathname !== '/');
 
 /**
  * Validates the endpoints sent by the core in `initialize` and returns them normalised. The proof server
@@ -53,9 +54,18 @@ const beyondOrigin = (url: URL) => [url.username, url.password, url.search, url.
 export function validateEndpoints(endpoints: Endpoints): Endpoints {
   if (envProxyEnabled()) throw new AppError(codes.INVALID_CONFIG, 'Proxy environment not allowed');
   const prover = checkUrl('proofServer', endpoints.proofServer, ['http:', 'https:']);
-  checkUrl('indexer', endpoints.indexer, ['http:', 'https:']);
-  checkUrl('indexerWs', endpoints.indexerWs, ['ws:', 'wss:']);
-  checkUrl('node', endpoints.node, ['ws:', 'wss:', 'http:', 'https:']);
+  const remote = [
+    checkUrl('indexer', endpoints.indexer, ['http:', 'https:']),
+    checkUrl('indexerWs', endpoints.indexerWs, ['ws:', 'wss:']),
+    checkUrl('node', endpoints.node, ['ws:', 'wss:', 'http:', 'https:']),
+  ];
+  // The Blockfrost key travels only in its own field (`blockfrostKey`), never inside these URLs: they are base
+  // addresses, so credentials, a query or a fragment are rejected.
+  for (const [name, url] of [['indexer', remote[0]], ['indexerWs', remote[1]], ['node', remote[2]]] as const) {
+    if (beyondOrigin(url, true)) {
+      throw new AppError(codes.INVALID_CONFIG, `Invalid endpoint: ${name}`);
+    }
+  }
   // The proof server receives the witnesses (the bono secret), so it must be local.
   // A remote one stays disallowed until the app verifies a TEE attestation, which
   // will come with its own configuration.
@@ -65,6 +75,30 @@ export function validateEndpoints(endpoints: Endpoints): Endpoints {
   // A local service has no credentials, path or query: reject them rather than pass them to the prover.
   if (beyondOrigin(prover)) throw new AppError(codes.INVALID_CONFIG, 'Invalid endpoint: proofServer');
   return { ...endpoints, proofServer: prover.origin };
+}
+
+const isBlockfrost = (host: string) => host === 'blockfrost.io' || host.endsWith('.blockfrost.io');
+
+/**
+ * The indexer and node URLs authenticated with the Blockfrost project key (`?project_id=`, as the SDK clients only
+ * accept URLs). The key only goes to Blockfrost and only over TLS; the proof server never gets it. The result must
+ * never be logged as is: secrets.ts redacts it from everything the process writes.
+ */
+export function withProjectKey(endpoints: Endpoints, key: string): Endpoints {
+  const authenticated = (name: string, value: string, protocols: string[]) => {
+    const url = new URL(value);
+    if (!protocols.includes(url.protocol) || !isBlockfrost(url.hostname)) {
+      throw new AppError(codes.INVALID_CONFIG, `Blockfrost key not allowed for endpoint: ${name}`);
+    }
+    url.searchParams.set('project_id', key);
+    return url.toString();
+  };
+  return {
+    ...endpoints,
+    indexer: authenticated('indexer', endpoints.indexer, ['https:']),
+    indexerWs: authenticated('indexerWs', endpoints.indexerWs, ['wss:']),
+    node: authenticated('node', endpoints.node, ['wss:', 'https:']),
+  };
 }
 
 export const net = {

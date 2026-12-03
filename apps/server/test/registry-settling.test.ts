@@ -1,6 +1,7 @@
 // The window after a relayed inclusion in which an unknown recipient is "try later" (registry/settling.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { DEFAULT_API_LIMITS } from '../src/api/mailbox-api.ts';
 import { loadEarlyRelayAnswer } from '../src/payer/config.ts';
 import { DEFAULT_SETTLING_MS, RecentInclusions, settlingWindow } from '../src/registry/settling.ts';
 
@@ -29,4 +30,9 @@ test('settling only within the window after the last inclusion; each inclusion r
   clock.now += 1;
   assert.equal(inclusions.settling(), false);
   assert.equal(DEFAULT_SETTLING_MS, 60_000);
+});
+
+test('the window covers at least the lag the mailbox API waits out for a new address (the same finality and index lag)', () => {
+  assert.ok(DEFAULT_SETTLING_MS > DEFAULT_API_LIMITS.newAddressWaitMs);
+  assert.equal(DEFAULT_API_LIMITS.newAddressWaitMs, 45_000, 'provisional');
 });

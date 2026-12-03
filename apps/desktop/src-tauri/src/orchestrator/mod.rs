@@ -90,9 +90,15 @@ pub struct RetryPolicy {
     /// (`StaleState`) until the user retries (`retry_stale`) or starts an address operation, which syncs again on its
     /// own (`sync_for_user_address_op`).
     pub behind_halt: u32,
-    /// Consecutive transient failures (sidecar down, indexer or proof server not answering, `old` state).
+    /// Consecutive transient failures (sidecar down, indexer or proof server not answering, `old` state). Retry `n`
+    /// of a sidecar call waits [`RetryPolicy::transient_delay`]: `transient_wait`, doubling up to `transient_wait_cap`.
+    /// Elsewhere (relayer not answering, an unknown purchase ending) `transient_wait` is a fixed wait.
     pub max_transient: u32,
+    /// Of those, how many may be sidecar call timeouts (a proof or a read that used its whole deadline): the limit
+    /// from before, so a call that keeps timing out takes no longer than it did.
+    pub max_timeouts: u32,
     pub transient_wait: Duration,
+    pub transient_wait_cap: Duration,
     /// Consecutive `busy` answers from the relayer or Issuer, and the maximum wait for each.
     pub max_busy: u32,
     pub max_busy_wait: Duration,
@@ -110,8 +116,13 @@ impl Default for RetryPolicy {
             max_proofs: MAX_PROOFS,
             max_behind: 2,
             behind_halt: 6,
-            max_transient: 3,
+            // Provisional: waits of 3, 6, 12 and 24 s, 45 s in all, ride out a
+            // remote indexer's 429 or 5xx, a dropped connection or a short finality pause on a public network
+            // (before: 3 × 3 s, 9 s in all). With nothing failing, as on the local network, nothing changes.
+            max_transient: 4,
+            max_timeouts: 3,
             transient_wait: Duration::from_secs(3),
+            transient_wait_cap: Duration::from_secs(30),
             max_busy: 5,
             max_busy_wait: Duration::from_secs(300),
             max_buy_calls: 3,
@@ -121,12 +132,19 @@ impl Default for RetryPolicy {
     }
 }
 
+impl RetryPolicy {
+    /// Wait before retry `attempt` (from 1) after a transient failure of a sidecar call: `transient_wait`, doubling
+    /// with each attempt, never above `transient_wait_cap`.
+    pub fn transient_delay(&self, attempt: u32) -> Duration {
+        let doubling = 1u32 << attempt.saturating_sub(1).min(16);
+        self.transient_wait.saturating_mul(doubling).min(self.transient_wait_cap)
+    }
+}
+
 /// Pacing, the same on every network (what is tested is what runs). Address operations start at once: there is no
-/// random delay before them.
+/// random delay before them, and a bono can be used as soon as it is included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pacing {
-    /// Random wait between a bono's inclusion and its first use, in `[min, max]`.
-    pub usable_delay: (Duration, Duration),
     /// Insertions after the leaf the tree must have before the leaf is spent.
     pub later_issuances: u32,
     /// Polling interval (ticket, block time, issuance, block) and maximum polls per wait.
@@ -135,11 +153,10 @@ pub struct Pacing {
 }
 
 impl Default for Pacing {
-    /// The values the devnet used so far. `usable_delay` and `later_issuances` (which keep a payment from being linked
-    /// to the first address it pays for) are still provisional for a public network.
+    /// The values the devnet used so far. `later_issuances` (which keeps a payment from being linked to the first
+    /// address it pays for) is still provisional for a public network.
     fn default() -> Self {
         Self {
-            usable_delay: (Duration::ZERO, Duration::from_secs(5)),
             later_issuances: 0,
             poll: Duration::from_secs(2),
             max_polls: 150,

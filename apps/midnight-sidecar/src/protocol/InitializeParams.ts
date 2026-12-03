@@ -11,4 +11,11 @@ endpoints: Endpoints,
 /**
  * Debug builds only: the sidecar logs error details to stderr.
  */
-debug: boolean, };
+debug: boolean, 
+/**
+ * Networks served through Blockfrost (preprod): the project key. The endpoints stay base URLs; the sidecar adds
+ * the key to the indexer and node URLs (only to Blockfrost, only over TLS) and redacts it from all its output.
+ * Absent on the local network. Hidden from `Debug`, but serialising these parameters writes it (that is how it
+ * reaches the sidecar): never put a serialised `InitializeParams` with a key in a test vector or a log.
+ */
+blockfrostKey?: string, };

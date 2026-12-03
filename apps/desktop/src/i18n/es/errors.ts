@@ -179,6 +179,12 @@ export default {
       null,
       'Para crear más, mira las opciones de «Plan y cartera».',
     ),
+    // The bono is on chain (confirmed), but the core requires other bonos to land after it before spending it.
+    bonoNotReady: parts(
+      'Tu bono aún no se puede usar.',
+      'El bono está confirmado. Solo falta esperar.',
+      'Vuelve a intentarlo más tarde.',
+    ),
     // No "agotado". What happened and what to do: "Reintentar ahora" does not fix it.
     attemptsExhausted: parts(
       'La dirección se ha detenido después de varios intentos.',
@@ -286,16 +292,6 @@ export default {
     },
     /** A reason this version does not know. */
     unknown: 'no se admite',
-  },
-
-  /** The bono is on chain (confirmed), but the core does not let it be used yet. The time is a minimum, not a
-   *  promise: the core may also require other bonos to land after yours. */
-  bonoNotReady: {
-    safe: 'El bono está confirmado. Solo falta esperar.',
-    what: 'Tu bono aún no se puede usar.',
-    action: 'Vuelve a intentarlo más tarde.',
-    whatBefore: (at: string) => `Tu bono no se puede usar antes del ${at}.`,
-    actionAfter: 'Vuelve a intentarlo a partir de entonces.',
   },
 
   callRejected: {

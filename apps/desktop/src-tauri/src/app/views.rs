@@ -222,8 +222,6 @@ pub struct BonoView {
     pub paid: bool,
     /// Already in the contract's tree.
     pub included: bool,
-    #[ts(type = "number | null")]
-    pub usable_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -261,7 +259,6 @@ impl PlanView {
                     k: b.k,
                     paid: b.plan == Plan::Paid,
                     included: b.status == BonoStatus::Included,
-                    usable_at: b.usable_at,
                 })
                 .collect(),
             mailboxes: Quota { used: used(SlotKind::Mailbox), limit: limit(SlotKind::Mailbox) },
@@ -679,7 +676,7 @@ mod tests {
     }
 
     fn leaf(n: u32, k: u32, plan: Plan, status: BonoStatus) -> BonoLeaf {
-        BonoLeaf { n, k, plan, id: [0; 32], status, position: None, requested_at: 0, usable_at: None }
+        BonoLeaf { n, k, plan, id: [0; 32], status, position: None, requested_at: 0 }
     }
 
     fn address(kind: SlotKind, j: u32) -> Address {

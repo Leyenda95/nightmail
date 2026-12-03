@@ -49,9 +49,6 @@ pub use views::*;
 
 pub type RealOrchestrator = Orchestrator<SidecarChain, HttpIssuer, HttpRelayer>;
 
-/// The only network whose server gives out test NIGHT (`request_night`).
-const NIGHT_FAUCET_NETWORK: &str = "undeployed";
-
 /// A test NIGHT request error, in the words the UI already has: already sent to this address, wait (with the time),
 /// the server cannot serve it, or it does not answer.
 fn night_error(error: IssuerError) -> AppError {
@@ -360,8 +357,15 @@ impl App {
 
     /// Saves the seed from a phrase and opens the session with the restore pending: the UI then calls
     /// [`App::recover`] (and if the app closes first, the next unlock resumes it).
+    ///
+    /// While the network has no contract there is no chain to restore from: "no connection with the server", as the
+    /// other actions that need the contract, before anything is written. Otherwise the "restore pending" mark would
+    /// stay in the database of `networks/<network>/none`, which the profile leaves once the contract is published.
     pub async fn restore_seed(&self, phrase: Secret, password: Secret) -> Result<()> {
         let mut slot = self.unlocked_slot().await?;
+        if self.config.contract.is_none() {
+            return Err(AppError::Orch(OrchError::ServerUnreachable));
+        }
         let dir = self.config.seed_dir().to_path_buf();
         let keys = blocking(move || Ok(keys::restore(&dir, &phrase.0, &password.0)?)).await?;
         let session = self.open(keys, false).await?;
@@ -502,7 +506,8 @@ impl App {
         let db_key = keys.db_key();
         let store = blocking(move || {
             fsutil::ensure_private_dir(&config.wallet_dir()).map_err(|_| CoreError::Storage)?;
-            let scope = StoreScope::new(&config.network, &config.contract).map_err(|_| CoreError::BadConfig)?;
+            let scope =
+                StoreScope::new(config.network.id(), config.scope_contract()).map_err(|_| CoreError::BadConfig)?;
             Ok(LocalStore::open(&config.store_path(), &db_key, &scope)?)
         })
         .await?;
@@ -774,8 +779,14 @@ impl Session {
         Ok(Arc::clone(self.orch.get_or_init(|| orch)))
     }
 
+    /// What the orchestrator works with. A network whose contract or issuer key is not published yet (`config`) has
+    /// nothing for it to work on: "no connection with the server", as with a server that is down, and Midnight is not
+    /// even asked.
     fn deps(&self) -> Result<Deps<SidecarChain, HttpIssuer, HttpRelayer>> {
         let c = &self.config;
+        let (Some(contract), Some(issuer_key)) = (&c.contract, c.issuer_key) else {
+            return Err(AppError::Orch(OrchError::ServerUnreachable));
+        };
         let wallet_dir = c.wallet_dir().to_str().ok_or(AppError::Core(CoreError::BadConfig))?.to_owned();
         Ok(Deps {
             chain: SidecarChain::new(Arc::clone(&self.sidecar)),
@@ -785,12 +796,12 @@ impl Session {
             store: Arc::clone(&self.store),
             keys: Arc::clone(&self.keys),
             config: OrchestratorConfig {
-                network: c.network.clone(),
-                contract_address: c.contract.clone(),
+                network: c.network.id().into(),
+                contract_address: contract.clone(),
                 mail_domain: c.mail_domain.clone(),
                 captcha_token: c.captcha_token.clone(),
                 card_token: c.card_token.clone(),
-                issuer_key: c.issuer_key,
+                issuer_key,
                 wallet_state_dir: wallet_dir,
                 retry: RetryPolicy::default(),
                 pacing: c.pacing,
@@ -882,11 +893,13 @@ impl Session {
     pub async fn wallet(&self, op: u64) -> Result<WalletView> {
         let _op = self.enter()?;
         let orch = self.orchestrator().await?;
-        let (snapshot, setup) = tracked(op, orch.wallet_snapshot()).await?;
+        let (mut snapshot, setup) = tracked(op, orch.wallet_snapshot()).await?;
         if let Some(claim) = setup {
             self.setup_dust(&orch, claim);
         }
-        Ok(WalletView::build(snapshot, self.config.test_token.as_ref(), self.config.network == NIGHT_FAUCET_NETWORK))
+        // Only an address of this profile's network is shown (never one from another network).
+        snapshot.unshielded_address = self.config.network.own_address(snapshot.unshielded_address.take());
+        Ok(WalletView::build(snapshot, self.config.test_token.as_ref(), self.config.network.spec().night_faucet))
     }
 
     /// Starts the claimed background registration and notifies when done (`WalletChanged`).
@@ -913,7 +926,7 @@ impl Session {
     /// under the same operation `op` (its progress shows, as when reading the wallet).
     pub async fn request_night(&self, op: u64) -> Result<()> {
         let _op = self.enter()?;
-        if self.config.network != NIGHT_FAUCET_NETWORK {
+        if !self.config.network.spec().night_faucet {
             return Err(AppError::Core(CoreError::NoTestToken));
         }
         let orch = self.orchestrator().await?;
@@ -928,6 +941,10 @@ impl Session {
                     snapshot.unshielded_address.ok_or(AppError::Core(CoreError::Internal))?
                 }
             };
+            // The server only gives test NIGHT to an address of this network (the local one).
+            if !self.config.network.owns_address(&address) {
+                return Err(AppError::Core(CoreError::Internal));
+            }
             orch.emit(Progress::RequestingNight);
             let issuer = HttpIssuer::new(Arc::clone(&self.transport), self.config.issuer.clone());
             issuer.request_night(&address).await.map_err(night_error)
@@ -1145,7 +1162,7 @@ impl Session {
         }
         if let Err(AppError::Orch(error)) = result
             && error.may_clear_by_itself()
-            && !matches!(error, OrchError::Busy | OrchError::BonoNotReady { .. })
+            && !matches!(error, OrchError::Busy | OrchError::BonoNotReady)
         {
             if error.server_down() { self.resume_when_server_answers() } else { self.resume_later() }
         }

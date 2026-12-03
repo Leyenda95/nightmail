@@ -19,6 +19,8 @@ use std::fmt;
 use ts_rs::TS;
 use zeroize::Zeroizing;
 
+use crate::blockfrost::ProjectKey;
+
 /// 1.1: `contract.snapshot` and `contract.hashes`, codes -32005..-32008.
 /// 1.2: `contract.findBonos` and `contract.proveCall`, codes -32009..-32011.
 /// 1.3: `STALE_STATE` carries `data` (`StaleStateData`), `minLeafCount` in `contract.findBonos` and
@@ -134,21 +136,35 @@ pub struct InitializeParams {
     pub endpoints: Endpoints,
     /// Debug builds only: the sidecar logs error details to stderr.
     pub debug: bool,
+    /// Networks served through Blockfrost (preprod): the project key. The endpoints stay base URLs; the sidecar adds
+    /// the key to the indexer and node URLs (only to Blockfrost, only over TLS) and redacts it from all its output.
+    /// Absent on the local network. Hidden from `Debug`, but serialising these parameters writes it (that is how it
+    /// reaches the sidecar): never put a serialised `InitializeParams` with a key in a test vector or a log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub blockfrost_key: Option<ProjectKey>,
 }
 
 impl InitializeParams {
-    /// Local devnet (`infra/devnet`).
-    pub fn devnet(debug: bool) -> Self {
+    /// For `network`, with its endpoints from the network table (`crate::network`) and, if the network needs it, the
+    /// app's Blockfrost key ([`crate::blockfrost::project_key`]). Without a key such a network works offline.
+    pub fn new(network: Network, debug: bool) -> Self {
+        let needs_key = network.spec().midnight.blockfrost_key;
+        let key = if needs_key { crate::blockfrost::project_key() } else { None };
+        if needs_key && key.is_none() {
+            log::warn!("[sidecar] no Blockfrost key: {} will stay offline", network.id());
+        }
+        Self::with_key(network, debug, key)
+    }
+
+    /// Like [`InitializeParams::new`], with the key given.
+    pub fn with_key(network: Network, debug: bool, blockfrost_key: Option<ProjectKey>) -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION.into(),
-            network: Network::Undeployed,
-            endpoints: Endpoints {
-                proof_server: "http://127.0.0.1:6300".into(),
-                indexer: "http://127.0.0.1:8088/api/v4/graphql".into(),
-                indexer_ws: "ws://127.0.0.1:8088/api/v4/graphql/ws".into(),
-                node: "ws://127.0.0.1:9944".into(),
-            },
+            network,
+            endpoints: network.spec().midnight.endpoints(),
             debug,
+            blockfrost_key,
         }
     }
 }
@@ -810,10 +826,30 @@ mod tests {
     fn sample_initialize_is_valid() {
         let raw = std::fs::read_to_string(vectors_dir().join("initialize.json")).expect("initialize.json");
         let params: InitializeParams = serde_json::from_str(&raw).expect("deserializes");
-        assert_eq!(params, InitializeParams::devnet(false));
+        let local = InitializeParams::new(Network::Undeployed, false);
+        assert_eq!(params, local);
         // What the core sends is exactly the vector: no extra or missing fields.
         let vector: serde_json::Value = serde_json::from_str(&raw).expect("json");
-        assert_eq!(serde_json::to_value(InitializeParams::devnet(false)).expect("serializes"), vector);
+        assert_eq!(serde_json::to_value(local).expect("serializes"), vector);
+    }
+
+    #[test]
+    fn preprod_sends_base_urls_and_the_key_apart_and_debug_hides_it() {
+        const KEY: &str = "preprodFAKEfakeFAKEfake0123456789abcd";
+        let params = InitializeParams::with_key(Network::Preprod, true, crate::blockfrost::ProjectKey::parse(KEY));
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["blockfrostKey"], serde_json::json!(KEY), "the key reaches the sidecar in its own field");
+        for name in ["indexer", "indexerWs", "node", "proofServer"] {
+            let url = json["endpoints"][name].as_str().unwrap();
+            assert!(!url.contains(KEY) && !url.contains('?'), "{name}: base URL only");
+        }
+        let dump = format!("{params:?} {params:#?}");
+        assert!(!dump.contains(KEY), "{dump}");
+        assert!(dump.contains("<redacted>"));
+        // Without a key the field is not sent at all (the local network's initialize stays byte for byte as today).
+        let offline = serde_json::to_value(InitializeParams::with_key(Network::Preprod, false, None)).unwrap();
+        assert!(offline.get("blockfrostKey").is_none());
+        assert!(InitializeParams::new(Network::Undeployed, false).blockfrost_key.is_none(), "never on the local network");
     }
 
     /// A `{params, result}` vector; each part is read with its type and re-serialises to exactly the same JSON

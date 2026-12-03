@@ -139,7 +139,7 @@ test('a recorded submission that is not on chain: waits while it can still land,
   write(now - EXPIRY_MARGIN_MS - 60_000);
   // The token is enough: the registry run is cut before it is submitted.
   const stop = withDeploy('registry', () => async () => { throw new Error('stopped by the test'); });
-  await assert.rejects(deploy(stop, dir), /parada del test/);
+  await assert.rejects(deploy(stop, dir), /stopped by the test/);
   const d = progress(dir);
   assert.notEqual(d.token.address, ghost.address);
   assert.ok(await (await chain.contract('token')).exists(d.token.address), 'deployed again');

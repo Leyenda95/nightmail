@@ -7,6 +7,7 @@ import {
   accountNameTooLong,
   accountRows,
   cleanAccountName,
+  coreNetwork,
   deleteFieldError,
   deleteProfileError,
   deleteProfileLabel,
@@ -32,16 +33,45 @@ const account = (id: string, number: number, current = false, createdAt: number 
   createdAt,
   current,
   recent: false,
+  network: 'undeployed',
 });
 
 test('each row: "Perfil N", its creation day, whether it is the open one and whether it was entered last', () => {
   // The open profile was only chosen; the other one was the last entered: each flag stays its own.
   const rows = accountRows([account('main', 1, true), { ...account('ab'.repeat(16), 2), recent: true }]);
+  const day = `Creado el ${formatDay(NOV_18)}`;
   assert.deepEqual(rows, [
-    { id: 'main', name: 'Perfil 1', created: `Creado el ${formatDay(NOV_18)}`, current: true, recent: false },
-    { id: 'ab'.repeat(16), name: 'Perfil 2', created: `Creado el ${formatDay(NOV_18)}`, current: false, recent: true },
+    { id: 'main', name: 'Perfil 1', created: day, current: true, recent: false, network: null },
+    { id: 'ab'.repeat(16), name: 'Perfil 2', created: day, current: false, recent: true, network: null },
   ]);
   assert.equal(rows[0]?.created, 'Creado el 18 nov 2026');
+});
+
+test('a row says its network only when it is not the local one, so local profiles look as before', () => {
+  const rows = accountRows([
+    account('main', 1),
+    { ...account('ab'.repeat(16), 2), network: 'preprod' },
+    // Its network cannot be read (the core does not open it): nothing is guessed.
+    { ...account('cd'.repeat(16), 3), network: null },
+  ]);
+  assert.deepEqual(
+    rows.map((r) => r.network),
+    [null, 'Preprod', null],
+  );
+  prefs.setLocale('en');
+  try {
+    assert.equal(accountRows([{ ...account('main', 1), network: 'preprod' }])[0]?.network, 'Preprod');
+  } finally {
+    prefs.setLocale('es');
+  }
+  // On the screen, the network tag and "Usado recientemente" go together on the right, both in the plain tag.
+  const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
+  assert.match(
+    screen,
+    /<span className="nm-cuenta__marcas">\s*\{row\.network !== null && <Tag>\{row\.network\}<\/Tag>\}\s*\{row\.recent && <Tag>\{s\.recentlyUsed\}<\/Tag>\}/,
+  );
+  const css = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.nm-cuenta__marcas \{ display: flex; flex: none;/);
 });
 
 test('without a known creation day the row says nothing about it', () => {
@@ -276,15 +306,20 @@ test('the delete texts, in both languages: this computer only, nothing on Midnig
 
 // --- "Nuevo perfil": the "+" of the list, the network and the back arrows ----------------------------------------
 
-test('"Nuevo perfil": the three networks in order, only the local one can be chosen (the others say "Pronto")', () => {
+test('"Nuevo perfil": the three networks in order, Local and Preprod can be chosen, Mainnet says "Pronto"', () => {
   const choices = networkChoices();
   assert.deepEqual(
     choices.map((c) => [c.value, c.title, c.available]),
     [
       ['local', 'Local', true],
-      ['preprod', 'Preprod', false],
+      ['preprod', 'Preprod', true],
       ['mainnet', 'Mainnet', false],
     ],
+  );
+  // What the core receives: its own names, and nothing for Mainnet, which it does not know yet.
+  assert.deepEqual(
+    choices.map((c) => coreNetwork(c.value)),
+    ['undeployed', 'preprod', null],
   );
   assert.equal(choices[0]?.text, 'Una red de pruebas en este ordenador.');
   prefs.setLocale('en');
@@ -293,11 +328,19 @@ test('"Nuevo perfil": the three networks in order, only the local one can be cho
   } finally {
     prefs.setLocale('es');
   }
-  // The screen: the local one comes checked and the others disabled; "Continuar" opens the new profile in this window.
+  // The screen: Local comes checked, Mainnet disabled; "Continuar" sends the chosen network and opens the new profile
+  // in this window.
   const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /defaultChecked=\{c\.available\} disabled=\{!c\.available\}/);
+  assert.match(screen, /useState<Network>\('local'\)/);
+  assert.match(screen, /checked=\{network === c\.value\}\s*disabled=\{!c\.available\}\s*onChange=\{\(\) => setNetwork\(c\.value\)\}/);
   assert.match(screen, /!c\.available && <Tag>\{s\.soon\}<\/Tag>/);
-  assert.match(screen, /onClick=\{\(\) => void open\('new', api\.newAccount\)\}\s*>\s*\{s\.continue\}/);
+  assert.match(screen, /const chosen = coreNetwork\(network\);/);
+  assert.match(
+    screen,
+    /onClick=\{\(\) => \{\s*if \(chosen !== null\) void open\('new', \(\) => api\.newAccount\(chosen\)\);\s*\}\}\s*>\s*\{s\.continue\}/,
+  );
+  const api = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
+  assert.match(api, /newAccount: \(network: NonNullable<AccountView\['network'\]>\) => invoke<SwitchOutcome>\('new_account', \{ network \}\)/);
 });
 
 test('switching or creating a profile shows no screen in between: the clicked control is busy and clicks wait', () => {
@@ -443,4 +486,19 @@ test('"Elige un perfil": if the list cannot be read, "Reintentar" reads it again
   assert.equal(DICTIONARIES.en.onboarding.accounts.retry, 'Try again');
   assert.equal(DICTIONARIES.es.onboarding.accounts.loadFailed, 'No se ha podido leer la lista de perfiles.');
   assert.equal(DICTIONARIES.en.onboarding.accounts.loadFailed, "Couldn't read the list of profiles.");
+});
+
+test('a startup screen about the open profile alone has a way to another profile', () => {
+  // A first profile that is local with no local deployment lands on "Configuración incompleta": from there the profile
+  // list, and "Nuevo perfil" on another network, must still be reachable. The same for "ya está abierto" and for an
+  // error that "Reintentar" cannot fix. The same button and the same list screen, with the existing text.
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /const chooseOther = \(\s*<button [^>]*onClick=\{\(\) => void showChooser\(true\)\}>\s*\{s\.chooseOther\}\s*<\/button>\s*\);/);
+  for (const kind of ['badConfig', 'profileInUse', 'error']) {
+    const block = app.match(new RegExp(`case '${kind}':[\\s\\S]*?</Startup>`))?.[0] ?? '';
+    assert.match(block, /if \(chooser\) return chooserScreen;/, kind);
+    assert.match(block, /\{chooseOther\}|: \(\s*chooseOther\s*\)/, kind);
+  }
+  // On the error screen only when there is no "Reintentar".
+  assert.match(app, /\{load\.retriable \? \([\s\S]*?\{s\.retry\}\s*<\/button>\s*\) : \(\s*chooseOther\s*\)\}/);
 });
