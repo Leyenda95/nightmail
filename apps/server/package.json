@@ -1,6 +1,6 @@
 {
   "name": "@nightmail/server",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "NightMail operator server: SMTP, mailboxes, relayer, bono (plan) issuance",
   "type": "module",
@@ -30,18 +30,18 @@
     "@midnightntwrk/wallet-sdk": "2.0.1",
     "@midnightntwrk/wallet-sdk-capabilities": "4.0.1",
     "@midnightntwrk/wallet-sdk-dust-wallet": "5.1.0",
-    "@nightmail/core-ts": "0.1.4",
-    "@nightmail/midnight": "0.1.4",
+    "@nightmail/core-ts": "0.1.5",
+    "@nightmail/midnight": "0.1.5",
     "effect": "3.22.4",
     "graphql-ws": "6.4.2",
-    "smtp-server": "3.21.6",
-    "ws": "8.22.0"
+    "smtp-server": "3.21.9",
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@types/mailparser": "^3.4.6",
     "@types/node": "^24.19.2",
     "@types/ws": "^8.5.0",
-    "mailparser": "3.9.0",
+    "mailparser": "3.15.2",
     "typescript": "~5.9.3"
   }
 }

@@ -14,8 +14,9 @@
 //   then saves, stops the SDK and wipes the key.
 // - Network: the SDK uses the global fetch/WebSocket, not net.ts (to be routed through that layer, with Tor, later).
 //   What that exposes: the SDK's prover client sends the proving data of the spends to the local proof server (via
-//   global fetch, without prover.ts's redirect guard); the indexer receives the shielded viewing key, the NIGHT
-//   address and the DUST address (and the IP) and is polled every second for the submitted transactions; the node
+//   global fetch, without prover.ts's redirect guard); the indexer never receives the shielded viewing key nor the
+//   DUST address (the SDK streams all shielded and DUST events and matches them locally), but it does receive the
+//   NIGHT address (and the IP) and is polled every second for the submitted transactions; the node
 //   sees the IP next to the buyBono transaction (and the leaf position).
 import * as ledger from '@midnightntwrk/ledger-v9';
 import {

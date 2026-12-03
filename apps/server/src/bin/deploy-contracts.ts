@@ -34,7 +34,7 @@ try {
   console.log(`[deploy] NightMailRegistry ${d.registry.address} (initial price ${d.registry.initialPrice})`);
   console.log(`[deploy] recorded in ${config.dataDir}/contracts.json`);
   console.log('[deploy] BACK UP maintenance-key-registry and operator-sk from that folder:');
-  console.log('[deploy] without them the phase-2 circuits cannot be added and bonos cannot be issued.');
+  console.log('[deploy] without them the remaining circuits cannot be added and bonos cannot be issued.');
   process.exitCode = 0;
 } catch (err) {
   if (err instanceof WalletInUseError) {
@@ -43,10 +43,16 @@ try {
       : 'tools/operator-wallet-service.sh stop, or tools/dev/down.sh for the local stack';
     console.error(`[deploy] the operator wallet is in use (is the payer running?): ${err.message}. Stop it: ${stop}`);
   } else if (err instanceof StaleDeploymentError) {
-    const fresh = inDockerContainer()
-      ? 'docker compose -f infra/backend/docker-compose.yml down -v (it deletes the backend keys and mailboxes)'
-      : `move ${config.dataDir} aside`;
-    console.error(`[deploy] ${err.message}. Nothing was sent. To start over on this chain: ${fresh}`);
+    const backup = inDockerContainer()
+      ? 'docker cp nightmail-backend-deploy:/app/.data/operator nightmail-operator-backup'
+      : `copy the folder ${config.dataDir} to a private place`;
+    console.error(`[deploy] ${err.message}.`);
+    console.error('[deploy] Nothing was sent, changed or deleted. The keys and the wallet seed in the data folder are intact.');
+    console.error('[deploy] If this is not the chain that holds these contracts, point this deployment at that chain.');
+    console.error('[deploy] If these contracts cannot be used on this chain again, the only way forward is a fresh deployment of the');
+    console.error('[deploy] contracts with an empty data folder. Before that, make a backup of the current data. It holds the wallet');
+    console.error('[deploy] seed and the keys, so keep it in a private place:');
+    console.error(`[deploy]   ${backup}`);
   } else if (err instanceof DeployInProgressError) {
     console.error('[deploy] another deploy-contracts is already running with this data folder; nothing was sent:', err.message);
   } else if (err instanceof DeployPendingError) {

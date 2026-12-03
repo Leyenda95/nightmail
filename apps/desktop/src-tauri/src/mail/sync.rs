@@ -220,6 +220,9 @@ impl Pass<'_> {
     }
 }
 
+/// Local Unix seconds (see [`MailSync::with_clock`]).
+pub(crate) type LocalClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 pub struct MailSync {
     client: MailboxClient,
     store: Arc<LocalStore>,
@@ -238,6 +241,9 @@ pub struct MailSync {
     /// Bumped by every `stop()`; a round stops once it is no longer its own.
     stop_generation: AtomicU64,
     stop_notify: Notify,
+    /// Local Unix seconds for the dates and waits kept in the store: [`local_now`]. Tests give their own clock, so
+    /// what is due does not depend on the system clock being stepped (a time sync) in the middle of a test.
+    now: LocalClock,
 }
 
 /// Fisher-Yates.
@@ -422,7 +428,19 @@ impl MailSync {
             round: tokio::sync::Mutex::new(()),
             stop_generation: AtomicU64::new(0),
             stop_notify: Notify::new(),
+            now: Arc::new(local_now),
         }
+    }
+
+    /// The same, with `now` as its local clock.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, now: LocalClock) -> Self {
+        self.now = now;
+        self
+    }
+
+    fn now(&self) -> i64 {
+        (self.now)()
     }
 
     /// Stops the current round as soon as possible and returns once it has released the store (stored data is kept).
@@ -675,7 +693,8 @@ impl MailSync {
             return Ok(Outcome::Pending(error));
         }
         let (addr_key, id) = (pass.addr_key(), listed.id.clone());
-        let attempts = self.store.with(move |store| store.bump_message_attempt(&addr_key, &id, local_now())).await?;
+        let now = self.now();
+        let attempts = self.store.with(move |store| store.bump_message_attempt(&addr_key, &id, now)).await?;
         if attempts >= self.config.max_attempts {
             self.skip(pass, listed, SkipReason::Failed).await
         } else {
@@ -686,7 +705,8 @@ impl MailSync {
     async fn skip(&self, pass: &mut Pass<'_>, listed: &ListedMessage, reason: SkipReason) -> Result<Outcome, Halt> {
         log::warn!("mail: skipping a message ({})", reason.as_str());
         let (addr_key, id) = (pass.addr_key(), listed.id.clone());
-        self.store.with(move |store| store.mark_skipped(&addr_key, &id, reason, local_now())).await?;
+        let now = self.now();
+        self.store.with(move |store| store.mark_skipped(&addr_key, &id, reason, now)).await?;
         pass.report.skipped += 1;
         Ok(Outcome::Done)
     }
@@ -744,7 +764,7 @@ impl MailSync {
 
     /// When the next lookups are due for a mail that just had its `attempts`-th try kept aside, or its first lookup.
     fn due_after(&self, attempts: u32) -> Due {
-        let now = local_now();
+        let now = self.now();
         Due {
             next_at: now.saturating_add(self.sender_wait(attempts)),
             check_at: now.saturating_add(self.sender_check_wait(0)),
@@ -760,7 +780,8 @@ impl MailSync {
             self.store.with(move |store| store.rearm_e2e_pending(&addr_key)).await?;
         }
         let max = self.config.sender_max_attempts;
-        let due = self.store.with(move |store| store.due_e2e_pending(&addr_key, local_now(), max)).await?;
+        let now = self.now();
+        let due = self.store.with(move |store| store.due_e2e_pending(&addr_key, now, max)).await?;
         let fresh = lock(&self.caught_up).contains(&addr_key);
         for entry in due {
             if self.halted(round) {
@@ -797,7 +818,8 @@ impl MailSync {
     /// waits for a later round, with no lookup counted.
     async fn recheck_senders(&self, target: &SyncTarget, round: &Round<'_>) -> Result<(), Halt> {
         let (addr_key, limit) = (target.addr_key, self.config.sender_checks_per_round);
-        let due = self.store.with(move |store| store.due_sender_checks(&addr_key, local_now(), limit)).await?;
+        let now = self.now();
+        let due = self.store.with(move |store| store.due_sender_checks(&addr_key, now, limit)).await?;
         for entry in due {
             if self.halted(round) {
                 return Err(Halt::Pause);
@@ -817,7 +839,7 @@ impl MailSync {
             }
             let attempts = entry.attempts.saturating_add(1);
             let last = attempts >= self.config.sender_checks;
-            let next = (attempts, local_now().saturating_add(self.sender_check_wait(attempts)), last);
+            let next = (attempts, self.now().saturating_add(self.sender_check_wait(attempts)), last);
             let address = target.address.clone();
             self.store
                 .with(move |store| {

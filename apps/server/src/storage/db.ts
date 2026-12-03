@@ -1,7 +1,7 @@
 // Mail server SQLite database (mailboxes and registry state).
 //
-// Uses `node:sqlite`, the SQLite built into Node, so there are no native dependencies to compile. Node 24
-// still flags it as experimental (one stderr warning on load), but the API used here (DatabaseSync,
+// Uses `node:sqlite`, the SQLite built into Node, so there are no native dependencies to compile. Some Node
+// versions flag it as experimental (Node 24 does: one stderr warning on load), but the API used here (DatabaseSync,
 // prepared statements, BLOBs as Uint8Array) works and is covered by tests, including 32 MiB envelopes.
 // It is synchronous, so each operation is atomic within the process.
 //

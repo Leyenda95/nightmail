@@ -1,0 +1,94 @@
+# Minimal CI: types, lint and unit tests on every push to main or develop and on pull requests.
+# Nothing here needs the local network (Docker devnet), the payer or the mail server: the devnet and end-to-end
+# suites (test:devnet, test:e2e, the #[ignore] Rust tests) stay out, as they do with `npm test` locally.
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript (types, lint, unit tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Node, dependencies and compiled contracts
+        uses: ./.github/actions/prepare
+
+      - name: Types (every workspace)
+        run: npm run typecheck
+
+      - name: Lint (desktop interface, oxlint)
+        run: npm run lint -w apps/desktop
+
+      # The same as the first half of the root `npm test` (the second half, cargo test, is the rust job).
+      - name: Unit tests (every workspace)
+        run: npm test --workspaces --if-present
+
+  rust:
+    name: Rust core (clippy, unit tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Pinned toolchain (rustup honours this variable). rust-version in Cargo.toml (1.92) is the minimum.
+      RUSTUP_TOOLCHAIN: 1.94.0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tauri 2 on Linux (Debian/Ubuntu list from the Tauri prerequisites): WebKitGTK 4.1 and the rest.
+      - name: System libraries for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      # Some unit tests start the real sidecar (`node src/index.ts`), which needs node on the PATH, the npm
+      # dependencies and the compiled contracts.
+      - name: Node, dependencies and compiled contracts
+        uses: ./.github/actions/prepare
+
+      - name: Clippy (warnings are errors, as `npm run lint:rust`)
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Unit tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked --lib
+
+      # cargo test regenerates the TypeScript bindings (ts-rs). If a Rust type changed without committing them,
+      # they show up here.
+      - name: Committed TypeScript bindings are up to date
+        run: |
+          paths=(apps/desktop/src/bindings apps/midnight-sidecar/src/protocol)
+          if [ -n "$(git status --porcelain -- "${paths[@]}")" ]; then
+            git status --short -- "${paths[@]}"
+            git diff -- "${paths[@]}"
+            echo "::error::cargo test changed the TypeScript bindings: run it locally and commit the result"
+            exit 1
+          fi

@@ -1,7 +1,7 @@
 //! Navigation guard: the window only navigates within the app origin. A link in an email must never take the
 //! webview to the sender's site; links open in the system browser (`link`).
 //!
-//! Behaviour verified against tauri 2.12 / wry 0.57:
+//! Behaviour verified against tauri 2.13 / wry 0.58:
 //! - `plugin::Builder::on_navigation` runs for every webview, and returning `false` cancels the navigation.
 //! - The app origin is `tauri://localhost` on Linux/macOS and `http(s)://tauri.localhost` on Windows/Android. Under
 //!   desktop `tauri dev` the webview loads `devUrl` as is.

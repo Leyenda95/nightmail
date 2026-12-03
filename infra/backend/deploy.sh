@@ -21,9 +21,24 @@ clear_own_locks() {
 }
 clear_own_locks
 
+# Closing advice after a refusal. $1 is "chain" when the recorded contracts are gone from the chain, and
+# "image" when they may not be the ones compiled in this image. No advice deletes anything.
 start_over() {
-  echo "[deploy] To start over, delete the backend data and run the demo again:"
-  echo "[deploy]   docker compose -f infra/backend/docker-compose.yml down -v"
+  echo "[deploy] Nothing was changed or deleted. The backend volume and the keys in it are intact."
+  if [ "$1" = chain ]; then
+    echo "[deploy] These contracts cannot be used on this chain again, so the only way forward is a fresh deployment"
+    echo "[deploy] of the contracts on an empty backend volume. Before that, copy the backend data out of Docker as a"
+    echo "[deploy] backup. It holds the wallet seed and the keys, so keep it in a private place:"
+    echo "[deploy]   docker cp nightmail-backend-deploy:/app/.data/operator nightmail-operator-backup"
+  else
+    echo "[deploy] To keep this deployment, start the backend from an image built from the same contract sources as the deployed contracts."
+    echo "[deploy] To see which contracts are recorded, copy the backend data out of Docker. The copy is also a backup."
+    echo "[deploy] It holds the wallet seed and the keys, so keep it in a private place:"
+    echo "[deploy]   docker cp nightmail-backend-deploy:/app/.data/operator nightmail-operator-backup"
+    echo "[deploy] The recorded deployment is then in nightmail-operator-backup/undeployed/contracts.json."
+    echo "[deploy] If no such image is available, the only way forward is a fresh deployment of the contracts on an"
+    echo "[deploy] empty backend volume. Make the backup above first."
+  fi
   exit 1
 }
 
@@ -87,17 +102,37 @@ fi
 case $state in
   0) echo "[deploy] contracts already deployed" ;;
   3) echo "[deploy] ERROR: the contracts recorded in the backend volume are not on the local network."
-     echo "[deploy] The local chain was reset (its containers were removed). Nothing was changed."
-     start_over ;;
+     echo "[deploy] The local chain was reset (its containers were removed)."
+     start_over chain ;;
   *) echo "[deploy] WARNING: could not ask the indexer whether the recorded contracts exist. Continuing." ;;
 esac
 
 if [ ! -f "$KEYS_FILE" ]; then
-  # A volume deployed before this check existed: record the fingerprint once the chain confirmed it.
-  [ "$state" = 0 ] && echo "$KEYS" > "$KEYS_FILE"
+  # A volume deployed before this check existed has no fingerprint to compare with. It is judged by its date, as
+  # tools/dev/contract-keys.sh does: it was made with these keys only if it finished after the keys of this image
+  # were compiled. If so, and the chain confirmed it, the fingerprint is recorded; if not, it is refused.
+  # Exit 0: made with these keys. 1: the keys are newer, so other contracts. 2: no readable date.
+  node -e '
+    const fs = require("fs");
+    const [file, dir] = process.argv.slice(1);
+    const at = Date.parse(JSON.parse(fs.readFileSync(file, "utf8")).deployedAt);
+    if (!Number.isFinite(at)) process.exit(2);
+    const keys = fs.readdirSync(dir).flatMap((c) => {
+      const k = dir + "/" + c + "/keys";
+      return fs.existsSync(k) ? fs.readdirSync(k).filter((f) => f.endsWith(".verifier")).map((f) => fs.statSync(k + "/" + f).mtimeMs) : [];
+    });
+    process.exit(keys.length > 0 && Math.max(...keys) <= at ? 0 : 1);
+  ' "$CONTRACTS" /app/contracts/managed
+  case $? in
+    0) if [ "$state" = 0 ]; then echo "$KEYS" > "$KEYS_FILE"; fi ;;
+    *) echo "[deploy] ERROR: the contracts in this volume have no recorded fingerprint, and they were deployed before"
+       echo "[deploy] the contracts of this image were compiled (or their date cannot be read). They may be other ones."
+       echo "[deploy] The app would make proofs the deployed contracts reject."
+       start_over image ;;
+  esac
 elif [ "$(cat "$KEYS_FILE")" != "$KEYS" ]; then
   echo "[deploy] ERROR: the contracts in this image were compiled from other sources than the deployed ones."
-  echo "[deploy] The app would make proofs the deployed contracts reject. Nothing was changed."
-  start_over
+  echo "[deploy] The app would make proofs the deployed contracts reject."
+  start_over image
 fi
 exit 0

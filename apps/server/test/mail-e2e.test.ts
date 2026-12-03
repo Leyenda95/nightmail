@@ -240,7 +240,8 @@ test('assembly: a second server does not open the same database, the database is
   for (let i = 0; i < 200 && compactions() === atStart; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(compactions() > atStart, 'and afterwards, every compactEveryMs');
   await new Promise((resolve) => setTimeout(resolve, 5)); // with a 0 ms margin it is no longer healthy
-  const { code, out } = await mail('--to', `no.existe@${DOMAIN}`, '--to', `juan.perez@${DOMAIN}`, '--template', 'welcome');
+  // --retry-for 0: the server's first answer, not the mailer retrying a 4xx like a mail server would.
+  const { code, out } = await mail('--to', `no.existe@${DOMAIN}`, '--to', `juan.perez@${DOMAIN}`, '--template', 'welcome', '--retry-for', '0');
   assert.equal(code, 1);
   assert.match(out[0]!, /: 451 4\.3\.0 Recipient not verifiable now, try again later$/);
   assert.match(out[1]!, /^ACCEPTED /);
@@ -283,7 +284,7 @@ test('shortly after a relayed inclusion (settling), unknown recipients get tempo
   await server.close();
   let settling = true;
   server = await startMailServer({ ...options(), settling: () => settling });
-  const { code, out } = await mail('--to', `recien.creada@${DOMAIN}`, '--to', `juan.perez@${DOMAIN}`, '--template', 'welcome');
+  const { code, out } = await mail('--to', `recien.creada@${DOMAIN}`, '--to', `juan.perez@${DOMAIN}`, '--template', 'welcome', '--retry-for', '0');
   assert.equal(code, 1);
   assert.match(out[0]!, /: 451 4\.3\.0 Recipient not verifiable now, try again later$/, 'SMTP: try later, not 550');
   assert.match(out[1]!, /^ACCEPTED /);

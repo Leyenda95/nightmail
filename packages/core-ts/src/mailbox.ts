@@ -71,7 +71,7 @@ function invalidKeyOnError<T>(compute: () => T): T {
 }
 
 function agree(secretKey: Uint8Array, publicKey: Uint8Array): Uint8Array {
-  // OpenSSL already fails on low-order points; the explicit check avoids relying on that.
+  // Some OpenSSL versions already fail on low-order points; the explicit check does not rely on that.
   return invalidKeyOnError(() => requireContributory(diffieHellman({
     privateKey: privateKeyObject('x25519', secretKey),
     publicKey: publicKeyObject('x25519', publicKey),

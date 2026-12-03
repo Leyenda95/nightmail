@@ -291,8 +291,9 @@ function decodeMail(plaintext: Uint8Array): DecodedMail {
 /**
  * Ed25519 with the same verdicts as `ed25519-dalek`'s `verify_strict` (the Rust core): besides
  * OpenSSL's checks (canonical S, R compared byte for byte), it rejects unusable keys and a low-order
- * R. The key holder can build a signature with R = identity that OpenSSL accepts. Neither side uses
- * the cofactor, so they also agree on a key with a small-order component (`mixedOrderKey` vectors).
+ * R. The key holder can build a signature with R = identity that some OpenSSL versions accept.
+ * Neither side uses the cofactor, so they also agree on a key with a small-order component
+ * (`mixedOrderKey` vectors).
  */
 function verifyMailSignature(authPublicKey: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean {
   try {

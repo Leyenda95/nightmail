@@ -1,0 +1,67 @@
+name: Prepare the Node workspace
+description: >-
+  Node from .nvmrc, the npm dependencies (npm ci) and the contracts compiled with the Compact compiler pinned in
+  contracts/package.json. The contracts are not committed (contracts/managed is ignored), so CI compiles them the
+  same way as the demo and infra/backend/Dockerfile.
+
+runs:
+  using: composite
+  steps:
+    - name: Node (version from .nvmrc)
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: .nvmrc
+        cache: npm
+
+    - name: npm dependencies
+      shell: bash
+      run: npm ci --no-audit --no-fund
+
+    # The Compact CLI, a fixed release checked against its SHA-256 (same release and hash as infra/backend/Dockerfile).
+    - name: Compact CLI
+      shell: bash
+      env:
+        COMPACT_CLI_VERSION: 0.5.3
+        COMPACT_CLI_SHA256: dfaaeccefe0d77095293208171bcefc48529b8d094dada3670b0e0684932d605
+      run: |
+        set -euo pipefail
+        curl --proto '=https' --tlsv1.2 -fLsS -o "$RUNNER_TEMP/compact.tar.xz" \
+          "https://github.com/midnightntwrk/compact/releases/download/compact-v${COMPACT_CLI_VERSION}/compact-x86_64-unknown-linux-musl.tar.xz"
+        echo "$COMPACT_CLI_SHA256  $RUNNER_TEMP/compact.tar.xz" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/compact" "$HOME/.local/bin"
+        tar -xJf "$RUNNER_TEMP/compact.tar.xz" -C "$RUNNER_TEMP/compact"
+        install -m 0755 "$(find "$RUNNER_TEMP/compact" -type f -name compact | head -n 1)" "$HOME/.local/bin/compact"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/compact" --version
+
+    - name: Compiler version (contracts/package.json)
+      id: compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        v="$(node -p "require('./contracts/package.json').config.compact.replace(/^[+]/, '')")"
+        case "$v" in
+          [0-9]*.[0-9]*.[0-9]*) ;;
+          *) echo "::error::contracts/package.json must pin an exact compiler version (x.y.z), it has $v"; exit 1 ;;
+        esac
+        echo "version=$v" >> "$GITHUB_OUTPUT"
+
+    - name: Compiler cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.compact
+        key: compact-${{ runner.os }}-${{ steps.compiler.outputs.version }}
+
+    # compact update asks the GitHub API: with the job token it is not limited to 60 requests per hour.
+    - name: Compact compiler
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        COMPILER: ${{ steps.compiler.outputs.version }}
+      run: |
+        compact update "$COMPILER"
+        compact compile "+$COMPILER" --version
+
+    - name: Compile the contracts (with ZK keys, as in the README)
+      shell: bash
+      run: npm run compile -w contracts

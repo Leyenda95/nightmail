@@ -52,8 +52,8 @@ export function generateSecretKey(): Uint8Array {
 
 // The 7 `y` values of the Ed25519 low-order points (the 8 torsion points plus their non-canonical
 // encodings), with the sign bit cleared. Same list as libsodium's `ge25519_has_small_order`.
-// OpenSSL does not reject them on verify, and with such a key a valid signature can be forged
-// without knowing any secret.
+// Some OpenSSL versions do not reject them on verify (newer ones do), and with such a key a valid
+// signature can be forged without knowing any secret. The explicit list does not depend on that.
 const ED25519_LOW_ORDER_Y = new Set([
   '0000000000000000000000000000000000000000000000000000000000000000',
   '0100000000000000000000000000000000000000000000000000000000000000',

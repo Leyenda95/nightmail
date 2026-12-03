@@ -306,12 +306,12 @@ test('a wrong version or suite is refused as soon as its two bytes arrive, witho
   const juan = mailbox('juan.perez');
   const api = await apiWith([juan], { limits: { smallSlots: 1 } });
   const path = deliverPath(juan);
-  const started = Date.now();
+  const started = performance.now();
   const early = await rawSocket(api, head(path, octets(SMALL)) + '\x02\x01');
   const answer = await early.answer;
   assert.equal(answer.status, 400);
   assert.equal(answer.body, BAD_REQUEST);
-  assert.ok(Date.now() - started < 2000, 'not after the body deadline (about 5 s)');
+  assert.ok(performance.now() - started < 2000, 'not after the body deadline (about 5 s)');
 
   const split = await rawSocket(api, head(path, octets(SMALL)) + '\x01');
   await delay(50);
@@ -546,13 +546,13 @@ test('the body deadline grows with the declared length: a small envelope that ne
   const api = await apiWith([juan], { limits: { bodyGraceMs: 100, minUploadBytesPerSecond: 4096 } });
   const small = envelopeFor(juan, 'nunca llega');
   const larger = envelopeFor(juan, 'g'.repeat(10_000));
-  const started = Date.now();
+  const started = performance.now();
   const smallStall = await rawSocket(api, head(deliverPath(juan), octets(small.length)));
   const largerStall = await rawSocket(api, head(deliverPath(juan), octets(larger.length)), OTHER_IP);
   let largerClosed = false;
   largerStall.socket.once('close', () => { largerClosed = true; });
   assert.equal((await smallStall.answer).status, 0, 'cut with no answer');
-  const elapsed = Date.now() - started;
+  const elapsed = Math.round(performance.now() - started);
   assert.ok(elapsed >= 900 && elapsed < 3000, `cut after ${elapsed} ms`);
   assert.equal(largerClosed, false, 'the larger declared body still has time');
   largerStall.socket.destroy();
@@ -563,7 +563,7 @@ test('404 and 507 discard the body as one of the IP uploads in flight and under 
   const juan = mailbox('juan.perez');
   const stranger = mailbox('no.registrado');
   const api = await apiWith([juan], { quotaBytes: SMALL - 1, limits: { bodyGraceMs: 100, minUploadBytesPerSecond: 4096, inFlightPerIp: 1 } });
-  const started = Date.now();
+  const started = performance.now();
   const stalled = await rawSocket(api, head(deliverPath(stranger), octets(SMALL)));
   await delay(50);
   // The IP has no upload left in flight: the same answers, at once, without reading the body.
@@ -576,7 +576,7 @@ test('404 and 507 discard the body as one of the IP uploads in flight and under 
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'otra IP'), OTHER_IP)).status, 507, 'another IP still reads its answer after its body');
 
   assert.equal((await stalled.answer).status, 0, 'the body that never comes is cut with no answer');
-  const elapsed = Date.now() - started;
+  const elapsed = Math.round(performance.now() - started);
   assert.ok(elapsed >= 900 && elapsed < 3000, `cut after ${elapsed} ms, not after bodyTimeoutMs`);
   assert.equal((await deliver(api, stranger, envelopeFor(juan, 'ahora sí'))).status, 404, 'its turn is free again');
 });

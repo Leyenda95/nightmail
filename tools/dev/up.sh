@@ -72,7 +72,7 @@ fi
 
 setsid npm run mail-server -w apps/server > "$STATE/server.log" 2>&1 < /dev/null &
 SERVER=$!
-for _ in $(seq 1 120); do grep -q "relayer: listening" "$STATE/server.log" && break; sleep 1; done
+for _ in $(seq 1 600); do grep -q "relayer: listening" "$STATE/server.log" && break; kill -0 "$SERVER" 2>/dev/null || break; sleep 1; done
 if ! grep -q "relayer: listening" "$STATE/server.log"; then
   echo "WARNING: the mail server is not ready yet. Last lines of $STATE/server.log:"
   tail -n 20 "$STATE/server.log"

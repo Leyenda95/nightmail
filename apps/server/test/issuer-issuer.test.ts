@@ -262,9 +262,9 @@ test('close: bounded, if the issuance in progress does not finish in time, it wa
   const h = harness(() => never.promise, { closeTimeoutMs: 30 });
   h.issuer.submit(A, 'free', null);
   await new Promise((r) => setTimeout(r, 10));
-  const started = Date.now();
+  const started = performance.now();
   await h.issuer.close();
-  assert.ok(Date.now() - started < 1000);
+  assert.ok(performance.now() - started < 1000);
   assert.equal(warns(h.logs, 'in flight').length, 1);
   assert.equal(h.issuer.lookup(A)?.state, 'pending');
 });

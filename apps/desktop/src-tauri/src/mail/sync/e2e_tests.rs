@@ -2,6 +2,7 @@
 //! last test replays the shared vectors (`packages/test-vectors/crypto/e2e-mail.json`) through the whole path.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -10,6 +11,7 @@ use super::tests::{NO_PACE, QUICK};
 use super::*;
 use crate::crypto::random_bytes;
 use crate::crypto::test_vectors::{array, bytes, items, load, text};
+use crate::mail::client::local_now;
 use crate::mail::fake_mailbox::{FakeMailbox, TestBox};
 use crate::mail::inbox::tests::{FakeDirectory, TestSender};
 use crate::mail::parser::tests::plain;
@@ -27,6 +29,27 @@ struct Fixture {
     /// Our address as text.
     me: String,
     directory: FakeDirectory,
+    clock: TestClock,
+}
+
+/// The local clock of a fixture: it starts at the system clock and only moves when the test moves it, so a time sync
+/// that steps the system clock during a test does not change what is due.
+#[derive(Clone)]
+struct TestClock(Arc<AtomicI64>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(Arc::new(AtomicI64::new(local_now())))
+    }
+
+    fn advance(&self, seconds: i64) {
+        self.0.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    fn source(&self) -> LocalClock {
+        let now = self.0.clone();
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
 }
 
 /// One address of ours, `me`, with the keys of `tb`, on a fake mailbox server.
@@ -39,8 +62,10 @@ async fn fixture_for(tb: TestBox, me: &str, config: SyncConfig) -> Fixture {
     let kind = SlotKind::Mailbox;
     let address = Address { addr_key: tb.addr_key, kind, n: 0, j: 0, display: me.into(), name: None, created_at: 1 };
     store.insert_address(&address).unwrap();
-    let sync = MailSync::new(client_for(&server), store.clone(), config);
-    Fixture { _dir: dir, store, fake, server, sync, tb, me: me.into(), directory: FakeDirectory::default() }
+    let clock = TestClock::new();
+    let sync = MailSync::new(client_for(&server), store.clone(), config).with_clock(clock.source());
+    let directory = FakeDirectory::default();
+    Fixture { _dir: dir, store, fake, server, sync, tb, me: me.into(), directory, clock }
 }
 
 fn client_for(server: &TestServer) -> MailboxClient {
@@ -63,7 +88,8 @@ impl Fixture {
 
     /// A round of another app session on the same store.
     async fn run_new_session(&self) -> SyncReport {
-        let next = MailSync::new(client_for(&self.server), self.store.clone(), self.sync.config);
+        let config = self.sync.config;
+        let next = MailSync::new(client_for(&self.server), self.store.clone(), config).with_clock(self.clock.source());
         next.sync_all(&self.targets(), &self.directory).await.unwrap()
     }
 
@@ -224,7 +250,7 @@ async fn by_default_a_missing_sender_is_looked_up_for_some_ten_minutes() {
 
 #[tokio::test]
 async fn sender_checks_go_on_after_a_restart_and_wait_their_turn() {
-    // Due 2 s after it arrives (whole seconds: not before the next second but one).
+    // Due 2 s after it arrives.
     let config = SyncConfig { sender_check_base: Duration::from_secs(2), ..QUICK };
     let f = fixture(config).await;
     let sender = TestSender::new(2, "nueva@nightmail.local");
@@ -237,7 +263,10 @@ async fn sender_checks_go_on_after_a_restart_and_wait_their_turn() {
     assert_eq!(f.directory.lookups(), 1);
     // ...but once it is due, it does.
     sender.register(&f.directory);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    f.clock.advance(1);
+    f.run_new_session().await;
+    assert_eq!(f.directory.lookups(), 1, "1 s later, still not due");
+    f.clock.advance(1);
     f.run_new_session().await;
     assert_eq!((f.directory.lookups(), f.checking()), (2, 0));
     assert_eq!(verdicts(&f), [(true, true)]);
