@@ -22,12 +22,11 @@
 //! - anything else takes the MIME path exactly as before e2e mail existed.
 //!
 //! An e2e mail is stored as a minimal MIME message ([`synthesize_mime`]) so the list and the reader treat it like any
-//! other: `From` is the declared sender (whether it is true is only what `sender_verified` says), `To` the address of
+//! other: `From` is the declared sender (whether it is true is only what `sender_problem` says), `To` the address of
 //! ours that received it, `Date` the arrival time on the server. The date the sender wrote is never shown: it is
 //! unverified, and a shared clock offset could link a sender's addresses. Deduplication is the store's
 //! (`store::inbox`).
 
-use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, UNIX_EPOCH};
@@ -37,7 +36,7 @@ use base64::engine::general_purpose::STANDARD;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::directory::{DirectoryError, SenderRecord, sender_resolver};
-use super::e2e::{self, Address, MAX_DATE, MailOpenError, Party, ReceivedMail};
+use super::e2e::{self, Address, MAX_DATE, MailOpenError, Party, ReceivedMail, SenderProblem};
 use super::parser::{self, Breaker};
 use crate::store::{E2eInsert, E2eMeta, LocalStore, NewMessage, NewSenderCheck, SenderCheckSettled, StoreError};
 
@@ -94,23 +93,16 @@ pub fn is_unreadable_e2e(plaintext: &[u8]) -> bool {
         && plaintext.get(e2e::MAGIC.len()).is_some_and(|&b| (b < b' ' && !b"\t\r\n".contains(&b)) || b == 0x7f)
 }
 
-/// Opens `plaintext` as the e2e mail for `me` with the registry's `answer` about its `declared` sender. Also says
-/// whether the sender was looked up and is not registered yet ([`SenderRecord::NotYetRegistered`]), the only case
-/// worth looking up again: any other "no" is final.
+/// Opens `plaintext` as the e2e mail for `me` with the registry's `answer` about its `declared` sender. A mail whose
+/// sender the registry does not have yet ([`SenderProblem::SenderNotFound`]) is the only one worth looking up again:
+/// any other "no" is final.
 fn open_with(
     plaintext: &[u8],
     me: &Party<'_>,
     declared: &Address,
     answer: SenderAnswer,
-) -> (Result<ReceivedMail, MailOpenError>, bool) {
-    let not_yet = matches!(answer, Ok(SenderRecord::NotYetRegistered));
-    let asked = Cell::new(false);
-    let resolver = sender_resolver(&declared.addr_key, &declared.address, answer.map(SenderRecord::key));
-    let opened = e2e::open_mail(plaintext, me, |addr_key, address| {
-        asked.set(true);
-        resolver(addr_key, address)
-    });
-    (opened, not_yet && asked.get())
+) -> Result<ReceivedMail, MailOpenError> {
+    e2e::open_mail(plaintext, me, sender_resolver(&declared.addr_key, &declared.address, answer))
 }
 
 /// Opens the e2e mail in `plaintext` with the registry's `answer` about its declared sender and stores it (store
@@ -126,12 +118,13 @@ pub fn settle(
 ) -> crate::store::Result<Settled> {
     let me = Party { addr_key: arrival.addr_key, address: &arrival.address };
     match open_with(plaintext, &me, declared, answer) {
-        (Ok(mail), missing) => {
-            let check = (missing && !mail.sender_verified).then_some(NewSenderCheck { plaintext, next_at: check_at });
+        Ok(mail) => {
+            let missing = mail.sender_problem == Some(SenderProblem::SenderNotFound);
+            let check = missing.then_some(NewSenderCheck { plaintext, next_at: check_at });
             store_mail(store, arrival, &mail, check).map(Settled::Stored)
         }
-        (Err(MailOpenError::SenderUnavailable), _) => Ok(Settled::SenderUnavailable),
-        (Err(MailOpenError::Invalid), _) => Ok(Settled::NotE2e),
+        Err(MailOpenError::SenderUnavailable) => Ok(Settled::SenderUnavailable),
+        Err(MailOpenError::Invalid) => Ok(Settled::NotE2e),
     }
 }
 
@@ -149,7 +142,8 @@ pub enum Rechecked {
 /// One more lookup for the stored mail `message_id`, being checked, that `me` received: `plaintext` is its signed
 /// mail and `declared` its declared sender, `answer` the registry's. It becomes verified only if the registry has the
 /// sender and the signature checks out; if the sender is still missing it waits for lookup `attempts + 1` at
-/// `next_at`, unless `last`, which leaves it unverified for good. Runs on a blocking thread.
+/// `next_at`, unless `last`, which leaves it unverified for good ([`SenderProblem::SenderNotFound`]). Runs on a
+/// blocking thread.
 pub fn recheck(
     store: &LocalStore,
     me: &Party<'_>,
@@ -158,20 +152,20 @@ pub fn recheck(
     (declared, answer): (&Address, SenderAnswer),
     (attempts, next_at, last): (u32, i64, bool),
 ) -> crate::store::Result<Rechecked> {
-    let verified = match open_with(plaintext, me, declared, answer) {
-        (Err(MailOpenError::SenderUnavailable), _) => return Ok(Rechecked::SenderUnavailable),
-        (Ok(mail), true) if !mail.sender_verified && !last => {
+    let problem = match open_with(plaintext, me, declared, answer) {
+        Err(MailOpenError::SenderUnavailable) => return Ok(Rechecked::SenderUnavailable),
+        Ok(mail) if mail.sender_problem == Some(SenderProblem::SenderNotFound) && !last => {
             return match store.delay_sender_check(message_id, plaintext, attempts, next_at) {
                 Ok(()) => Ok(Rechecked::Later),
                 Err(StoreError::NotFound) => Ok(Rechecked::Settled(SenderCheckSettled::Gone)),
                 Err(error) => Err(error),
             };
         }
-        (Ok(mail), _) => mail.sender_verified,
+        Ok(mail) => mail.sender_problem,
         // It opened when it arrived; if it no longer does, it stays unverified.
-        (Err(MailOpenError::Invalid), _) => false,
+        Err(MailOpenError::Invalid) => Some(SenderProblem::Undecodable),
     };
-    store.settle_sender_check(message_id, plaintext, verified).map(Rechecked::Settled)
+    store.settle_sender_check(message_id, plaintext, problem).map(Rechecked::Settled)
 }
 
 fn store_mail(
@@ -196,7 +190,7 @@ fn store_mail(
         sender_addr_key: mail.sender.addr_key,
         sender_message_id: mail.message_id,
         sender_date: mail.date,
-        sender_verified: mail.sender_verified,
+        sender_problem: mail.sender_problem,
     };
     let inserted = match check {
         Some(check) => store.insert_e2e_checking(&message, &meta, check),

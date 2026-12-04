@@ -17,3 +17,4 @@
 !infra/backend/deploy.sh
 !infra/backend/healthcheck.mjs
 !infra/backend/receipt-key.mjs
+!infra/preprod/precheck.mjs

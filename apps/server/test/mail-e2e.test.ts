@@ -66,7 +66,7 @@ let server: RunningMailServer;
 
 const options = () => ({
   registryAddress: REGISTRY, mailDomain: DOMAIN, listenHost: '127.0.0.1', smtpPort: 0, apiPort: 0, apiBaseUrl: API_URL,
-  databaseFile, chain: net.chain, log: capturingLogger(logs), syncBackoff: { initialMs: 5, maxMs: 20 },
+  databaseFile, chain: net.chain, log: capturingLogger(logs), syncBackoff: { initialMs: 5, maxMs: 20, giveUpMs: 3_600_000 },
 });
 
 before(async () => {

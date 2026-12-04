@@ -22,6 +22,9 @@ export interface AccountRow {
   recent: boolean;
   /** The profile's network ("Preprod"), or `null` for the local one: the list looks as before for those. */
   network: string | null;
+  /** Its saved network cannot be read (the core says `null`, never for a missing file): it never opens, and the list
+   *  says so ("No se puede abrir") instead of looking like a local profile. */
+  unreadable: boolean;
 }
 
 export function accountRows(list: readonly AccountView[]): AccountRow[] {
@@ -33,11 +36,13 @@ export function accountRows(list: readonly AccountView[]): AccountRow[] {
     current: a.current,
     recent: a.recent,
     network: networkTag(a.network),
+    unreadable: a.network === null,
   }));
 }
 
 /** The tag a profile's network gets in the list: none for the local one (it looks as before) nor for one the core
- *  cannot read. Exhaustive: a new network in the core does not compile until it is decided here. */
+ *  cannot read (that one gets "No se puede abrir" instead, `AccountRow.unreadable`). Exhaustive: a new network in the
+ *  core does not compile until it is decided here. */
 function networkTag(network: AccountView['network']): string | null {
   switch (network) {
     case 'undeployed':

@@ -73,7 +73,7 @@ async fn fixture_with(count: u8, config: SyncConfig, client: ClientConfig) -> Fi
     }
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
     let client = MailboxClient::new(transport, server.base.clone(), client);
-    let sync = MailSync::new(client, store.clone(), config);
+    let sync = MailSync::new(client, store.clone(), config, "nightmail.local");
     Fixture { _dir: dir, store, fake, server, sync, boxes }
 }
 
@@ -114,7 +114,8 @@ impl Fixture {
     /// Another app session (another `MailSync`) on the same store, against `base`.
     fn sync_for(&self, base: &BaseUrl, config: SyncConfig) -> MailSync {
         let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
-        MailSync::new(MailboxClient::new(transport, base.clone(), NO_PACE), self.store.clone(), config)
+        let client = MailboxClient::new(transport, base.clone(), NO_PACE);
+        MailSync::new(client, self.store.clone(), config, "nightmail.local")
     }
 
     fn break_message(&self, id: &str, status: u16) {
@@ -613,4 +614,66 @@ async fn a_new_session_starts_without_fresh_mail() {
     let again = f.sync_for(&f.server.base, QUICK);
     let report = again.sync_all(&f.targets(), &NoRegistry).await.unwrap();
     assert_eq!((report.stored, report.fresh), (1, 0));
+}
+
+// ---------- forged senders (not end-to-end, yet from our mail domain) ----------
+
+fn from(header: &str, subject: &str) -> String {
+    format!("{header}\r\nSubject: {subject}\r\n\r\nx\r\n")
+}
+
+#[tokio::test]
+async fn mail_that_claims_our_domain_without_being_end_to_end_is_dropped_unseen() {
+    let f = fixture(1, QUICK).await;
+    let a = &f.boxes[0];
+    let forged: Vec<String> = [
+        "From: luis@nightmail.local",
+        "From: Luis <luis@nightmail.local>",
+        "From: Banco <ana@mail.nightmail.local>",
+        "From: Ana <ANA@NightMail.Local>",
+        "From: ana@nightmail.local.",
+        "From: a@example.org\r\nFrom: Ana <ana@nightmail.local>",
+        "From: a@example.org\r\nSender: ana@nightmail.local",
+        "From: a@example.org\r\nReply-To: Ana <ana@nightmail.local>",
+        "From: a@example.org\r\nResent-From: ana@nightmail.local",
+        "From: Lista: a@example.org, ana@nightmail.local;",
+        "From: Ana <ana@nightmail\u{200B}.local>",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, header)| f.fake.deliver(a, from(header, &format!("falso {i}")).as_bytes()))
+    .collect();
+    let kept = [
+        "From: a@example.org",
+        "From: \"luis@nightmail.local\" <luis@example.org>",
+        "From: luis@nightmail.local.example.org",
+        "From: luis@notnightmail.local",
+        "From: luis@nightmail.localhost",
+    ];
+    for (i, header) in kept.iter().enumerate() {
+        f.fake.deliver(a, from(header, &format!("bueno {i}")).as_bytes());
+    }
+    assert_eq!(f.run().await, report(kept.len(), forged.len(), 0, 0));
+    assert_eq!(f.subjects(a), (0..kept.len()).map(|i| format!("bueno {i}")).collect::<Vec<_>>());
+    assert!(forged.iter().all(|id| f.skip_reason(a, id) == Some(SkipReason::ForgedSender)));
+    assert_eq!(f.cursor(a).as_deref(), Some("16"), "they do not hold the cursor back");
+    // Definitive: neither the cursor nor a new session's relisting downloads them again.
+    let downloads = f.downloads();
+    f.store.reset_sync_cursor(&a.addr_key).unwrap();
+    f.sync_for(&f.server.base, QUICK).sync_all(&f.targets(), &NoRegistry).await.unwrap();
+    assert_eq!(f.downloads(), downloads);
+    assert!(f.server.requests().iter().all(|r| r.method != "DELETE"), "no reply, bounce or deletion");
+}
+
+#[tokio::test]
+async fn our_domain_is_the_one_sync_was_given() {
+    let f = fixture(1, QUICK).await;
+    let a = &f.boxes[0];
+    f.fake.deliver(a, from("From: ana@nightmail-test.com", "otra red").as_bytes());
+    assert_eq!(f.run().await, report(1, 0, 0, 0));
+    let other = f.sync_for(&f.server.base, QUICK);
+    let other = MailSync { mail_domain: Arc::from("nightmail-test.com"), ..other };
+    f.fake.deliver(a, from("From: ana@nightmail-test.com", "falso").as_bytes());
+    assert_eq!(other.sync_all(&f.targets(), &NoRegistry).await.unwrap().skipped, 1);
+    assert_eq!(f.subjects(a), ["otra red"]);
 }

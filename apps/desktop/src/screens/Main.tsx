@@ -166,6 +166,7 @@ function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, un
         scope={`${hidden}|${nav.addrKey ?? ''}`}
         capped={isCapped(inbox.messages?.length)}
         onBulkDone={onBulkDone}
+        domain={domain}
         arrives={arrives}
         onArrived={onArrived}
         stagger="bandeja"

@@ -9,6 +9,8 @@
 //   0  orderly stop (SIGTERM/SIGINT)
 //   1  transient failure or hung wallet → systemd restarts it
 //   78 permanent configuration error (permissions, seed, network, keys, journal) → systemd does not restart
+//   69 no answer from the indexer or the node for the give-up time (retry.ts, 1 h) → nothing restarts it, so it
+//      never keeps hammering them (Blockfrost on preprod); it is started again by hand
 import { loadConfig, redactUrl } from '../config.ts';
 import { installOutputRedaction } from '../redact.ts';
 import { PayerSocketError, startPayerApi, type PayerApi } from '../payer/api.ts';
@@ -17,16 +19,19 @@ import { loadPayerLimits } from '../payer/config.ts';
 import { IssueJournal, JournalUnreadableError } from '../payer/journal.ts';
 import { Payer, type PayerLimits, type PayerLog } from '../payer/payer.ts';
 import { openPayerPorts, PayerConfigError } from '../payer/ports.ts';
+import { giveUpMessage, loadRetryPolicy, type RetryPolicy, watchSilence } from '../retry.ts';
 import { InsecurePermissionsError } from '../wallet/storage.ts';
 import {
-  balancesLine, hasSpendableDust, openOperatorWallet, registerNightForDust, waitForSync,
+  balancesLine, hasSpendableDust, openOperatorWallet, registerNightForDust, waitForSync, walletConnected,
   type OperatorWallet,
 } from '../wallet/operatorWallet.ts';
+import type { FacadeState } from '@midnightntwrk/wallet-sdk';
 
 const CHECK_EVERY_MS = 5 * 60_000;
-const SYNC_TIMEOUT_MS = 20 * 60_000;
+const SYNC_MARGIN_MS = 5 * 60_000;
 const REGISTER_TIMEOUT_MS = 35 * 60_000;
 const EX_CONFIG = 78;
+const EX_GAVE_UP = 69;
 /**
  * How long shutdown waits for the queue's in-progress operation (a normal one takes ~20 s). Together with
  * the API (2 s) and the wallet (10 s) it fits in the unit's TimeoutStopSec=90 (tools/operator-wallet-service.sh).
@@ -44,9 +49,11 @@ const log: PayerLog = {
 
 let config: ReturnType<typeof loadConfig>;
 let limits: PayerLimits;
+let retry: RetryPolicy;
 try {
   config = loadConfig();
   limits = loadPayerLimits();
+  retry = loadRetryPolicy();
 } catch (err) {
   console.error('[payer] configuration error:', describe(err));
   process.exit(EX_CONFIG);
@@ -115,6 +122,13 @@ async function withTimeout<T>(name: string, timeoutMs: number, fn: () => Promise
   }
 }
 
+/** `what` has not answered for the give-up time (retry.ts): say so and stop; nothing restarts it. */
+const giveUp = (what: string) => {
+  if (stopping) return;
+  console.error(`[payer] ${giveUpMessage(what, retry.giveUpMs)}`);
+  void shutdown(EX_GAVE_UP);
+};
+
 const PERMANENT = [InsecurePermissionsError, PayerConfigError, JournalUnreadableError, PayerSocketError];
 
 console.log(`[payer] network ${config.network}, indexer ${redactUrl(config.indexer)}`);
@@ -129,9 +143,18 @@ if (other) {
 }
 try {
   const journal = IssueJournal.open(config.dataDir); // first: if it cannot be understood, do not start
-  const wallet: OperatorWallet = await openOperatorWallet(config); // takes the directory's single-instance lock
-  closeOnShutdown('the wallet (saving its state)', 10_000, wallet);
+  // The node used for submissions: a failed connection waits out the backoff, and 1 h without an answer stops the payer.
+  const wallet: OperatorWallet = await openOperatorWallet(config, { node: { policy: retry, onGiveUp: () => giveUp('the node') } });
+  closeOnShutdown('the wallet (saving its state)', 10_000, wallet); // (opening it takes the directory's single-instance lock)
   console.log(`[payer] FAUCET ADDRESS (unshielded): ${wallet.address}`);
+
+  // The wallet SDK reconnects to the indexer on its own; if it has not been connected for the give-up time, stop.
+  let latest: FacadeState | undefined;
+  const states = wallet.facade.state().subscribe((s) => { latest = s; });
+  const stopWatching = watchSilence({
+    isOk: () => latest !== undefined && walletConnected(latest), giveUpMs: retry.giveUpMs, onGiveUp: () => giveUp('the indexer'),
+  });
+  closeOnShutdown('the connection watch', 1_000, { close: async () => { stopWatching(); states.unsubscribe(); } });
 
   // The API answers right away (/health with ready:false) even if the first sync takes hours.
   let payer: Payer | undefined;
@@ -140,7 +163,9 @@ try {
   closeOnShutdown('the local API', 2_000, api);
   log.info(`local API listening on ${payerSocketPath(config.dataDir)}`);
 
-  let state = await waitForSync(wallet);
+  // With the indexer unreachable, the connection watch stops the payer first; this catches a sync that is connected
+  // but makes no progress.
+  let state = await waitForSync(wallet, retry.giveUpMs);
   console.log(`[payer] ${balancesLine(state)}`);
   const active = new Payer({
     ports: await openPayerPorts(config, wallet, log), journal, limits, log,
@@ -153,9 +178,9 @@ try {
     + `early relay answer ${limits.earlyRelayAnswer ? 'ON (in a block)' : 'off (when final)'}`);
 
   while (!stopping) {
-    // Watchdog: if the wallet is not synced again within SYNC_TIMEOUT_MS, assume
-    // it is hung and exit so systemd restarts it.
-    state = await withTimeout('waitForSyncedState', SYNC_TIMEOUT_MS, () => wallet.facade.waitForSyncedState());
+    // Watchdog: if the wallet is not synced again within the give-up time (plus a margin, so that an unreachable
+    // indexer is reported by the connection watch), assume it is hung and exit.
+    state = await withTimeout('waitForSyncedState', retry.giveUpMs + SYNC_MARGIN_MS, () => wallet.facade.waitForSyncedState());
 
     // Registering NIGHT spends coins and the SDK cannot cancel it: on timeout it is
     // not retried (it could spend the same coins twice); instead the process exits

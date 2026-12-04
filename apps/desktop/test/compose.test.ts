@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { AddressView } from '../src/bindings/AddressView.ts';
+import type { SenderProblemView } from '../src/bindings/SenderProblemView.ts';
+import type { SealFlags } from '../src/seal.ts';
 import {
   afterSend,
   bodyOk,
@@ -248,19 +250,50 @@ test('"Re:" goes in front once, whatever its capitals or spaces', () => {
   assert.equal(replySubject(''), 'Re:');
 });
 
+/** A received message as "Responder" sees it: end-to-end and verified, or SMTP mail (`e2e: false`). */
+const received = (from: string | null, e2e: boolean, flags: Partial<SealFlags> = {}): SealFlags => ({
+  e2e,
+  senderVerified: e2e,
+  senderChecking: false,
+  senderProblem: null,
+  from,
+  ...flags,
+});
+
 test('"Responder" only to a NightMail sender, and why not otherwise', () => {
   assert.equal(senderOf('Ana <Ana@NightMail.local>'), 'Ana@NightMail.local');
   assert.equal(senderOf(' ana@nightmail.local '), 'ana@nightmail.local');
   assert.equal(senderOf(null), null);
   assert.equal(senderOf('  '), null);
-  assert.deepEqual(replyTarget('Ana <Ana@NightMail.local>', DOMAIN), { ok: true, to: 'ana@nightmail.local' });
-  assert.deepEqual(replyTarget('bob@gmail.com', DOMAIN), { ok: false, reason: 'external' });
-  assert.deepEqual(replyTarget('"Bob" <bob@gmail.com>', DOMAIN), { ok: false, reason: 'external' });
-  assert.deepEqual(replyTarget(null, DOMAIN), { ok: false, reason: 'unknown' });
-  assert.deepEqual(replyTarget('Alguien sin dirección', DOMAIN), { ok: false, reason: 'unknown' });
-  assert.deepEqual(replyTarget('ana@nightmail.local', null), { ok: false, reason: 'unknown' });
+  assert.deepEqual(replyTarget(received('Ana <Ana@NightMail.local>', true), DOMAIN), { ok: true, to: 'ana@nightmail.local' });
+  assert.deepEqual(replyTarget(received('bob@gmail.com', false), DOMAIN), { ok: false, reason: 'external' });
+  assert.deepEqual(replyTarget(received('"Bob" <bob@gmail.com>', false), DOMAIN), { ok: false, reason: 'external' });
+  assert.deepEqual(replyTarget(received(null, false), DOMAIN), { ok: false, reason: 'unknown' });
+  assert.deepEqual(replyTarget(received('Alguien sin dirección', false), DOMAIN), { ok: false, reason: 'unknown' });
+  assert.deepEqual(replyTarget(received('ana@nightmail.local', true), null), { ok: false, reason: 'unknown' });
   assert.equal(replyBlockedText('external'), 'Solo se puede responder a direcciones de NightMail.');
   assert.match(replyBlockedText('unknown'), /no se conoce la dirección/);
+});
+
+test('"Responder" refuses mail that says it comes from NightMail without being end-to-end mail', () => {
+  for (const from of ['Ana <ana@nightmail.local>', 'ANA@NIGHTMAIL.LOCAL', 'Banco <x@mail.nightmail.local>']) {
+    assert.deepEqual(replyTarget(received(from, false), DOMAIN), { ok: false, reason: 'forged' }, from);
+  }
+  // The display name does not count, only the address.
+  assert.deepEqual(replyTarget(received('ana@nightmail.local <ana@gmail.com>', false), DOMAIN), { ok: false, reason: 'external' });
+  assert.equal(replyBlockedText('forged'), 'No se puede responder porque este correo no es auténtico.');
+});
+
+test('"Responder" refuses end-to-end mail proven not authentic, and not one whose sender is only missing', () => {
+  const ana = 'Ana <ana@nightmail.local>';
+  const unverified = (senderProblem: SenderProblemView | null) => received(ana, true, { senderVerified: false, senderProblem });
+  for (const problem of ['wrongRecipient', 'keyMismatch', 'badSignature', 'undecodable', null] as const) {
+    assert.deepEqual(replyTarget(unverified(problem), DOMAIN), { ok: false, reason: 'forged' }, String(problem));
+  }
+  // Not in the registry (perhaps a new address on a slow network), or still being checked: it can be answered.
+  const ok = { ok: true, to: 'ana@nightmail.local' };
+  assert.deepEqual(replyTarget(unverified('senderNotFound'), DOMAIN), ok);
+  assert.deepEqual(replyTarget(received(ana, true, { senderVerified: false, senderChecking: true }), DOMAIN), ok);
 });
 
 const addr = (addrKey: string, display: string): AddressView => ({ addrKey, display, slot: { kind: 'mailbox', n: 0, j: 0 } as AddressView['slot'], name: null, createdAt: 0 });

@@ -6,9 +6,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   causes, compiledDir, dustFeeOf, indexedTime, inFlightOf, isNodeRejection, memoryPrivateStateProvider, nodeRejectionCode,
-  refusedByNode, sendPrepared, withArgs,
+  notSentToNode, refusedByNode, sendPrepared, withArgs,
 } from '../src/chain/midnight.ts';
 import { registryWitnesses } from '../src/chain/registry.ts';
+import { Stream } from 'effect';
+import { NodeClientError } from '@midnightntwrk/wallet-sdk/node-client/effect';
+import { RetryGate } from '../src/retry.ts';
+import { gatedEvents, watchedSubmission } from '../src/wallet/submission.ts';
 
 /** Fake wallet and indexer: each step can be made to fail. */
 function fakeCtx(o: { balance?: Error; submit?: Error | 'hang'; watch?: Error | 'hang'; status?: string } = {}) {
@@ -329,4 +333,35 @@ test('compiledDir requires the contract compiled with keys', () => {
   assert.throws(() => compiledDir('registry', root), /npm run compile -w contracts/);
   mkdirSync(path.join(root, 'contracts', 'managed', 'registry', 'keys'), { recursive: true });
   assert.equal(compiledDir('registry', root), path.join(root, 'contracts', 'managed', 'registry'));
+});
+
+/** What the wallet rejects with when the submission service fails with `error` (the real service, as in production). */
+async function rejectionOf(error: unknown, gateFirst = false): Promise<unknown> {
+  const gate = new RetryGate({ onGiveUp: () => {} });
+  if (gateFirst) gate.failed();
+  const submission = watchedSubmission(gatedEvents(() => Stream.fail(error), gate), async () => {});
+  return submission.service.submitTransaction({ serialize: () => new Uint8Array(1) }).then(() => assert.fail('should fail'), (e: unknown) => e);
+}
+
+test('sendPrepared: a node that could not be reached (connection or retry gate) is not-sent, and its DUST is released', async () => {
+  const unreachable = await rejectionOf(new NodeClientError.ConnectionError({ message: 'Could not connect' }));
+  const gated = await rejectionOf(new Error('never called'), true);
+  for (const rejection of [unreachable, gated, new AggregateError([unreachable, new Error('revert failed')])]) {
+    assert.equal(notSentToNode(rejection), true);
+    const ctx = fakeCtx({ submit: rejection as Error });
+    let released = 0;
+    ctx.wallet.facade.dust = { revertTransaction: async () => { released += 1; } };
+    const outcome = await sendPrepared(ctx, P);
+    assert.equal(outcome.status, 'not-sent');
+    assert.equal(released, 1, 'the reserved DUST is given back');
+  }
+});
+
+test('notSentToNode: only a ConnectionError of the submission service; anything that may have left the process is not', async () => {
+  const afterSend = await rejectionOf(new NodeClientError.TransactionProgressError({ message: 'no finality', txData: new Uint8Array(1) as never, desiredStage: 'Finalized' }));
+  assert.equal(notSentToNode(afterSend), false);
+  assert.equal((await sendPrepared(fakeCtx({ submit: afterSend as Error }), P)).status, 'unknown', 'may be in a block: never resent as not-sent');
+  assert.equal(notSentToNode(poolRefusal), false, 'a pool refusal stays rejected');
+  assert.equal(notSentToNode(tagged('ConnectionError', 'bare, not from the submission service')), false);
+  assert.equal(notSentToNode(new Error('WebSocket closed')), false);
 });

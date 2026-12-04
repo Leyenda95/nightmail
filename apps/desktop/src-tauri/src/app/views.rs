@@ -6,6 +6,7 @@ use ts_rs::TS;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::keys::KeyError;
+use crate::mail::e2e::SenderProblem;
 use crate::mail::parser::ParsedMessage;
 use crate::mail::parser::inline::InlineImage;
 use crate::mail::sync::SyncReport;
@@ -43,6 +44,10 @@ pub enum CoreError {
     BadConfig,
     /// Another live app instance has this profile open (`crate::instance`), so this one does not start the core.
     ProfileInUse,
+    /// The open profile's network (`account-network`) is there but cannot be read (damaged, unknown or not a plain
+    /// file), so the profile never opens: its network is not guessed. A missing file is not this (see
+    /// `accounts::read_network`). Only this profile is affected: the others still open.
+    ProfileUnreadable,
     /// The local database could not be opened or used.
     Storage,
     NotFound,
@@ -364,6 +369,36 @@ impl MessageQuery {
     }
 }
 
+/// Why the sender of an end-to-end message did not check out. All but `senderNotFound` are proof that the message is
+/// not what it says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub enum SenderProblemView {
+    /// A real message from that sender, signed for another address and passed on to this one.
+    WrongRecipient,
+    /// The sender's address is not in the registry, even after looking it up again: not proof of a forgery.
+    SenderNotFound,
+    /// The sender's address belongs to another key, or can never be the key the message names.
+    KeyMismatch,
+    /// The signature does not check out against the sender's key, or that key cannot sign.
+    BadSignature,
+    /// Its signed content could no longer be read when it was checked again.
+    Undecodable,
+}
+
+impl From<SenderProblem> for SenderProblemView {
+    fn from(problem: SenderProblem) -> Self {
+        match problem {
+            SenderProblem::WrongRecipient => Self::WrongRecipient,
+            SenderProblem::SenderNotFound => Self::SenderNotFound,
+            SenderProblem::KeyMismatch => Self::KeyMismatch,
+            SenderProblem::BadSignature => Self::BadSignature,
+            SenderProblem::Undecodable => Self::Undecodable,
+        }
+    }
+}
+
 /// A message in the list (no body).
 #[derive(Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -392,6 +427,9 @@ pub struct MessageView {
     /// Only with `e2e` and not `sender_verified`: the registry did not have the sender yet and it is still being looked
     /// up ("checking sender"). The verdict is not final.
     pub sender_checking: bool,
+    /// Only with `e2e`, not `sender_verified` and not `sender_checking`: why the sender did not check out. `null`
+    /// there is a message stored by an older version, whose reason was not kept: treat it as not authentic.
+    pub sender_problem: Option<SenderProblemView>,
 }
 
 impl std::fmt::Debug for MessageView {
@@ -417,6 +455,10 @@ impl From<&MessageSummary> for MessageView {
             e2e: m.e2e,
             sender_verified: m.sender_verified,
             sender_checking: m.e2e && !m.sender_verified && m.sender_checking,
+            sender_problem: m
+                .sender_problem
+                .filter(|_| m.e2e && !m.sender_verified && !m.sender_checking)
+                .map(SenderProblemView::from),
         }
     }
 }
@@ -751,6 +793,7 @@ mod tests {
             deleted: false,
             e2e: false,
             sender_verified: false,
+            sender_problem: None,
             sender_checking: false,
         }
     }
@@ -769,6 +812,32 @@ mod tests {
         // Never "checking" next to a final verdict, nor on SMTP mail.
         for settled in [MessageSummary { sender_verified: true, ..checking.clone() }, MessageSummary { e2e: false, ..checking }] {
             assert!(!MessageView::from(&settled).sender_checking);
+        }
+    }
+
+    #[test]
+    fn message_view_says_why_the_sender_did_not_check_out() {
+        let unverified = |problem| MessageSummary { e2e: true, sender_problem: problem, ..summary() };
+        for (problem, code) in [
+            (SenderProblem::WrongRecipient, "wrongRecipient"),
+            (SenderProblem::SenderNotFound, "senderNotFound"),
+            (SenderProblem::KeyMismatch, "keyMismatch"),
+            (SenderProblem::BadSignature, "badSignature"),
+            (SenderProblem::Undecodable, "undecodable"),
+        ] {
+            let json = serde_json::to_value(MessageView::from(&unverified(Some(problem)))).unwrap();
+            assert_eq!(json["senderProblem"], code);
+        }
+        // Stored before the reason was kept: `null`, which the UI reads as not authentic.
+        assert!(serde_json::to_value(MessageView::from(&unverified(None))).unwrap()["senderProblem"].is_null());
+        // No reason next to a verdict that has none: verified, still being checked, or not end-to-end mail.
+        let some = Some(SenderProblem::SenderNotFound);
+        for quiet in [
+            MessageSummary { sender_verified: true, ..unverified(some) },
+            MessageSummary { sender_checking: true, ..unverified(some) },
+            MessageSummary { e2e: false, ..unverified(some) },
+        ] {
+            assert_eq!(MessageView::from(&quiet).sender_problem, None);
         }
     }
 

@@ -202,6 +202,15 @@ fn profile_network(accounts: Option<&Accounts>) -> Option<Network> {
     }
 }
 
+/// The network to open the profile on, or `profileUnreadable` when its saved network cannot be read: the UI then says
+/// that this profile cannot be opened (not the "incomplete configuration" of `badConfig`), and the others still open.
+fn network_or_error(network: Option<Network>) -> Result<Network, CoreError> {
+    network.ok_or_else(|| {
+        log::error!("[app] the profile's network cannot be read ({})", accounts::NETWORK_FILE);
+        CoreError::ProfileUnreadable
+    })
+}
+
 /// The profile's Midnight, prepared for its network. A network that cannot be read is never guessed: no Midnight is
 /// started at all (and the app does not open), instead of one prepared for a network borrowed from elsewhere. The
 /// parameters it holds then are never sent, since it never starts.
@@ -226,13 +235,8 @@ pub(crate) fn open_profile(handle: &AppHandle, root: Option<PathBuf>, lock_wait:
     let network = profile_network(accounts.as_ref());
     let sidecar = Arc::new(sidecar_for(network));
     let show_accounts = accounts.as_ref().is_some_and(|a| accounts::take_show_accounts(a.root()));
-    let built = match network {
-        Some(network) => build_app(handle, network, Arc::clone(&sidecar), accounts.as_ref(), lock_wait),
-        None => {
-            log::error!("[app] the profile's network cannot be read ({})", accounts::NETWORK_FILE);
-            Err(CoreError::BadConfig)
-        }
-    };
+    let built = network_or_error(network)
+        .and_then(|network| build_app(handle, network, Arc::clone(&sidecar), accounts.as_ref(), lock_wait));
     let (app, profile_lock) = match built {
         Ok((core, lock)) => (Ok(core), Some(lock)),
         Err(e) => (Err(e), None),
@@ -387,6 +391,42 @@ mod tests {
         assert_eq!(profile_network(Some(&reopened)), None);
         // No accounts (release builds): the first-run network.
         assert_eq!(profile_network(None), Some(network::FIRST_RUN));
+    }
+
+    /// A damaged `account-network` gives its own error, not the "incomplete configuration" one; a missing one (a
+    /// profile from before that file, or a first run) is no damage at all: it opens on its usual network.
+    #[test]
+    fn a_damaged_network_file_is_its_own_error_and_a_missing_one_is_not_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let file = dir.path().join(accounts::NETWORK_FILE);
+        // Missing, without a seed (first run).
+        assert_eq!(network_or_error(profile_network(Some(&accounts))), Ok(network::FIRST_RUN));
+        // Missing, with a seed (a profile from before the file existed).
+        std::fs::write(dir.path().join(keys::SEED_FILE_NAME), b"seed").unwrap();
+        assert_eq!(network_or_error(profile_network(Some(&accounts))), Ok(network::LEGACY));
+        // Damaged (not text, an unknown network, a folder in its place): its own error, never `badConfig`.
+        std::fs::write(&file, b"\xff\xfe").unwrap();
+        assert_eq!(network_or_error(profile_network(Some(&accounts))), Err(CoreError::ProfileUnreadable));
+        std::fs::write(&file, b"mainnet").unwrap();
+        assert_eq!(network_or_error(profile_network(Some(&accounts))), Err(CoreError::ProfileUnreadable));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(network_or_error(profile_network(Some(&accounts))), Err(CoreError::ProfileUnreadable));
+        // A symlink to a valid network file is not followed: damaged too.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&file).unwrap();
+            let target = dir.path().join("elsewhere");
+            std::fs::write(&target, b"undeployed").unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            assert_eq!(network_or_error(profile_network(Some(&accounts))), Err(CoreError::ProfileUnreadable));
+            std::fs::remove_file(&file).unwrap();
+        }
+        // Damaged and without a seed: still its own error.
+        std::fs::remove_file(dir.path().join(keys::SEED_FILE_NAME)).unwrap();
+        std::fs::write(&file, b"mainnet").unwrap();
+        assert_eq!(network_or_error(profile_network(Some(&accounts))), Err(CoreError::ProfileUnreadable));
     }
 
     /// A network that cannot be read borrows none: no Midnight is started for it.

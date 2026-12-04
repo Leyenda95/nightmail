@@ -181,8 +181,8 @@ async function deployAndRecord({ c, name, dataDir, d, price }: Target, key: Sign
   const sent = await c.deploy(key, args, record);
   // An uncertain outcome (e.g. the connection dropped after sending) counts if the contract exists.
   if (sent.outcome.ok || (await c.exists(sent.address))) return sent.address;
-  if (sent.outcome.status === 'rejected') {
-    // The node refused it, so it will never land: it can be resent without waiting for expiry.
+  if (sent.outcome.status === 'rejected' || sent.outcome.status === 'not-sent') {
+    // The node refused it, or it never left this process: it will never land, so it can be resent without waiting.
     delete d.pending?.[name];
     save(dataDir, d);
   }

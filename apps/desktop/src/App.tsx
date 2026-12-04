@@ -12,7 +12,7 @@ import { Icon } from './components/Icon.tsx';
 import { Languages } from './components/Languages.tsx';
 import { LogoSymbol } from './components/Logo.tsx';
 import { Luz } from './components/Luz.tsx';
-import { describeError, isBadConfig, isBootFailure, isProfileInUse } from './errors.ts';
+import { describeError, isBadConfig, isBootFailure, isProfileInUse, isProfileUnreadable } from './errors.ts';
 import { t } from './i18n/index.ts';
 import { useLocale } from './i18n/locale.ts';
 import { onProfileOpened, QuietEntry } from './profileSwitch.ts';
@@ -26,13 +26,15 @@ type Load =
   | { kind: 'loading' }
   | { kind: 'badConfig' }
   | { kind: 'profileInUse' }
+  | { kind: 'profileUnreadable' }
   | { kind: 'error'; error: unknown; retriable: boolean }
   | { kind: 'ready'; status: AppStatus };
 
-/** What is painted when the core does not answer: the two causes that retrying does not fix have their own screen. */
+/** What is painted when the core does not answer: the causes that retrying does not fix have their own screen. */
 function failure(e: unknown): Load {
   if (isBadConfig(e)) return { kind: 'badConfig' };
   if (isProfileInUse(e)) return { kind: 'profileInUse' };
+  if (isProfileUnreadable(e)) return { kind: 'profileUnreadable' };
   // The core only fails to answer if it was not mounted at startup (disk or permissions when taking the profile):
   // retrying does not mount it again, the app must be reopened.
   return { kind: 'error', error: e, retriable: !isBootFailure(e) };
@@ -212,13 +214,23 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
         </Startup>
       );
     case 'badConfig':
-      // Incomplete configuration belongs to the open profile's network (a local profile with no local deployment, or
-      // a network that cannot be read): another profile, or a new one on another network, can still be opened.
+      // Incomplete configuration belongs to the open profile's network (a local profile with no local deployment):
+      // another profile, or a new one on another network, can still be opened.
       if (chooser) return chooserScreen;
       return (
         <Startup>
           <h1 className="nm-centro__titulo">{s.badConfigTitle}</h1>
           <p>{s.badConfigText}</p>
+          {chooseOther}
+        </Startup>
+      );
+    case 'profileUnreadable':
+      // The open profile's saved network is damaged: it never opens (its network is not guessed), the others do.
+      if (chooser) return chooserScreen;
+      return (
+        <Startup>
+          <h1 className="nm-centro__titulo">{s.profileUnreadableTitle}</h1>
+          <p>{s.profileUnreadableText}</p>
           {chooseOther}
         </Startup>
       );

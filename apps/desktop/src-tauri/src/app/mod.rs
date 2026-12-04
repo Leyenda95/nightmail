@@ -516,7 +516,7 @@ impl App {
         let (events, mut received) = mpsc::unbounded_channel();
         let session = Arc::new(Session {
             keys: Arc::new(keys),
-            sync: Arc::new(MailSync::new(client, Arc::clone(&store), self.config.sync)),
+            sync: Arc::new(MailSync::new(client, Arc::clone(&store), self.config.sync, &self.config.mail_domain)),
             outbox: Outbox::new(
                 MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), ClientConfig::default()),
                 Arc::clone(&store),

@@ -58,13 +58,13 @@ impl MailData {
         }
     }
 
-    fn received(&self, sender_verified: bool) -> ReceivedMail {
+    fn received(&self, sender_problem: Option<SenderProblem>) -> ReceivedMail {
         let mail = self.mail();
         ReceivedMail {
             message_id: mail.message_id,
             date: mail.date,
             sender: mail.sender.into(),
-            sender_verified,
+            sender_problem,
             recipient: mail.recipient.into(),
             subject: Zeroizing::new(self.subject.clone()),
             body: Zeroizing::new(self.body.clone()),
@@ -72,13 +72,27 @@ impl MailData {
     }
 }
 
-/// The directory as the chain gives it: a key only for a registered `addrKey` with its own full address text.
+/// The directory as the chain gives it: a key only for a registered `addrKey` with its own full address text; an
+/// address of our domain that is not registered at all may still be; anything else never checks out.
 fn directory(vectors: &Value) -> impl Fn(&[u8; 32], &str) -> SenderLookup + '_ {
     move |addr_key, address| {
-        Ok(items(&vectors["directory"])
-            .iter()
-            .find(|e| text(&e["addrKey"]) == hex::encode(addr_key) && text(&e["address"]) == address)
-            .map(|e| array(&e["authPublicKey"])))
+        let entries = items(&vectors["directory"]);
+        let found = entries.iter().find(|e| text(&e["address"]) == address);
+        Ok(match found {
+            Some(e) if text(&e["addrKey"]) == hex::encode(addr_key) => SenderRecord::Key(array(&e["authPublicKey"])),
+            None if address.ends_with("@nightmail.local") => SenderRecord::NotYetRegistered,
+            _ => SenderRecord::Refused,
+        })
+    }
+}
+
+/// Why each `unverified` vector does not check out with [`directory`] (by its name).
+fn expected_problem(name: &str) -> SenderProblem {
+    match name {
+        n if n.starts_with("signed for") => SenderProblem::WrongRecipient,
+        "sender not in the directory" => SenderProblem::SenderNotFound,
+        n if n.starts_with("sender addrKey") => SenderProblem::KeyMismatch,
+        _ => SenderProblem::BadSignature,
     }
 }
 
@@ -161,8 +175,8 @@ fn check_valid(v: &Value, vectors: &Value) {
     let stored = v.get("envelope").map_or(envelope, bytes);
     let enc_secret = array(&recipient["encSecretKey"]);
     let received = open_mail_envelope(&enc_secret, &stored, &mail.recipient, directory(vectors)).unwrap();
-    assert!(received.sender_verified, "{name}");
-    assert!(received == data.received(true), "{name}: fields");
+    assert!(received.sender_verified(), "{name}");
+    assert!(received == data.received(None), "{name}: fields");
 }
 
 #[test]
@@ -186,9 +200,16 @@ fn unverified_vectors_open_with_the_claimed_sender() {
         let plaintext = bytes(&v["plaintext"]);
         assert!(is_e2e_mail(&plaintext));
         let received = open_mail(&plaintext, &party(&me), directory(&vectors)).unwrap();
-        let expected = MailData::from_json(&v["mail"]).unwrap().received(false);
+        let problem = expected_problem(text(&v["name"]));
+        let expected = MailData::from_json(&v["mail"]).unwrap().received(Some(problem));
         assert_eq!(declared_sender(&plaintext), Ok(expected.sender.clone()), "{}", v["name"]);
+        assert_eq!(received.sender_problem, Some(problem), "{}", v["name"]);
         assert!(received == expected, "{}", v["name"]);
+    }
+    // Every reason is in the vectors.
+    let problems: Vec<_> = unverified.iter().map(|v| expected_problem(text(&v["name"]))).collect();
+    for problem in [SenderProblem::WrongRecipient, SenderProblem::SenderNotFound, SenderProblem::KeyMismatch] {
+        assert!(problems.contains(&problem), "{problem:?}");
     }
 }
 
@@ -216,7 +237,8 @@ fn a_mixed_order_key_gets_the_stored_verdict() {
     assert_eq!(verdicts, [true, false]);
     for (v, verified) in cases.iter().zip(verdicts) {
         let received = open_mail(&bytes(&v["plaintext"]), &party(&me), directory(&vectors)).unwrap();
-        assert!(received == MailData::from_json(&v["mail"]).unwrap().received(verified), "{}", v["name"]);
+        let problem = (!verified).then_some(SenderProblem::BadSignature);
+        assert!(received == MailData::from_json(&v["mail"]).unwrap().received(problem), "{}", v["name"]);
     }
 }
 
@@ -230,7 +252,8 @@ fn the_declared_sender_is_read_without_checking_the_signature() {
     // Same answer with a broken signature: nothing but the format is checked.
     *plaintext.last_mut().unwrap() ^= 1;
     assert_eq!(declared_sender(&plaintext), Ok(expected));
-    assert!(!open_mail(&plaintext, &data.mail().recipient, directory(&vectors)).unwrap().sender_verified);
+    let received = open_mail(&plaintext, &data.mail().recipient, directory(&vectors)).unwrap();
+    assert_eq!(received.sender_problem, Some(SenderProblem::BadSignature));
 }
 
 #[test]
@@ -242,7 +265,8 @@ fn a_resolver_that_cannot_answer_is_retried_later_not_unverified() {
     assert_eq!(open_mail(&plaintext, &me, unavailable).err(), Some(MailOpenError::SenderUnavailable));
     // Not asked when the mail was signed for someone else: that mail is unverified whatever the registry says.
     let someone_else = Party { addr_key: me.addr_key, address: "pepe@nightmail.local" };
-    assert!(!open_mail(&plaintext, &someone_else, unavailable).unwrap().sender_verified);
+    let received = open_mail(&plaintext, &someone_else, unavailable).unwrap();
+    assert_eq!(received.sender_problem, Some(SenderProblem::WrongRecipient));
     // The format is checked first: an invalid mail is invalid, not "try again".
     assert_eq!(open_mail(&plaintext[1..], &me, unavailable).err(), Some(MailOpenError::Invalid));
 }
@@ -317,7 +341,7 @@ fn seal_mail_uses_fresh_randomness_and_opens_verified() {
     assert_eq!(a[..2], [1, 1]);
     for envelope in [a, b] {
         let received = open_mail_envelope(&enc_secret, &envelope, &data.mail().recipient, directory(&vectors)).unwrap();
-        assert!(received == data.received(true));
+        assert!(received == data.received(None));
     }
 }
 
@@ -354,10 +378,10 @@ fn the_resolver_gets_the_claimed_sender_and_is_skipped_for_someone_else() {
         assert_eq!((*addr_key, address), (data.sender.0, data.sender.1.as_str()));
         directory(&vectors)(addr_key, address)
     };
-    assert!(open_mail(&plaintext, &data.mail().recipient, resolve).unwrap().sender_verified);
+    assert!(open_mail(&plaintext, &data.mail().recipient, resolve).unwrap().sender_verified());
     let someone_else = Party { addr_key: data.recipient.0, address: "pepe@nightmail.local" };
     let received = open_mail(&plaintext, &someone_else, resolve).unwrap();
-    assert!(!received.sender_verified);
+    assert_eq!(received.sender_problem, Some(SenderProblem::WrongRecipient));
     assert_eq!(received.sender.address, data.sender.1);
     assert_eq!(calls.get(), 1);
 }
@@ -367,8 +391,42 @@ fn a_resolver_returning_an_unusable_key_gives_not_verified() {
     let (data, seed, _) = sample();
     let plaintext = sign_mail(&seed, &data.mail()).unwrap();
     for key in [[0; 32], [0xff; 32]] {
-        assert!(!open_mail(&plaintext, &data.mail().recipient, |_, _| Ok(Some(key))).unwrap().sender_verified);
+        let received = open_mail(&plaintext, &data.mail().recipient, |_, _| Ok(SenderRecord::Key(key))).unwrap();
+        assert_eq!(received.sender_problem, Some(SenderProblem::BadSignature));
     }
+}
+
+/// Each answer of the registry gives its own reason, and only a key the signature checks against verifies.
+#[test]
+fn each_registry_answer_gives_its_own_verdict() {
+    let vectors = load("e2e-mail.json");
+    let (data, seed, _) = sample();
+    let plaintext = sign_mail(&seed, &data.mail()).unwrap();
+    let me = data.mail().recipient;
+    let real = array(&vectors["sender"]["authPublicKey"]);
+    let other = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    for (record, problem) in [
+        (SenderRecord::Key(real), None),
+        (SenderRecord::Key(other), Some(SenderProblem::BadSignature)),
+        (SenderRecord::NotYetRegistered, Some(SenderProblem::SenderNotFound)),
+        (SenderRecord::Refused, Some(SenderProblem::KeyMismatch)),
+    ] {
+        let received = open_mail(&plaintext, &me, |_, _| Ok(record)).unwrap();
+        assert_eq!(received.sender_problem, problem, "{record:?}");
+        assert_eq!(received.sender_verified(), problem.is_none());
+    }
+    // Signed for someone else: that reason wins, whatever the registry would say.
+    let someone_else = Party { addr_key: me.addr_key, address: "pepe@nightmail.local" };
+    let received = open_mail(&plaintext, &someone_else, |_, _| Ok(SenderRecord::Key(real))).unwrap();
+    assert_eq!(received.sender_problem, Some(SenderProblem::WrongRecipient));
+}
+
+#[test]
+fn sender_problem_codes_round_trip() {
+    for problem in SenderProblem::ALL {
+        assert_eq!(SenderProblem::from_code(problem.code()), Some(problem));
+    }
+    assert_eq!(SenderProblem::from_code("verified"), None);
 }
 
 #[test]
@@ -392,6 +450,6 @@ fn errors_and_debug_reveal_no_content() {
     assert_eq!(MailBuildError::Field(MailField::Subject).to_string(), "invalid mail field: subject");
     assert_eq!(MailBuildError::RecipientKey.to_string(), "unusable recipient key");
     let (data, _, _) = sample();
-    let debug = format!("{:?}", data.received(true));
+    let debug = format!("{:?}", data.received(None));
     assert!(!debug.contains(&data.subject) && !debug.contains("Hola"), "{debug}");
 }

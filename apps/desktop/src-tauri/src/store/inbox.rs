@@ -22,7 +22,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use zeroize::Zeroizing;
 
 use super::{Bytes32, LocalStore, NewMessage, Result, StoreError};
-use crate::mail::e2e::{MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH};
+use crate::mail::e2e::{MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, SenderProblem};
 
 /// What identifies a received e2e mail, besides its MIME.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,10 +31,17 @@ pub struct E2eMeta {
     pub sender_message_id: [u8; MESSAGE_ID_LENGTH],
     /// As the sender wrote it (Unix seconds, unverified): never shown as the arrival time.
     pub sender_date: u64,
-    pub sender_verified: bool,
+    /// `None`: the sender checked out. Otherwise why not (migration v9).
+    pub sender_problem: Option<SenderProblem>,
 }
 
-opaque_debug!(E2eMeta { sender_verified });
+opaque_debug!(E2eMeta { sender_problem });
+
+impl E2eMeta {
+    pub fn sender_verified(&self) -> bool {
+        self.sender_problem.is_none()
+    }
+}
 
 /// What [`LocalStore::insert_e2e_message`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +102,7 @@ pub enum SenderCheckSettled {
     Verified { replaced: usize },
     /// The sender checked out, but a verified copy was already stored: this one was removed.
     Duplicate,
-    /// The verdict stays unverified, for good.
+    /// The verdict stays unverified, for good, with its reason.
     Unverified,
     /// No check for that message (already settled, or the message was removed): nothing changed.
     Gone,
@@ -151,7 +158,7 @@ impl LocalStore {
     /// [`Self::insert_e2e_message`] for an unverified mail whose sender the registry did not have yet: if it is
     /// stored, it is with a sender check due at `check.next_at` (no lookups done yet since it arrived).
     pub fn insert_e2e_checking(&self, m: &NewMessage, e2e: &E2eMeta, check: NewSenderCheck<'_>) -> Result<E2eInsert> {
-        if e2e.sender_verified {
+        if e2e.sender_verified() {
             return Err(StoreError::Conflict);
         }
         if check.plaintext.len() > MAX_MAIL_LENGTH {
@@ -177,11 +184,11 @@ impl LocalStore {
                 drop_envelope(tx, &m.addr_key, &m.server_id)?;
                 return Ok(E2eInsert::Duplicate);
             }
-            let replaced = if e2e.sender_verified { remove_unverified_copies(tx, &key, None)? } else { 0 };
+            let replaced = if e2e.sender_verified() { remove_unverified_copies(tx, &key, None)? } else { 0 };
             tx.execute(
                 "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, from_addr, subject, sent_at,
-                   preview, e2e, sender_verified, sender_addr_key, sender_message_id, sender_date)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13)",
+                   preview, e2e, sender_verified, sender_addr_key, sender_message_id, sender_date, sender_problem)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     m.addr_key,
                     m.server_id,
@@ -192,10 +199,11 @@ impl LocalStore {
                     m.parsed.subject,
                     m.parsed.sent_at,
                     m.parsed.preview,
-                    e2e.sender_verified,
+                    e2e.sender_verified(),
                     e2e.sender_addr_key,
                     e2e.sender_message_id,
-                    sender_date
+                    sender_date,
+                    e2e.sender_problem.map(SenderProblem::code)
                 ],
             )?;
             let message_id = tx.last_insert_rowid();
@@ -236,17 +244,25 @@ impl LocalStore {
 
     /// Ends the sender check of a message with its final verdict, in one transaction. `plaintext` is the mail that was
     /// checked: only the check holding exactly it is ended, so a verdict never lands on another mail that took a freed
-    /// id. `verified` only from a real registry lookup whose key the mail's signature checked against. Verified, it
+    /// id. `problem` is `None` (verified) only from a real registry lookup whose key the mail's signature checked
+    /// against; otherwise it is kept as the reason the mail stays unverified. Verified, it
     /// follows the deduplication rules of a verified mail arriving: a verified copy already stored wins (this one is
     /// removed and its envelope remembered as dropped), otherwise the unverified copies with the same sender and id are
     /// removed and this one becomes verified, keeping what was done with it (read, starred…).
-    pub fn settle_sender_check(&self, message_id: i64, plaintext: &[u8], verified: bool) -> Result<SenderCheckSettled> {
+    pub fn settle_sender_check(
+        &self,
+        message_id: i64,
+        plaintext: &[u8],
+        problem: Option<SenderProblem>,
+    ) -> Result<SenderCheckSettled> {
         self.write(|tx| {
             let ended = "DELETE FROM sender_checks WHERE message_id = ?1 AND plaintext = ?2";
             if tx.execute(ended, params![message_id, plaintext])? == 0 {
                 return Ok(SenderCheckSettled::Gone);
             }
-            if !verified {
+            if let Some(problem) = problem {
+                let sql = "UPDATE messages SET sender_problem = ?2 WHERE id = ?1 AND e2e = 1 AND sender_verified = 0";
+                tx.execute(sql, params![message_id, problem.code()])?;
                 return Ok(SenderCheckSettled::Unverified);
             }
             let sql = "SELECT addr_key, server_id, sender_addr_key, sender_message_id FROM messages
@@ -262,7 +278,7 @@ impl LocalStore {
                 return Ok(SenderCheckSettled::Duplicate);
             }
             let replaced = remove_unverified_copies(tx, &key, Some(message_id))?;
-            tx.execute("UPDATE messages SET sender_verified = 1 WHERE id = ?1", [message_id])?;
+            tx.execute("UPDATE messages SET sender_verified = 1, sender_problem = NULL WHERE id = ?1", [message_id])?;
             Ok(SenderCheckSettled::Verified { replaced })
         })
     }

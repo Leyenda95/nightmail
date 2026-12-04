@@ -5,7 +5,8 @@
 // (`npm run operator-wallet`); without it they still start and retry. Anything that cannot be fixed without a config
 // change (an invalid value, a payer for another registry) is checked before the mail server opens.
 import { loadConfig, loadMailServerConfig, redactUrl } from '../config.ts';
-import { createLogger } from '../log.ts';
+import { createLogger, errorKind } from '../log.ts';
+import { GaveUpError, loadRetryPolicy } from '../retry.ts';
 import { indexerChain, startMailServer } from '../mail-server.ts';
 import { closeTogether, prepareOperatorServices, startOperatorServices } from '../operator-services.ts';
 import { installOutputRedaction } from '../redact.ts';
@@ -35,6 +36,19 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   });
 }
 
+const EX_GAVE_UP = 69; // as the payer (bin/operator-wallet.ts)
+// The registry sync stopped. GaveUpError: the indexer has not answered for the give-up time (retry.ts), exit 69.
+// Nothing restarts it (preprod services have `restart: "no"`): the operator starts it again by hand. Anything else is
+// unexpected: exit 1 with its message (stdout/stderr are redacted, see installOutputRedaction).
+const gaveUp = (error: unknown) => {
+  if (closing) return;
+  closing = true;
+  const gave = error instanceof GaveUpError;
+  log.warn(gave ? error.message : `the registry sync stopped, stopping: ${error instanceof Error ? `${error.name}: ${error.message}` : errorKind(error)}`);
+  void closeAll().then(() => process.exit(gave ? EX_GAVE_UP : 1));
+};
+
+const syncBackoff = loadRetryPolicy();
 const setup = await prepareOperatorServices({ dataDir: config.dataDir, registry: mail.registryAddress, log, env: process.env });
 // With the payer's early answer on, the relayer tells the mail server when an address may have just been created
 // (registry/settling.ts). With it off there is no window: unknown recipients are answered as before.
@@ -44,6 +58,8 @@ try {
     ...mail,
     chain: indexerChain(config.indexer, config.indexerWS, mail.registryAddress, stopChain.signal),
     log,
+    syncBackoff,
+    onSyncGaveUp: gaveUp,
     ...(inclusions && { settling: () => inclusions.settling() }),
   });
   closers.push(() => server.close());
@@ -55,6 +71,10 @@ try {
   });
   closers.push(() => services.close());
 } catch (error) {
-  await closeAll();
-  throw error;
+  if (error instanceof GaveUpError) {
+    gaveUp(error);
+  } else {
+    await closeAll();
+    throw error;
+  }
 }

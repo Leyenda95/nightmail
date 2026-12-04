@@ -75,6 +75,7 @@ export function ArchiveView({ nav, layout, hidden, archive, syncError, syncing, 
         label={t().screensMail.archive.listLabel}
         titleId={ARCHIVE_TITLE_ID}
         empty={archiveEmptyText()}
+        domain={domain}
       />
       {show.reader === 'hueco' && <div className="nm-lector">{some && <p className="nm-lector__hueco">{t().screensMail.screens.pickMessage}</p>}</div>}
       {show.reader === 'mensaje' && openId !== null && (

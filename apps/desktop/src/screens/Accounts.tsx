@@ -245,9 +245,10 @@ export function AccountChooser({
                   <span className="nm-cuenta__nombre">{row.name}</span>
                   {row.created !== null && <span className="nm-cuenta__fecha">{row.created}</span>}
                 </span>
-                {(row.network !== null || row.recent) && (
+                {(row.network !== null || row.unreadable || row.recent) && (
                   <span className="nm-cuenta__marcas">
                     {row.network !== null && <Tag>{row.network}</Tag>}
+                    {row.unreadable && <Tag tone="atencion">{s.unreadable}</Tag>}
                     {row.recent && <Tag>{s.recentlyUsed}</Tag>}
                   </span>
                 )}

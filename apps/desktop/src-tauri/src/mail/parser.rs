@@ -14,7 +14,7 @@
 //!   goes on a persistent poisoned list and is never parsed again; it is stored and shown without fields. A message
 //!   that crashes the parser therefore cannot crash it in a loop.
 //! - Sender, recipients, subject and attachment names are stripped of control characters, bidi controls and
-//!   invisibles (zero width, line separators, soft hyphen, tags), and trimmed.
+//!   invisibles (zero width, line separators, soft hyphen, Hangul fillers, tags), and trimmed.
 //!
 //! **Contract for the UI:**
 //! - `html` is returned as received, unsanitised. It may only be rendered in a sandboxed `iframe` (no
@@ -37,7 +37,8 @@
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use mail_parser::{Addr, Message, MessageParser, MessagePart, MimeHeaders};
+use mail_parser::{Addr, HeaderName, Message, MessageParser, MessagePart, MimeHeaders};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::store::{LocalStore, ParsedFields};
 
@@ -130,12 +131,19 @@ fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Invisibles that can disguise text: zero width, line and paragraph separators, soft hyphen, Mongolian vowel
-/// separator, BOM and Unicode tags.
+/// Invisibles that can disguise text: zero width, line and paragraph separators, soft hyphen, combining grapheme
+/// joiner, Hangul fillers, Khmer inherent vowels, Mongolian vowel separator, BOM and Unicode tags.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{3164}'
+            | '\u{FFA0}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200D}'
             | '\u{2028}'
@@ -283,6 +291,115 @@ pub fn parse(raw: &[u8]) -> Result<ParsedMessage, ParseError> {
 
 fn analyze(raw: &[u8], with_inline: bool) -> Result<ParsedMessage, ParseError> {
     guarded(|| if within_limits(raw) { full(raw, with_inline) } else { headers_only(raw) })
+}
+
+/// Headers that say who a message comes from or where replies go.
+fn names_a_sender(name: &HeaderName<'_>) -> bool {
+    matches!(
+        name,
+        HeaderName::From | HeaderName::Sender | HeaderName::ReplyTo | HeaderName::ResentFrom | HeaderName::ResentSender
+    )
+}
+
+/// Every address in the top-level `From`, `Sender`, `Reply-To`, `Resent-From` and `Resent-Sender` headers, each time
+/// they appear and every member of a group, cleaned like the shown sender (so invisibles cannot hide a domain). Display
+/// names are not addresses and are left out. Only the top-level header block is read, from at most the first
+/// [`MAX_HEADER_BYTES`] bytes (no MIME tree, so no circuit breaker is needed); an unreadable header gives none.
+pub fn claimed_senders(raw: &[u8]) -> Vec<String> {
+    let head = &raw[..raw.len().min(MAX_HEADER_BYTES)];
+    let read = || {
+        let Some(message) = MessageParser::default().parse_headers(head) else { return Vec::new() };
+        let values = message.headers().iter().filter(|header| names_a_sender(&header.name));
+        let addresses = values.filter_map(|header| header.value.as_address()).flat_map(|address| address.iter());
+        addresses.filter_map(Addr::address).map(clean).collect()
+    };
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or_default()
+}
+
+/// Format characters (general category Cf) and variation selectors: they draw nothing, so a domain is read without
+/// them. The same list is in `seal.ts`.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0600}'..='\u{0605}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Characters that look like a dot and that NFKC leaves as they are (or turns into U+3002).
+fn is_dot_lookalike(c: char) -> bool {
+    matches!(
+        c,
+        '\u{06D4}' | '\u{0701}' | '\u{0702}' | '\u{2024}' | '\u{2E3C}' | '\u{3002}' | '\u{FE52}' | '\u{FF0E}' | '\u{FF61}'
+    )
+}
+
+/// The Latin letter a Cyrillic, Greek or Latin lookalike passes for (the letter itself otherwise).
+fn latin_lookalike(c: char) -> char {
+    match c {
+        '\u{0430}' | '\u{03B1}' | '\u{0251}' => 'a',
+        '\u{0501}' => 'd',
+        '\u{0435}' | '\u{03B5}' => 'e',
+        '\u{0261}' => 'g',
+        '\u{04BB}' => 'h',
+        '\u{0456}' | '\u{0131}' | '\u{03B9}' | '\u{0269}' => 'i',
+        '\u{0458}' | '\u{0237}' => 'j',
+        '\u{043A}' | '\u{03BA}' => 'k',
+        '\u{04CF}' => 'l',
+        '\u{043F}' | '\u{03B7}' => 'n',
+        '\u{043E}' | '\u{03BF}' | '\u{03C3}' => 'o',
+        '\u{0440}' | '\u{03C1}' => 'p',
+        '\u{051B}' => 'q',
+        '\u{0455}' => 's',
+        '\u{0442}' | '\u{03C4}' => 't',
+        '\u{03C5}' => 'u',
+        '\u{03BD}' => 'v',
+        '\u{051D}' | '\u{03C9}' => 'w',
+        '\u{0445}' | '\u{03C7}' => 'x',
+        '\u{0443}' | '\u{03B3}' => 'y',
+        other => other,
+    }
+}
+
+/// A domain as it reads on screen: NFKC folded, dot lookalikes as dots, lower case, without invisibles, format
+/// characters, controls, `[`/`]` (domain literals), surrounding spaces or a final dot.
+fn read_domain(text: &str) -> String {
+    let hidden =
+        |c: char| c.is_control() || is_bidi_control(c) || is_invisible(c) || is_format(c) || c == '[' || c == ']';
+    let dots = text.nfkc().map(|c| if is_dot_lookalike(c) { '.' } else { c });
+    let shown = dots.filter(|&c| !hidden(c)).collect::<String>().to_lowercase();
+    shown.trim().trim_end_matches('.').to_string()
+}
+
+/// Whether `address` (`local@domain`) is at `domain` or at one of its subdomains, read as it shows on screen (see
+/// [`read_domain`]). A domain with any character outside ASCII also counts when, with lookalike letters taken as the
+/// Latin ones and everything outside `[a-z0-9.-]` dropped, it equals or ends with `domain`.
+pub fn at_domain(address: &str, domain: &str) -> bool {
+    let ours = read_domain(domain);
+    let address = address.nfkc().collect::<String>();
+    let Some((_, at)) = address.rsplit_once('@') else { return false };
+    let host = read_domain(at);
+    let under = host == ours || host.strip_suffix(ours.as_str()).is_some_and(|sub| sub.ends_with('.'));
+    let skeleton = || {
+        let letters = host.chars().map(latin_lookalike);
+        letters.filter(|&c| matches!(c, 'a'..='z' | '0'..='9' | '.' | '-')).collect::<String>()
+    };
+    !ours.is_empty() && (under || (!host.is_ascii() && skeleton().ends_with(ours.as_str())))
 }
 
 /// Path doing the parsing: each has its own mark and its own poisoned list.

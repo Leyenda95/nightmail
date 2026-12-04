@@ -16,17 +16,20 @@
 //! waiting this way is not downloaded again and does not hold the cursor back. If the registry answers that it does not
 //! have the sender, the mail is stored unverified and shown as "checking sender": it is looked up again
 //! `sender_checks` times, `sender_check_base` after it arrived and doubling, also at the start of later rounds, and
-//! only then is it unverified for good. These lookups are kept in the store, so they go on after a restart.
+//! only then is it unverified for good ("sender not found", softer than the other reasons, which are proof of a
+//! forgery: `e2e::SenderProblem`). These lookups are kept in the store, so they go on after a restart.
 //!
 //! In each pass:
 //! - anything already stored or skipped is not requested again (when relisting, `failed` ones are);
 //! - per message: download (at most its bucket) → open, parse (with the circuit breaker, [`parser::parse_once`]) and
 //!   store, all on one blocking thread;
 //! - **definitive** skips: cannot be opened (`undecryptable`), the server does not have it (`not-found`), larger than
-//!   its bucket (`too-large`). A transient failure (timeout, cut, 5xx…) only counts an attempt if the previous
-//!   counted one was more than `attempt_spacing` ago; at `max_attempts` it becomes `failed`, which is not
-//!   definitive: each session's relist retries it. `max_pending_in_a_row` consecutive transient failures stop the
-//!   address (something is wrong with the network or server; no point burning attempts);
+//!   its bucket (`too-large`), forged (`forged-sender`: not end-to-end mail, yet a `From`, `Sender`, `Reply-To`,
+//!   `Resent-From` or `Resent-Sender` address is at our mail domain or a subdomain of it; NightMail only ever sends
+//!   end-to-end mail, so it is dropped unseen and nobody is told). A transient failure (timeout, cut, 5xx…) only
+//!   counts an attempt if the previous counted one was more than `attempt_spacing` ago; at `max_attempts` it becomes
+//!   `failed`, which is not definitive: each session's relist retries it. `max_pending_in_a_row` consecutive
+//!   transient failures stop the address (something is wrong with the network or server; no point burning attempts);
 //! - the stored (monotonic) cursor and the relist progress only advance up to the last gap-free point;
 //! - a byte budget per address and round, and a round deadline.
 //!
@@ -45,7 +48,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::client::{ListedMessage, MAX_CURSOR, MailError, MailboxClient, MessagePage, Session, local_now};
 use super::directory::DirectoryError;
-use super::e2e::{Address, Party, is_e2e_mail};
+use super::e2e::{Address, Party, SenderProblem, is_e2e_mail};
 use super::inbox::{self, Arrival, SenderAnswer, SenderDirectory, Settled};
 use super::parser::{self, Breaker};
 use super::{random_below, random_between};
@@ -244,6 +247,8 @@ pub struct MailSync {
     /// Local Unix seconds for the dates and waits kept in the store: [`local_now`]. Tests give their own clock, so
     /// what is due does not depend on the system clock being stepped (a time sync) in the middle of a test.
     now: LocalClock,
+    /// Our mail domain (the network's): mail that is not end-to-end and claims to come from it is forged.
+    mail_domain: Arc<str>,
 }
 
 /// Fisher-Yates.
@@ -278,6 +283,8 @@ enum Kept {
     Stored(bool),
     /// Marked as an end-to-end mail, but neither that nor a MIME message the parser can read ([`inbox`]).
     Unparseable,
+    /// Not end-to-end mail, yet it claims to come from our mail domain ([`claims_our_domain`]): dropped unseen.
+    Forged,
     /// An end-to-end mail: its sender must be looked up before it is stored.
     E2e { plaintext: Zeroizing<Vec<u8>>, declared: Address },
     /// An end-to-end mail kept aside until its sender can be looked up.
@@ -289,7 +296,7 @@ enum Kept {
 fn keep_envelope(
     store: &LocalStore,
     secret: &[u8; 32],
-    addr_key: [u8; 32],
+    (addr_key, domain): ([u8; 32], &str),
     listed: &ListedMessage,
     envelope: Vec<u8>,
 ) -> crate::store::Result<Kept> {
@@ -301,17 +308,27 @@ fn keep_envelope(
     if inbox::is_unreadable_e2e(&raw) {
         return Ok(Kept::Unparseable);
     }
-    keep_mime(store, addr_key, listed, raw)
+    keep_mime(store, (addr_key, domain), listed, raw)
+}
+
+/// Whether a message that is not end-to-end mail names a sender at our mail `domain` or a subdomain of it. NightMail
+/// only sends end-to-end mail, so such a message is forged.
+fn claims_our_domain(raw: &[u8], domain: &str) -> bool {
+    parser::claimed_senders(raw).iter().any(|address| parser::at_domain(address, domain))
 }
 
 /// Parses (with the circuit breaker) and stores a MIME message, and forgets its failed attempts. A plaintext with the
-/// end-to-end marker that does not parse either is not stored ([`Kept::Unparseable`]).
+/// end-to-end marker that does not parse either is not stored ([`Kept::Unparseable`]), nor one that claims to come
+/// from our mail `domain` ([`Kept::Forged`]).
 fn keep_mime(
     store: &LocalStore,
-    addr_key: [u8; 32],
+    (addr_key, domain): ([u8; 32], &str),
     listed: &ListedMessage,
     mut raw: Zeroizing<Vec<u8>>,
 ) -> crate::store::Result<Kept> {
+    if claims_our_domain(&raw, domain) {
+        return Ok(Kept::Forged);
+    }
     // `raw` stays in `Zeroizing` until `NewMessage` is built, so it is wiped on drop if `parse_once` fails.
     let marker = [&addr_key[..], listed.id.as_bytes()].concat();
     let parsed = parser::parse_once(store, Breaker::Sync, &marker, &raw)?;
@@ -347,7 +364,7 @@ struct Due {
 /// blocking thread.
 fn keep_e2e(
     store: &LocalStore,
-    arrival: &Arrival,
+    (arrival, domain): (&Arrival, &str),
     listed: &ListedMessage,
     plaintext: Zeroizing<Vec<u8>>,
     (declared, answer): (&Address, SenderAnswer),
@@ -368,7 +385,7 @@ fn keep_e2e(
             Ok(Kept::Pending)
         }
         // `declared_sender` decoded it, so this does not happen; if it did, it is a MIME message like any other.
-        Settled::NotE2e => keep_mime(store, arrival.addr_key, listed, plaintext),
+        Settled::NotE2e => keep_mime(store, (arrival.addr_key, domain), listed, plaintext),
     }
 }
 
@@ -392,7 +409,7 @@ fn retry_e2e(
 
 /// A skip that is never retried.
 fn is_definitive(reason: SkipReason) -> bool {
-    matches!(reason, SkipReason::Undecryptable | SkipReason::TooLarge | SkipReason::NotFound)
+    matches!(reason, SkipReason::Undecryptable | SkipReason::TooLarge | SkipReason::NotFound | SkipReason::ForgedSender)
 }
 
 /// Of `ids`, those not to request: stored or skipped (when relisting, only definitive skips).
@@ -415,7 +432,9 @@ fn done_ids(
 }
 
 impl MailSync {
-    pub fn new(client: MailboxClient, store: Arc<LocalStore>, config: SyncConfig) -> Self {
+    /// `mail_domain` is the network's mail domain: mail that is not end-to-end and claims to come from it (or from a
+    /// subdomain) is dropped unseen.
+    pub fn new(client: MailboxClient, store: Arc<LocalStore>, config: SyncConfig, mail_domain: &str) -> Self {
         Self {
             client,
             store,
@@ -429,6 +448,7 @@ impl MailSync {
             stop_generation: AtomicU64::new(0),
             stop_notify: Notify::new(),
             now: Arc::new(local_now),
+            mail_domain: Arc::from(mail_domain),
         }
     }
 
@@ -714,18 +734,22 @@ impl MailSync {
     async fn keep(&self, pass: &mut Pass<'_>, listed: &ListedMessage, envelope: Vec<u8>) -> Result<Outcome, Halt> {
         let (addr_key, entry) = (pass.addr_key(), listed.clone());
         let secret = Zeroizing::new(*pass.target.keys.enc_secret);
-        let mut kept = self.store.with(move |store| keep_envelope(store, &secret, addr_key, &entry, envelope)).await?;
+        let domain = Arc::clone(&self.mail_domain);
+        let keeping = move |store: &LocalStore| keep_envelope(store, &secret, (addr_key, &domain), &entry, envelope);
+        let mut kept = self.store.with(keeping).await?;
         if let Kept::E2e { plaintext, declared } = kept {
             let answer = self.lookup(pass.round, &declared).await?;
             let arrival = arrival(pass.target, &listed.id, listed.received_at, listed.size);
-            let (entry, due) = (listed.clone(), self.due_after(1));
-            let keeping =
-                move |store: &LocalStore| keep_e2e(store, &arrival, &entry, plaintext, (&declared, answer), due);
+            let (entry, due, domain) = (listed.clone(), self.due_after(1), Arc::clone(&self.mail_domain));
+            let keeping = move |store: &LocalStore| {
+                keep_e2e(store, (&arrival, &domain), &entry, plaintext, (&declared, answer), due)
+            };
             kept = self.store.with(keeping).await?;
         }
         match kept {
             Kept::Undecryptable => self.skip(pass, listed, SkipReason::Undecryptable).await,
             Kept::Unparseable => self.skip(pass, listed, SkipReason::Unparseable).await,
+            Kept::Forged => self.skip(pass, listed, SkipReason::ForgedSender).await,
             Kept::Stored(new) => {
                 pass.report.stored += usize::from(new);
                 pass.report.fresh += usize::from(new && pass.fresh);
@@ -830,7 +854,8 @@ impl MailSync {
             };
             let Some(declared) = inbox::declared_sender(&plaintext) else {
                 // It decoded when it arrived; if a newer app reads it differently, it stays unverified.
-                self.store.with(move |store| store.settle_sender_check(id, &plaintext, false)).await?;
+                let problem = Some(SenderProblem::Undecodable);
+                self.store.with(move |store| store.settle_sender_check(id, &plaintext, problem)).await?;
                 continue;
             };
             let answer = self.lookup(round, &declared).await?;

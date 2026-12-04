@@ -3,7 +3,16 @@ import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { describeError, ERROR_CODES, errorParts, isBadConfig, isBootFailure, isProfileInUse, joinParts } from '../src/errors.ts';
+import {
+  describeError,
+  ERROR_CODES,
+  errorParts,
+  isBadConfig,
+  isBootFailure,
+  isProfileInUse,
+  isProfileUnreadable,
+  joinParts,
+} from '../src/errors.ts';
 import { senderAddress, formatDateTime, formatDust, formatNight, formatSize, recoveryFacts, seedWordCount, seedWords, slotKindName, slotLabel } from '../src/format.ts';
 import type { Progress } from '../src/bindings/Progress.ts';
 import type { WalletView } from '../src/bindings/WalletView.ts';
@@ -499,6 +508,19 @@ test('isProfileInUse and isBootFailure: which startup failures have their own sc
     assert.equal(isBootFailure(e), false, String(e));
     assert.equal(isProfileInUse(e), false, String(e));
   }
+});
+
+test('isProfileUnreadable: a damaged profile has its own screen, apart from "Configuración incompleta"', () => {
+  assert.equal(isProfileUnreadable({ code: 'profileUnreadable' }), true);
+  assert.equal(isBadConfig({ code: 'profileUnreadable' }), false);
+  assert.equal(isBootFailure({ code: 'profileUnreadable' }), false);
+  for (const e of [{ code: 'badConfig' }, { code: 'profileInUse' }, new Error('ipc'), undefined]) {
+    assert.equal(isProfileUnreadable(e), false, String(e));
+  }
+  assert.equal(
+    describeError({ code: 'profileUnreadable' }),
+    'No se ha podido leer la red de este perfil. Los demás perfiles no se ven afectados. Elige otro perfil.',
+  );
 });
 
 test('senderAddress: always the address', () => {

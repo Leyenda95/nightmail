@@ -75,6 +75,8 @@ COPY packages/midnight/src packages/midnight/src
 COPY apps/server/src apps/server/src
 COPY --from=contracts /app/contracts/managed contracts/managed
 COPY infra/backend/deploy.sh infra/backend/healthcheck.mjs infra/backend/receipt-key.mjs infra/backend/
+# Check run before the payer of the preprod server starts (infra/preprod/docker-compose.yml).
+COPY infra/preprod/precheck.mjs infra/preprod/
 # Mount points of the data volumes. A new volume takes this owner and mode (0700): the operator
 # folder holds private keys, and the server refuses to use it if others can read it.
 RUN mkdir -p .data/operator .data/server \

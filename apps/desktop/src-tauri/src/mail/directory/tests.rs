@@ -168,15 +168,20 @@ fn an_old_state_or_one_from_the_future_is_refused() {
 fn the_sender_resolver_answers_only_for_that_sender() {
     let (addr_key, auth) = (key(0xa1), auth_pk(0xa1));
     let address = "nube.verde.k7m2q9xa4b3c@nightmail.local";
-    let found = || Ok(Some(auth));
-    assert_eq!(sender_resolver(&addr_key, address, found())(&addr_key, address), Ok(Some(auth)));
-    assert_eq!(sender_resolver(&addr_key, address, found())(&key(0xa2), address), Ok(None));
-    assert_eq!(sender_resolver(&addr_key, address, found())(&addr_key, "juan@nightmail.local"), Ok(None));
-    assert_eq!(sender_resolver(&addr_key, address, Ok(None))(&addr_key, address), Ok(None));
+    let found = || Ok(SenderRecord::Key(auth));
+    let refused = Ok(SenderRecord::Refused);
+    assert_eq!(sender_resolver(&addr_key, address, found())(&addr_key, address), Ok(SenderRecord::Key(auth)));
+    assert_eq!(sender_resolver(&addr_key, address, found())(&key(0xa2), address), refused);
+    assert_eq!(sender_resolver(&addr_key, address, found())(&addr_key, "juan@nightmail.local"), refused);
+    // The registry's own "no" is passed on as it is: not yet there, or never.
+    for record in [SenderRecord::NotYetRegistered, SenderRecord::Refused] {
+        assert_eq!(sender_resolver(&addr_key, address, Ok(record))(&addr_key, address), Ok(record));
+        assert_eq!(sender_resolver(&addr_key, address, Ok(record))(&key(0xa2), address), refused);
+    }
     // A registry that could not answer: try again later, for that sender only.
     let stale = || Err(DirectoryError::RegistryStale);
     assert_eq!(sender_resolver(&addr_key, address, stale())(&addr_key, address), Err(SenderUnavailable));
-    assert_eq!(sender_resolver(&addr_key, address, stale())(&key(0xa2), address), Ok(None));
+    assert_eq!(sender_resolver(&addr_key, address, stale())(&key(0xa2), address), refused);
 }
 
 #[test]

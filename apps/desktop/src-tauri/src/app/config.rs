@@ -194,7 +194,7 @@ impl AppConfig {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::network::Servers;
+    use crate::network::{Servers, UNPUBLISHED};
 
     const R: &str = "0a739f66e79db0e112edf84dd6569ad674f2c60f6f116d72d2de37f14bf41587";
     const KEY: &str = "sha256:2fbf047edf2f486015d47830036fdf78399dee92327208228329e63403590892";
@@ -275,7 +275,7 @@ pub(crate) mod tests {
         assert_eq!((config.captcha_token.as_str(), config.card_token.as_str()), ("captcha", "card"));
     }
 
-    /// A network whose record is complete, as preprod will be once it is filled in.
+    /// A network whose record is complete, with example values (not the real preprod ones).
     pub(crate) const FILLED: NetworkSpec = NetworkSpec {
         network: Network::Preprod,
         registry: Some("0A739F66E79DB0E112EDF84DD6569AD674F2C60F6F116D72D2DE37F14BF41587"),
@@ -317,10 +317,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn preprod_opens_without_what_is_not_published_yet() {
+    fn preprod_opens_with_its_published_record() {
         // Even with the local deployment in the environment (the development scripts put it there): never mixed in.
         let key = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY), ("NIGHTMAIL_REGISTRY_ADDRESS", R)]);
         let config = AppConfig::new(Network::Preprod, "/p".into(), key, Some(&deployment(R))).unwrap();
+        assert_eq!(config.network, Network::Preprod);
+        let preprod = Network::Preprod.spec();
+        assert_eq!(config.contract.as_deref(), preprod.registry);
+        assert_eq!(config.issuer_key, preprod.issuer_receipt_key.and_then(parse_fingerprint));
+        let hosts = (config.mail_api.host(), config.issuer.host(), config.relayer.host());
+        let names =
+            ("correo.pruebas.nightmail-test.com", "emisor.pruebas.nightmail-test.com", "direcciones.pruebas.nightmail-test.com");
+        assert_eq!(hosts, names, "the mailbox API, the issuer and the relayer");
+        assert_eq!(config.mail_domain, "nightmail-test.com");
+        assert_eq!(config.test_token, None);
+        let contract = preprod.registry.unwrap();
+        assert_eq!(config.store_path(), PathBuf::from(format!("/p/networks/preprod/{contract}/mail.db")));
+    }
+
+    #[test]
+    fn a_network_opens_without_what_is_not_published_yet() {
+        // Even with the local deployment in the environment (the development scripts put it there): never mixed in.
+        let key = env_of(&[("NIGHTMAIL_ISSUER_RECEIPT_KEY", KEY), ("NIGHTMAIL_REGISTRY_ADDRESS", R)]);
+        let config = AppConfig::from_spec(&UNPUBLISHED, "/p".into(), key, Some(&deployment(R))).unwrap();
         assert_eq!(config.network, Network::Preprod);
         assert_eq!((config.contract.as_deref(), config.issuer_key), (None, None), "no contract and no issuer key yet");
         for server in [&config.mail_api, &config.issuer, &config.relayer] {

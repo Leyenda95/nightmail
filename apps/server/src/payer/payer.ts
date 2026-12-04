@@ -77,6 +77,8 @@ export class InvalidAddressError extends Error {}
 
 /** The NIGHT transfer was submitted but its result is unknown: it may be in a block, and it may hold DUST coins. */
 export class NightUnknownError extends Error {}
+/** The NIGHT transfer never left this process: the node could not be reached. It may be asked for again. */
+export class NightNotSentError extends Error {}
 
 export type PayerLimits = {
   /** Hard hourly DUST caps (base units), one for relay and one for issue. */
@@ -100,7 +102,7 @@ export type PayerError =
   | { error: 'invalid-tx' | 'no-contract' | 'id-conflict' | 'queue-full' | 'fee-over-cap' | 'stopping' | 'internal' }
   | { error: 'no-faucet' | 'invalid-address' | 'night-unknown' }
   | { error: 'not-relayable'; reason: RelayProblem }
-  | { error: 'dust-cap' | 'indexer-behind'; retryAfterS: number }
+  | { error: 'dust-cap' | 'indexer-behind' | 'node-unavailable'; retryAfterS: number }
   | { error: 'dust-unavailable'; transient: boolean; retryAfterS: number };
 
 /** `status`: the block status (SucceedEntirely, FailFallible...), or 'unknown' if sent with no known outcome. */
@@ -319,6 +321,7 @@ export class Payer {
         return { status: 'sent', txHash };
       } catch (e) {
         if (e instanceof InvalidAddressError) return { error: 'invalid-address' };
+        if (e instanceof NightNotSentError) return this.nodeUnavailable('night', describe(e.cause ?? e));
         if (!(e instanceof NightUnknownError)) throw e;
         this.lastUnknownAt = this.now();
         this.log.warn(`night: sent but the result is unknown: ${describe(e.cause ?? e)}`);
@@ -432,6 +435,7 @@ export class Payer {
     const hash = kind === 'relay' ? '' : `, tx ${sent.txHash}`;
     this.log.info(`${kind}: ${outcome.status}${hash}, ${Math.round(outcome.blockMs)} ms from submit to result`);
     if (outcome.status === 'rejected') return { status: 'rejected', code: nodeRejectionCode(outcome.error ?? '') };
+    if (outcome.status === 'not-sent') return this.nodeUnavailable(kind, outcome.error);
     this.account(kind, cap, outcome, sent);
     return { status: outcome.status, sent };
   }
@@ -472,6 +476,12 @@ export class Payer {
       this.lostFees.add(cause, sent.fee);
       this.log.warn(`lost fee: ${cause}, ${sent.fee} DUST units, tx ${sent.txHash} (the node log has the reason)`);
     }
+  }
+
+  /** The node did not answer, so nothing was sent (no fee, nothing in flight): the caller may try again later. */
+  private nodeUnavailable(kind: Kind | 'night', detail: string | undefined): PayerError {
+    this.log.warn(`${kind}: not sent, the node is not answering: ${detail ?? ''}`);
+    return { error: 'node-unavailable', retryAfterS: RETRY_AFTER_S };
   }
 
   private dustUnavailable(kind: Kind | 'night', detail: string | undefined): PayerError {

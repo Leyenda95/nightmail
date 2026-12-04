@@ -119,14 +119,24 @@ export default {
     reply: 'Reply',
     replyExternal: 'You can only reply to NightMail addresses.',
     replyUnknown: "You can't reply because the sender's address is unknown.",
+    replyForged: "You can't reply because this message is not authentic.",
     sealVerified: 'End-to-end encrypted · sender verified',
-    sealUnverifiedTitle: 'We could not verify who sent this message.',
-    sealUnverified:
-      'It arrived end-to-end encrypted, but the sending address is not in the NightMail registry. Treat it with caution.',
+    sealUnverifiedTitle: 'It was not possible to check who sent this message.',
+    sealUnverified: 'Its address is not in the registry.',
     sealVerifiedShort: 'End-to-end encrypted, sender verified',
     sealUnverifiedShort: 'End-to-end encrypted, sender not verified',
     sealChecking: 'Checking sender…',
     sealCheckingShort: 'End-to-end encrypted, checking sender',
+    sealForged: 'This message claims to come from NightMail, but it is not authentic.',
+    sealForgedDetail: 'NightMail always sends mail end-to-end encrypted and this one is not. Do not reply or open its links.',
+    sealForgedShort: 'Claims to come from NightMail but is not authentic',
+    sealNotAuthentic: 'This message is not authentic.',
+    sealNotAuthenticShort: 'End-to-end encrypted, but not authentic',
+    sealWrongRecipient:
+      'It is a real message from this sender, but it was addressed to someone else and another person passed it on to you.',
+    sealBadSignature: 'The signature does not match the address shown as the sender.',
+    sealUndecodable: 'Its signature can no longer be read, so there is no way to know who sent it.',
+    sealNotAuthenticUnknown: 'It cannot be confirmed that it was sent by the address shown as the sender.',
   },
   // screens/Compose.tsx
   compose: {

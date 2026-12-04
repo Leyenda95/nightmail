@@ -84,7 +84,9 @@ pub const LOCAL: NetworkSpec = NetworkSpec {
 };
 
 /// Midnight preprod through Blockfrost. Base addresses only: the Blockfrost key is added elsewhere and never stored
-/// here. Not filled in yet: the new deployment (registry), the issuer's key and the servers' addresses.
+/// here. The deployment and the servers are the preprod server's (`infra/preprod`): its registry
+/// (`.data/operator/preprod/contracts.json`), the fingerprint of its issuer's receipt key (if the server ever makes a
+/// new key, every app must be rebuilt) and the three names its Caddyfile serves.
 pub const PREPROD: NetworkSpec = NetworkSpec {
     network: Network::Preprod,
     midnight: MidnightEndpoints {
@@ -94,14 +96,28 @@ pub const PREPROD: NetworkSpec = NetworkSpec {
         proof_server: "http://127.0.0.1:6300",
         blockfrost_key: true,
     },
-    registry: None,
-    issuer_receipt_key: None,
+    registry: Some("e542c23883df32b115a200e6b4bc25c097f86b0c1853838f8cc739c46a35d2d1"),
+    issuer_receipt_key: Some("sha256:b59b683d613f5f71f4004876d28e9a25af51ca17a2e8041aca0b08d2237d63b4"),
     mail_domain: Some("nightmail-test.com"),
-    servers: Servers { mail_api: None, issuer: None, relayer: None },
+    servers: Servers {
+        mail_api: Some("https://correo.pruebas.nightmail-test.com"),
+        issuer: Some("https://emisor.pruebas.nightmail-test.com"),
+        relayer: Some("https://direcciones.pruebas.nightmail-test.com"),
+    },
     // Provisional: the same demo words as the local server, until the preprod server decides its own.
     issuer_tokens: DEMO_ISSUER_TOKENS,
     night_faucet: false,
     dev_overrides: false,
+};
+
+/// A network whose NightMail is not published yet: preprod as it was before its record was filled in (no contract, no
+/// issuer key, no server addresses). Only for tests, which keep covering how such a profile behaves.
+#[cfg(test)]
+pub(crate) const UNPUBLISHED: NetworkSpec = NetworkSpec {
+    registry: None,
+    issuer_receipt_key: None,
+    servers: Servers { mail_api: None, issuer: None, relayer: None },
+    ..PREPROD
 };
 
 /// The network of a profile with a seed and no network saved: every profile created before profiles saved their
@@ -248,6 +264,32 @@ mod tests {
         assert!(preprod.midnight.blockfrost_key, "the sidecar adds the key apart");
         assert!(!preprod.night_faucet, "no test NIGHT button outside the local network");
         assert!(!preprod.dev_overrides, "preprod only uses its record, as a release build would");
+    }
+
+    #[test]
+    fn preprod_points_to_the_published_deployment_and_servers() {
+        let preprod = Network::Preprod.spec();
+        assert_eq!(preprod.registry, Some("e542c23883df32b115a200e6b4bc25c097f86b0c1853838f8cc739c46a35d2d1"));
+        assert_eq!(
+            preprod.issuer_receipt_key,
+            Some("sha256:b59b683d613f5f71f4004876d28e9a25af51ca17a2e8041aca0b08d2237d63b4")
+        );
+        assert_eq!(preprod.mail_domain, Some("nightmail-test.com"));
+        let servers = preprod.servers;
+        assert_eq!(servers.mail_api, Some("https://correo.pruebas.nightmail-test.com"), "the mailbox API");
+        assert_eq!(servers.issuer, Some("https://emisor.pruebas.nightmail-test.com"), "the issuer");
+        assert_eq!(servers.relayer, Some("https://direcciones.pruebas.nightmail-test.com"), "the relayer");
+        let tokens = (preprod.issuer_tokens.captcha, preprod.issuer_tokens.card);
+        assert_eq!(tokens, ("nightmail-demo-captcha", "tok_nightmail_demo"), "the preprod server keeps the demo words");
+    }
+
+    #[test]
+    fn the_unpublished_test_network_is_preprod_without_its_deployment() {
+        assert_eq!(UNPUBLISHED.network, Network::Preprod);
+        assert_eq!((UNPUBLISHED.registry, UNPUBLISHED.issuer_receipt_key), (None, None));
+        assert_eq!(UNPUBLISHED.servers, Servers { mail_api: None, issuer: None, relayer: None });
+        assert_eq!(UNPUBLISHED.midnight, PREPROD.midnight);
+        assert_eq!(UNPUBLISHED.mail_domain, PREPROD.mail_domain);
     }
 
     #[test]

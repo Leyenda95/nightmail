@@ -5,13 +5,13 @@ import { NO_EXPIRY, Plan } from '@nightmail/midnight';
 import { Transaction } from '@midnightntwrk/ledger-v9';
 import { guaranteedOnly, relayProblem } from '../chain/relayable.ts';
 import { readRegistryAddress, type ServerConfig } from '../config.ts';
-import { openChain, refusedByNode, type Chain } from '../chain/midnight.ts';
+import { notSentToNode, openChain, refusedByNode, type Chain } from '../chain/midnight.ts';
 import { hasBonoLeaf, registryWitnesses, type RegistryPrivateState } from '../chain/registry.ts';
 import type { OperatorWallet } from '../wallet/operatorWallet.ts';
 import { parseUndeployedAddress, transferNight } from '../wallet/sendNight.ts';
 import { loadOrCreateSecret } from '../wallet/storage.ts';
 import {
-  InvalidAddressError, InvalidTransactionError, NightUnknownError, type NightPort, type PayerLog, type PayerPorts, type RegistryPort,
+  InvalidAddressError, InvalidTransactionError, NightNotSentError, NightUnknownError, type NightPort, type PayerLog, type PayerPorts, type RegistryPort,
 } from './payer.ts';
 
 /** The data dir doesn't match the chain (operator key, contract); restarting won't fix it. */
@@ -113,6 +113,7 @@ export function nightPort(wallet: OperatorWallet, transfer: typeof transferNight
       try {
         return await transfer(wallet, receiver, amount, () => { submitting = true; });
       } catch (e) {
+        if (submitting && notSentToNode(e)) throw new NightNotSentError('NIGHT transfer not sent: the node did not answer', { cause: e });
         if (submitting && !refusedByNode(e)) throw new NightUnknownError('NIGHT transfer submitted with no known result', { cause: e });
         throw e;
       }

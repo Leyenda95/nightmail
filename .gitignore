@@ -55,3 +55,11 @@ design/icons/README.md
 design/icons/preview.html
 design/icons/preview.png
 design/sounds/README.md
+
+# Operator key files must never be committed (they live in .data/operator/<network>)
+/seed
+/operator-sk
+/maintenance-key-*
+/wallet-state-*.json
+/lock.stale-*
+/backup-before-service.json

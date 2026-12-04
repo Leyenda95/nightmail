@@ -1,0 +1,180 @@
+# NightMail server on preprod, for a machine on the local network (a second PC). Unlike infra/backend it
+# runs no local chain and deploys nothing: it uses the preprod contracts already deployed, whose operator folder
+# (wallet seed, contract keys, contracts.json) is copied into the `nightmail-preprod-operator` volume by hand
+# (README.md, "Copy the operator keys").
+#
+#   proof-server  Midnight proof server, for the payer's own transactions (bonos). Not published.
+#   precheck      one-shot check before the payer starts (precheck.mjs): keys present and closed, contracts.json on
+#                 preprod, contracts of the image = deployed ones. Never deploys or writes keys.
+#   payer         operator wallet: pays the DUST of the issuer's bonos and of relayed transactions. Not published.
+#   server        mail server: mailbox API (8787), issuer (8788), relayer (8789). Not published: only through caddy.
+#                 Its SMTP port (2525) is not published either: no mail from outside.
+#   caddy         HTTPS on port 443 with Let's Encrypt certificates by the Cloudflare DNS challenge (Caddyfile).
+#
+# Every setting comes from infra/preprod/.env (copy of .env.example). Secrets are never in this folder: the
+# Blockfrost key file and the Cloudflare token file are mounted read-only from the paths given in .env.
+# Images are built beforehand (README.md): this file has no build step, so it also works with images loaded from a
+# file (docker load) on a machine without the source code.
+#
+# Nothing starts by itself: every service has `restart: "no"`, so neither a crash nor a restart of
+# the machine or of Docker starts anything again. The payer, which spends DUST, and the server, which follows preprod
+# through Blockfrost, run only when the operator starts them (README.md), and a crash cannot become a restart loop.
+#
+# Volumes (`docker compose down -v` would delete them, the operator keys included: never use -v here):
+#   nightmail-preprod-operator  operator folder (keys, wallet state, issuer database, payer socket)
+#   nightmail-preprod-server    mail server database (mailboxes, address index)
+#   nightmail-preprod-zk-params proof server parameters (downloaded once)
+#   nightmail-preprod-caddy     certificates and the ACME account
+
+name: nightmail-preprod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '5'
+
+x-backend: &backend
+  image: ${BACKEND_IMAGE:-nightmail-backend:preprod}
+  pull_policy: never
+  logging: *logging
+  volumes:
+    - operator:/app/.data/operator
+  secrets:
+    # The servers read the Blockfrost key from /app/.env (apps/server/src/config.ts), never from the environment.
+    - source: blockfrost
+      target: /app/.env
+  environment: &environment
+    NIGHTMAIL_NETWORK: preprod
+    NIGHTMAIL_PROOF_SERVER_URL: http://proof-server:6300
+    # Fingerprint of the contracts deployed on preprod on 2026-12-04 (verifier keys, as infra/backend/deploy.sh
+    # computes it). The precheck refuses an image compiled from other contract sources.
+    NIGHTMAIL_EXPECTED_CONTRACT_KEYS: e21c8f59ec7cb84a54cb6dc51a150a38e166589ca8d3e2ec238619efcf842539
+    NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER: ${NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER:-1}
+
+services:
+  proof-server:
+    # By tag: a digest may not survive `docker save`/`docker load`. The digest is checked on the Main PC when the image
+    # is pulled (README, step 1), and this machine never pulls it.
+    image: midnightntwrk/proof-server:9.0.2
+    pull_policy: never
+    container_name: nightmail-preprod-proof-server
+    logging: *logging
+    volumes:
+      - zk-params:/var/cache/midnight/zk-params
+    restart: 'no'
+
+  precheck:
+    <<: *backend
+    container_name: nightmail-preprod-precheck
+    # Runs again on every `docker compose up`. It accepts the lock of the running payer (host nightmail-payer).
+    command: ['node', 'infra/preprod/precheck.mjs']
+    restart: 'no'
+
+  payer:
+    <<: *backend
+    container_name: nightmail-preprod-payer
+    # Fixed host name: the wallet lock records its holder's host (packages/midnight/src/privateFiles.ts). Run
+    # commands next to it with `docker compose exec payer ...`, never `docker compose run payer`.
+    hostname: nightmail-payer
+    command: ['node', '--max-old-space-size=4096', 'apps/server/src/bin/operator-wallet.ts']
+    environment:
+      <<: *environment
+      NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR: ${NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR:-100}
+      NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR: ${NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR:-50}
+      NIGHTMAIL_PAYER_MAX_QUEUE: ${NIGHTMAIL_PAYER_MAX_QUEUE:-32}
+    depends_on:
+      precheck:
+        condition: service_completed_successfully
+      proof-server:
+        condition: service_started
+    # Never started again on its own: it spends DUST, so it runs only when started by hand. If it
+    # stops (an error, a hung wallet), it stays stopped until started again (README, "Every day").
+    restart: 'no'
+    # The payer waits up to 60 s for the operation in progress, then saves the wallet.
+    stop_grace_period: 90s
+    healthcheck:
+      test: ['CMD', 'node', 'infra/backend/healthcheck.mjs', 'payer']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # The first start catches up with preprod from the copied wallet state: it can take long.
+      start_period: 3h
+
+  server:
+    <<: *backend
+    container_name: nightmail-preprod-server
+    hostname: nightmail-server
+    command: ['node', 'apps/server/src/bin/mail-server.ts']
+    volumes:
+      - operator:/app/.data/operator
+      - server:/app/.data/server
+    environment:
+      <<: *environment
+      NIGHTMAIL_MAIL_DOMAIN: ${NIGHTMAIL_MAIL_DOMAIN:?set NIGHTMAIL_MAIL_DOMAIN in infra/preprod/.env}
+      # The origin the app uses for the mailbox API: its host is the one signed requests carry.
+      NIGHTMAIL_API_URL: https://correo.${PREPROD_BASE_DOMAIN:?set PREPROD_BASE_DOMAIN in infra/preprod/.env}
+      # Every interface inside the container; nothing is published, only caddy reaches it.
+      NIGHTMAIL_LISTEN_HOST: 0.0.0.0
+      # caddy sits in front of the three servers: the client address is the last X-Forwarded-For entry.
+      NIGHTMAIL_API_TRUSTED_PROXY: '1'
+      NIGHTMAIL_ISSUER_TRUSTED_PROXY: '1'
+      NIGHTMAIL_RELAYER_TRUSTED_PROXY: '1'
+      NIGHTMAIL_RELAYER_PER_IP_PER_HOUR: ${NIGHTMAIL_RELAYER_PER_IP_PER_HOUR:-20}
+      NIGHTMAIL_RELAYER_ATTEMPTS_PER_IP_PER_HOUR: ${NIGHTMAIL_RELAYER_ATTEMPTS_PER_IP_PER_HOUR:-60}
+      NIGHTMAIL_RELAYER_FAULTS_PER_IP_PER_HOUR: ${NIGHTMAIL_RELAYER_FAULTS_PER_IP_PER_HOUR:-3}
+    # `docker compose up -d server` waits here until the payer is healthy (its first catch-up can take long). The
+    # README starts the payer first and the server once the payer is ready, so no command waits for hours.
+    depends_on:
+      payer:
+        condition: service_healthy
+    # Never started again on its own: it follows preprod through Blockfrost.
+    restart: 'no'
+    stop_grace_period: 70s
+    healthcheck:
+      test: ['CMD', 'node', 'infra/backend/healthcheck.mjs', 'server']
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 1h
+
+  caddy:
+    image: ${CADDY_IMAGE:-nightmail-caddy:preprod}
+    pull_policy: never
+    container_name: nightmail-preprod-caddy
+    logging: *logging
+    # The token file holds the token alone; spaces and line ends (Notepad) are dropped. It reaches Caddy only
+    # through this process's environment, never through the compose file or `docker inspect`.
+    entrypoint: ['/bin/sh', '-c']
+    # ACME_EMAIL is optional: when set, it becomes Caddy's global `email` option (ACME_EMAIL_OPTION in the Caddyfile).
+    command:
+      - CF_API_TOKEN="$$(tr -d ' \r\n\t' < /run/secrets/cloudflare_token)" ACME_EMAIL_OPTION="$${ACME_EMAIL:+email $$ACME_EMAIL}" exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    environment:
+      PREPROD_BASE_DOMAIN: ${PREPROD_BASE_DOMAIN:?set PREPROD_BASE_DOMAIN in infra/preprod/.env}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    secrets:
+      - cloudflare_token
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    ports:
+      # Every interface of this machine: the other devices of the local network connect here. Nothing is opened on
+      # the router, so it is not reachable from the internet.
+      - '443:443'
+    restart: 'no'
+
+secrets:
+  blockfrost:
+    file: ${BLOCKFROST_ENV_FILE:?set BLOCKFROST_ENV_FILE in infra/preprod/.env}
+  cloudflare_token:
+    file: ${CLOUDFLARE_TOKEN_FILE:?set CLOUDFLARE_TOKEN_FILE in infra/preprod/.env}
+
+volumes:
+  operator:
+    name: nightmail-preprod-operator
+  server:
+    name: nightmail-preprod-server
+  zk-params:
+    name: nightmail-preprod-zk-params
+  caddy:
+    name: nightmail-preprod-caddy

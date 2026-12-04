@@ -21,6 +21,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::crypto::{is_usable_auth_public_key, is_usable_mailbox_public_key};
+pub use crate::mail::e2e::SenderRecord;
 use crate::mail::e2e::{SenderLookup, SenderUnavailable};
 use crate::orchestrator::addresses::alias_form;
 use crate::protocol::{AddressEntry, AddressKind};
@@ -265,53 +266,19 @@ impl fmt::Debug for Recipient {
     }
 }
 
-/// What the registry says about the sender a received mail declares (`Orchestrator::look_up_sender`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SenderRecord {
-    /// The declared address resolves to the declared `addrKey`: its `authPk`, to check the signature with.
-    Key([u8; 32]),
-    /// Not in the registry, but it could still appear there as declared: a NightMail address written as the registry
-    /// would write it and, for a mailbox, whose `addrKey` is the hash of its name. An address created a moment ago is
-    /// shown as ready before other apps can find it, so it is worth looking up again.
-    NotYetRegistered,
-    /// It can never check out as declared: registered to another `addrKey`, written differently, another domain, not
-    /// an address, a reserved name, a mailbox `addrKey` that is not its name's, or unusable keys. Final.
-    Refused,
-}
-
-impl SenderRecord {
-    /// The key, if any (what `e2e::open_mail` needs).
-    pub fn key(self) -> Option<[u8; 32]> {
-        match self {
-            Self::Key(key) => Some(key),
-            Self::NotYetRegistered | Self::Refused => None,
-        }
-    }
-}
-
-/// Leaves the key out of logs.
-impl fmt::Debug for SenderRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Key(_) => "Key(..)",
-            Self::NotYetRegistered => "NotYetRegistered",
-            Self::Refused => "Refused",
-        })
-    }
-}
-
 /// The `resolve_sender` argument of `e2e::open_mail` / `open_mail_envelope`, from the answer of
-/// `Orchestrator::resolve_sender` for the sender that the mail declares (`e2e::declared_sender`): the key only if it is
-/// asked about exactly that `addr_key` and `address`, and [`SenderUnavailable`] if the registry could not answer, so
-/// the mail is opened again later instead of being marked unverified.
+/// `Orchestrator::look_up_sender` for the sender that the mail declares (`e2e::declared_sender`): its record only if it
+/// is asked about exactly that `addr_key` and `address` (about anything else, [`SenderRecord::Refused`]), and
+/// [`SenderUnavailable`] if the registry could not answer, so the mail is opened again later instead of being marked
+/// unverified.
 pub fn sender_resolver<'a>(
     addr_key: &'a [u8; 32],
     address: &'a str,
-    answer: Result<Option<[u8; 32]>, DirectoryError>,
+    answer: Result<SenderRecord, DirectoryError>,
 ) -> impl FnOnce(&[u8; 32], &str) -> SenderLookup + 'a {
     move |asked_key, asked_address| {
         if asked_key != addr_key || asked_address != address {
-            return Ok(None);
+            return Ok(SenderRecord::Refused);
         }
         answer.map_err(|_| SenderUnavailable)
     }

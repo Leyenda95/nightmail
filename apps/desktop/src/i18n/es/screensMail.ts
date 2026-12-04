@@ -118,15 +118,28 @@ export default {
     reply: 'Responder',
     replyExternal: 'Solo se puede responder a direcciones de NightMail.',
     replyUnknown: 'No se puede responder porque no se conoce la dirección del remitente.',
+    replyForged: 'No se puede responder porque este correo no es auténtico.',
     sealVerified: 'Cifrado de punta a punta · remitente comprobado',
-    sealUnverifiedTitle: 'No se ha podido comprobar quién envía este mensaje.',
-    sealUnverified:
-      'Llegó cifrado de punta a punta, pero la dirección de origen no figura en el registro de NightMail. Trátalo con cautela.',
+    /** End-to-end mail whose sender is not in the registry, even after looking it up again: it can still be answered. */
+    sealUnverifiedTitle: 'No se ha podido comprobar quién envía este correo.',
+    sealUnverified: 'Su dirección no aparece en el registro.',
     sealVerifiedShort: 'Cifrado de punta a punta, remitente comprobado',
     sealUnverifiedShort: 'Cifrado de punta a punta, remitente sin comprobar',
     /** The registry did not have the sender yet (an address created a moment ago): it is being looked up again. */
     sealChecking: 'Comprobando remitente…',
     sealCheckingShort: 'Cifrado de punta a punta, comprobando remitente',
+    /** Not end-to-end mail, yet it claims to come from our mail domain: NightMail only sends end-to-end mail. */
+    sealForged: 'Este correo dice venir de NightMail, pero no es auténtico.',
+    sealForgedDetail: 'NightMail siempre envía el correo cifrado de punta a punta y este no lo está. No respondas ni abras sus enlaces.',
+    sealForgedShort: 'Dice venir de NightMail, pero no es auténtico',
+    /** End-to-end mail with proof that it is not what it says: a title and one line with the reason. */
+    sealNotAuthentic: 'Este correo no es auténtico.',
+    sealNotAuthenticShort: 'Cifrado de punta a punta, pero no es auténtico',
+    sealWrongRecipient:
+      'Es un correo real de este remitente, pero iba dirigido a otra persona y alguien te lo ha hecho llegar.',
+    sealBadSignature: 'La firma no corresponde a la dirección que aparece como remitente.',
+    sealUndecodable: 'Su firma ya no se puede leer, así que no hay forma de saber quién lo envió.',
+    sealNotAuthenticUnknown: 'No se puede confirmar que lo envíe la dirección que aparece como remitente.',
   },
   // screens/Compose.tsx: writing a message ("Nuevo mensaje" and "Responder").
   compose: {

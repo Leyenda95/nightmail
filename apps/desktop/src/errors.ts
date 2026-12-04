@@ -155,3 +155,8 @@ export function isBootFailure(e: unknown): boolean {
 export function isProfileInUse(e: unknown): boolean {
   return errorCode(e) === 'profileInUse';
 }
+
+/** Is the open profile's saved network damaged? Then it never opens, but the other profiles do (`accounts::read_network`). */
+export function isProfileUnreadable(e: unknown): boolean {
+  return errorCode(e) === 'profileUnreadable';
+}

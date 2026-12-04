@@ -294,7 +294,7 @@ async fn only_a_sender_that_may_still_be_registered_as_declared_is_worth_looking
 /// The receiving flow: decrypt, read the declared sender, look it up (asynchronous), verify with that answer.
 async fn open_as_the_app_does(h: &Harness, plaintext: &[u8], me: &Party<'_>) -> Result<ReceivedMail, MailOpenError> {
     let declared = declared_sender(plaintext)?;
-    let answer = h.orch.resolve_sender(&declared.addr_key, &declared.address).await;
+    let answer = h.orch.look_up_sender(&declared.addr_key, &declared.address).await;
     open_mail(plaintext, me, sender_resolver(&declared.addr_key, &declared.address, answer))
 }
 
@@ -328,11 +328,11 @@ async fn the_resolved_sender_verifies_the_vector_mail() {
     let envelope = bytes(&vectors["valid"][0]["envelope"]);
     let plaintext = open_envelope(&enc_secret, &envelope).unwrap();
     let declared = declared_sender(&plaintext).unwrap();
-    let key = h.orch.resolve_sender(&declared.addr_key, &declared.address).await;
-    assert_eq!(key, Ok(Some(array(&vectors["sender"]["authPublicKey"]))));
-    assert!(open_as_the_app_does(&h, &plaintext, &me).await.unwrap().sender_verified);
+    let key = h.orch.look_up_sender(&declared.addr_key, &declared.address).await;
+    assert_eq!(key, Ok(SenderRecord::Key(array(&vectors["sender"]["authPublicKey"]))));
+    assert!(open_as_the_app_does(&h, &plaintext, &me).await.unwrap().sender_verified());
     let resolver = sender_resolver(&declared.addr_key, &declared.address, key);
-    assert!(open_mail_envelope(&enc_secret, &envelope, &me, resolver).unwrap().sender_verified);
+    assert!(open_mail_envelope(&enc_secret, &envelope, &me, resolver).unwrap().sender_verified());
 
     let mut foreign = 0;
     for v in items(&vectors["unverified"]) {
@@ -344,12 +344,12 @@ async fn the_resolved_sender_verifies_the_vector_mail() {
             assert_eq!(key, Ok(None), "{}", v["name"]);
             foreign += 1;
         }
-        assert!(!open_as_the_app_does(&h, &plaintext, &me).await.unwrap().sender_verified, "{}", v["name"]);
+        assert!(!open_as_the_app_does(&h, &plaintext, &me).await.unwrap().sender_verified(), "{}", v["name"]);
     }
     assert!(foreign > 0, "a vector with a sender in another domain");
     for v in items(&vectors["mixedOrderKey"]) {
         let received = open_as_the_app_does(&h, &bytes(&v["plaintext"]), &me).await.unwrap();
-        assert_eq!(Some(received.sender_verified), v["senderVerified"].as_bool(), "{}", v["name"]);
+        assert_eq!(Some(received.sender_verified()), v["senderVerified"].as_bool(), "{}", v["name"]);
     }
 
     // The registry cannot answer: the mail is not "unverified", it is opened again later and then verifies.
@@ -357,5 +357,5 @@ async fn the_resolved_sender_verifies_the_vector_mail() {
     let retry = open_as_the_app_does(&h, &plaintext, &me).await;
     assert_eq!(retry.err(), Some(MailOpenError::SenderUnavailable));
     set(&h, |w| w.block_time_ms = (START + 121) * 1000);
-    assert!(open_as_the_app_does(&h, &plaintext, &me).await.unwrap().sender_verified);
+    assert!(open_as_the_app_does(&h, &plaintext, &me).await.unwrap().sender_verified());
 }

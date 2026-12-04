@@ -1,0 +1,57 @@
+# HTTPS in front of the preprod server (infra/preprod/docker-compose.yml). Three names, one per server, because the
+# app takes a bare origin for each (no path) and signs the host it calls:
+#   correo.<base>       mailbox API (mail server)   -> server:8787
+#   emisor.<base>       issuer (bonos)              -> server:8788
+#   direcciones.<base>  relayer (address creation)  -> server:8789
+# <base> is PREPROD_BASE_DOMAIN from infra/preprod/.env (pruebas.nightmail-test.com). Its DNS records point at
+# this machine's address on the local network, so only devices on the same network reach it.
+#
+# Certificates come from Let's Encrypt through the Cloudflare DNS challenge (no port open to the internet). The
+# Cloudflare token is read from a mounted file by the container's command and passed in CF_API_TOKEN.
+#
+# reverse_proxy keeps the Host header the client sent (Caddy's default, never overridden here): the mail server
+# checks signed requests against its own host. It also replaces X-Forwarded-For with the client address it sees
+# (incoming values are not trusted), and the servers take the last entry (NIGHTMAIL_*_TRUSTED_PROXY=1).
+
+{
+	# `email <address>` when ACME_EMAIL is set in .env (Let's Encrypt expiry warnings), nothing otherwise. Built by
+	# the container's command in docker-compose.yml.
+	{$ACME_EMAIL_OPTION}
+	# Only HTTPS is published (port 443); the HTTP redirect listener is not needed.
+	auto_https disable_redirects
+	# HTTP/1.1 and HTTP/2 over TCP only: HTTP/3 would need UDP 443, which is not published.
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Certificates by the DNS challenge; the challenge record is checked with a public resolver, not the local
+# network's one. No access log (it would record client addresses and paths) and no compression (keeps streamed
+# answers as they are).
+(server_defaults) {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 1.1.1.1 1.0.0.1
+	}
+	header -Server
+}
+
+{$PREPROD_BASE_DOMAIN} {
+	import server_defaults
+	respond "NightMail preprod test server" 200
+}
+
+correo.{$PREPROD_BASE_DOMAIN} {
+	import server_defaults
+	reverse_proxy server:8787
+}
+
+emisor.{$PREPROD_BASE_DOMAIN} {
+	import server_defaults
+	reverse_proxy server:8788
+}
+
+direcciones.{$PREPROD_BASE_DOMAIN} {
+	import server_defaults
+	reverse_proxy server:8789
+}

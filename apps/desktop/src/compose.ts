@@ -14,6 +14,7 @@ import type { IconName } from '@nightmail/icons';
 import { describeError } from './errors.ts';
 import { formatDateTime } from './format.ts';
 import { t } from './i18n/index.ts';
+import { senderOf, senderSeal, type SealFlags } from './seal.ts';
 
 /** Largest whole mail, signature included (`MAX_MAIL_LENGTH`): the same 25 MiB the server accepts. */
 export const MAIL_LIMIT = 25 * 1024 * 1024;
@@ -240,23 +241,22 @@ export function composeKey(e: ComposeKey): 'send' | 'cancel' | null {
   return null;
 }
 
-/** The address of a received message's sender: that inside `<...>` or the text itself (`null` if there is none). */
-export function senderOf(from: string | null): string | null {
-  const text = from?.trim() ?? '';
-  if (text === '') return null;
-  if (text.endsWith('>')) {
-    const open = text.lastIndexOf('<');
-    if (open !== -1) return text.slice(open + 1, -1).trim() || null;
-  }
-  return text;
-}
+export { senderOf };
+
+/** Why "Responder" does not work: another service (`external`), an address that cannot be read (`unknown`), or mail
+ *  that is not authentic (`forged`): it says it comes from NightMail without being end-to-end mail, or it is
+ *  end-to-end mail with proof that it is not what it says (`notAuthentic` seal). */
+export type ReplyBlocked = 'external' | 'unknown' | 'forged';
 
 /** Can a received message be answered? Only if its sender is a NightMail address (the one the reply goes to, in
- *  lowercase). Otherwise, why not: another service (`external`) or an address that cannot be read (`unknown`). */
-export type ReplyTarget = { ok: true; to: string } | { ok: false; reason: 'external' | 'unknown' };
+ *  lowercase), it came end to end (`e2e`, NightMail only sends end-to-end mail) and it is not proven false. A sender
+ *  still being checked, or only missing from the registry (`unverified`), can be answered. Otherwise, why not. */
+export type ReplyTarget = { ok: true; to: string } | { ok: false; reason: ReplyBlocked };
 
-export function replyTarget(from: string | null, domain: string | null): ReplyTarget {
-  const address = senderOf(from);
+export function replyTarget(message: SealFlags, domain: string | null): ReplyTarget {
+  const seal = senderSeal(message, domain);
+  if (seal === 'forged' || seal === 'notAuthentic') return { ok: false, reason: 'forged' };
+  const address = senderOf(message.from);
   if (address === null || domain === null) return { ok: false, reason: 'unknown' };
   const problem = recipientProblem(address, domain);
   if (problem === null) return { ok: true, to: address.toLowerCase() };
@@ -272,9 +272,10 @@ export interface ReplySeed {
 }
 
 /** Why "Responder" does not work, in the current language. */
-export function replyBlockedText(reason: 'external' | 'unknown'): string {
+export function replyBlockedText(reason: ReplyBlocked): string {
   const words = t().screensMail.reader;
-  return reason === 'external' ? words.replyExternal : words.replyUnknown;
+  const texts = { external: words.replyExternal, unknown: words.replyUnknown, forged: words.replyForged };
+  return texts[reason];
 }
 
 /** The subject of a reply: "Re: " in front, never twice ("Re: Re: ..."), with any capitals or spaces before the colon. */

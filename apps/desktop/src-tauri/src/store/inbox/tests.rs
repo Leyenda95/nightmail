@@ -4,11 +4,15 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::mail::e2e::SenderProblem;
 use crate::store::{
     Address, MessageFilter, MessageFlags, NewSentMessage, ParsedFields, SkipReason, SlotKind, StoreScope, schema,
 };
 
 const KEY: [u8; 32] = [7; 32];
+/// The verdicts a sender check ends with: verified, or the sender still not in the registry.
+const VERIFIED: Option<SenderProblem> = None;
+const NOT_FOUND: SenderProblem = SenderProblem::SenderNotFound;
 
 fn scope() -> StoreScope {
     StoreScope { network: "devnet".into(), contract: "c1".into() }
@@ -53,7 +57,8 @@ fn message(addr: u8, server_id: &str, subject: &str) -> NewMessage {
 
 /// Mail `id` from sender `sender`.
 fn meta(sender: u8, id: u8, verified: bool) -> E2eMeta {
-    E2eMeta { sender_addr_key: [sender; 32], sender_message_id: [id; 16], sender_date: 99, sender_verified: verified }
+    let sender_problem = (!verified).then_some(NOT_FOUND);
+    E2eMeta { sender_addr_key: [sender; 32], sender_message_id: [id; 16], sender_date: 99, sender_problem }
 }
 
 fn listed(store: &LocalStore) -> Vec<(String, bool, bool)> {
@@ -262,7 +267,7 @@ fn a_sender_that_checks_out_later_verifies_the_mail_in_place() {
     let fake = stored_id(s.insert_e2e_message(&message(1, "u1", "fake"), &meta(5, 1, false)).unwrap());
     stored_id(s.insert_e2e_message(&message(1, "o1", "other"), &meta(5, 2, false)).unwrap());
     s.set_flags(id, &MessageFlags { is_read: Some(true), starred: Some(true), ..MessageFlags::default() }).unwrap();
-    assert_eq!(s.settle_sender_check(id, SIGNED, true).unwrap(), SenderCheckSettled::Verified { replaced: 1 });
+    assert_eq!(s.settle_sender_check(id, SIGNED, VERIFIED).unwrap(), SenderCheckSettled::Verified { replaced: 1 });
     let real = s.get_message(id).unwrap().unwrap().summary;
     assert!(real.sender_verified && !real.sender_checking, "the same message, now verified");
     assert!(real.is_read && real.starred, "what was done with it stays");
@@ -271,7 +276,7 @@ fn a_sender_that_checks_out_later_verifies_the_mail_in_place() {
     assert!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap().is_empty());
     assert_eq!(known(&s, 1, &["c1", "u1"]), ["c1", "u1"]);
     // Settled once: a second answer changes nothing.
-    assert_eq!(s.settle_sender_check(id, SIGNED, false).unwrap(), SenderCheckSettled::Gone);
+    assert_eq!(s.settle_sender_check(id, SIGNED, Some(NOT_FOUND)).unwrap(), SenderCheckSettled::Gone);
     assert!(s.get_message(id).unwrap().unwrap().summary.sender_verified);
 }
 
@@ -285,13 +290,13 @@ fn a_mail_checked_out_late_gives_way_to_a_verified_copy() {
     assert_eq!(listed(&s), [("real".into(), true, true)]);
     // (SQLite may give the new message the freed id: the check must not carry over to it.)
     assert!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap().is_empty(), "its check went with it");
-    assert_eq!(s.settle_sender_check(id, SIGNED, true).unwrap(), SenderCheckSettled::Gone);
+    assert_eq!(s.settle_sender_check(id, SIGNED, VERIFIED).unwrap(), SenderCheckSettled::Gone);
     assert!(!is_checking(&s, stored_id(inserted)));
     // A copy being checked while a verified one is stored (stored as a duplicate before, so build it by hand): if it
     // checks out later, it is removed rather than shown twice.
     let other = checking(&s, "c2", "second", meta(6, 1, false), 0);
     s.conn().execute("UPDATE messages SET sender_addr_key = ?1 WHERE id = ?2", rusqlite::params![[5u8; 32], other]).unwrap();
-    assert_eq!(s.settle_sender_check(other, SIGNED, true).unwrap(), SenderCheckSettled::Duplicate);
+    assert_eq!(s.settle_sender_check(other, SIGNED, VERIFIED).unwrap(), SenderCheckSettled::Duplicate);
     assert!(s.get_message(other).unwrap().is_none());
     assert_eq!(listed(&s), [("real".into(), true, true)]);
     assert_eq!(known(&s, 1, &["c1", "c2", "v1"]), ["c1", "c2", "v1"], "none is downloaded again");
@@ -301,9 +306,10 @@ fn a_mail_checked_out_late_gives_way_to_a_verified_copy() {
 fn a_sender_still_missing_after_its_lookups_stays_unverified_for_good() {
     let (_dir, s) = fresh();
     let id = checking(&s, "c1", "forged", meta(5, 1, false), 0);
-    assert_eq!(s.settle_sender_check(id, SIGNED, false).unwrap(), SenderCheckSettled::Unverified);
+    assert_eq!(s.settle_sender_check(id, SIGNED, Some(NOT_FOUND)).unwrap(), SenderCheckSettled::Unverified);
     let summary = s.get_message(id).unwrap().unwrap().summary;
     assert!(summary.e2e && !summary.sender_verified && !summary.sender_checking);
+    assert_eq!(summary.sender_problem, Some(NOT_FOUND));
     assert!(s.sender_check_plaintext(id).unwrap().is_none(), "its plaintext is not kept");
     // Removing a message removes its check.
     let other = checking(&s, "c2", "x", meta(6, 1, false), 0);
@@ -317,7 +323,7 @@ fn a_verdict_only_lands_on_the_mail_that_was_checked() {
     let id = checking(&s, "c1", "x", meta(5, 1, false), 0);
     // Another mail under the same id (one removed meanwhile, its id reused): nothing changes.
     assert_eq!(s.delay_sender_check(id, b"another mail", 1, 99), Err(StoreError::NotFound));
-    assert_eq!(s.settle_sender_check(id, b"another mail", true).unwrap(), SenderCheckSettled::Gone);
+    assert_eq!(s.settle_sender_check(id, b"another mail", VERIFIED).unwrap(), SenderCheckSettled::Gone);
     let summary = s.get_message(id).unwrap().unwrap().summary;
     assert!(!summary.sender_verified && summary.sender_checking);
     assert_eq!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap()[0].attempts, 0);
@@ -334,7 +340,7 @@ fn abandoning_an_address_ends_the_sender_checks_of_its_mail() {
     assert!(s.sender_check_plaintext(id).unwrap().is_none(), "unverified for good, its plaintext dropped");
     assert!(s.due_sender_checks(&[1; 32], i64::MAX, u32::MAX).unwrap().is_empty());
     assert!(is_checking(&s, other), "another address's mail goes on");
-    assert_eq!(s.settle_sender_check(id, SIGNED, true).unwrap(), SenderCheckSettled::Gone);
+    assert_eq!(s.settle_sender_check(id, SIGNED, VERIFIED).unwrap(), SenderCheckSettled::Gone);
 }
 
 #[test]

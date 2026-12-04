@@ -61,6 +61,7 @@ const STATUS_OF: Record<PayerError['error'], number> = {
   'queue-full': 503,
   'dust-unavailable': 503,
   'indexer-behind': 503,
+  'node-unavailable': 503,
   stopping: 503,
   internal: 500,
 };

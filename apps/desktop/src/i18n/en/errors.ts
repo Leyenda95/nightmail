@@ -72,6 +72,11 @@ export default {
       null,
       'Use that window, or close it and open the app again.',
     ),
+    profileUnreadable: parts(
+      "This profile's network couldn't be read.",
+      'Your other profiles are not affected.',
+      'Choose another profile.',
+    ),
     storage: STORAGE,
     notFound: parts("That message couldn't be found.", null, 'Go back to the inbox.'),
     invalidInput: parts("That value isn't valid or is too long.", null, 'Fix it and try again.'),

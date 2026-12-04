@@ -63,7 +63,7 @@ async fn fixture_for(tb: TestBox, me: &str, config: SyncConfig) -> Fixture {
     let address = Address { addr_key: tb.addr_key, kind, n: 0, j: 0, display: me.into(), name: None, created_at: 1 };
     store.insert_address(&address).unwrap();
     let clock = TestClock::new();
-    let sync = MailSync::new(client_for(&server), store.clone(), config).with_clock(clock.source());
+    let sync = MailSync::new(client_for(&server), store.clone(), config, "nightmail.local").with_clock(clock.source());
     let directory = FakeDirectory::default();
     Fixture { _dir: dir, store, fake, server, sync, tb, me: me.into(), directory, clock }
 }
@@ -89,7 +89,8 @@ impl Fixture {
     /// A round of another app session on the same store.
     async fn run_new_session(&self) -> SyncReport {
         let config = self.sync.config;
-        let next = MailSync::new(client_for(&self.server), self.store.clone(), config).with_clock(self.clock.source());
+        let next = MailSync::new(client_for(&self.server), self.store.clone(), config, "nightmail.local")
+            .with_clock(self.clock.source());
         next.sync_all(&self.targets(), &self.directory).await.unwrap()
     }
 
@@ -236,7 +237,7 @@ async fn sender_checks_are_capped_per_round_so_new_mail_is_not_held_up() {
 async fn by_default_a_missing_sender_is_looked_up_for_some_ten_minutes() {
     let f = fixture(QUICK).await;
     let config = SyncConfig::default();
-    let sync = MailSync::new(client_for(&f.server), f.store.clone(), config);
+    let sync = MailSync::new(client_for(&f.server), f.store.clone(), config, "nightmail.local");
     // Each lookup is due `sender_check_wait(done)` after the one before (the first one: after arrival).
     let mut at = 0;
     let due: Vec<i64> = (0..config.sender_checks)

@@ -82,6 +82,12 @@ export default {
       null,
       'Usa esa ventana o ciérrala y vuelve a abrir la app.',
     ),
+    // Only from opening a profile (`network_or_error` in `lib.rs`): the other profiles are untouched on that path.
+    profileUnreadable: parts(
+      'No se ha podido leer la red de este perfil.',
+      'Los demás perfiles no se ven afectados.',
+      'Elige otro perfil.',
+    ),
     storage: STORAGE,
     notFound: parts('No se ha encontrado ese mensaje.', null, 'Vuelve a la bandeja.'),
     invalidInput: parts('Ese dato no es válido o es demasiado largo.', null, 'Corrígelo y vuelve a intentarlo.'),

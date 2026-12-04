@@ -427,6 +427,7 @@ fn summary_of(m: &NewMessage) -> MessageSummary {
         deleted: false,
         e2e: false,
         sender_verified: false,
+        sender_problem: None,
         sender_checking: false,
     }
 }
@@ -2210,4 +2211,87 @@ fn reconciling_from_the_chain_confirms_a_waiting_address() {
     let slot = s.get_slot(key()).unwrap().unwrap();
     s.reconcile_address(&slot, &named_mailbox(1), 40).unwrap();
     assert!(s.unconfirmed_addresses().unwrap().is_empty());
+}
+
+// ---------- forged-sender skips (migration v8) ----------
+
+#[test]
+fn migration_v8_keeps_the_skipped_messages_and_accepts_forged_senders() {
+    let dir = TempDir::new().unwrap();
+    {
+        let s = LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..7]).unwrap();
+        s.insert_address(&address(1)).unwrap();
+        s.mark_skipped(&[1; 32], "m1", SkipReason::TooLarge, 3).unwrap();
+        s.bump_message_attempt(&[1; 32], "m2", 4).unwrap();
+        let forged = s.conn().execute(
+            "INSERT INTO skipped_messages (addr_key, server_id, reason, last_at) VALUES (?1, 'm3', 'forged-sender', 1)",
+            params![[1u8; 32]],
+        );
+        assert!(forged.is_err(), "v7 does not know the reason");
+    }
+    let s = open_in(&dir);
+    assert_eq!(s.schema_version().unwrap(), CURRENT);
+    assert_eq!(s.skip_reason(&[1; 32], "m1").unwrap(), Some(SkipReason::TooLarge));
+    assert_eq!(s.bump_message_attempt(&[1; 32], "m2", 5).unwrap(), 2, "attempts kept");
+    s.mark_skipped(&[1; 32], "m3", SkipReason::ForgedSender, 6).unwrap();
+    assert_eq!(s.skip_reason(&[1; 32], "m3").unwrap(), Some(SkipReason::ForgedSender));
+    s.conn().execute("DELETE FROM addresses", []).unwrap();
+    assert!(!s.is_skipped(&[1; 32], "m1").unwrap(), "still cascades");
+}
+
+// ---------- reasons for an unverified sender (migration v9) ----------
+
+#[test]
+fn migration_v9_keeps_the_messages_and_leaves_old_unverified_mail_without_a_reason() {
+    use crate::mail::e2e::SenderProblem;
+    let dir = TempDir::new().unwrap();
+    let meta = |id: u8, sender_problem| E2eMeta {
+        sender_addr_key: [5; 32],
+        sender_message_id: [id; 16],
+        sender_date: 99,
+        sender_problem,
+    };
+    let (verified, unverified, plain) = {
+        let s = LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..8]).unwrap();
+        s.insert_address(&address(1)).unwrap();
+        // v8 has no column for the reason: write the rows as v8 did.
+        let insert = |server_id: &str, verified: bool| {
+            s.conn()
+                .execute(
+                    "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, e2e, sender_verified,
+                       sender_addr_key, sender_message_id, sender_date) VALUES (?1, ?2, 1, 1, x'', 1, ?3, ?4, ?5, 99)",
+                    params![[1u8; 32], server_id, verified, [5u8; 32], [u8::from(verified); 16]],
+                )
+                .unwrap();
+            s.conn().last_insert_rowid()
+        };
+        assert!(s.conn().prepare("SELECT sender_problem FROM messages").is_err(), "v8 has no reason");
+        let plain = s.insert_message(&message(1, "p", 5)).unwrap().unwrap();
+        (insert("v", true), insert("u", false), plain)
+    };
+    let s = open_in(&dir);
+    assert_eq!(s.schema_version().unwrap(), CURRENT);
+    let summary = |id| s.get_message(id).unwrap().unwrap().summary;
+    assert!(summary(verified).sender_verified && summary(verified).sender_problem.is_none());
+    let old = summary(unverified);
+    assert!(old.e2e && !old.sender_verified && old.sender_problem.is_none(), "legacy: no reason kept");
+    assert!(!summary(plain).e2e && summary(plain).sender_problem.is_none());
+    // New mail keeps its reason, every one of them.
+    for (i, problem) in SenderProblem::ALL.into_iter().enumerate() {
+        let id = u8::try_from(i).unwrap() + 10;
+        let inserted = s.insert_e2e_message(&message(1, &format!("n{id}"), 6), &meta(id, Some(problem))).unwrap();
+        let E2eInsert::Stored { id, .. } = inserted else { panic!("not stored: {inserted:?}") };
+        assert_eq!(summary(id).sender_problem, Some(problem));
+    }
+    // The schema refuses a reason on verified or plain mail, and an unknown one.
+    let set = |id: i64, code: &str| {
+        s.conn()
+            .execute("UPDATE messages SET sender_problem = ?1 WHERE id = ?2", params![code, id])
+            .map(drop)
+            .map_err(StoreError::from)
+    };
+    assert_eq!(set(verified, "bad-signature"), Err(StoreError::Db));
+    assert_eq!(set(plain, "bad-signature"), Err(StoreError::Db));
+    assert_eq!(set(unverified, "forged"), Err(StoreError::Db));
+    assert_eq!(set(unverified, "key-mismatch"), Ok(()));
 }

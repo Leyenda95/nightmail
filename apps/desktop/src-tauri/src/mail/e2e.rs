@@ -11,10 +11,10 @@
 //! ```text
 //! let plaintext = crypto::open_envelope(enc_secret, envelope)?;           // not `is_e2e_mail`: a MIME message
 //! let declared = e2e::declared_sender(&plaintext)?;                       // as written, not checked
-//! let answer = orchestrator.resolve_sender(&declared.addr_key, &declared.address).await;
+//! let answer = orchestrator.look_up_sender(&declared.addr_key, &declared.address).await;
 //! let resolver = directory::sender_resolver(&declared.addr_key, &declared.address, answer);
 //! match e2e::open_mail(&plaintext, &me, resolver) {
-//!     Ok(mail) => { /* store it with `mail.sender_verified` */ }
+//!     Ok(mail) => { /* store it with `mail.sender_problem` (`None`: verified) */ }
 //!     Err(MailOpenError::SenderUnavailable) => { /* keep the envelope and try again later */ }
 //!     Err(MailOpenError::Invalid) => { /* not a valid e2e mail */ }
 //! }
@@ -110,9 +110,81 @@ impl std::error::Error for MailOpenError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SenderUnavailable;
 
-/// What a sender resolver answers: `Ok(Some(authPk))` for a registered sender whose address is exactly the declared
-/// one, `Ok(None)` for anything else, `Err` if it cannot tell right now.
-pub type SenderLookup = Result<Option<[u8; 32]>, SenderUnavailable>;
+/// What the registry says about the sender a received mail declares (`Orchestrator::look_up_sender`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SenderRecord {
+    /// The declared address resolves to the declared `addrKey`: its `authPk`, to check the signature with.
+    Key([u8; 32]),
+    /// Not in the registry, but it could still appear there as declared: a NightMail address written as the registry
+    /// would write it and, for a mailbox, whose `addrKey` is the hash of its name. An address created a moment ago is
+    /// shown as ready before other apps can find it, so it is worth looking up again.
+    NotYetRegistered,
+    /// It can never check out as declared: registered to another `addrKey`, written differently, another domain, not
+    /// an address, a reserved name, a mailbox `addrKey` that is not its name's, or unusable keys. Final.
+    Refused,
+}
+
+impl SenderRecord {
+    /// The key, if any.
+    pub fn key(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::NotYetRegistered | Self::Refused => None,
+        }
+    }
+}
+
+/// Leaves the key out of logs.
+impl fmt::Debug for SenderRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Key(_) => "Key(..)",
+            Self::NotYetRegistered => "NotYetRegistered",
+            Self::Refused => "Refused",
+        })
+    }
+}
+
+/// What a sender resolver answers: [`SenderRecord`] for the declared sender, `Err` if it cannot tell right now.
+pub type SenderLookup = Result<SenderRecord, SenderUnavailable>;
+
+/// Why the sender of a received mail did not check out. Every one but [`Self::SenderNotFound`] is final proof that
+/// the mail is not what it says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderProblem {
+    /// Signed for another address: a real mail, re-sealed to us by someone else. The registry is not asked.
+    WrongRecipient,
+    /// The declared address is not in the registry (after every lookup), though it could still be registered as
+    /// declared. Not proof of forgery: a new address on a slow network looks the same.
+    SenderNotFound,
+    /// The declared address can never be the declared `addrKey`'s: registered to another key, or written as the
+    /// registry would never write it ([`SenderRecord::Refused`]).
+    KeyMismatch,
+    /// The registry has the sender, but the signature does not check out against its key, or the key is unusable.
+    BadSignature,
+    /// It decoded when it arrived, but no longer does when checked again (a later app reads it differently).
+    Undecodable,
+}
+
+impl SenderProblem {
+    pub const ALL: [Self; 5] =
+        [Self::WrongRecipient, Self::SenderNotFound, Self::KeyMismatch, Self::BadSignature, Self::Undecodable];
+
+    /// The code stored for it (`messages.sender_problem`, migration v9).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::WrongRecipient => "wrong-recipient",
+            Self::SenderNotFound => "sender-not-found",
+            Self::KeyMismatch => "key-mismatch",
+            Self::BadSignature => "bad-signature",
+            Self::Undecodable => "undecodable",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|problem| problem.code() == code)
+    }
+}
 
 /// An address as written in a mail: its `addrKey` and its text (`name@domain`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,10 +223,11 @@ pub struct ReceivedMail {
     /// Set by the sender and checked by nobody, even when the sender is verified: show and sort mail by the time it
     /// arrived, never by this.
     pub date: u64,
-    /// As written in the mail. Only `sender_verified` says whether it is true.
+    /// As written in the mail. Only `sender_problem` says whether it is true.
     pub sender: Address,
-    /// The signature is valid, by the key the chain has for `sender`, and the mail was signed for this address.
-    pub sender_verified: bool,
+    /// `None`: the signature is valid, by the key the chain has for `sender`, and the mail was signed for this
+    /// address. Otherwise why not.
+    pub sender_problem: Option<SenderProblem>,
     pub recipient: Address,
     /// Subject and body are wiped from memory when dropped: the subject is as private as the body.
     pub subject: Zeroizing<String>,
@@ -167,8 +240,15 @@ impl fmt::Debug for ReceivedMail {
         f.debug_struct("ReceivedMail")
             .field("message_id", &hex::encode(self.message_id))
             .field("sender", &self.sender.address)
-            .field("sender_verified", &self.sender_verified)
+            .field("sender_problem", &self.sender_problem)
             .finish_non_exhaustive()
+    }
+}
+
+impl ReceivedMail {
+    /// The sender checked out: no [`SenderProblem`].
+    pub fn sender_verified(&self) -> bool {
+        self.sender_problem.is_none()
     }
 }
 
@@ -404,26 +484,31 @@ pub fn declared_sender(plaintext: &[u8]) -> Result<Address, MailOpenError> {
 /// `mail::directory::sender_resolver` does all this.
 ///
 /// A mail that does not decode (unknown version, truncated, a field out of its limits) is [`MailOpenError::Invalid`];
-/// one that decodes but whose signature, sender or recipient do not check out comes back with
-/// `sender_verified: false`. If the resolver cannot answer, [`MailOpenError::SenderUnavailable`]: open it again later.
+/// one that decodes but whose signature, sender or recipient do not check out comes back with the
+/// [`SenderProblem`]. If the resolver cannot answer, [`MailOpenError::SenderUnavailable`]: open it again later.
 pub fn open_mail(
     plaintext: &[u8],
     me: &Party<'_>,
     resolve_sender: impl FnOnce(&[u8; 32], &str) -> SenderLookup,
 ) -> Result<ReceivedMail, MailOpenError> {
     let mail = decode(plaintext).ok_or(MailOpenError::Invalid)?;
-    let sender_verified = if mail.recipient == *me {
-        let key = resolve_sender(&mail.sender.addr_key, mail.sender.address)
+    let sender_problem = if mail.recipient == *me {
+        let record = resolve_sender(&mail.sender.addr_key, mail.sender.address)
             .map_err(|SenderUnavailable| MailOpenError::SenderUnavailable)?;
-        key.is_some_and(|key| verify(&key, mail.payload, &mail.signature))
+        match record {
+            SenderRecord::Key(key) if verify(&key, mail.payload, &mail.signature) => None,
+            SenderRecord::Key(_) => Some(SenderProblem::BadSignature),
+            SenderRecord::NotYetRegistered => Some(SenderProblem::SenderNotFound),
+            SenderRecord::Refused => Some(SenderProblem::KeyMismatch),
+        }
     } else {
-        false
+        Some(SenderProblem::WrongRecipient)
     };
     Ok(ReceivedMail {
         message_id: mail.message_id,
         date: mail.date,
         sender: mail.sender.into(),
-        sender_verified,
+        sender_problem,
         recipient: mail.recipient.into(),
         subject: Zeroizing::new(mail.subject.to_owned()),
         body: Zeroizing::new(mail.body.to_owned()),

@@ -41,8 +41,8 @@ test('each row: "Perfil N", its creation day, whether it is the open one and whe
   const rows = accountRows([account('main', 1, true), { ...account('ab'.repeat(16), 2), recent: true }]);
   const day = `Creado el ${formatDay(NOV_18)}`;
   assert.deepEqual(rows, [
-    { id: 'main', name: 'Perfil 1', created: day, current: true, recent: false, network: null },
-    { id: 'ab'.repeat(16), name: 'Perfil 2', created: day, current: false, recent: true, network: null },
+    { id: 'main', name: 'Perfil 1', created: day, current: true, recent: false, network: null, unreadable: false },
+    { id: 'ab'.repeat(16), name: 'Perfil 2', created: day, current: false, recent: true, network: null, unreadable: false },
   ]);
   assert.equal(rows[0]?.created, 'Creado el 18 nov 2026');
 });
@@ -68,10 +68,32 @@ test('a row says its network only when it is not the local one, so local profile
   const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
   assert.match(
     screen,
-    /<span className="nm-cuenta__marcas">\s*\{row\.network !== null && <Tag>\{row\.network\}<\/Tag>\}\s*\{row\.recent && <Tag>\{s\.recentlyUsed\}<\/Tag>\}/,
+    /<span className="nm-cuenta__marcas">\s*\{row\.network !== null && <Tag>\{row\.network\}<\/Tag>\}\s*\{row\.unreadable && <Tag tone="atencion">\{s\.unreadable\}<\/Tag>\}\s*\{row\.recent && <Tag>\{s\.recentlyUsed\}<\/Tag>\}/,
   );
   const css = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8');
   assert.match(css, /\.nm-cuenta__marcas \{ display: flex; flex: none;/);
+});
+
+test('a profile whose network cannot be read says "No se puede abrir" instead of looking like a local one', () => {
+  const rows = accountRows([
+    account('main', 1),
+    { ...account('ab'.repeat(16), 2), network: 'preprod' },
+    // The core gives `null` only for a damaged `account-network` (a missing one is the local or first-run network).
+    { ...account('cd'.repeat(16), 3), network: null },
+  ]);
+  assert.deepEqual(
+    rows.map((r) => r.unreadable),
+    [false, false, true],
+  );
+  assert.equal(DICTIONARIES.es.onboarding.accounts.unreadable, 'No se puede abrir');
+  assert.equal(DICTIONARIES.en.onboarding.accounts.unreadable, "Can't be opened");
+  // On the screen: the same tag as the others, in the attention tone, next to the network one.
+  const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /\(row\.network !== null \|\| row\.unreadable \|\| row\.recent\) && \(/);
+  assert.match(
+    screen,
+    /\{row\.network !== null && <Tag>\{row\.network\}<\/Tag>\}\s*\{row\.unreadable && <Tag tone="atencion">\{s\.unreadable\}<\/Tag>\}\s*\{row\.recent && <Tag>\{s\.recentlyUsed\}<\/Tag>\}/,
+  );
 });
 
 test('without a known creation day the row says nothing about it', () => {
@@ -494,11 +516,23 @@ test('a startup screen about the open profile alone has a way to another profile
   // error that "Reintentar" cannot fix. The same button and the same list screen, with the existing text.
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.match(app, /const chooseOther = \(\s*<button [^>]*onClick=\{\(\) => void showChooser\(true\)\}>\s*\{s\.chooseOther\}\s*<\/button>\s*\);/);
-  for (const kind of ['badConfig', 'profileInUse', 'error']) {
+  for (const kind of ['badConfig', 'profileInUse', 'profileUnreadable', 'error']) {
     const block = app.match(new RegExp(`case '${kind}':[\\s\\S]*?</Startup>`))?.[0] ?? '';
     assert.match(block, /if \(chooser\) return chooserScreen;/, kind);
     assert.match(block, /\{chooseOther\}|: \(\s*chooseOther\s*\)/, kind);
   }
+  // A damaged profile has its own screen, not the "Configuración incompleta" one.
+  const unreadable = app.match(/case 'profileUnreadable':[\s\S]*?<\/Startup>/)?.[0] ?? '';
+  assert.match(unreadable, /\{s\.profileUnreadableTitle\}[\s\S]*\{s\.profileUnreadableText\}/);
+  assert.doesNotMatch(unreadable, /badConfig/);
+  assert.match(app, /if \(isProfileUnreadable\(e\)\) return \{ kind: 'profileUnreadable' \};/);
+  const startup = DICTIONARIES.es.onboarding.startup;
+  assert.equal(startup.profileUnreadableTitle, 'No se puede abrir este perfil');
+  assert.equal(
+    startup.profileUnreadableText,
+    'No se ha podido leer la red de este perfil. Los demás perfiles no se ven afectados.',
+  );
+  assert.equal(DICTIONARIES.en.onboarding.startup.profileUnreadableTitle, "This profile can't be opened");
   // On the error screen only when there is no "Reintentar".
   assert.match(app, /\{load\.retriable \? \([\s\S]*?\{s\.retry\}\s*<\/button>\s*\) : \(\s*chooseOther\s*\)\}/);
 });

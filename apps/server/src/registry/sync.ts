@@ -5,8 +5,11 @@
 // Invariants (the first-registrant suffix rule in resolution.ts depends on them): never skip or merge a
 // block; if one cannot be read, retry with backoff without advancing. Index and height are saved together
 // after each block; resume starts at the saved height (indexer offsets are inclusive).
+// Retries follow the network policy (retry.ts): growing waits up to one attempt every 5 min, and after 1 h without an
+// answer `run` gives up (GaveUpError) so the process can stop instead of retrying forever.
 import type { RegistryAt, ResolutionIndex } from '@nightmail/midnight';
 import type { Logger } from '../log.ts';
+import { DEFAULT_RETRY_POLICY, durationText, GaveUpError, giveUpMessage, RetryClock, type RetryPolicy } from '../retry.ts';
 
 /** A contract action: the block holding its resulting state and the circuit called (null: deploy or maintenance). */
 export type ActionNotice = { height: number; hash: string; entryPoint: string | null };
@@ -48,9 +51,6 @@ export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export type Backoff = { initialMs: number; maxMs: number };
-const DEFAULT_BACKOFF: Backoff = { initialMs: 1000, maxMs: 30_000 };
-
 /** With no sign of life for this long, the sync is no longer healthy. Provisional default. */
 export const DEFAULT_STALE_AFTER_MS = 120_000;
 
@@ -64,7 +64,7 @@ export type RegistrySyncDeps = {
   source: ActionSource;
   fetchAt: FetchRegistryAt;
   log: Logger;
-  backoff?: Backoff;
+  backoff?: RetryPolicy;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** See `healthy`. */
   staleAfterMs?: number;
@@ -87,6 +87,10 @@ export class RegistrySync {
    * do not count. Only an advance clears it (a redelivery on resume is not one).
    */
   private stuck = false;
+  /** Height of the action whose processing failed last (while `stuck`). */
+  private stuckAt = -1;
+  /** Backoff and give-up clock of the running `run`. */
+  private retry: RetryClock | undefined;
 
   constructor(deps: RegistrySyncDeps) {
     this.deps = deps;
@@ -110,8 +114,11 @@ export class RegistrySync {
     return this.now() - this.lastGood <= this.staleAfterMs;
   }
 
+  /** A pong while no block is stuck: the indexer answers, so it is a success (resets the backoff and the clock). */
   private readonly alive = (): void => {
-    if (!this.stuck) this.lastGood = this.now();
+    if (this.stuck) return;
+    this.lastGood = this.now();
+    this.retry?.succeeded();
   };
 
   /** Processes an action and records the result for `healthy`: a failure marks it stuck, an advance clears that. */
@@ -121,6 +128,7 @@ export class RegistrySync {
       advanced = await this.process(notice);
     } catch (error) {
       this.stuck = true;
+      this.stuckAt = notice.height;
       throw error;
     }
     if (advanced) {
@@ -130,26 +138,41 @@ export class RegistrySync {
     return advanced;
   }
 
-  /** Follows the chain until the signal aborts. Retries if the subscription drops or anything fails. */
+  /**
+   * Follows the chain until the signal aborts. Retries if the subscription drops or anything fails, waiting longer
+   * each time. An advance, or a pong with no block stuck, is an answer (a redelivery on resume is not). Rejects with
+   * GaveUpError after `backoff.giveUpMs` without one.
+   */
   async run(signal: AbortSignal): Promise<void> {
-    const { initialMs, maxMs } = this.deps.backoff ?? DEFAULT_BACKOFF;
+    const policy = this.deps.backoff ?? DEFAULT_RETRY_POLICY;
     const wait = this.deps.sleep ?? sleep;
-    let delay = initialMs;
-    while (!signal.aborted) {
-      try {
-        for await (const notice of this.deps.source(Math.max(this.cursor, 0), signal, this.alive)) {
-          // Only an advance resets the backoff: on resume the indexer redelivers the last block, which
-          // is not progress.
-          if (await this.step(notice)) delay = initialMs;
+    const retry = new RetryClock(policy, this.now);
+    this.retry = retry;
+    try {
+      while (!signal.aborted) {
+        let failure: unknown;
+        try {
+          for await (const notice of this.deps.source(Math.max(this.cursor, 0), signal, this.alive)) {
+            if (await this.step(notice)) retry.succeeded();
+          }
+          this.deps.log.debug('registry sync: the subscription ended');
+        } catch (error) {
+          failure = error ?? new Error('unknown error');
         }
-        this.deps.log.debug('registry sync: the subscription ended');
-      } catch (error) {
+        if (signal.aborted) break;
+        const delay = retry.failed();
+        if (delay === null) {
+          // The indexer may be answering (pongs) while one block cannot be read: say which, not "no answer".
+          throw new GaveUpError(this.stuck
+            ? `registry sync: could not read block ${this.stuckAt} for ${durationText(policy.giveUpMs)}, stopping; start it again by hand`
+            : `registry sync: stuck at block ${this.cursor}, ${giveUpMessage('the indexer', policy.giveUpMs)}`);
+        }
         // Name and message only; errors on this path carry no user data.
-        if (!signal.aborted) this.deps.log.warn(`registry sync: stopped at block ${this.cursor}, retrying in ${delay} ms (${describe(error)})`);
+        if (failure !== undefined) this.deps.log.warn(`registry sync: stopped at block ${this.cursor}, retrying in ${delay} ms (${describe(failure)})`);
+        await wait(delay, signal);
       }
-      if (signal.aborted) break;
-      await wait(delay, signal);
-      delay = Math.min(delay * 2, maxMs);
+    } finally {
+      this.retry = undefined;
     }
   }
 

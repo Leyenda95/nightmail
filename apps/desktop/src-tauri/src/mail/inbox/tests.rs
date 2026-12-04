@@ -114,7 +114,7 @@ fn received(subject: &str, body: &str, verified: bool) -> ReceivedMail {
         message_id: [0xab; 16],
         date: 99,
         sender: Address { addr_key: [2; 32], address: "nube.verde.k7m2q9xa4b3c@nightmail.local".into() },
-        sender_verified: verified,
+        sender_problem: (!verified).then_some(SenderProblem::BadSignature),
         recipient: Address { addr_key: ME_KEY, address: ME.into() },
         subject: Zeroizing::new(subject.into()),
         body: Zeroizing::new(body.into()),
@@ -251,6 +251,18 @@ fn a_mail_that_does_not_check_out_is_stored_unverified() {
     let mut checking: Vec<_> = all.iter().map(|m| (m.server_id.as_str(), m.sender_checking)).collect();
     checking.sort();
     assert_eq!(checking, [("s0", true), ("s1", false), ("s2", false), ("s3", false)]);
+    // Each with its reason: only the first is not proof of a forgery (and is still being checked).
+    let mut problems: Vec<_> = all.iter().map(|m| (m.server_id.as_str(), m.sender_problem)).collect();
+    problems.sort_by(|a, b| a.0.cmp(b.0));
+    assert_eq!(
+        problems,
+        [
+            ("s0", Some(SenderProblem::SenderNotFound)),
+            ("s1", Some(SenderProblem::BadSignature)),
+            ("s2", Some(SenderProblem::KeyMismatch)),
+            ("s3", Some(SenderProblem::WrongRecipient)),
+        ]
+    );
     assert_eq!(store.due_sender_checks(&ME_KEY, 7209, u32::MAX).unwrap().len(), 0, "due at check_at");
     assert_eq!(store.due_sender_checks(&ME_KEY, 7210, u32::MAX).unwrap().len(), 1);
 }
@@ -274,6 +286,7 @@ fn a_forger_claiming_an_existing_address_is_unverified_at_once() {
         };
         let summary = store.get_message(id).unwrap().unwrap().summary;
         assert!(summary.e2e && !summary.sender_verified && !summary.sender_checking, "{i}");
+        assert_eq!(summary.sender_problem, Some(SenderProblem::KeyMismatch), "{i}");
     }
     assert!(store.due_sender_checks(&ME_KEY, i64::MAX, u32::MAX).unwrap().is_empty());
 }
@@ -321,6 +334,7 @@ fn a_new_sender_found_on_a_later_lookup_verifies_the_mail() {
     assert_eq!(recheck_with(&store, id, &directory, 2, false), verified);
     let settled = summary(&store, id);
     assert!(settled.sender_verified && !settled.sender_checking);
+    assert_eq!(settled.sender_problem, None, "no reason left on a verified mail");
 }
 
 #[test]
@@ -332,6 +346,7 @@ fn a_sender_never_found_or_with_another_key_ends_unverified() {
     assert_eq!(recheck_with(&store, id, &directory, 4, true), Rechecked::Settled(SenderCheckSettled::Unverified));
     let settled = summary(&store, id);
     assert!(settled.e2e && !settled.sender_verified && !settled.sender_checking);
+    assert_eq!(settled.sender_problem, Some(SenderProblem::SenderNotFound), "not found, not proof of a forgery");
     // A forger: the address appears in the registry, but with its real owner's key. Final at once, not verified.
     let forger = TestSender::new(3, "ana@nightmail.local");
     let id = stored_checking(&store, "c2", &forger.sign([8; 16], (ME_KEY, ME), "Hola", "x"), &directory);
@@ -339,6 +354,42 @@ fn a_sender_never_found_or_with_another_key_ends_unverified() {
     owner.register(&directory);
     assert_eq!(recheck_with(&store, id, &directory, 1, false), Rechecked::Settled(SenderCheckSettled::Unverified));
     assert!(!summary(&store, id).sender_verified);
+    assert_eq!(summary(&store, id).sender_problem, Some(SenderProblem::BadSignature));
+}
+
+#[test]
+fn a_mail_that_no_longer_decodes_when_checked_again_ends_undecodable() {
+    let (_dir, store) = store_with_me();
+    let ghost = TestSender::new(2, "fantasma@nightmail.local");
+    let plaintext = ghost.sign([7; 16], (ME_KEY, ME), "Hola", "x");
+    let declared = declared_sender(&plaintext).unwrap();
+    // What is kept to check it again no longer decodes (as if a later app read it differently).
+    let mut damaged = plaintext.clone();
+    damaged.truncate(damaged.len() - 1);
+    let message = NewMessage {
+        addr_key: ME_KEY,
+        server_id: "c1".into(),
+        received_at: 7200,
+        size_bucket: 4096,
+        raw: b"Subject: x\r\n\r\nx".to_vec(),
+        parsed: crate::store::ParsedFields::default(),
+    };
+    let meta = E2eMeta {
+        sender_addr_key: declared.addr_key,
+        sender_message_id: [7; 16],
+        sender_date: 99,
+        sender_problem: Some(SenderProblem::SenderNotFound),
+    };
+    let check = NewSenderCheck { plaintext: &damaged, next_at: 7210 };
+    let Ok(E2eInsert::Stored { id, .. }) = store.insert_e2e_checking(&message, &meta, check) else { panic!("not stored") };
+    assert!(summary(&store, id).sender_checking);
+    let me = Party { addr_key: ME_KEY, address: ME };
+    let answer = Ok(SenderRecord::NotYetRegistered);
+    let rechecked = recheck(&store, &me, id, &damaged, (&declared, answer), (1, 8000, false)).unwrap();
+    assert_eq!(rechecked, Rechecked::Settled(SenderCheckSettled::Unverified));
+    let settled = summary(&store, id);
+    assert!(!settled.sender_verified && !settled.sender_checking);
+    assert_eq!(settled.sender_problem, Some(SenderProblem::Undecodable));
 }
 
 #[test]

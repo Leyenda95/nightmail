@@ -14,6 +14,7 @@ import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config
 import { LedgerTransaction } from '@midnight-ntwrk/midnight-js-types';
 import { Transaction } from '@midnightntwrk/ledger-v9';
 import { classifySubmissionFailure } from '@midnightntwrk/wallet-sdk-capabilities/submission';
+import { Cause, Option, Runtime } from 'effect';
 import { REPO_ROOT, type ServerConfig } from '../config.ts';
 import type { OperatorWallet } from '../wallet/operatorWallet.ts';
 
@@ -315,6 +316,22 @@ export function refusedByNode(e: unknown): boolean {
   return classifySubmissionFailure(first)._tag === 'NotIncluded' && isNodeRejection(causes(first));
 }
 
+const tagOf = (value: unknown) => (typeof value === 'object' && value !== null ? (value as { _tag?: unknown })._tag : undefined);
+
+/**
+ * The submission never left this process: the node could not be reached. The submission service failed with a
+ * ConnectionError, which the node client only raises before sending (connecting, the readiness probe, or the retry
+ * gate of wallet/submission.ts); anything after the send is a SubmissionError or a Transaction*Error. The wallet
+ * classes it NotIncluded too. Read like `classifySubmissionFailure`: the SubmissionError bare or inside the
+ * FiberFailure `Effect.runPromise` rejects with, first in an AggregateError if the wallet also failed to release.
+ */
+export function notSentToNode(e: unknown): boolean {
+  const first = e instanceof AggregateError ? e.errors[0] : e;
+  const error = Runtime.isFiberFailure(first) ? Option.getOrUndefined(Cause.failureOption(first[Runtime.FiberFailureCauseId])) : first;
+  return tagOf(error) === 'SubmissionError' && tagOf((error as { cause?: unknown }).cause) === 'ConnectionError'
+    && classifySubmissionFailure(first)._tag === 'NotIncluded';
+}
+
 const BLOCK_WAIT_MS = 10 * 60_000;
 
 type BeforeSubmit = (finalized: unknown) => void | Promise<void>;
@@ -417,6 +434,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * - 'balance-error': the wallet could not balance or sign it (never left this process);
  * - 'record-error': `beforeSubmit` failed (never left this process);
  * - 'rejected': the node refused it before inclusion (no fee, no effects);
+ * - 'not-sent': the node could not be reached, so it never left this process (`notSentToNode`); its DUST is released;
  * - 'unknown': submitted but the result is unknown (connection drop, timeout): it may be in a block;
  * - the block status (SucceedEntirely, FailFallible…) when known.
  * `beforeSubmit` receives the signed tx right before submission (so it can be recorded).
@@ -449,6 +467,7 @@ export async function sendPrepared(
     // The wallet waits for 'Finalized' on a subscription that is not recreated on reconnect: without a limit it might never return.
     txId = await withTimeout(ctx.wallet.facade.submitTransaction(finalized as any), waitMs, 'submitTransaction');
   } catch (e) {
+    if (notSentToNode(e)) return fail('not-sent', await releaseDust(ctx.wallet, finalized, e));
     return refusedByNode(e) ? fail('rejected', await releaseDust(ctx.wallet, finalized, e)) : fail('unknown', e);
   } finally {
     unwatch();

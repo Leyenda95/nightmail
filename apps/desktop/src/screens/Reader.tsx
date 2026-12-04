@@ -9,7 +9,7 @@ import type { InlineImageView } from '../bindings/InlineImageView.ts';
 import type { MessageDetail } from '../bindings/MessageDetail.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
-import { replyBlockedText, replySubject, replyTarget, type ReplySeed } from '../compose.ts';
+import { replyBlockedText, replySubject, replyTarget, type ReplySeed, type ReplyTarget } from '../compose.ts';
 import { formatReceived, senderAddress } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { useLocale } from '../i18n/locale.ts';
@@ -18,7 +18,7 @@ import { extractTextLinks, type LinkList } from '../links.ts';
 import { READER_ENTRY, useEntrance } from '../motion.ts';
 import { classes } from '../pieces.ts';
 import { bodyKind, canToggle, focusTarget, usableText, type BodyKind } from '../reader.ts';
-import { senderSeal } from '../seal.ts';
+import { notAuthenticReason, senderSeal } from '../seal.ts';
 import { cleanToSrcDoc, sanitizeHtml } from '../sanitize.ts';
 import { Attachments } from './Attachments.tsx';
 import { ErrorAviso } from './common.tsx';
@@ -204,9 +204,11 @@ const QUIET = 'button button-small button-ghost-weak nm-btn';
 
 /** "Responder". Only a NightMail sender can be answered: otherwise the button is still there, marked as unavailable
  *  (`aria-disabled`, so it can still be reached with Tab) and it says why (tooltip and description). */
-function ReplyButton({ detail, domain, onReply }: { detail: MessageDetail; domain: string | null; onReply: (seed: ReplySeed) => void }) {
+function ReplyButton({ detail, live, domain, onReply }: { detail: MessageDetail; live: MessageDetail['summary'] | null; domain: string | null; onReply: (seed: ReplySeed) => void }) {
   const noteId = useId();
-  const target = replyTarget(detail.summary.from, domain);
+  // The same verdict the seal shows (`live`, from one `useLiveSeal`): a sender still being checked may end up proven false
+  // while the message is open. If the message is gone, there is nothing to answer.
+  const target: ReplyTarget = live ? replyTarget(live, domain) : { ok: false, reason: 'unknown' };
   const words = t().screensMail.reader;
   const blocked = target.ok === false ? replyBlockedText(target.reason) : null;
   return (
@@ -318,21 +320,24 @@ function isNotFound(error: unknown): boolean {
  * address was given up): then no seal is shown, and the list, refreshed by the same round, no longer has it. Any other
  * failure to read it is passing: the last seal known stays, and the next round reads it again.
  */
-function useLiveSeal(summary: MessageDetail['summary']): MessageDetail['summary'] | null {
-  const [current, setCurrent] = useState<MessageDetail['summary'] | null>(summary);
-  const checking = current !== null && senderSeal(current) === 'checking';
-  const id = summary.id;
+function useLiveSeal(summary: MessageDetail['summary'] | null): MessageDetail['summary'] | null {
+  type Summary = MessageDetail['summary'];
+  const [fresh, setFresh] = useState<{ id: Summary['id']; summary: Summary | null } | null>(null);
+  const id = summary?.id;
+  const current = fresh !== null && fresh.id === id ? fresh.summary : summary;
+  // Only end-to-end mail is ever being checked: our domain does not matter here.
+  const checking = current !== null && senderSeal(current, null) === 'checking';
   useEffect(() => {
-    if (!checking) return;
+    if (!checking || id === undefined) return;
     let stopped = false;
     const unlisten = listen<AppEvent>('nightmail', (event) => {
       if (event.payload.kind !== 'synced') return;
       api.getMessage(id).then(
         (detail) => {
-          if (!stopped) setCurrent(detail.summary);
+          if (!stopped) setFresh({ id, summary: detail.summary });
         },
         (error: unknown) => {
-          if (!stopped && isNotFound(error)) setCurrent(null);
+          if (!stopped && isNotFound(error)) setFresh({ id, summary: null });
         },
       );
     });
@@ -345,12 +350,25 @@ function useLiveSeal(summary: MessageDetail['summary']): MessageDetail['summary'
 }
 
 /** The sender seal: a quiet line if the sender was checked or is still being checked (an address created a moment
- *  ago), a sober notice if it arrived sealed but could not be checked, nothing for SMTP mail. */
-function SealNote({ summary }: { summary: MessageDetail['summary'] }) {
+ *  ago), a sober notice if it arrived sealed but its sender is not in the registry, a serious one if it is proven not
+ *  authentic (sealed, but sent to someone else or with a signature that does not match) or says it comes from
+ *  NightMail without being end-to-end mail (forged), nothing for other SMTP mail. */
+function SealNote({ live, domain }: { live: MessageDetail['summary'] | null; domain: string | null }) {
   const words = t().screensMail.reader;
-  const live = useLiveSeal(summary);
   if (live === null) return null;
-  const seal = senderSeal(live);
+  const seal = senderSeal(live, domain);
+  if (seal === 'forged') {
+    return (
+      <div className="nm-lector__aviso">
+        <Aviso tone="atencion">
+          <p>
+            <strong>{words.sealForged}</strong>
+          </p>
+          <p>{words.sealForgedDetail}</p>
+        </Aviso>
+      </div>
+    );
+  }
   if (seal === 'verified') {
     return (
       <p className="nm-lector__sello">
@@ -367,10 +385,22 @@ function SealNote({ summary }: { summary: MessageDetail['summary'] }) {
       </p>
     );
   }
-  if (seal === 'unverified') {
+  if (seal === 'notAuthentic') {
     return (
       <div className="nm-lector__aviso">
         <Aviso tone="atencion">
+          <p>
+            <strong>{words.sealNotAuthentic}</strong>
+          </p>
+          <p>{notAuthenticReason(live.senderProblem)}</p>
+        </Aviso>
+      </div>
+    );
+  }
+  if (seal === 'unverified') {
+    return (
+      <div className="nm-lector__aviso">
+        <Aviso tone="info">
           <p>
             <strong>{words.sealUnverifiedTitle}</strong>
           </p>
@@ -383,7 +413,7 @@ function SealNote({ summary }: { summary: MessageDetail['summary'] }) {
 }
 
 /** Subject and message details. Addresses go in monospace (rule of `format.ts`: the address is always shown). */
-function Header({ detail }: { detail: MessageDetail }) {
+function Header({ detail, live, domain }: { detail: MessageDetail; live: MessageDetail['summary'] | null; domain: string | null }) {
   const { from, subject, receivedAt } = detail.summary;
   const words = t().screensMail.reader;
   return (
@@ -405,7 +435,7 @@ function Header({ detail }: { detail: MessageDetail }) {
         <dt>{words.received}</dt>
         <dd>{formatReceived(receivedAt)}</dd>
       </dl>
-      <SealNote summary={detail.summary} />
+      <SealNote live={live} domain={domain} />
     </header>
   );
 }
@@ -495,6 +525,7 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
   const { detail, failed, error, mark } = useMessage({ id, onChanged, onGone });
   const [asText, setAsText] = useState(false);
   const view = useView(detail, asText);
+  const live = useLiveSeal(detail?.summary ?? null);
   const { lector, setBody } = useReaderFocus(view.kind);
   const [confirming, setConfirming] = useState(false);
   const entrance = useEntrance(READER_ENTRY);
@@ -512,8 +543,8 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
       tabIndex={-1}
       onAnimationEnd={entrance.onAnimationEnd}
     >
-      <Bar reply={detail && <ReplyButton detail={detail} domain={domain} onReply={onReply} />} loaded={detail !== null || failed} archived={archived} toggle={view.toggle} asText={asText} onMark={mark} onDelete={() => setConfirming(true)} onToggle={() => setAsText((v) => !v)} backToList={backToList} onClose={onClose} />
-      {detail && <Header detail={detail} />}
+      <Bar reply={detail && <ReplyButton detail={detail} live={live} domain={domain} onReply={onReply} />} loaded={detail !== null || failed} archived={archived} toggle={view.toggle} asText={asText} onMark={mark} onDelete={() => setConfirming(true)} onToggle={() => setAsText((v) => !v)} backToList={backToList} onClose={onClose} />
+      {detail && <Header detail={detail} live={live} domain={domain} />}
       {detail && view.kind !== 'ilegible' && <DevNotice />}
       <RemoteImagesNote count={view.remoteImages} />
       <Notices error={error} truncated={detail?.truncated ?? false} />

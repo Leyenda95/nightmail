@@ -19,7 +19,8 @@ import { MailboxStore } from './mailbox/store.ts';
 import { AddressDirectory } from './registry/directory.ts';
 import { contractActionSource, httpGraphQL } from './registry/indexer.ts';
 import { RegistryStore } from './registry/store.ts';
-import { type ActionSource, type Backoff, RegistrySync, waitForHead } from './registry/sync.ts';
+import { type ActionSource, RegistrySync, waitForHead } from './registry/sync.ts';
+import type { RetryPolicy } from './retry.ts';
 import { createSmtpServer, type IngressLimits } from './smtp/ingress.ts';
 import { compact, type Database, openDatabase } from './storage/db.ts';
 
@@ -59,7 +60,13 @@ export type MailServerOptions = {
   /** A trusted proxy sits in front of the API: its per-IP limits use the last X-Forwarded-For entry (off by default). */
   trustedProxy?: boolean;
   quotaBytes?: number;
-  syncBackoff?: Backoff;
+  /** Retries of the registry sync (retry.ts). */
+  syncBackoff?: RetryPolicy;
+  /**
+   * Called if the sync gives up once the server is running (GaveUpError: no answer from the indexer for the give-up
+   * time): the process should stop. During startup `startMailServer` rejects with that error instead.
+   */
+  onSyncGaveUp?: (error: unknown) => void;
   /** If the sync shows no sign of life for this long, SMTP answers 451 for unknown addresses. */
   syncStaleAfterMs?: number;
   /**
@@ -145,9 +152,19 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       ...loaded, store: registry, source: chain.source, fetchAt: chain.fetchAt, log, now,
       ...given('backoff', options.syncBackoff), ...given('staleAfterMs', options.syncStaleAfterMs),
     });
-    syncing = sync.run(stop.signal);
+    // `run` only rejects when it gives up. Before the ports are open that ends the wait for the head and startup fails;
+    // afterwards the caller is told.
+    let started = false;
+    let gaveUp: { error: unknown } | undefined;
+    syncing = sync.run(stop.signal).catch((error: unknown) => {
+      gaveUp = { error };
+      stop.abort();
+      if (started) options.onSyncGaveUp?.(error);
+    });
     const head = () => chain.fetchAt();
     await waitForHead(loaded.index, head, { signal: stop.signal, log, progress: () => JSON.stringify(sync.status) });
+    if (gaveUp) throw gaveUp.error;
+    started = true;
 
     const settling = options.settling ?? (() => false);
     const directoryHealthy = () => sync.healthy() && !settling();

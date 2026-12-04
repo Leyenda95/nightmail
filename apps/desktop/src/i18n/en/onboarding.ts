@@ -16,6 +16,8 @@ export default {
       'Some core settings are missing (for example, the server address). Check the configuration and open the app again.',
     profileInUseTitle: 'NightMail is already open',
     profileInUseText: 'This profile is already open in another NightMail window. Use that window or choose another profile.',
+    profileUnreadableTitle: "This profile can't be opened",
+    profileUnreadableText: "This profile's network couldn't be read. Your other profiles are not affected.",
     chooseOther: 'Choose another profile',
     failedTitle: "Couldn't open NightMail",
     retry: 'Retry',
@@ -74,6 +76,7 @@ export default {
     // `day`: "Nov 18, 2026" (`formatDay`).
     created: (day: string): string => `Created on ${day}`,
     recentlyUsed: 'Recently used',
+    unreadable: "Can't be opened",
     // The "+" button of the list and the title of the screen it opens.
     newProfile: 'New profile',
     newProfileText: 'Choose the network this profile will use.',

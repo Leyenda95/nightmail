@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::mail::client::ClientConfig;
 use crate::mail::directory::{LocalPart, parse_address};
-use crate::mail::e2e::{ReceivedMail, open_mail_envelope};
+use crate::mail::e2e::{ReceivedMail, SenderRecord, open_mail_envelope};
 use crate::mail::fake_mailbox::TestBox;
 use crate::mail::test_server::{Length, Reply, Request, TestServer};
 use crate::store::{SentFilter, SlotKind, StoreScope};
@@ -160,7 +160,7 @@ impl Fixture {
         let me = Party { addr_key: self.ctx.bob.addr_key, address: BOB };
         let alice = (self.ctx.alice.addr_key, self.ctx.alice.auth_public());
         open_mail_envelope(&self.ctx.bob.enc_secret, envelope, &me, |key, address| {
-            Ok((*key == alice.0 && address == ALICE).then_some(alice.1))
+            Ok((*key == alice.0 && address == ALICE).then_some(alice.1).map_or(SenderRecord::Refused, SenderRecord::Key))
         })
         .unwrap()
     }
@@ -187,7 +187,7 @@ async fn sends_a_signed_sealed_mail_dated_by_the_server_and_marks_it_sent_after_
     assert_eq!(delivery.header("content-length"), Some(delivery.body.len().to_string().as_str()));
 
     let mail = f.open_as_bob(&delivery.body);
-    assert!(mail.sender_verified, "signed by Alice's auth key, for Bob");
+    assert!(mail.sender_verified(), "signed by Alice's auth key, for Bob");
     assert_eq!((mail.sender.address.as_str(), mail.recipient.address.as_str()), (ALICE, BOB));
     assert_eq!(mail.date, SERVER_TIME, "the server's time, not the local clock");
     assert_eq!((mail.subject.as_str(), mail.body.as_str()), ("Hola", "Hola, Bob.\r\nHasta luego."));
@@ -378,7 +378,7 @@ async fn a_retry_sends_the_same_mail_again_until_it_is_sent() {
     assert_ne!(deliveries[0].body, deliveries[1].body, "sealed anew");
     let (first, second) = (f.open_as_bob(&deliveries[0].body), f.open_as_bob(&deliveries[1].body));
     assert!(first == second, "same Message-ID, date, sender, subject and body: Bob keeps one");
-    assert!(second.sender_verified);
+    assert!(second.sender_verified());
     assert_eq!(f.time_requests(), 1, "the date is the first one, not a new server time");
 
     f.outbox.retry(&f.ctx, id).await.unwrap();
@@ -545,10 +545,10 @@ async fn delivers_through_the_real_mailbox_api() {
     let me = Party { addr_key: ctx.bob.addr_key, address: BOB };
     let alice = (ctx.alice.addr_key, ctx.alice.auth_public());
     let mail = open_mail_envelope(&ctx.bob.enc_secret, &envelope, &me, |key, address| {
-        Ok((*key == alice.0 && address == ALICE).then_some(alice.1))
+        Ok((*key == alice.0 && address == ALICE).then_some(alice.1).map_or(SenderRecord::Refused, SenderRecord::Key))
     })
     .unwrap();
-    assert!(mail.sender_verified);
+    assert!(mail.sender_verified());
     assert_eq!((mail.subject.as_str(), mail.body.as_str()), ("De Alice", "Hola, Bob.\r\nEsto va cifrado."));
     assert_eq!(i64::try_from(mail.date).unwrap(), store.get_sent(id).unwrap().unwrap().summary.sent_at);
 

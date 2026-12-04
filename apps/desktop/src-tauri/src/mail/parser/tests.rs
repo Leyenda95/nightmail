@@ -306,3 +306,63 @@ fn many_dash_lines_in_a_plain_body_are_not_truncated() {
     assert!(!parsed.truncated, "{parsed:?}");
     assert_eq!(parsed.text.map(|text| text.matches("-- x").count()), Some(1001));
 }
+
+#[test]
+fn claimed_senders_reads_every_sender_header_but_no_display_name() {
+    let raw = "From: \"x@nightmail.local\" <a@example.org>\r\nFrom: B <b@example.org>\r\nSender: c@example.org\r\n\
+               Reply-To: Grupo: d@example.org, E <e@example.org>;\r\nResent-From: f@example.org\r\n\
+               Resent-Sender: g@example.org\r\nTo: h@example.org\r\nCc: i@example.org\r\n\r\nFrom: j@example.org\r\n";
+    let senders = claimed_senders(raw.as_bytes());
+    let expected = ["a", "b", "c", "d", "e", "f", "g"].map(|l| format!("{l}@example.org"));
+    assert_eq!(senders, expected);
+    assert!(claimed_senders(b"").is_empty());
+    assert_eq!(claimed_senders("From: a@nightmail\u{200B}.local\r\n\r\n".as_bytes()), ["a@nightmail.local"]);
+}
+
+#[test]
+fn at_domain_matches_the_domain_and_its_subdomains_only() {
+    let ours =
+        ["a@nightmail.local", "a@NightMail.LOCAL", "a@x.nightmail.local", "a@nightmail.local.", "a@b@nightmail.local"];
+    for yes in ours {
+        assert!(at_domain(yes, "nightmail.local"), "{yes}");
+    }
+    let others =
+        ["a@nightmail.localhost", "a@xnightmail.local", "a@nightmail.local.example.org", "nightmail.local", "a@"];
+    for no in others {
+        assert!(!at_domain(no, "nightmail.local"), "{no}");
+    }
+    assert!(!at_domain("a@", ""), "no domain matches nothing");
+    assert!(at_domain("a@nightmail.local", "NightMail.Local."));
+}
+
+#[test]
+fn at_domain_reads_the_domain_as_it_shows_on_screen() {
+    let lookalikes = [
+        "ana@nightmail\u{2024}local",
+        "ana@nightmail\u{FF0E}local",
+        "ana@nightmail\u{3002}local",
+        "ana@nightmail\u{FF61}local",
+        "ana@nightmail\u{FE52}local",
+        "ana@nightm\u{0430}il.local",
+        "ana@n\u{0131}ghtmail.local",
+        "ana@night\u{3164}mail.local",
+        "ana@night\u{034F}mail.local\u{17B4}",
+        "ana@night\u{2066}mail.local",
+        "ana@NIGHTMAIL.LOCAL\u{FF0E}",
+        "ana@[nightmail.local]",
+        "ana\u{FF20}nightmail.local",
+    ];
+    for forged in lookalikes {
+        assert!(at_domain(forged, "nightmail.local"), "{forged:?}");
+    }
+    let outside = [
+        "ana@nightmail.local.example.org",
+        "ana@xnightmail.local",
+        "ana@nightmail.localhost",
+        "ana@n\u{00FC}ghtmail.local",
+        "ana@[192.0.2.1]",
+    ];
+    for kept in outside {
+        assert!(!at_domain(kept, "nightmail.local"), "{kept:?}");
+    }
+}

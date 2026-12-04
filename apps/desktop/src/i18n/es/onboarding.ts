@@ -19,6 +19,9 @@ export default {
       'Faltan ajustes del núcleo (por ejemplo, la dirección del servidor). Revisa la configuración y vuelve a abrir la app.',
     profileInUseTitle: 'NightMail ya está abierto',
     profileInUseText: 'Este perfil ya está abierto en otra ventana de NightMail. Usa esa ventana o elige otro perfil.',
+    // The open profile's saved network is damaged (`profileUnreadable`): it never opens, the others do.
+    profileUnreadableTitle: 'No se puede abrir este perfil',
+    profileUnreadableText: 'No se ha podido leer la red de este perfil. Los demás perfiles no se ven afectados.',
     chooseOther: 'Elegir otro perfil',
     failedTitle: 'No se ha podido abrir NightMail',
     retry: 'Reintentar',
@@ -81,6 +84,8 @@ export default {
     // `day`: "18 nov 2026" (`formatDay`).
     created: (day: string): string => `Creado el ${day}`,
     recentlyUsed: 'Usado recientemente',
+    // The tag of a profile whose saved network is damaged: the core does not open it.
+    unreadable: 'No se puede abrir',
     // The "+" button of the list and the title of the screen it opens.
     newProfile: 'Nuevo perfil',
     newProfileText: 'Elige la red que usará este perfil.',

@@ -41,6 +41,8 @@ sql_enum!(
         NotFound => "not-found",
         Unparseable => "unparseable",
         Failed => "failed",
+        // Not end-to-end mail, yet it claims to come from our mail domain (`mail::sync`): forged, dropped unseen.
+        ForgedSender => "forged-sender",
     }
 );
 

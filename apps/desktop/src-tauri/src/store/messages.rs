@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use rusqlite::{Row, params};
 
 use super::{Bytes32, LocalStore, Result, SkipReason, StoreError, first};
+use crate::mail::e2e::SenderProblem;
 
 /// Fields filled in by the MIME parser (another module). All optional.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -54,6 +55,9 @@ pub struct MessageSummary {
     pub e2e: bool,
     /// Only with `e2e`: signed by the key the registry has for the sender address, and for this address.
     pub sender_verified: bool,
+    /// Only with `e2e` and not `sender_verified`: why not (migration v9). `None` there is a mail stored before v9,
+    /// whose reason was not kept.
+    pub sender_problem: Option<SenderProblem>,
     /// Only with `e2e` and not `sender_verified`: the registry did not have the sender yet, and it is still being
     /// looked up again (`store::inbox`, sender checks). The verdict is not final.
     pub sender_checking: bool,
@@ -68,6 +72,7 @@ opaque_debug!(MessageSummary {
     deleted,
     e2e,
     sender_verified,
+    sender_problem,
     sender_checking
 });
 
@@ -123,7 +128,8 @@ const SET_FLAGS: &str = concat!(
 
 const SUMMARY_COLUMNS: &str = "id, addr_key, server_id, received_at, size_bucket, from_addr, subject, sent_at, \
                                preview, is_read, starred, archived, deleted, e2e, sender_verified, \
-                               EXISTS(SELECT 1 FROM sender_checks c WHERE c.message_id = messages.id)";
+                               EXISTS(SELECT 1 FROM sender_checks c WHERE c.message_id = messages.id), \
+                               sender_problem";
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
     Ok(MessageSummary {
@@ -145,13 +151,15 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         e2e: row.get(13)?,
         sender_verified: row.get(14)?,
         sender_checking: row.get(15)?,
+        // A code this version does not know (written by a newer one) reads as unknown: not authentic.
+        sender_problem: row.get::<_, Option<String>>(16)?.and_then(|code| SenderProblem::from_code(&code)),
     })
 }
 
 fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         summary: map_summary(row)?,
-        raw: row.get(16)?,
+        raw: row.get(17)?,
     })
 }
 

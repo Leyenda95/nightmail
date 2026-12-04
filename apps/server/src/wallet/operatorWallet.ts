@@ -16,7 +16,7 @@ import {
 } from '@midnightntwrk/wallet-sdk';
 import { walletSeedSource, type ServerConfig } from '../config.ts';
 import { OperatorDustWallet } from './dustWallet.ts';
-import { nodeSubmission, type InclusionWatch } from './submission.ts';
+import { nodeSubmission, type InclusionWatch, type NodeSubmissionOptions } from './submission.ts';
 import { acquireLock, loadOrCreateSeed, readState, setAsideState, writeState, type SavedState } from './storage.ts';
 
 // The SDK uses the global WebSocket to talk to the indexer and the node.
@@ -66,7 +66,8 @@ function buildConfiguration(config: ServerConfig): DefaultConfiguration {
   };
 }
 
-export async function openOperatorWallet(config: ServerConfig): Promise<OperatorWallet> {
+/** `node`: retries of the connection to the node used for submissions (wallet/submission.ts). */
+export async function openOperatorWallet(config: ServerConfig, options: { node?: NodeSubmissionOptions } = {}): Promise<OperatorWallet> {
   const { seed: masterSeed, created } = loadOrCreateSeed(config.dataDir, walletSeedSource(config.network, () => generateRandomSeed()));
   if (created) console.log('[wallet] new operator wallet created (seed stored with permissions 0600)');
   const release = acquireLock(config.dataDir);
@@ -94,7 +95,7 @@ export async function openOperatorWallet(config: ServerConfig): Promise<Operator
     };
 
     // The SDK default submission plus inclusion reports (submission.ts); the facade still waits for finality.
-    const submission = nodeSubmission(new URL(config.relayURL));
+    const submission = nodeSubmission(new URL(config.relayURL), options.node);
     const facade = await WalletFacade.init({
       configuration: buildConfiguration(config),
       submissionService: () => submission.service as never,
@@ -163,6 +164,16 @@ function progressLine(s: FacadeState): string {
     return `${appliedIndex}/${highestRelevantWalletIndex}`;
   };
   return `dust ${p(s.dust.progress)}, shielded ${p(s.shielded.progress)}`;
+}
+
+type Connected = { progress: { isConnected: boolean } };
+
+/**
+ * Whether the three wallets are currently connected to the indexer. The SDK retries a dropped connection on its own
+ * (with its own backoff, which cannot be configured) and marks it here; the payer watches this to give up after the policy's time.
+ */
+export function walletConnected(state: { shielded: Connected; unshielded: Connected; dust: Connected }): boolean {
+  return state.shielded.progress.isConnected && state.unshielded.progress.isConnected && state.dust.progress.isConnected;
 }
 
 /** Waits for the wallet to sync, logging progress. Rejects with SyncStalledError if it stalls. */

@@ -43,7 +43,8 @@ ExecStart=$NODE --max-old-space-size=4096 src/bin/operator-wallet.ts
 Restart=always
 RestartSec=30
 # 78 = permanent configuration error (permissions, seed, network): do not restart in a loop.
-RestartPreventExitStatus=78
+# 69 = no answer from the indexer or the node for 1 h: it is started again by hand, so it never hammers them.
+RestartPreventExitStatus=78 69
 TimeoutStopSec=90
 NoNewPrivileges=true
 UMask=0077

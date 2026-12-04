@@ -8,7 +8,7 @@ import type { Outcome, Prepared, SentTx } from '../src/chain/midnight.ts';
 import type { RelayProblem } from '../src/chain/relayable.ts';
 import { IssueJournal } from '../src/payer/journal.ts';
 import {
-  InvalidAddressError, InvalidTransactionError, NightUnknownError, Payer, type NightPort, type PayerLimits, type PayerPorts,
+  InvalidAddressError, InvalidTransactionError, NightNotSentError, NightUnknownError, Payer, type NightPort, type PayerLimits, type PayerPorts,
 } from '../src/payer/payer.ts';
 import { tempDir } from './temp-dir.ts';
 
@@ -651,4 +651,20 @@ test('sendNight: goes through the single queue, after the operation in progress'
   release('SucceedEntirely');
   await relay;
   assert.equal(((await sending) as { status: string }).status, 'sent');
+});
+
+test('relay and issue: the node not answering (not sent) → node-unavailable with Retry-After, nothing in flight, no charge', async (t) => {
+  const w = world(t, { script: ['not-sent', 'not-sent'] });
+  assert.deepEqual(await w.payer.relay(TX), { error: 'node-unavailable', retryAfterS: 60 });
+  assert.deepEqual(await w.payer.issue(id(1), 'free'), { error: 'node-unavailable', retryAfterS: 60 });
+  assert.equal(w.journal.size, 0, 'the issue is not left pending: it never left the process');
+  assert.equal(w.payer.health().dustSpentLastHour.relay, 0n);
+  assert.equal(w.payer.health().lostFees.count, 0);
+  assert.match(w.warnings.join('\n'), /relay: not sent, the node is not answering/);
+  assert.equal(((await w.payer.issue(id(1), 'free')) as { status: string }).status, 'issued', 'and it can be asked again');
+});
+
+test('sendNight: the node not answering → node-unavailable (the faucet may ask again), not night-unknown', async (t) => {
+  const w = world(t, { night: nightPort({ fail: new NightNotSentError('x', { cause: new Error('no answer') }) }).port });
+  assert.deepEqual(await w.payer.sendNight(NIGHT_TO, 1n), { error: 'node-unavailable', retryAfterS: 60 });
 });

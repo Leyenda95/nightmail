@@ -29,7 +29,9 @@ function connect(port) {
 
 const checks = {
   async payer() {
-    const res = await get({ socketPath: '/app/.data/operator/undeployed/payer.sock', path: '/health' });
+    // The payer socket is in the folder of its network (the preprod server sets NIGHTMAIL_NETWORK=preprod).
+    const network = process.env.NIGHTMAIL_NETWORK ?? 'undeployed';
+    const res = await get({ socketPath: `/app/.data/operator/${network}/payer.sock`, path: '/health' });
     if (res.status !== 200 || JSON.parse(res.body).ready !== true) throw new Error(`payer not ready: ${res.body}`);
   },
   async server() {

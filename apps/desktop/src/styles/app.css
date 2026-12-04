@@ -753,6 +753,9 @@
 .nm-msg__de > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.75rem; }
 .nm-msg__sello { display: inline-flex; margin-inline-end: 0.25rem; vertical-align: -0.125rem; color: var(--text-weak); }
 .nm-msg__sello .nm-ic { inline-size: 0.75rem; block-size: 0.75rem; }
+/* Forged (says it comes from NightMail without being end-to-end mail): the warning colour of the reader's notice. */
+.nm-msg__sello--forged,
+.nm-msg__sello--notAuthentic { color: var(--signal-warning); }
 .nm-msg__hora { flex: none; color: var(--text-weak); font-size: 0.75rem; }
 .nm-msg__asunto, .nm-msg__resumen { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nm-msg__resumen { color: var(--text-weak); font-size: 0.8125rem; }

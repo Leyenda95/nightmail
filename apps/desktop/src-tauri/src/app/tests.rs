@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use zeroize::Zeroizing;
+use crate::network::UNPUBLISHED;
 use crate::protocol::{InitializeParams, Network};
 use crate::store::{Address, NewMessage, ParsedFields, SlotKind};
 use crate::transport::TransportConfig;
@@ -63,13 +64,13 @@ fn app_with(config: AppConfig, sink: EventSink) -> App {
     App::new(config, sidecar, transport, sink)
 }
 
-/// A profile on a network whose NightMail is not published yet (preprod today: no contract, no issuer key, no server
-/// addresses). It is created and opens like any other; its servers never answer, which the UI shows as "no connection
-/// with the server", and whatever needs the contract says the same, without asking Midnight or anyone.
+/// A profile on a network whose NightMail is not published yet (as preprod was at first: no contract, no issuer
+/// key, no server addresses). It is created and opens like any other; its servers never answer, which the UI shows as
+/// "no connection with the server", and whatever needs the contract says the same, without asking Midnight or anyone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_on_a_network_not_published_yet_opens_without_a_server() {
     let dir = private_tempdir();
-    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let config = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
     let app = app_with(config, Arc::new(|_| {}));
     app.create_seed_now(secret("contraseña")).await.unwrap();
     assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: true });
@@ -100,7 +101,7 @@ async fn a_restore_is_refused_while_the_network_has_no_contract() {
     local.shutdown().await;
 
     let dir = private_tempdir();
-    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let config = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
     let app = app_with(config, Arc::new(|_| {}));
     let err = app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap_err();
     assert_eq!(err, AppError::Orch(OrchError::ServerUnreachable));
@@ -113,7 +114,7 @@ async fn a_restore_is_refused_while_the_network_has_no_contract() {
     app.shutdown().await;
 }
 
-/// What publishing preprod does to every profile created before preprod is published: the same profile opens first with the
+/// What publishing preprod did to every profile created before preprod was published: the same profile opens first with the
 /// record unfilled (`none`) and then with the contract in it. It still opens, on a new, empty database under the
 /// contract's scope, and the `none` database stays where it was. The servers point to a closed local port, so nothing
 /// leaves the machine.
@@ -122,7 +123,7 @@ async fn a_preprod_profile_opens_again_once_its_contract_is_published() {
     use crate::network::{NetworkSpec, Servers};
 
     let dir = private_tempdir();
-    let unpublished = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let unpublished = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
     let app = app_with(unpublished, Arc::new(|_| {}));
     app.create_seed_now(secret("contraseña")).await.unwrap();
     app.shutdown().await;
@@ -150,17 +151,17 @@ async fn a_preprod_profile_opens_again_once_its_contract_is_published() {
     assert!(none_db.is_file(), "the `none` database is left where it was");
 }
 
-/// The same preprod profile with the real sidecar, as a build without the Blockfrost key starts it: the sidecar
-/// accepts preprod's `initialize` and answers the Midnight check (the UI's `sidecar_ping`) without the indexer, the
-/// servers show "no connection with the server", and the profile keeps working. Blockfrost's addresses are swapped
+/// A preprod profile on a record not published yet, with the real sidecar as a build without the Blockfrost key starts
+/// it: the sidecar accepts preprod's `initialize` and answers the Midnight check (the UI's `sidecar_ping`) without the
+/// indexer, the servers show "no connection with the server", and the profile keeps working. Blockfrost's addresses are swapped
 /// for a closed local port, so the test makes no request outside the machine: the indexer is down, never an error.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_preprod_profile_starts_the_real_sidecar_and_shows_no_server() {
+async fn an_unpublished_preprod_profile_starts_the_real_sidecar_and_shows_no_server() {
     use crate::protocol::PingResult;
     use crate::supervisor::{SidecarConfig, SidecarStatus};
 
     let dir = private_tempdir();
-    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let config = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
     let mut init = InitializeParams::with_key(Network::Preprod, false, None);
     init.endpoints.indexer = CLOSED.into();
     init.endpoints.indexer_ws = CLOSED.replace("http:", "ws:");
@@ -189,7 +190,7 @@ async fn a_preprod_profile_starts_the_real_sidecar_and_shows_no_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_night_is_refused_off_the_local_network() {
     let dir = private_tempdir();
-    let config = AppConfig::new(Network::Preprod, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let config = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
     let app = app_with(config, Arc::new(|_| {}));
     app.create_seed_now(secret("contraseña")).await.unwrap();
     let session = app.session().await.unwrap();

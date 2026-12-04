@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { type RegistryAddress, type RegistryAt, ResolutionIndex } from '@nightmail/midnight';
 import { silentLogger } from '../src/log.ts';
 import {
-  type ActionNotice, CIRCUITS_NOT_READ, RegistrySync, sleep, waitForHead,
+  type ActionNotice, type ActionSource, CIRCUITS_NOT_READ, RegistrySync, sleep, waitForHead,
 } from '../src/registry/sync.ts';
+import { DEFAULT_RETRY_POLICY } from '../src/retry.ts';
 import { alias, blockHashOf as hashOf, mailbox, registryAt, sameSuffixKey } from './mail-fixtures.ts';
 
 const call = (height: number, entryPoint: string | null = 'createAlias'): ActionNotice => ({ height, hash: hashOf(height), entryPoint });
@@ -82,7 +83,7 @@ function harness(blocks: Record<number, RegistryAddress[]>, start: Start = {}) {
     },
     fetchAt: net.fetchAt,
     log: { info: (m) => logs.push(`info ${m}`), warn: (m) => logs.push(`warn ${m}`), debug: () => {} },
-    backoff: { initialMs: 10, maxMs: 40 },
+    backoff: { initialMs: 10, maxMs: 40, giveUpMs: 3_600_000 },
     sleep: async (ms) => { waits.push(ms); },
     staleAfterMs: 1000,
     now: () => clock.now,
@@ -318,7 +319,7 @@ test('run ends when the signal is aborted, also during a wait', async () => {
     source: async function* () { throw new Error('indexer down'); },
     fetchAt: async () => null,
     log: silentLogger,
-    backoff: { initialMs: 60_000, maxMs: 60_000 },
+    backoff: { initialMs: 60_000, maxMs: 60_000, giveUpMs: 3_600_000 },
   });
   const running = sync.run(controller.signal);
   setTimeout(() => controller.abort(), 20);
@@ -342,6 +343,84 @@ test('aborting while the subscription runs reports no failure', async () => {
   await sync.run(controller.signal);
   assert.deepEqual(warnings, []);
   assert.equal(sync.status.cursor, 3);
+});
+
+/** A sync whose indexer fails as `source` says; the clock moves with each wait. */
+function retrying(source: ActionSource, backoff = DEFAULT_RETRY_POLICY) {
+  const clock = { now: 0 };
+  const waits: number[] = [];
+  const warnings: string[] = [];
+  const sync = new RegistrySync({
+    index: new ResolutionIndex(), cursor: 7, fetched: 7,
+    store: { saveIndex: () => {}, saveCursor: () => {} },
+    source: (from, signal, alive) => source(from, signal, () => { alive(); }),
+    fetchAt: async () => null,
+    log: { ...silentLogger, warn: (m) => warnings.push(m) },
+    backoff,
+    sleep: async (ms) => { waits.push(ms); clock.now += ms; },
+    now: () => clock.now,
+  });
+  return { sync, clock, waits, warnings };
+}
+
+test('with the indexer down: waits from 1 s up to one attempt every 5 min, and gives up after 1 h without an answer', async () => {
+  let subscriptions = 0;
+  const h = retrying(async function* () {
+    subscriptions += 1;
+    throw new Error('indexer: subscription failed');
+  });
+  await assert.rejects(h.sync.run(new AbortController().signal), (error: Error) => {
+    assert.equal(error.name, 'GaveUpError');
+    assert.equal(error.message, 'registry sync: stuck at block 7, no answer from the indexer for 1 h, stopping; start it again by hand');
+    return true;
+  });
+  assert.deepEqual(h.waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, ...Array(11).fill(300)].map((s) => s * 1000));
+  assert.equal(subscriptions, 21, 'about 20 attempts in the hour, not thousands');
+  assert.ok(h.clock.now >= 3_600_000 && h.clock.now < 3_900_000);
+  assert.equal(h.warnings.length, 20);
+});
+
+test('a pong (the indexer answers) resets the wait and the hour; a pong with a block stuck does not', async () => {
+  const policy = { initialMs: 10, maxMs: 40, giveUpMs: 100 };
+  let round = 0;
+  const h = retrying(async function* (_from, _signal, alive) {
+    round += 1;
+    if (round === 4) alive(); // connected long enough for a pong, then dropped
+    if (round > 8) return; // the subscription keeps ending: no answer
+    throw new Error('socket closed');
+  }, policy);
+  await assert.rejects(h.sync.run(new AbortController().signal), /GaveUpError|no answer from the indexer/);
+  assert.deepEqual(h.waits.slice(0, 6), [10, 20, 40, 10, 20, 40], 'the pong in the 4th round started again from the shortest wait');
+  assert.ok(h.clock.now > 100, 'and the hour was counted again from the failure after it');
+
+  // Stuck on a block that cannot be read: pongs are not answers, so it still gives up.
+  const stuckClock = { now: 0 };
+  let pongs = 0;
+  const stuck = new RegistrySync({
+    index: new ResolutionIndex(), cursor: -1, fetched: -1,
+    store: { saveIndex: () => {}, saveCursor: () => {} },
+    source: async function* (_from, _signal, alive) { pongs += 1; alive(); yield call(5); },
+    fetchAt: async () => { throw new Error('indexer: request failed'); },
+    log: silentLogger,
+    backoff: { initialMs: 60_000, maxMs: 60_000, giveUpMs: 120_000 },
+    sleep: async (ms) => { stuckClock.now += ms; },
+    now: () => stuckClock.now,
+  });
+  await assert.rejects(stuck.run(new AbortController().signal), (error: Error) => {
+    assert.equal(error.message, 'registry sync: could not read block 5 for 2 min, stopping; start it again by hand');
+    return true;
+  });
+  assert.equal(pongs, 3, 'it gave up on schedule although a pong came in every round');
+});
+
+test('aborting stops the retries without giving up', async () => {
+  const controller = new AbortController();
+  const h = retrying(async function* () {
+    if (h.waits.length === 3) controller.abort();
+    throw new Error('indexer down');
+  });
+  await h.sync.run(controller.signal);
+  assert.deepEqual(h.waits, [1000, 2000, 4000]);
 });
 
 test('sleep: waits as asked and aborting cuts it short', async () => {

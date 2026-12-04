@@ -84,18 +84,24 @@ interface RowProps {
   style?: CSSProperties;
   onOpen: (id: number) => void;
   onPick: Pick;
+  /** Our mail domain, for the seal (`null` if unknown). */
+  domain: string | null;
 }
 
-/** Small mark by the sender: checked sender (lock), still checking it (the wait ring, as every "Comprobando…") or
- *  sealed but unchecked (warning). Nothing for SMTP mail. */
-function SealMark({ message }: { message: MessageView }) {
-  const seal = senderSeal(message);
+/** Small mark by the sender: checked sender (lock), still checking it (the wait ring, as every "Comprobando…"),
+ *  sealed but its sender not in the registry (warning), or not authentic: sealed with proof that it is not what it
+ *  says, or said to come from NightMail without being end-to-end mail (warning, in the warning colour). Nothing for
+ *  other SMTP mail. */
+function SealMark({ message, domain }: { message: MessageView; domain: string | null }) {
+  const seal = senderSeal(message, domain);
   if (seal === 'none') return null;
   const words = t().screensMail.reader;
   const marks = {
     verified: { label: words.sealVerifiedShort, icon: 'lock' },
     checking: { label: words.sealCheckingShort, icon: 'espera' },
     unverified: { label: words.sealUnverifiedShort, icon: 'exclamation-circle' },
+    notAuthentic: { label: words.sealNotAuthenticShort, icon: 'exclamation-circle' },
+    forged: { label: words.sealForgedShort, icon: 'exclamation-circle' },
   } as const;
   const { label, icon } = marks[seal];
   return (
@@ -105,7 +111,7 @@ function SealMark({ message }: { message: MessageView }) {
   );
 }
 
-function Row({ m, current, recipient, selected, arrives, onArrived, style, onOpen, onPick }: RowProps) {
+function Row({ m, current, recipient, selected, arrives, onArrived, style, onOpen, onPick, domain }: RowProps) {
   const fresh = !m.isRead && !current;
   const words = t().screensMail.inbox;
   const subject = m.subject ?? words.noSubject;
@@ -155,7 +161,7 @@ function Row({ m, current, recipient, selected, arrives, onArrived, style, onOpe
           <span>
             {selected && <span className="sr-only">{words.selectedSr}</span>}
             {fresh && <span className="sr-only">{words.unreadSr}</span>}
-            <SealMark message={m} />
+            <SealMark message={m} domain={domain} />
             {senderAddress(m.from)}
           </span>
           <time className="nm-msg__hora" dateTime={new Date(m.receivedAt * 1000).toISOString()} title={formatReceived(m.receivedAt)}>
@@ -322,6 +328,8 @@ interface InboxProps extends SyncProps {
   scope: string;
   /** The read hit the message cap: there may be older ones not visible (said under the heading). */
   capped?: boolean;
+  /** Our mail domain, for the seals (`null` if unknown). */
+  domain: string | null;
   /** It is the archive: in bulk, "Sacar del archivo" instead of "Archivar". */
   archived?: boolean;
   /** After a successful bulk action: `removed` are no longer in the list; `ids`, the list as it was shown. */
@@ -444,7 +452,7 @@ function SelectBar({ picked, total, allId, archived, onAll, onNone, onArchive, o
   );
 }
 
-export function Inbox({ messages, heading, addresses, openId, error, hidden, syncing, spinning, onSync, onOpen, label, titleId = LIST_TITLE_ID, empty, resizable = false, scope, archived = false, capped = false, onBulkDone, arrives, onArrived, stagger: staggerList }: InboxProps) {
+export function Inbox({ messages, heading, addresses, openId, error, hidden, syncing, spinning, onSync, onOpen, label, titleId = LIST_TITLE_ID, empty, resizable = false, scope, archived = false, capped = false, onBulkDone, arrives, onArrived, stagger: staggerList, domain }: InboxProps) {
   useRescueFocus(titleId);
   const list = useMemo(() => messages ?? [], [messages]);
   const ids = useMemo(() => list.map((m) => m.id), [list]);
@@ -552,6 +560,7 @@ export function Inbox({ messages, heading, addresses, openId, error, hidden, syn
             style={staggerStyle(stagger.on, i)}
             onOpen={onOpen}
             onPick={onPick}
+            domain={domain}
           />
         ))}
       </ul>

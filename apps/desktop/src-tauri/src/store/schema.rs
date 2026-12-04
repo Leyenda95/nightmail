@@ -237,8 +237,49 @@ BEGIN
 END;
 ";
 
-pub(super) const MIGRATIONS: &[&str] =
-    &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6, MIGRATION_V7];
+/// v8: a new skip reason, `forged-sender` (mail that is not end-to-end yet claims to come from our mail domain; it is
+/// dropped unseen, see `mail::sync`). The `CHECK` on `skipped_messages.reason` cannot be altered, so the table is
+/// rebuilt with its rows. No table references it, so the `DROP` cascades nowhere.
+const MIGRATION_V8: &str = "
+CREATE TABLE skipped_messages_v8 (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32) REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  server_id TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  reason TEXT CHECK(reason IS NULL OR reason IN
+    ('undecryptable','too-large','not-found','unparseable','failed','forged-sender')),
+  last_at INTEGER NOT NULL,
+  PRIMARY KEY(addr_key, server_id)
+) STRICT;
+INSERT INTO skipped_messages_v8 (addr_key, server_id, attempts, reason, last_at)
+  SELECT addr_key, server_id, attempts, reason, last_at FROM skipped_messages;
+DROP TABLE skipped_messages;
+ALTER TABLE skipped_messages_v8 RENAME TO skipped_messages;
+";
+
+/// v9, additive: why a received end-to-end mail is not verified (`mail::e2e::SenderProblem`), so the app can tell a
+/// mail that is proof of a forgery from one whose sender is only missing from the registry.
+/// - `messages.sender_problem`: set only on `e2e` mail with `sender_verified = 0`. `wrong-recipient`,
+///   `key-mismatch`, `bad-signature` and `undecodable` are final proof that the mail is not what it says;
+///   `sender-not-found` is not (a new address on a slow network looks the same), and is also what a mail still being
+///   checked carries. `NULL` on unverified e2e mail stored before v9: its reason was not kept, and the app treats it as
+///   not authentic.
+const MIGRATION_V9: &str = "
+ALTER TABLE messages ADD COLUMN sender_problem TEXT CHECK(sender_problem IS NULL OR (
+  sender_problem IN ('wrong-recipient','sender-not-found','key-mismatch','bad-signature','undecodable')
+  AND e2e = 1 AND sender_verified = 0));
+";
+
+pub(super) const MIGRATIONS: &[&str] = &[
+    MIGRATION_V1,
+    MIGRATION_V2,
+    MIGRATION_V3,
+    MIGRATION_V4,
+    MIGRATION_V5,
+    MIGRATION_V6,
+    MIGRATION_V7,
+    MIGRATION_V8,
+    MIGRATION_V9,
+];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
