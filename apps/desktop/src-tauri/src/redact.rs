@@ -172,6 +172,23 @@ mod tests {
         }
     }
 
+    /// The vectors shared with the TypeScript redactor (`packages/midnight/src/redact.ts`, server and sidecar).
+    #[test]
+    fn shared_vectors_give_the_expected_text() {
+        let path = format!("{}/../../../packages/test-vectors/redact/redact.json", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for secret in v["secrets"].as_array().unwrap() {
+            register(secret.as_str().unwrap());
+        }
+        let cases = v["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let (name, expected) = (case["name"].as_str().unwrap(), case["expected"].as_str().unwrap());
+            assert_eq!(redact(case["input"].as_str().unwrap()), expected, "{name}");
+            assert_eq!(redact(expected), expected, "idempotent: {name}");
+        }
+    }
+
     #[test]
     fn json_values_are_redacted_everywhere() {
         register(KEY);

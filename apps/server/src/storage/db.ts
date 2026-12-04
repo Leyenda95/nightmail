@@ -7,9 +7,10 @@
 //
 // One process per database (`locking_mode = EXCLUSIVE`, taken on open): a second server on the same
 // file could overwrite the registry index with an older one.
-import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { errorKind, type Logger } from '../log.ts';
 
 export type Database = DatabaseSync;
 
@@ -73,4 +74,58 @@ export function inTransaction<T>(db: Database, work: () => T): T {
  */
 export function compact(db: Database): void {
   db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE);');
+}
+
+/**
+ * Writes a consistent copy of the whole database to `file` (for backups) and returns its size in bytes.
+ * `VACUUM INTO` runs on this same connection (no other process can open the file: exclusive lock), includes what
+ * is still only in the WAL and lays the copy out in key order like `compact`. It is written to `<file>.tmp` (0600),
+ * synced, renamed over `file` and the folder synced, so `file` is always the previous copy or the new one, never a half-written one.
+ */
+export function snapshot(db: Database, file: string): number {
+  const dir = path.dirname(file);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const tmp = `${file}.tmp`;
+  rmSync(tmp, { force: true }); // left by an interrupted attempt: VACUUM INTO needs a missing or empty target
+  try {
+    closeSync(openSync(tmp, 'wx', 0o600)); // 0600 before any data is in it
+    db.prepare('VACUUM INTO ?').run(tmp);
+    const fd = openSync(tmp, 'r+');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, file);
+    const dirFd = openSync(dir, 'r'); // the rename itself survives a power cut only once the folder is synced
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+  return statSync(file).size;
+}
+
+/**
+ * Where the daily copy of a database is written for backups: `snapshots/<same name>` next to it. In the preprod
+ * container: `/app/.data/server/preprod/snapshots/<registry>.sqlite` (mail server, volume `nightmail-preprod-server`)
+ * and `/app/.data/operator/preprod/snapshots/issuer.sqlite` (issuer, volume `nightmail-preprod-operator`).
+ */
+export function snapshotFile(databaseFile: string): string {
+  return path.join(path.dirname(databaseFile), 'snapshots', path.basename(databaseFile));
+}
+
+/** `snapshot` that logs its result; a failure is a warning and never stops the caller. */
+export function snapshotLogged(db: Database, file: string, log: Logger): void {
+  try {
+    const size = snapshot(db, file);
+    log.info(`storage: snapshot written to ${file} (${size} bytes)`);
+  } catch (error) {
+    log.warn(`storage: snapshot to ${file} failed (${errorKind(error)})`);
+  }
 }

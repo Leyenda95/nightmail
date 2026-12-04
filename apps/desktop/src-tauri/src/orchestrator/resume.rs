@@ -8,7 +8,7 @@ use super::actions::{ABANDON_TTL_S, FORGET_MARGIN_S};
 use super::bonos::{BUY_JOURNAL_KIND, journal_id, receipt_key};
 use super::ports::{Chain, Issuer, Receipt, Relayer};
 use super::types::SlotId;
-use super::{OrchError, Orchestrator, Result};
+use super::{BusyKind, OrchError, Orchestrator, Result};
 use crate::protocol::AddressKind;
 use crate::store::{BonoLeaf, BonoStatus, Slot, SlotKey, SlotKind, SlotStatus};
 
@@ -378,7 +378,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// happens if the leaf lookup fails (Midnight down) so `wallet_in_flight` still clears: the closing rule is purely
     /// time based, as in `forget_pending_bono`. With a payment running, nothing.
     async fn resume_bonos(&self) -> Result<u32> {
-        let _guard = self.bono_lock()?;
+        let _guard = self.bono_lock(BusyKind::Payment)?;
         let included = self.settle_found_leaves().await;
         self.forget_stale_purchases().await?;
         included

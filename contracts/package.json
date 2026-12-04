@@ -1,6 +1,6 @@
 {
   "name": "@nightmail/contracts",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "NightMail Compact contracts (NightMailRegistry and TestToken) and their simulator tests",
   "type": "module",

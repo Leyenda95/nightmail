@@ -6,7 +6,7 @@ use tokio::sync::MutexGuard;
 
 use super::bonos::{journal_id, method_key, receipt_key};
 use super::ports::{Chain, Issuer, Relayer};
-use super::types::{AddressView, SlotId};
+use super::types::{AddressView, BusyKind, SlotId};
 use super::{OrchError, Orchestrator, Progress, Result};
 use crate::store::{SlotKey, SlotStatus};
 
@@ -28,14 +28,44 @@ impl<C, I, R> Orchestrator<C, I, R> {
         }
     }
 
-    /// Lock for bono operations. They do not queue (a payment never waits for another): `Busy`.
-    pub(crate) fn bono_lock(&self) -> Result<MutexGuard<'_, ()>> {
-        self.bono_ops.try_lock().map_err(|_| OrchError::Busy)
+    /// Lock for bono operations. They do not queue (a payment never waits for another): `Busy`. `kind` says what
+    /// closing the app would interrupt meanwhile ([`Orchestrator::busy_kind`]).
+    pub(crate) fn bono_lock(&self, kind: BusyKind) -> Result<BonoGuard<'_>> {
+        let ops = self.bono_ops.try_lock().map_err(|_| OrchError::Busy)?;
+        self.bono_kind.store(kind as u8, Ordering::SeqCst);
+        Ok(BonoGuard { kind: &self.bono_kind, _ops: ops })
     }
 
-    /// Is a payment running, or a `buyBono` that may still be in flight? Then the app must not close the sidecar.
+    /// Is a payment or a wallet sync running, or a `buyBono` that may still be in flight? Then the app does not close
+    /// without asking ([`Orchestrator::busy_kind`] says which).
     pub fn wallet_busy(&self) -> bool {
-        self.bono_ops.try_lock().is_err() || self.wallet_in_flight.load(Ordering::SeqCst)
+        self.busy_kind().is_some()
+    }
+
+    /// What keeps the wallet busy, if anything. A `buyBono` that may still be in flight is a payment whatever runs now.
+    pub fn busy_kind(&self) -> Option<BusyKind> {
+        if self.wallet_in_flight.load(Ordering::SeqCst) {
+            return Some(BusyKind::Payment);
+        }
+        // Held: read what it is. Free: nothing (the kind is not read then).
+        self.bono_ops.try_lock().is_err().then(|| match self.bono_kind.load(Ordering::SeqCst) {
+            k if k == BusyKind::WalletSync as u8 => BusyKind::WalletSync,
+            _ => BusyKind::Payment,
+        })
+    }
+}
+
+/// [`Orchestrator::bono_lock`]'s guard: before letting the lock go it sets the kind back to `Payment`, so whoever
+/// takes the lock next and has not written its own kind yet is never read as a mere sync.
+pub(crate) struct BonoGuard<'a> {
+    kind: &'a std::sync::atomic::AtomicU8,
+    _ops: MutexGuard<'a, ()>,
+}
+
+impl Drop for BonoGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before the fields drop, so while the lock is still held.
+        self.kind.store(BusyKind::Payment as u8, Ordering::SeqCst);
     }
 }
 
@@ -94,7 +124,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// response) the Issuer is asked first (`known_receipt`). If the leaf is already in the tree, it is marked
     /// included instead of abandoned.
     pub async fn forget_pending_bono(&self, n: u32, k: u32) -> Result<()> {
-        let _guard = self.bono_lock()?;
+        let _guard = self.bono_lock(BusyKind::Payment)?;
         // Journal purchases past their TTL can no longer land: close them here too, not only in `resume` (which may
         // not run again until the next unlock).
         self.forget_stale_purchases().await?;

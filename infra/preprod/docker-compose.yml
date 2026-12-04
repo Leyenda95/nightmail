@@ -3,7 +3,8 @@
 # (wallet seed, contract keys, contracts.json) is copied into the `nightmail-preprod-operator` volume by hand
 # (README.md, "Copy the operator keys").
 #
-#   proof-server  Midnight proof server, for the payer's own transactions (bonos). Not published.
+#   proof-server  Midnight proof server, for the payer's own transactions (bonos). Published on 127.0.0.1:6300 only,
+#                 so that the app on this same PC (the kit) uses it too instead of starting a second one.
 #   precheck      one-shot check before the payer starts (precheck.mjs): keys present and closed, contracts.json on
 #                 preprod, contracts of the image = deployed ones. Never deploys or writes keys.
 #   payer         operator wallet: pays the DUST of the issuer's bonos and of relayed transactions. Not published.
@@ -62,6 +63,11 @@ services:
     logging: *logging
     volumes:
       - zk-params:/var/cache/midnight/zk-params
+    ports:
+      # Loopback only, never the local network: it receives the witnesses of the proofs. The app on this same PC uses
+      # it at its fixed address 127.0.0.1:6300 (a second proof server would compete with the payer for memory). The
+      # kit never starts its own proof server on this PC: when this one is stopped, it asks to start it first.
+      - '127.0.0.1:6300:6300'
     restart: 'no'
 
   precheck:

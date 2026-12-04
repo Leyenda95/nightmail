@@ -11,7 +11,7 @@ use crate::mail::parser::ParsedMessage;
 use crate::mail::parser::inline::InlineImage;
 use crate::mail::sync::SyncReport;
 use super::config::TestToken;
-use crate::orchestrator::{DustSetup, OrchError, ProgressEvent, ResumeReport, WalletSnapshot, slot_limit};
+use crate::orchestrator::{BusyKind, DustSetup, OrchError, ProgressEvent, ResumeReport, WalletSnapshot, slot_limit};
 use crate::store::{
     Address, BonoLeaf, BonoStatus, LostAddress, MessageFilter, MessageFlags, MessageSummary, Plan, SlotKind,
 };
@@ -194,6 +194,9 @@ impl std::fmt::Debug for SeedDraft {
 #[ts(export, export_to = "../../../desktop/src/bindings/")]
 pub struct AppStatus {
     pub has_seed: bool,
+    /// The profile's network is settled (`accounts::network_chosen`). `false` only for account 1 of a first run:
+    /// creating or restoring it starts by asking the network.
+    pub network_chosen: bool,
     pub unlocked: bool,
 }
 
@@ -662,8 +665,9 @@ pub enum AppEvent {
     /// The pending restore (resumed at unlock) has finished.
     Recovered { report: crate::recovery::RecoveryReport },
     RecoverFailed { error: OrchError },
-    /// Exit was requested during a payment: the app will close by itself when it finishes.
-    ExitDeferred,
+    /// Exit was requested during a wallet operation (`busy` says which kind): the app will close by itself when it
+    /// finishes, and the UI asks whether to close now anyway (`confirm_exit`).
+    ExitDeferred { busy: BusyKind },
     /// An unfinished slot started or stopped running: re-read the list.
     PendingChanged,
     /// The address list changed (one was abandoned, or one shown as created never reached the chain): re-read

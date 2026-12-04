@@ -24,7 +24,9 @@
 //! `account-network` in its folder (for account 1, the profile folder) holds the network's id
 //! ([`Network::id`](crate::protocol::Network)). Missing, with a seed (every account created before this file existed):
 //! the local network, exactly as those accounts always opened ([`crate::network::LEGACY`], frozen). Missing, without a
-//! seed (account 1 of a first run): [`crate::network::FIRST_RUN`].
+//! seed (account 1 of a first run): [`crate::network::FIRST_RUN`]. Creating or restoring a seed writes it first if it
+//! is missing ([`pin_network`]), so every account with a seed made from then on has its network written down; the
+//! accounts that already have a seed are never given one.
 //! Anything else in it (an unknown id, not a plain file, unreadable) is never guessed: the account does not open
 //! ([`read_network`]). Each network keeps its data apart under `networks/<network>/`, so the same seed on two networks
 //! never mixes them.
@@ -250,15 +252,19 @@ impl Accounts {
         read_network(&self.dir(id))
     }
 
-    /// "Nuevo perfil" on `network`, before closing the open account: what to open next. With a seed, a new account
-    /// is prepared (and opens next). Still empty, the open account itself is the one used: on the same network nothing
-    /// changes, on another one its network is changed and it must open again.
-    pub fn prepare_new(&self, network: Network) -> io::Result<NewAccount> {
+    /// "Nuevo perfil" (or the network step of a first run) on `network`, before closing the open account: what to open
+    /// next. With a seed, a new account is prepared (and opens next). Still empty, the open account itself is the one
+    /// used: on the same network it stays open (its network is saved if it was only the first-run default), on another
+    /// one its network is changed and it must open again. `open_on`: the network the open account opened on
+    /// (`crate::opening_network`), which for account 1 of a first run may differ from what [`read_network`] assumes.
+    pub fn prepare_new(&self, network: Network, open_on: Option<Network>) -> io::Result<NewAccount> {
         let current = self.current.clone();
         if self.has_seed(&current) {
             return Ok(NewAccount::Created(self.create(network)?));
         }
-        if self.network(&current) == Some(network) {
+        if open_on == Some(network) {
+            // On it only by default (account 1 of a first run): the choice is saved, so it is never asked again.
+            pin_network(&self.dir(&current), network)?;
             return Ok(NewAccount::AlreadyOpen);
         }
         self.set_network(&current, network)?;
@@ -696,6 +702,45 @@ fn network_in(dir: &Path, first_run: Network) -> Option<Network> {
     Network::from_id(read_small_file(&path)?.trim())
 }
 
+/// Whether the account in `dir` has its network settled: it has a seed (with or without `account-network`, see
+/// [`read_network`]) or `account-network` is there (chosen on "Nuevo perfil" or on the network step). Not settled:
+/// account 1 of a first run, where creating or restoring starts by asking the network.
+pub fn network_chosen(dir: &Path) -> bool {
+    has_seed(dir) || dir.join(NETWORK_FILE).symlink_metadata().is_ok()
+}
+
+/// Pins the network of the account in `dir` just before its seed is written (creating or restoring), so the account
+/// never depends on what [`read_network`] assumes for a missing file. Writes `account-network` (the network's id, as
+/// everywhere else) only when the folder has neither a seed nor that file: a network already there (chosen on "Nuevo
+/// perfil", or anything else, even damaged) is never touched, and an account that already has a seed keeps reading as
+/// it always did (no file: the local network). Private to the user like the other small files, and created
+/// exclusively: temp file, fsync, then `hard_link`, which fails rather than replace a file that appeared meanwhile.
+/// The seed written next syncs the folder, which keeps this entry too. `Ok(true)`: this call wrote it, so a seed
+/// that then fails to be written can take it back ([`unpin_network`]).
+pub fn pin_network(dir: &Path, network: Network) -> io::Result<bool> {
+    fsutil::ensure_private_dir(dir)?;
+    let path = dir.join(NETWORK_FILE);
+    if has_seed(dir) || path.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    let temporary = dir.join(format!("{NETWORK_FILE}.{}.tmp", hex::encode(random_bytes::<8>())));
+    let linked = write_new_private(&temporary, network.id().as_bytes()).and_then(|()| fs::hard_link(&temporary, &path));
+    let _ = fs::remove_file(&temporary);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Takes back a network that [`pin_network`] just wrote, when the seed then could not be written: a failed attempt
+/// leaves the folder as it was. Never once a seed is there: a seed is never left without its network. Best effort.
+pub fn unpin_network(dir: &Path) {
+    if !has_seed(dir) {
+        let _ = fs::remove_file(dir.join(NETWORK_FILE));
+    }
+}
+
 fn read_small_file(path: &Path) -> Option<String> {
     let file = fs::File::open(path).ok()?;
     let mut text = String::new();
@@ -706,6 +751,15 @@ fn read_small_file(path: &Path) -> Option<String> {
 /// Replaces `dir/name` whole (temp file, fsync and `rename`), private to the user.
 fn write_small_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temporary = dir.join(format!("{name}.{}.tmp", hex::encode(random_bytes::<8>())));
+    let result = write_new_private(&temporary, bytes).and_then(|()| fs::rename(&temporary, dir.join(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Creates `path` (it must not exist), private to the user, with `bytes`, synced.
+fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -713,15 +767,9 @@ fn write_small_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let written = options.open(&temporary).and_then(|mut file| {
-        file.write_all(bytes)?;
-        file.sync_all()
-    });
-    let result = written.and_then(|()| fs::rename(&temporary, dir.join(name)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -1559,12 +1607,75 @@ mod tests {
         assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
     }
 
+    /// Before its seed, an account without `account-network` gets it, in the format it is read in, private and with
+    /// no temp file left; the pin then survives any change of the first-run network.
+    #[test]
+    fn pinning_writes_the_network_of_an_account_without_one() {
+        for network in Network::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path().join("profile");
+            assert!(pin_network(&profile, network).unwrap(), "{network:?}");
+            assert_eq!(fs::read_to_string(profile.join(NETWORK_FILE)).unwrap(), network.id());
+            let names: Vec<_> = fs::read_dir(&profile).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, [NETWORK_FILE], "the folder is created and no temp file stays");
+            seed(&profile);
+            for first_run in Network::ALL {
+                assert_eq!(network_in(&profile, first_run), Some(network));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(profile.join(NETWORK_FILE)).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+    }
+
+    /// A network already there (chosen on "Nuevo perfil", or even damaged) is never replaced.
+    #[test]
+    fn pinning_never_replaces_a_network_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let chosen = accounts.create(Network::Preprod).unwrap();
+        assert!(!pin_network(&accounts.dir(&chosen), Network::Undeployed).unwrap());
+        assert_eq!(fs::read_to_string(accounts.dir(&chosen).join(NETWORK_FILE)).unwrap(), "preprod");
+        for damaged in [&b"mainnet"[..], b""] {
+            fs::write(dir.path().join(NETWORK_FILE), damaged).unwrap();
+            assert!(!pin_network(dir.path(), Network::Undeployed).unwrap());
+            assert_eq!(fs::read(dir.path().join(NETWORK_FILE)).unwrap(), damaged);
+        }
+    }
+
+    /// An account that already has a seed and no `account-network` (from before that file) is never given one: it
+    /// keeps reading as the local network, whatever the first-run network.
+    #[test]
+    fn pinning_leaves_an_account_with_a_seed_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        real_account(dir.path());
+        assert!(!pin_network(dir.path(), Network::Preprod).unwrap());
+        assert!(!dir.path().join(NETWORK_FILE).exists());
+        assert_eq!(read_network(dir.path()), Some(crate::network::LEGACY));
+    }
+
+    #[test]
+    fn unpinning_takes_back_the_network_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(pin_network(dir.path(), Network::Preprod).unwrap());
+        unpin_network(dir.path());
+        assert!(!dir.path().join(NETWORK_FILE).exists());
+        unpin_network(dir.path()); // nothing there: nothing to do
+        assert!(pin_network(dir.path(), Network::Preprod).unwrap());
+        seed(dir.path());
+        unpin_network(dir.path());
+        assert_eq!(read_network(dir.path()), Some(Network::Preprod), "a seed keeps its network");
+    }
+
     #[test]
     fn new_profile_creates_an_account_when_the_open_one_has_a_seed() {
         let dir = tempfile::tempdir().unwrap();
         real_account(dir.path());
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
-        let NewAccount::Created(id) = accounts.prepare_new(Network::Preprod).unwrap() else { panic!("not created") };
+        let NewAccount::Created(id) = new_profile(&accounts, Network::Preprod) else { panic!("not created") };
         assert_ne!(id, AccountId::Main);
         let next = Accounts::at_startup(dir.path().to_path_buf());
         assert_eq!((next.current(), next.network(&id)), (&id, Some(Network::Preprod)));
@@ -1572,24 +1683,67 @@ mod tests {
     }
 
     #[test]
-    fn new_profile_on_the_network_of_the_empty_open_account_changes_nothing() {
+    fn new_profile_on_the_network_of_the_empty_open_account_only_saves_that_network() {
         let dir = tempfile::tempdir().unwrap();
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
-        assert_eq!(accounts.prepare_new(Network::Undeployed).unwrap(), NewAccount::AlreadyOpen);
-        assert!(!dir.path().join(NETWORK_FILE).exists(), "nothing written");
+        assert!(!network_chosen(dir.path()), "a first run asks for the network");
+        assert_eq!(new_profile(&accounts, crate::network::FIRST_RUN), NewAccount::AlreadyOpen);
+        assert_eq!(fs::read_to_string(dir.path().join(NETWORK_FILE)).unwrap(), crate::network::FIRST_RUN.id());
+        assert!(network_chosen(dir.path()), "never asked again");
         assert!(!dir.path().join(ACCOUNTS_DIR).exists(), "no other account prepared");
+        // Asked again on that network: nothing more changes.
+        assert_eq!(new_profile(&accounts, crate::network::FIRST_RUN), NewAccount::AlreadyOpen);
+        assert_eq!(accounts.network(&AccountId::Main), Some(crate::network::FIRST_RUN));
+    }
+
+    /// "Nuevo perfil" (or the network step) on the open account, opened as it was opened: on its saved network (what
+    /// `crate::opening_network` gives every account but an empty first-run one where its default is not available).
+    fn new_profile(accounts: &Accounts, network: Network) -> NewAccount {
+        accounts.prepare_new(network, accounts.network(accounts.current())).unwrap()
+    }
+
+    /// Account 1 of a first run opened on another network than its default (that one is not available here): choosing
+    /// the network it is open on keeps it open and saves that one; choosing its default opens it again on it.
+    #[test]
+    fn the_network_step_counts_the_network_the_empty_account_opened_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        assert_eq!(accounts.network(&AccountId::Main), Some(crate::network::FIRST_RUN));
+        let opened_on = Some(Network::Preprod);
+        assert_eq!(accounts.prepare_new(Network::Preprod, opened_on).unwrap(), NewAccount::AlreadyOpen);
+        assert_eq!(fs::read_to_string(dir.path().join(NETWORK_FILE)).unwrap(), "preprod");
+        assert!(!dir.path().join(ACCOUNTS_DIR).exists(), "no other account prepared");
+        let other = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(other.path().to_path_buf());
+        assert_eq!(accounts.prepare_new(Network::Undeployed, opened_on).unwrap(), NewAccount::Changed);
+        assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
+    }
+
+    /// Only account 1 of a first run asks for its network: an account with a seed (also an old one, without
+    /// `account-network`) or with its network saved does not.
+    #[test]
+    fn only_an_empty_account_without_its_network_has_it_unchosen() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!network_chosen(empty.path()));
+        let old = tempfile::tempdir().unwrap();
+        real_account(old.path());
+        assert!(!old.path().join(NETWORK_FILE).exists());
+        assert!(network_chosen(old.path()));
+        let pinned = tempfile::tempdir().unwrap();
+        assert!(pin_network(pinned.path(), Network::Preprod).unwrap());
+        assert!(network_chosen(pinned.path()));
     }
 
     #[test]
     fn new_profile_on_another_network_changes_the_empty_open_account() {
         let dir = tempfile::tempdir().unwrap();
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
-        assert_eq!(accounts.prepare_new(Network::Preprod).unwrap(), NewAccount::Changed);
+        assert_eq!(new_profile(&accounts, Network::Preprod), NewAccount::Changed);
         assert_eq!(accounts.network(&AccountId::Main), Some(Network::Preprod));
         assert!(!dir.path().join(ACCOUNTS_DIR).exists(), "the same account, not another one");
         // Asked again on that network: nothing more changes.
-        assert_eq!(accounts.prepare_new(Network::Preprod).unwrap(), NewAccount::AlreadyOpen);
-        assert_eq!(accounts.prepare_new(Network::Undeployed).unwrap(), NewAccount::Changed);
+        assert_eq!(new_profile(&accounts, Network::Preprod), NewAccount::AlreadyOpen);
+        assert_eq!(new_profile(&accounts, Network::Undeployed), NewAccount::Changed);
         assert_eq!(accounts.network(&AccountId::Main), Some(Network::Undeployed));
     }
 

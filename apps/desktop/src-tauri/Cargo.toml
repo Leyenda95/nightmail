@@ -1,6 +1,6 @@
 [package]
 name = "nightmail-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "NightMail: private email provider on Midnight (desktop app)"
 authors = ["NightMail"]
 publish = false

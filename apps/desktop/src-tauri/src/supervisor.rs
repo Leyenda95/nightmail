@@ -9,7 +9,7 @@
 //!   holds no secrets.
 //! - stderr is captured and only logged in debug builds, without the Blockfrost key (`crate::redact`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,17 +58,35 @@ impl SidecarConfig {
         Self { program, args: vec!["src/index.ts".into()], working_dir }
     }
 
-    /// Configuration for the current build type.
+    /// Packaged layout next to the app's executable: `<dir>/node/node(.exe)` runs `<dir>/sidecar/index.mjs` (the
+    /// sidecar bundled into plain JavaScript, its dependencies in `<dir>/sidecar/node_modules`). Absolute paths only,
+    /// nothing read from the environment. `None` if either file is missing.
+    pub fn packaged(dir: &Path) -> Option<Self> {
+        let program = dir.join("node").join(if cfg!(windows) { "node.exe" } else { "node" });
+        let working_dir = dir.join("sidecar");
+        let entry = working_dir.join("index.mjs");
+        if !dir.is_absolute() || !program.is_file() || !entry.is_file() {
+            return None;
+        }
+        Some(Self { program, args: vec![entry.to_string_lossy().into_owned()], working_dir })
+    }
+
+    /// Configuration for the current build type: the packaged layout next to the executable if there is one (the
+    /// portable kit, and later the installed app), else in debug builds the development one ([`Self::dev`]).
     pub fn resolve() -> Result<Self, String> {
+        let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+        if let Some(packaged) = exe_dir.as_deref().and_then(Self::packaged) {
+            return Ok(packaged);
+        }
         #[cfg(debug_assertions)]
         {
             Ok(Self::dev())
         }
         #[cfg(not(debug_assertions))]
         {
-            // Not implemented yet: bundled Node plus the sidecar in the app resources, with absolute paths. Until
-            // then release builds start no sidecar.
-            Err("sidecar packaging not implemented yet".into())
+            // The installer (resources folder) is not done yet: a release build only starts the sidecar from the
+            // packaged layout next to the executable.
+            Err("no packaged sidecar next to the executable".into())
         }
     }
 }
@@ -544,6 +562,62 @@ mod tests {
         let shown = stderr_line(kept);
         assert!(!shown.contains(&KEY[..8]), "{}", &shown[shown.len().saturating_sub(60)..]);
         assert!(shown.starts_with("*** *** "));
+    }
+
+    /// Creates `<dir>/node/node(.exe)` and/or `<dir>/sidecar/index.mjs`.
+    fn packaged_layout(node: bool, entry: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        if node {
+            std::fs::create_dir_all(dir.path().join("node")).unwrap();
+            std::fs::write(dir.path().join("node").join(if cfg!(windows) { "node.exe" } else { "node" }), b"").unwrap();
+        }
+        if entry {
+            std::fs::create_dir_all(dir.path().join("sidecar")).unwrap();
+            std::fs::write(dir.path().join("sidecar").join("index.mjs"), b"").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_packaged_layout_runs_the_bundle_with_the_bundled_node() {
+        let dir = packaged_layout(true, true);
+        let cfg = SidecarConfig::packaged(dir.path()).expect("packaged layout");
+        let node = dir.path().join("node").join(if cfg!(windows) { "node.exe" } else { "node" });
+        assert_eq!(cfg.program, node);
+        assert!(cfg.program.is_absolute());
+        assert_eq!(cfg.args, vec![dir.path().join("sidecar").join("index.mjs").to_string_lossy().into_owned()]);
+        assert!(Path::new(&cfg.args[0]).is_absolute());
+        assert_eq!(cfg.working_dir, dir.path().join("sidecar"));
+    }
+
+    #[test]
+    fn an_incomplete_packaged_layout_is_not_used() {
+        for (node, entry) in [(false, true), (true, false), (false, false)] {
+            let dir = packaged_layout(node, entry);
+            assert!(SidecarConfig::packaged(dir.path()).is_none(), "node {node}, entry {entry}");
+        }
+        // Folders with those names are not the files.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("node").join(if cfg!(windows) { "node.exe" } else { "node" })).unwrap();
+        std::fs::create_dir_all(dir.path().join("sidecar").join("index.mjs")).unwrap();
+        assert!(SidecarConfig::packaged(dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_relative_folder_is_never_a_packaged_layout() {
+        let dir = packaged_layout(true, true);
+        let relative = dir.path().strip_prefix(dir.path().parent().unwrap()).unwrap();
+        assert!(relative.is_relative());
+        assert!(SidecarConfig::packaged(relative).is_none());
+    }
+
+    /// Next to the test executable there is no packaged layout: debug builds fall back to the development one.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn without_a_packaged_layout_debug_builds_use_the_development_one() {
+        let cfg = SidecarConfig::resolve().expect("debug build");
+        assert_eq!(cfg.args, SidecarConfig::dev().args);
+        assert_eq!(cfg.working_dir, SidecarConfig::dev().working_dir);
     }
 
     #[test]

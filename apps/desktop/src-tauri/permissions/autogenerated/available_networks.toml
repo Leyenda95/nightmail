@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-available-networks"
+description = "Enables the available_networks command without any pre-configured scope."
+commands.allow = ["available_networks"]
+
+[[permission]]
+identifier = "deny-available-networks"
+description = "Denies the available_networks command without any pre-configured scope."
+commands.deny = ["available_networks"]

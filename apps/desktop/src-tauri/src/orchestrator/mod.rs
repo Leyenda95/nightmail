@@ -53,7 +53,7 @@ pub(crate) use bonos::NO_EXPIRY;
 #[allow(unused_imports)]
 pub use resume::{PendingSlot, ResumeReport, RetryHint, ServerParts, SlotFailure};
 #[allow(unused_imports)]
-pub use types::{AddressView, OrchError, OrchEvent, Progress, ProgressEvent, SlotId, tracked};
+pub use types::{AddressView, BusyKind, OrchError, OrchEvent, Progress, ProgressEvent, SlotId, logged, tracked};
 pub use wallet::WalletSnapshot;
 
 /// Sidecar methods the orchestrator needs.
@@ -208,6 +208,9 @@ pub struct Orchestrator<C, I, R> {
     pub(crate) directory: tokio::sync::Mutex<Option<directory::CachedRegistry>>,
     /// One bono operation at a time (free plan, payments, abandon, faucet, shutdown): `try_lock` → `Busy`.
     pub(crate) bono_ops: tokio::sync::Mutex<()>,
+    /// What the operation holding `bono_ops` is (a [`BusyKind`] as `u8`, set by `bono_lock`). Back to `Payment`, the
+    /// cautious answer, before the lock is let go.
+    pub(crate) bono_kind: std::sync::atomic::AtomicU8,
     /// A `wallet.buyBono` may still be running in the sidecar (deadline or closed channel): do not close the wallet.
     pub(crate) wallet_in_flight: std::sync::atomic::AtomicBool,
     /// The sidecar wallet, shared between the foreground and the background DUST registration (`dust`).
@@ -254,6 +257,7 @@ impl<C: ports::Chain, I: ports::Issuer, R: ports::Relayer> Orchestrator<C, I, R>
             alias_texts: Default::default(),
             directory: Default::default(),
             bono_ops: tokio::sync::Mutex::new(()),
+            bono_kind: std::sync::atomic::AtomicU8::new(BusyKind::Payment as u8),
             wallet_in_flight: Default::default(),
             wallet_share: Default::default(),
             wallet_address: Default::default(),
@@ -267,6 +271,7 @@ impl<C: ports::Chain, I: ports::Issuer, R: ports::Relayer> Orchestrator<C, I, R>
 
 impl<C, I, R> Orchestrator<C, I, R> {
     pub(crate) fn emit(&self, progress: Progress) {
+        log::info!("{}", types::progress_line(types::current_op(), progress, types::op_elapsed()));
         if let Some(tx) = &self.d.events {
             let _ = tx.send(OrchEvent::Progress(ProgressEvent { op: types::current_op(), progress }));
         }

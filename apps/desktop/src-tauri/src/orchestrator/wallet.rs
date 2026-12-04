@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::bonos::{BUY_JOURNAL_KIND, BonoInfo, METHOD_SHIELDED, journal_id};
 use super::chain::{call_problem, data_of, remote_error};
 use super::ports::{Chain, Issuer, Relayer};
-use super::{DustClaim, DustSetup, OrchError, Orchestrator, Progress, Result};
+use super::{BusyKind, DustClaim, DustSetup, OrchError, Orchestrator, Progress, Result};
 use crate::protocol::{
     CallProblem, FundsAsset, SecretHex, StaleProblem, StaleStateData, WalletBalance, WalletBuyBonoParams, WalletFaucetParams,
     WalletOpenParams, WalletProblem, WalletUnavailableData, codes,
@@ -108,7 +108,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Shielded payment: open → sync → registerDust if there are no DUST coins → buyBono (with the accepted amount).
     /// The wallet closes with the last use.
     pub async fn pay_shielded(&self, amount: &str) -> Result<BonoInfo> {
-        let _guard = self.bono_lock()?;
+        let _guard = self.bono_lock(BusyKind::Payment)?;
         let (n, k) = self.choose_leaf(Plan::Paid).await?;
         let id = self.request_leaf(n, k, Plan::Paid, METHOD_SHIELDED).await?;
         let purchase = Purchase {
@@ -166,7 +166,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// unregistered NIGHT it also claims the background registration (`dust`): the wallet stays open for it and the
     /// caller starts it with [`Orchestrator::setup_dust`].
     pub async fn wallet_snapshot(&self) -> Result<(WalletSnapshot, Option<DustClaim>)> {
-        let _guard = self.bono_lock()?;
+        let _guard = self.bono_lock(BusyKind::WalletSync)?;
         self.with_wallet(self.snapshot_once()).await
     }
 
@@ -282,7 +282,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// needed). Not idempotent: no retries, except after `INSUFFICIENT_FUNDS dust` (nothing was sent). Closes the
     /// wallet.
     pub async fn faucet(&self, token_address: &str, amount: &str) -> Result<()> {
-        let _guard = self.bono_lock()?;
+        let _guard = self.bono_lock(BusyKind::Payment)?;
         self.with_wallet(self.faucet_once(token_address, amount)).await
     }
 

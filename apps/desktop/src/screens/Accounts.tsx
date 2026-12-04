@@ -12,11 +12,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   accountRows,
+  checkedNetwork,
   coreNetwork,
   deleteFailureText,
   deleteProfileLabel,
   networkChoices,
   type AccountRow,
+  type CoreNetwork,
   type Network,
 } from '../accounts.ts';
 import { api } from '../api.ts';
@@ -27,7 +29,7 @@ import { Icon } from '../components/Icon.tsx';
 import { Tag } from '../components/Tag.tsx';
 import { t } from '../i18n/index.ts';
 import { classes } from '../pieces.ts';
-import { profileOpened } from '../profileSwitch.ts';
+import { continueWith, profileOpened, type NextStep } from '../profileSwitch.ts';
 import { ErrorAviso } from './common.tsx';
 import { DeleteProfileDialog } from './DeleteProfile.tsx';
 
@@ -81,14 +83,40 @@ function Back({ onBack }: { onBack: () => void }) {
   );
 }
 
-/** "Nuevo perfil", from the "+" of the list: first the network, Local checked at first (Mainnet is shown off, with
- *  "Pronto"). "Continuar" sends the chosen one: the core prepares an empty profile on that network, saved with it for
- *  good, and opens it in this window, where the front screen offers to create or restore. If the open profile is
- *  itself still empty, that is the one used, on the chosen network (`alreadyOpen` and `onDone` if it already was on
- *  it). `onBack`: back to the list. */
-export function NewProfile({ onBack, onDone }: { onBack: () => void; onDone: () => void }) {
+/** "Nuevo perfil", from the "+" of the list: first the network, the first one that can work here checked at first
+ *  (Local, or Preprod on a computer without the local network, where Local is shown off with "No instalada"; Mainnet
+ *  is shown off, with "Pronto"). "Continuar" sends the chosen one: the core prepares an empty profile on that
+ *  network, saved with it for good, and opens it in this window, where the front screen offers to create or restore.
+ *  If the open profile is itself still empty, that is the one used, on the chosen network (`alreadyOpen` and `onDone`
+ *  if it already was on it). `onBack`: back to the list. The same step is the first one of creating or restoring on
+ *  account 1 of a first run (`NetworkStep`, Welcome.tsx): there `next` is where its front screen goes once it opened
+ *  again on another network, and `onBack` goes back to the front screen. */
+export function NewProfile({ onBack, onDone, next }: { onBack: () => void; onDone: () => void; next?: NextStep }) {
   const { failed, opening, open, idle } = useOpen(onDone);
-  const [network, setNetwork] = useState<Network>('local');
+  const [picked, setNetwork] = useState<Network | null>(null);
+  // The networks that can work on this computer (the core says): Local is shown "No instalada" where it cannot. Not
+  // known yet, or unreadable: every network the core knows, as before.
+  const [here, setHere] = useState<CoreNetwork[] | null>(null);
+  // "Continuar" waits for that answer, so it never sends the network checked before it (Local, on a computer where it
+  // cannot work). If the core cannot answer, it is enabled as before.
+  const [asked, setAsked] = useState(false);
+  useEffect(() => {
+    let live = true;
+    api
+      .availableNetworks()
+      .then((networks) => {
+        if (live) setHere(networks);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (live) setAsked(true);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const choices = networkChoices(here);
+  const network = checkedNetwork(choices, picked);
   const title = useRef<HTMLHeadingElement>(null);
   // The "+" that opened it is gone: focus goes to the title.
   useEffect(() => title.current?.focus(), []);
@@ -104,7 +132,7 @@ export function NewProfile({ onBack, onDone }: { onBack: () => void; onDone: () 
       <fieldset className="nm-ajuste">
         <legend className="sr-only">{s.network}</legend>
         <div className="nm-elecciones nm-elecciones--una">
-          {networkChoices().map((c) => (
+          {choices.map((c) => (
             <label key={c.value} className={classes('nm-eleccion', c.available ? 'nm-eleccion--activa' : 'nm-eleccion--inactiva')}>
               <input
                 type="radio"
@@ -116,7 +144,7 @@ export function NewProfile({ onBack, onDone }: { onBack: () => void; onDone: () 
               />
               <span className="nm-eleccion__cuerpo">
                 <span className="nm-eleccion__titulo">
-                  {c.title} {!c.available && <Tag>{s.soon}</Tag>}
+                  {c.title} {c.unavailable !== null && <Tag>{c.unavailable}</Tag>}
                 </span>
                 <span className="nm-eleccion__texto">{c.text}</span>
               </span>
@@ -128,8 +156,19 @@ export function NewProfile({ onBack, onDone }: { onBack: () => void; onDone: () 
         type="button"
         className={PRIMARY}
         aria-busy={opening !== null || undefined}
+        disabled={!asked}
         onClick={() => {
-          if (chosen !== null) void open('new', () => api.newAccount(chosen));
+          if (!asked || chosen === null) return;
+          void open('new', async () => {
+            // Pending only while the core reopens the profile: after a switch, its front screen takes it.
+            continueWith(next ?? null);
+            const outcome = await api.newAccount(chosen).catch((e: unknown) => {
+              continueWith(null);
+              throw e;
+            });
+            if (outcome !== 'switched') continueWith(null);
+            return outcome;
+          });
         }}
       >
         {s.continue}

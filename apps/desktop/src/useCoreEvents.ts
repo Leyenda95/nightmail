@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api.ts';
 import type { AppEvent } from './bindings/AppEvent.ts';
+import type { BusyKind } from './bindings/BusyKind.ts';
 import type { OrchError } from './bindings/OrchError.ts';
 import type { Progress } from './bindings/Progress.ts';
 import type { RecoveryReport } from './bindings/RecoveryReport.ts';
@@ -26,8 +27,11 @@ interface CoreState {
   /** A pending recovery retried on unlock and completed. */
   recovered: RecoveryReport | null;
   recoverFailed: OrchError | null;
-  /** Exit was postponed until a payment finishes. */
+  /** Exit was postponed until a wallet operation finishes. */
   exitDeferred: boolean;
+  /** The question "close anyway?" for the last postponed exit (`ExitDialog`), until it is answered: what keeps the
+   *  wallet busy. */
+  exitAsk: BusyKind | null;
   /** New messages that arrived in the session, without backlog (`newMail.ts`): the new-mail notice comes from here. */
   mailArrived: number;
 }
@@ -36,6 +40,8 @@ export interface CoreEvents extends CoreState {
   /** Retries everything pending now (`resume_now`). The result arrives as an event; meanwhile `resumePass`
    *  is running. Throws if the request does not reach the core. */
   retryResume: () => Promise<void>;
+  /** Hides the question "close anyway?" ("Seguir esperando" or Esc): the app still closes when the operation ends. */
+  dismissExitAsk: () => void;
 }
 
 const INITIAL: CoreState = {
@@ -49,6 +55,7 @@ const INITIAL: CoreState = {
   recovered: null,
   recoverFailed: null,
   exitDeferred: false,
+  exitAsk: null,
   mailArrived: 0,
 };
 
@@ -71,7 +78,7 @@ function reduce(state: CoreState, ev: AppEvent): CoreState {
     case 'recoverFailed':
       return { ...state, recoverFailed: ev.error };
     case 'exitDeferred':
-      return { ...state, exitDeferred: true };
+      return { ...state, exitDeferred: true, exitAsk: ev.busy };
     case 'pendingChanged':
       return { ...state, pendingTick: state.pendingTick + 1 };
     case 'walletChanged':
@@ -86,6 +93,7 @@ function reduce(state: CoreState, ev: AppEvent): CoreState {
 export function useCoreEvents(): CoreEvents & { clearResume: () => void } {
   const [state, setState] = useState<CoreState>(INITIAL);
   const clearResume = useCallback(() => setState(withoutResume), []);
+  const dismissExitAsk = useCallback(() => setState((s) => ({ ...s, exitAsk: null })), []);
   const retryResume = useCallback(async () => {
     setState((s) => step(s, 'asked'));
     try {
@@ -102,5 +110,5 @@ export function useCoreEvents(): CoreEvents & { clearResume: () => void } {
       void unlisten.then((f) => f());
     };
   }, []);
-  return { ...state, retryResume, clearResume };
+  return { ...state, retryResume, dismissExitAsk, clearResume };
 }

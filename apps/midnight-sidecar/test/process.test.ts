@@ -14,12 +14,17 @@ init.endpoints.indexer = 'http://127.0.0.1:9/graphql';
 test('initialize + ping and clean exit on EOF', async () => {
   const child = spawn(process.execPath, ['src/index.ts'], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '';
+  let err = '';
   child.stdout.setEncoding('utf8').on('data', (c: string) => (out += c));
+  child.stderr.setEncoding('utf8').on('data', (c: string) => (err += c));
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: init }) + '\n');
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }) + '\n');
   child.stdin.end();
   const code = await new Promise((resolve) => child.on('exit', resolve));
   assert.equal(code, 0);
+  // The ping asked the indexer and the proof server once each; the summary is written once, at shutdown.
+  assert.match(err, /\[sidecar\] requests in the last 0 min: indexer 1, node 0, prover 1 \(wallet not counted\)\n/);
+  assert.equal(err.match(/requests in the last/g)?.length, 1);
   const lines = out.trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(lines.length, 2, `stdout must only have responses: ${out}`);
   const ping = lines.find((l) => l.id === 2);

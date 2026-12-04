@@ -7,7 +7,8 @@
 // answers `451` for unknown addresses instead (and the API's delivery route `503`).
 //
 // The database is compacted once a day (`compact`) so the file no longer records the arrival order
-// across mailboxes of what was received up to then.
+// across mailboxes of what was received up to then. Right after each compaction a consistent copy of the whole
+// database is written to `snapshots/` next to it (`snapshotFile`): that copy is what the daily backup takes.
 import type { AddressInfo } from 'node:net';
 import { canonicalHost, MemoryNonceStore } from '@nightmail/core-ts';
 import { fetchRegistry, type RegistryAt } from '@nightmail/midnight';
@@ -22,7 +23,7 @@ import { RegistryStore } from './registry/store.ts';
 import { type ActionSource, RegistrySync, waitForHead } from './registry/sync.ts';
 import type { RetryPolicy } from './retry.ts';
 import { createSmtpServer, type IngressLimits } from './smtp/ingress.ts';
-import { compact, type Database, openDatabase } from './storage/db.ts';
+import { compact, type Database, MEMORY, openDatabase, snapshotFile, snapshotLogged } from './storage/db.ts';
 
 /** Chain state source: the contract actions, and its state at a given height (or the latest). */
 export type ChainAccess = { source: ActionSource; fetchAt: (height?: number) => Promise<RegistryAt | null> };
@@ -80,23 +81,25 @@ export type MailServerOptions = {
   now?: () => number;
 };
 
-/** Compacts the database; a failure is logged and does not stop the server. */
-function compactLogged(db: Database, log: Logger): void {
+/** Compacts the database and writes its snapshot; a failure of either is logged and does not stop the server. */
+function compactLogged(db: Database, snapshotTo: string | undefined, log: Logger): void {
   try {
     compact(db);
     log.info('storage: database compacted');
   } catch (error) {
     log.warn(`storage: compaction failed (${errorKind(error)})`);
   }
+  if (snapshotTo !== undefined) snapshotLogged(db, snapshotTo, log);
 }
 
 /**
- * Compacts at startup (before the ports open, so it blocks no one) and then every `everyMs`, so a
- * server restarted before that interval still compacts. Returns a stop function.
+ * Compacts and snapshots at startup (before the ports open, so it blocks no one) and then every `everyMs`, so a
+ * server restarted before that interval still does both and the snapshot is never older than `everyMs` while the
+ * server runs. Returns a stop function.
  */
-function scheduleCompaction(db: Database, everyMs: number, log: Logger): () => void {
-  compactLogged(db, log);
-  const timer = setInterval(() => compactLogged(db, log), everyMs);
+function scheduleCompaction(db: Database, snapshotTo: string | undefined, everyMs: number, log: Logger): () => void {
+  compactLogged(db, snapshotTo, log);
+  const timer = setInterval(() => compactLogged(db, snapshotTo, log), everyMs);
   timer.unref();
   return () => clearInterval(timer);
 }
@@ -143,7 +146,8 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
 
   try {
     const registry = new RegistryStore(db, options.registryAddress); // throws if the database belongs to another contract
-    stopCompaction = scheduleCompaction(db, options.compactEveryMs ?? DEFAULT_COMPACT_EVERY_MS, log);
+    const snapshotTo = options.databaseFile === MEMORY ? undefined : snapshotFile(options.databaseFile);
+    stopCompaction = scheduleCompaction(db, snapshotTo, options.compactEveryMs ?? DEFAULT_COMPACT_EVERY_MS, log);
     const loaded = registry.load();
     if (loaded.problem) log.warn(`registry sync: ${loaded.problem}, syncing again from the first block`);
     const mailboxes = new MailboxStore(db, given('quotaBytes', options.quotaBytes));

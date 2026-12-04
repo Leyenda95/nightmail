@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { loadIssuerConfig, startIssuer, type IssuerConfig, type StartIssuerOptions } from '../src/issuer/start.ts';
 import type { IssueOutcome, PayerClient } from '../src/issuer/payer-client.ts';
 import { IssuerStore } from '../src/issuer/store.ts';
@@ -147,6 +148,25 @@ test('startIssuer: on start it purges issued requests older than 7 days', async 
   assert.equal(issuer.issuer.lookup('01'.repeat(32)), undefined);
   assert.equal(issuer.issuer.lookup('02'.repeat(32))?.state, 'failed');
   assert.ok(logs.some((l) => l.startsWith('info ') && l.includes('purged 1')));
+});
+
+test('startIssuer: on start it writes a valid snapshot of its database to snapshots/issuer.sqlite next to it, 0600', async (t) => {
+  const dataDir = tempDir(t);
+  const dbFile = path.join(dataDir, 'issuer.sqlite');
+  const db = openDatabase(dbFile);
+  const row = { plan: 'free', period: null, insertBy: 1, signature: Buffer.alloc(64), createdAt: Date.now() } as const;
+  new IssuerStore(db).create({ ...row, id: '01'.repeat(32), state: 'failed' });
+  db.close();
+  const logs: string[] = [];
+  const issuer = await startIssuer(options(dataDir, logs));
+  t.after(() => issuer.close());
+  const copy = path.join(dataDir, 'snapshots', 'issuer.sqlite');
+  assert.equal(statSync(copy).mode & 0o777, 0o600);
+  assert.ok(logs.includes(`info storage: snapshot written to ${copy} (${statSync(copy).size} bytes)`), logs.join('\n'));
+  const opened = new DatabaseSync(copy, { readOnly: true });
+  assert.equal((opened.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check, 'ok');
+  assert.equal(new IssuerStore(opened).get('01'.repeat(32))?.state, 'failed', 'the copy holds the issuer rows');
+  opened.close();
 });
 
 test('startIssuer: on restart it resumes the pending work, with the same receipt key', async (t) => {

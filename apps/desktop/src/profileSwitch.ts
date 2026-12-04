@@ -51,3 +51,22 @@ export function onProfileOpened(f: Listener): () => void {
 export function profileOpened(error: unknown = null): void {
   listener?.(error);
 }
+
+/** Where the front screen of an empty profile goes after its network step (`NetworkStep`, Welcome.tsx): creating or
+ *  restoring, as clicked before choosing. */
+export type NextStep = 'create' | 'restore';
+
+let nextStep: NextStep | null = null;
+
+/** The network step chose another network: the profile opens again on it, and its front screen goes straight into
+ *  `step` instead of the menu (`takeNextStep`). `null`: nothing pending (the switch did not happen). */
+export function continueWith(step: NextStep | null): void {
+  nextStep = step;
+}
+
+/** Read once per switch, before the next profile's first screen mounts (`readFirstScreen` in App.tsx). */
+export function takeNextStep(): NextStep | null {
+  const step = nextStep;
+  nextStep = null;
+  return step;
+}

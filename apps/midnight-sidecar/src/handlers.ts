@@ -4,14 +4,15 @@
 // `initialize` must run before any other method: it fixes the protocol version,
 // the network and the endpoints, which only the core decides. On preprod it also
 // brings the Blockfrost project key, which the sidecar adds to the indexer and
-// node URLs (net.ts) and redacts from all its output (secrets.ts).
+// node URLs (net.ts) and redacts from all its output (@nightmail/midnight/redact).
+import { registerSecret } from '@nightmail/midnight/redact';
 import pkg from '../package.json' with { type: 'json' };
 import { AppError, codes } from './codes.ts';
 import { contractHandlers } from './contract.ts';
 import { headHandlers } from './head.ts';
 import { net, validateEndpoints, withProjectKey } from './net.ts';
 import { proveHandlers } from './prove.ts';
-import { PROJECT_KEY, registerSecret } from './secrets.ts';
+import { PROJECT_KEY } from './secrets.ts';
 import { walletHandlers } from './walletHandlers.ts';
 import type { Handler } from './rpc.ts';
 import type { InitializeParams } from './protocol/InitializeParams.ts';
@@ -86,9 +87,9 @@ export function createHandlers(state: SidecarState): Record<string, Handler> {
       const ep = endpoints();
       const timeout = () => AbortSignal.any([signal, AbortSignal.timeout(3000)]);
       const [proofServer, indexer] = await Promise.all([
-        reachable(async () => (await net.fetch(`${ep.proofServer}/version`, { signal: timeout() })).ok),
+        reachable(async () => (await net.fetch('prover', `${ep.proofServer}/version`, { signal: timeout() })).ok),
         reachable(async () => {
-          const res = await net.fetch(ep.indexer, {
+          const res = await net.fetch('indexer', ep.indexer, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ query: '{ block { height } }' }),

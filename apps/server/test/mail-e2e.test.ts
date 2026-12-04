@@ -3,7 +3,7 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { simpleParser } from 'mailparser';
@@ -13,7 +13,7 @@ import { run } from '../../../tools/demo-mailer/src/run.ts';
 import { type ChainAccess, type RunningMailServer, startMailServer } from '../src/mail-server.ts';
 import type { ActionNotice } from '../src/registry/sync.ts';
 import { RegistryStore, WrongContract } from '../src/registry/store.ts';
-import { DatabaseInUse, openDatabase } from '../src/storage/db.ts';
+import { DatabaseInUse, openDatabase, snapshotFile } from '../src/storage/db.ts';
 import { alias, blockHashOf as hashOf, mailbox, registryAt, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 
@@ -239,6 +239,9 @@ test('assembly: a second server does not open the same database, the database is
   assert.equal(atStart, before + 1, 'at start, before opening the ports');
   for (let i = 0; i < 200 && compactions() === atStart; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(compactions() > atStart, 'and afterwards, every compactEveryMs');
+  const snapshotLine = new RegExp(`^info storage: snapshot written to ${snapshotFile(databaseFile).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(\\d+ bytes\\)$`);
+  assert.ok(logs.filter((l) => snapshotLine.test(l)).length >= 2, 'each compaction also writes the snapshot');
+  assert.equal(snapshotFile(databaseFile), path.join(path.dirname(databaseFile), 'snapshots', `${REGISTRY}.sqlite`));
   await new Promise((resolve) => setTimeout(resolve, 5)); // with a 0 ms margin it is no longer healthy
   // --retry-for 0: the server's first answer, not the mailer retrying a 4xx like a mail server would.
   const { code, out } = await mail('--to', `no.existe@${DOMAIN}`, '--to', `juan.perez@${DOMAIN}`, '--template', 'welcome', '--retry-for', '0');
@@ -247,6 +250,27 @@ test('assembly: a second server does not open the same database, the database is
   assert.match(out[1]!, /^ACCEPTED /);
   await server.close();
   server = await startMailServer(options());
+});
+
+test('a snapshot that cannot be written is logged as a warning and the server starts and serves as usual', async () => {
+  await server.close();
+  const snapshots = path.dirname(snapshotFile(databaseFile));
+  rmSync(snapshots, { recursive: true, force: true });
+  writeFileSync(snapshots, 'a file where the snapshot folder should be');
+  try {
+    const before = logs.length;
+    server = await startMailServer(options());
+    const lines = logs.slice(before);
+    assert.ok(lines.includes('info storage: database compacted'), 'the compaction still runs');
+    assert.ok(lines.some((l) => /^warn storage: snapshot to .+ failed \(Error\/(ENOTDIR|EEXIST)\)$/.test(l)), lines.join('\n'));
+    const { code, out } = await mail('--to', `juan.perez@${DOMAIN}`, '--template', 'welcome', '--retry-for', '0');
+    assert.equal(code, 0, out.join('\n'));
+    await server.close();
+  } finally {
+    rmSync(snapshots, { force: true });
+  }
+  server = await startMailServer(options());
+  assert.ok(existsSync(snapshotFile(databaseFile)), 'once the folder can be created again, the snapshot is written');
 });
 
 test('an app delivers an envelope it sealed itself, the owner downloads and opens it, and the database keeps no trace of the sender', async () => {

@@ -1,0 +1,95 @@
+# NightMail preprod: daily copy of the mailboxes and address index (the server's own snapshot) and of the issuer and
+# payer files. Run by the scheduled task "NightMail copia" (install-tasks.ps1), or by hand:
+#
+#   powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\backup.ps1
+#
+# It never stops, starts or changes a container: a throwaway container with no network reads the two volumes
+# read-only and writes the copy into the backup folder. No seed, key or wallet state is ever copied (they are backed
+# up elsewhere, README "Watch and backups").
+#
+# Result: <backup folder>\<yyyy-MM-dd>\ with server\<registry>.sqlite, operator\issuer.sqlite (both from the snapshots), operator\
+# payer-issues.json, operator\contracts.json and SHA256SUMS. The newest $Keep folders are kept. Every run adds one
+# line to <backup folder>\backup.log (OK, STALE or ERROR), which watch.ps1 reads.
+param(
+  # Backup folder. Default: the one chosen when install-tasks.ps1 ran (config.json next to this script).
+  [string]$Destination,
+  [int]$Keep = 14,
+  [string]$ServerVolume = 'nightmail-preprod-server',
+  [string]$OperatorVolume = 'nightmail-preprod-operator',
+  [string]$Image = 'nightmail-backend:preprod'
+)
+
+# Where the server writes its daily snapshot, relative to the root of the server volume (/app/.data/server in the
+# container): apps/server/src/mail-server.ts (snapshotFile) writes <data dir>/snapshots/<registry>.sqlite, and the
+# preprod data dir is /app/.data/server/preprod.
+$ServerSnapshotDir = 'preprod/snapshots'
+# Operator folder of preprod, relative to the root of the operator volume (/app/.data/operator in the container), and
+# where the server writes the issuer's daily snapshot inside it (<operator folder>/snapshots/issuer.sqlite).
+$OperatorDir = 'preprod'
+$IssuerSnapshotDir = 'snapshots'
+# A snapshot older than this is reported as STALE (the server writes one at start and every 24 h).
+$SnapshotMaxAgeHours = 26
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
+
+if (-not $Destination) {
+  $config = Get-WatchConfig $PSScriptRoot
+  if ($config) { $Destination = $config.BackupFolder }
+}
+if (-not $Destination) { throw 'No backup folder: run install-tasks.ps1 first, or pass -Destination.' }
+
+$log = Join-Path $Destination 'backup.log'
+function Write-BackupLog([string]$Status, [string]$Text) {
+  "$(Get-Date -Format s) $Status $Text" | Add-Content -LiteralPath $log -Encoding UTF8
+}
+
+New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+$day = Get-Date -Format 'yyyy-MM-dd'
+$final = Join-Path $Destination $day
+$partial = "$final.partial"
+try {
+  if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
+  New-Item -ItemType Directory -Path $partial | Out-Null
+
+  $script = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'backup-copy.cjs') -Raw -Encoding UTF8
+  $docker = Get-DockerExe
+  # `docker run -v name:...` would create a missing volume empty: check they exist first.
+  foreach ($volume in $ServerVolume, $OperatorVolume) {
+    if ((Invoke-Native -Exe $docker -Arguments @('volume', 'inspect', $volume) -TimeoutSec 60).Code -ne 0) {
+      throw "volume $volume not found (or Docker Desktop is not running)"
+    }
+  }
+  # --network none: the container reaches nothing. :ro: it cannot change the volumes. --rm: it leaves nothing behind.
+  $arguments = @('run', '--rm', '-i', '--network', 'none', '--user', 'root',
+    '-v', "${ServerVolume}:/server:ro", '-v', "${OperatorVolume}:/operator:ro", '-v', "`"${partial}:/dst`"",
+    '--entrypoint', 'node', $Image, '--no-warnings', '-',
+    '/server', $ServerSnapshotDir, "/operator/$OperatorDir", $IssuerSnapshotDir, '/dst')
+  $r = Invoke-Native -Exe $docker -Arguments $arguments -StdIn $script -TimeoutSec 1800
+  if ($r.Code -ne 0) {
+    $why = ($r.Err.Trim() -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 3) -join ' | '
+    throw "docker exit $($r.Code): $why"
+  }
+  $result = ($r.Out.Trim() -split "`n" | Select-Object -Last 1) | ConvertFrom-Json
+
+  if (Test-Path -LiteralPath $final) { Remove-Item -LiteralPath $final -Recurse -Force }
+  Rename-Item -LiteralPath $partial -NewName $day
+
+  # Retention: the newest $Keep daily folders (a run of failed days never deletes the last good copies).
+  Get-ChildItem -LiteralPath $Destination -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' } |
+    Sort-Object Name -Descending | Select-Object -Skip $Keep | Remove-Item -Recurse -Force
+
+  $oldest = $result.snapshots | ForEach-Object { [DateTime]::Parse($_.writtenAt).ToUniversalTime() } |
+    Sort-Object | Select-Object -First 1
+  $ageHours = [int]((Get-Date).ToUniversalTime() - $oldest).TotalHours
+  $text = "$day files=$($result.files.Count) snapshot-age=${ageHours}h"
+  if ($result.notes.Count -gt 0) { $text += " notes=$($result.notes -join '; ')" }
+  if ($ageHours -gt $SnapshotMaxAgeHours) { Write-BackupLog 'STALE' $text } else { Write-BackupLog 'OK' $text }
+  Write-Output "Backup done: $final ($text)"
+} catch {
+  $message = $_.Exception.Message -replace '\s+', ' '
+  Write-BackupLog 'ERROR' $message
+  if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force -ErrorAction SilentlyContinue }
+  [Console]::Error.WriteLine("Backup failed: $message")
+  exit 1
+}

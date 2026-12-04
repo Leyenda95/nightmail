@@ -531,9 +531,67 @@ async fn wallet_snapshot_without_a_known_address() {
 #[tokio::test]
 async fn wallet_snapshot_waits_for_no_bono_operation() {
     let h = harness().await;
-    let _guard = h.orch.bono_lock().unwrap();
+    let _guard = h.orch.bono_lock(crate::orchestrator::BusyKind::Payment).unwrap();
     assert_eq!(h.orch.wallet_snapshot().await.err(), Some(OrchError::Busy));
     assert_eq!(h.calls("wallet.open"), 0);
+}
+
+// --- What closing the app would interrupt -----------------------------------------------------------------
+
+/// Runs `work` with its first `wallet.sync` held, and returns what `busy_kind` says while it waits there.
+async fn busy_kind_while_syncing<T>(h: &Harness, work: impl std::future::Future<Output = T>) -> (Option<BusyKind>, T) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    set(h, |w| w.sync_gate = Some(gate.clone()));
+    let before = h.calls("wallet.sync");
+    let control = async {
+        while h.calls("wallet.sync") == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let seen = h.orch.busy_kind();
+        gate.add_permits(1);
+        seen
+    };
+    let work = async { tokio::join!(control, work) };
+    tokio::time::timeout(std::time::Duration::from_secs(10), work).await.unwrap()
+}
+
+/// A sync to show the wallet is harmless to cut off; a payment is not. Once each finishes, nothing is busy.
+#[tokio::test]
+async fn busy_kind_tells_a_wallet_sync_from_a_payment() {
+    let h = harness().await;
+    assert_eq!(h.orch.busy_kind(), None);
+    let (seen, snapshot) = busy_kind_while_syncing(&h, h.orch.wallet_snapshot()).await;
+    assert!(snapshot.is_ok());
+    assert_eq!(seen, Some(BusyKind::WalletSync));
+    assert_eq!(h.orch.busy_kind(), None);
+    let (seen, paid) = busy_kind_while_syncing(&h, h.orch.pay_shielded(PRICE)).await;
+    assert!(paid.is_ok(), "{paid:?}");
+    assert_eq!(seen, Some(BusyKind::Payment));
+    assert_eq!((h.orch.busy_kind(), h.orch.wallet_busy()), (None, false));
+}
+
+/// A `buyBono` that may still be in flight is a payment even while only a sync runs.
+#[tokio::test]
+async fn a_buy_bono_left_in_flight_counts_as_a_payment() {
+    let h = harness().await;
+    set(&h, |w| w.script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]));
+    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
+    assert_eq!(h.orch.busy_kind(), Some(BusyKind::Payment));
+    let (seen, _) = busy_kind_while_syncing(&h, h.orch.wallet_snapshot()).await;
+    assert_eq!(seen, Some(BusyKind::Payment));
+}
+
+/// The kind goes back to `Payment` when the lock is let go: whoever holds it without saying what it is (the orderly
+/// shutdown) is never taken for a mere sync.
+#[tokio::test]
+async fn the_bono_lock_without_a_kind_reads_as_a_payment() {
+    let h = harness().await;
+    let sync = h.orch.bono_lock(BusyKind::WalletSync).unwrap();
+    assert_eq!(h.orch.busy_kind(), Some(BusyKind::WalletSync));
+    drop(sync);
+    assert_eq!(h.orch.busy_kind(), None);
+    let _held = h.orch.bono_ops.lock().await;
+    assert_eq!(h.orch.busy_kind(), Some(BusyKind::Payment));
 }
 
 // --- Background NIGHT-for-DUST registration ---------------------------------------------------------------
@@ -625,7 +683,7 @@ async fn the_unlock_check_claims_without_the_bono_lock_and_closes_when_there_is_
     assert!(h.orch.check_dust().await.unwrap().is_none());
     assert_eq!((h.calls("wallet.open"), h.calls("wallet.sync"), h.calls("wallet.close")), (1, 1, 1));
     night(&h, 10, 10);
-    let _paying = h.orch.bono_lock().unwrap();
+    let _paying = h.orch.bono_lock(crate::orchestrator::BusyKind::Payment).unwrap();
     let claim = h.orch.check_dust().await.unwrap().expect("with unregistered NIGHT");
     assert!(h.world.lock().unwrap().wallet_open, "stays open for the registration");
     assert!(h.orch.setup_dust(claim).await);

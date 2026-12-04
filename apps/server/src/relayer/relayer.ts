@@ -145,6 +145,9 @@ function sentOutcome(body: unknown): RelayOutcome | undefined {
   return { outcome: 'failed', status, txHash };
 }
 
+/** The payer's error code as a loggable word: its fixed codes are lowercase words and dashes; anything else is not logged. */
+const errorWord = (error: string) => (/^[a-z-]{1,40}$/.test(error) ? error : 'other');
+
 /** Maps a payer reply to a ticket outcome; undefined if unrecognized (becomes `unknown`, with a warning). */
 function mapReply({ status, body }: Reply): RelayOutcome | undefined {
   if (status === 200) return sentOutcome(body);
@@ -337,10 +340,15 @@ export class Relayer {
     return outcome;
   }
 
-  /** `unknown` and `failed` are logged with their hash so the operator can follow them up. */
+  /**
+   * `unknown` and `failed` are logged with their hash so the operator can follow them up. Rejections (node code,
+   * or the payer's fixed error word) are logged with their reason only: never the client, the ticket or the bytes.
+   */
   private warnIfOdd(outcome: RelayOutcome): void {
     if (outcome.outcome === 'unknown' && outcome.txHash !== undefined) this.log.warn(`relayer: sent with unknown outcome (tx ${outcome.txHash})`);
     if (outcome.outcome === 'failed') this.log.warn(`relayer: failed in block, ${outcome.status} (tx ${outcome.txHash})`);
+    if (outcome.outcome === 'rejected') this.log.info(`relayer: rejected by the node (code ${outcome.code ?? 'none'})`);
+    if (outcome.outcome === 'refused') this.log.info(`relayer: refused by the payer, ${errorWord(outcome.error)}`);
   }
 
   /**

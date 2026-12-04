@@ -101,8 +101,32 @@ export function withProjectKey(endpoints: Endpoints, key: string): Endpoints {
   };
 }
 
+/**
+ * Who a request goes to: the indexer and the node are Blockfrost on preprod (the requests its quota counts), the
+ * prover is the local proof server. Counted per class only: never the URL, which carries the Blockfrost key.
+ */
+export type Upstream = 'indexer' | 'node' | 'prover';
+
+const requests: Record<Upstream, number> = { indexer: 0, node: 0, prover: 0 };
+let countingSince = Date.now();
+
+/**
+ * One log line with the requests made through `net.fetch` since the last summary, and starts counting again. The
+ * wallet uses the SDK's own fetch and WebSocket, so its traffic is not in it.
+ */
+export function requestSummary(now = Date.now()): string {
+  const minutes = Math.max(0, Math.round((now - countingSince) / 60_000));
+  const line = `requests in the last ${minutes} min: indexer ${requests.indexer}, node ${requests.node}, prover ${requests.prover} (wallet not counted)`;
+  requests.indexer = 0;
+  requests.node = 0;
+  requests.prover = 0;
+  countingSince = now;
+  return line;
+}
+
 export const net = {
-  fetch(url: string, init?: RequestInit): Promise<Response> {
+  fetch(upstream: Upstream, url: string, init?: RequestInit): Promise<Response> {
+    requests[upstream] += 1;
     return fetchImpl(url, init);
   },
   webSocket(url: string): WebSocket {

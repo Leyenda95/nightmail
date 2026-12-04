@@ -34,6 +34,7 @@ import { AddressesSection } from './AddressesSection.tsx';
 import { ArchiveView } from './Archive.tsx';
 import { Compose, DiscardDialog, type ComposeState } from './Compose.tsx';
 import { ExitNotice } from './common.tsx';
+import { ExitDialog } from './ExitDialog.tsx';
 import { Inbox, InboxEmpty } from './Inbox.tsx';
 import { LostAddressNotice } from './LostAddressNotice.tsx';
 import { MailDownNotice, MailDownStatus } from './MailDownNotice.tsx';
@@ -481,6 +482,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
             {isList(view) && mailDown && <MailDownNotice list={view} />}
             {newMail.count > 0 && <NewMailNotice count={newMail.count} onGo={goToInbox} onDismiss={newMail.dismiss} onHold={newMail.hold} />}
             {events.exitDeferred && <ExitNotice />}
+            {events.exitAsk && <ExitDialog busy={events.exitAsk} onStay={events.dismissExitAsk} />}
             <ResumeNotices events={events} pending={pending.slots} />
             <LostAddressNotice reloadKey={events.syncTick} />
             {events.recoverFailed && !late && <RecoveryRetry strip message={errorParts(events.recoverFailed).what} onReport={setLate} />}

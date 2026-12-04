@@ -87,6 +87,8 @@ export default {
       mainnet: { title: 'Mainnet', text: "Midnight's main network." },
     },
     soon: 'Soon',
+    // The local network cannot work on this computer (it is not set up here).
+    notInstalled: 'Not installed',
     continue: 'Continue',
     backToAccounts: 'Back to my profiles',
     failed: "Couldn't switch profiles. Try again.",

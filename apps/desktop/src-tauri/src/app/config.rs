@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::mail::sync::SyncConfig;
-use crate::network::NetworkSpec;
+use crate::network::{NetworkSpec, TokenSpec};
 use crate::orchestrator::Pacing;
 use crate::orchestrator::http::parse_fingerprint;
 use crate::protocol::Network;
@@ -27,6 +27,8 @@ pub enum ConfigError {
     /// The receipt key fingerprint is invalid, or missing on the local deployment
     /// (`NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:…`).
     IssuerKey,
+    /// The record's payment token address or colour is not 32-byte hex.
+    BadToken,
     /// Invalid URL (only `https` or loopback).
     BadUrl,
     /// The network's record has no mail domain yet.
@@ -53,7 +55,8 @@ pub struct AppConfig {
     pub sync: SyncConfig,
     /// Pause between two sync rounds.
     pub sync_interval: Duration,
-    /// TestToken of a test network (faucet and balance); `None` means no faucet.
+    /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
+    /// `None` means no faucet.
     pub test_token: Option<TestToken>,
 }
 
@@ -85,6 +88,12 @@ pub fn token_from_deployment(json: &str, contract: &str) -> Option<TestToken> {
     Some(TestToken { address: hex32_at(&value, "token", "address")?, color: hex32_at(&value, "token", "color")? })
 }
 
+/// The record's token, in lowercase. Malformed: an error, never a guess.
+fn written_token(token: TokenSpec) -> Result<TestToken, ConfigError> {
+    let hex = |text: &str| is_hex32(text).then(|| text.to_ascii_lowercase()).ok_or(ConfigError::BadToken);
+    Ok(TestToken { address: hex(token.address)?, color: hex(token.color)? })
+}
+
 fn is_hex32(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -114,9 +123,9 @@ impl AppConfig {
     }
 
     /// Precedence, for each value: the environment, then `contracts.json` (registry and test token), then the
-    /// record. A value missing from all three is never made up: it stays absent (see the module docs), or it is an
-    /// error on a network whose values come from its deployment. A value that is there but malformed is always an
-    /// error.
+    /// record (its token only when the registry in use is the record's). A value missing from all three is never
+    /// made up: it stays absent (see the module docs), or it is an error on a network whose values come from its
+    /// deployment. A value that is there but malformed is always an error.
     pub(crate) fn from_spec(
         spec: &NetworkSpec,
         profile_dir: PathBuf,
@@ -125,11 +134,13 @@ impl AppConfig {
     ) -> Result<Self, ConfigError> {
         let env = |name: &str| if spec.dev_overrides { env(name) } else { None };
         let deployment = deployment.filter(|_| spec.dev_overrides);
+        let written_registry = spec.registry.map(registry).transpose()?;
+        let written_token = spec.token.map(written_token).transpose()?;
         let contract = match env("NIGHTMAIL_REGISTRY_ADDRESS") {
             Some(a) => Some(registry(&a)?),
             None => match deployment.and_then(contract_from_deployment) {
                 Some(a) => Some(a),
-                None => spec.registry.map(registry).transpose()?,
+                None => written_registry.clone(),
             },
         };
         let issuer_key = match env("NIGHTMAIL_ISSUER_RECEIPT_KEY").as_deref().or(spec.issuer_receipt_key) {
@@ -140,7 +151,10 @@ impl AppConfig {
             contract.as_ref().ok_or(ConfigError::MissingContract)?;
             issuer_key.ok_or(ConfigError::IssuerKey)?;
         }
-        let test_token = contract.as_deref().and_then(|c| deployment.and_then(|json| token_from_deployment(json, c)));
+        // Each token only with the registry it belongs to (another registry charges in another token).
+        let deployed_token = contract.as_deref().and_then(|c| deployment.and_then(|d| token_from_deployment(d, c)));
+        let test_token =
+            deployed_token.or_else(|| written_token.filter(|_| contract.is_some() && contract == written_registry));
         let servers = spec.servers;
         Ok(Self {
             profile_dir,
@@ -198,6 +212,13 @@ pub(crate) mod tests {
 
     const R: &str = "0a739f66e79db0e112edf84dd6569ad674f2c60f6f116d72d2de37f14bf41587";
     const KEY: &str = "sha256:2fbf047edf2f486015d47830036fdf78399dee92327208228329e63403590892";
+    /// An example payment token (address in uppercase, as a record could write it) and its colour.
+    const TOKEN_UPPER: &str = "1A652961D6E647EE5577E1D7418E7F7B807921877C3075818DD3F8E192EA1E26";
+    const COLOR: &str = "0358e4093215dd04e251882f4385a7eecfc34675dd5ae4c073f0a525d6cd0906";
+
+    fn example_token() -> TestToken {
+        TestToken { address: TOKEN_UPPER.to_ascii_lowercase(), color: COLOR.into() }
+    }
 
     fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
@@ -279,6 +300,7 @@ pub(crate) mod tests {
     pub(crate) const FILLED: NetworkSpec = NetworkSpec {
         network: Network::Preprod,
         registry: Some("0A739F66E79DB0E112EDF84DD6569AD674F2C60F6F116D72D2DE37F14BF41587"),
+        token: Some(TokenSpec { address: TOKEN_UPPER, color: COLOR }),
         issuer_receipt_key: Some(KEY),
         mail_domain: Some("mail.example"),
         servers: Servers {
@@ -308,7 +330,7 @@ pub(crate) mod tests {
         assert_eq!(config.mail_domain, "mail.example");
         let hosts = (config.mail_api.host(), config.issuer.host(), config.relayer.host());
         assert_eq!(hosts, ("api.mail.example", "issuer.mail.example", "relayer.mail.example"));
-        assert_eq!(config.test_token, None, "no faucet token from the local deployment");
+        assert_eq!(config.test_token, Some(example_token()), "{why}");
         assert_eq!(config.store_path(), PathBuf::from(format!("/p/networks/preprod/{R}/mail.db")));
     }
 
@@ -330,7 +352,9 @@ pub(crate) mod tests {
             ("correo.pruebas.nightmail-test.com", "emisor.pruebas.nightmail-test.com", "direcciones.pruebas.nightmail-test.com");
         assert_eq!(hosts, names, "the mailbox API, the issuer and the relayer");
         assert_eq!(config.mail_domain, "nightmail-test.com");
-        assert_eq!(config.test_token, None);
+        let token = preprod.token.unwrap();
+        let expected = TestToken { address: token.address.into(), color: token.color.into() };
+        assert_eq!(config.test_token, Some(expected), "the preprod token, never the local deployment's");
         let contract = preprod.registry.unwrap();
         assert_eq!(config.store_path(), PathBuf::from(format!("/p/networks/preprod/{contract}/mail.db")));
     }
@@ -375,6 +399,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_record_token_comes_only_with_the_record_registry() {
+        let no_registry = NetworkSpec { registry: None, ..FILLED };
+        let config = AppConfig::from_spec(&no_registry, "/p".into(), |_| None, None).unwrap();
+        assert_eq!(config.test_token, None, "no registry to charge in it");
+        // A network with `dev_overrides` and a written deployment: another registry from the environment or
+        // `contracts.json` charges in another token, so the record's is not used with it.
+        const OTHER: &str = "0358e4093215dd04e251882f4385a7eecfc34675dd5ae4c073f0a525d6cd0906";
+        let spec = NetworkSpec { dev_overrides: true, ..FILLED };
+        let open = |env: &'static [(&'static str, &'static str)], deployment: Option<&str>| {
+            AppConfig::from_spec(&spec, "/p".into(), env_of(env), deployment).unwrap().test_token
+        };
+        assert_eq!(open(&[], None), Some(example_token()), "its own registry");
+        assert_eq!(open(&[("NIGHTMAIL_REGISTRY_ADDRESS", OTHER)], None), None, "the environment's registry");
+        assert_eq!(open(&[], Some(&deployment(OTHER))), None, "the deployment's registry, without a token");
+        let token = format!(r#""token":{{"address":"{OTHER}","color":"{OTHER}"}}"#);
+        let own = format!(r#"{{{token},"registry":{{"address":"{OTHER}"}}}}"#);
+        let theirs = TestToken { address: OTHER.into(), color: OTHER.into() };
+        assert_eq!(open(&[], Some(&own)), Some(theirs), "the deployment's registry with its own token");
+    }
+
+    #[test]
     fn what_is_written_but_malformed_is_an_error_not_a_guess() {
         let no_domain = NetworkSpec { mail_domain: None, ..FILLED };
         assert_eq!(fails(&no_domain), ConfigError::MissingMailDomain);
@@ -382,6 +427,10 @@ pub(crate) mod tests {
         assert_eq!(fails(&bad_registry), ConfigError::BadContract);
         let bad_key = NetworkSpec { issuer_receipt_key: Some("sha256:00"), ..FILLED };
         assert_eq!(fails(&bad_key), ConfigError::IssuerKey);
+        let bad_address = NetworkSpec { token: Some(TokenSpec { address: "0a", color: COLOR }), ..FILLED };
+        assert_eq!(fails(&bad_address), ConfigError::BadToken);
+        let bad_color = NetworkSpec { token: Some(TokenSpec { address: TOKEN_UPPER, color: "0a" }), ..FILLED };
+        assert_eq!(fails(&bad_color), ConfigError::BadToken);
         let servers = Servers { relayer: Some("http://example.com"), ..FILLED.servers };
         let bad_url = NetworkSpec { servers, ..FILLED };
         assert_eq!(fails(&bad_url), ConfigError::BadUrl);

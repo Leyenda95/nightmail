@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::ports::{Chain, Issuer, Relayer};
-use super::{OrchError, Orchestrator, Progress, Result};
+use super::{OrchError, Orchestrator, Progress, Result, types};
 use crate::protocol::{
     AddressEntry, CallProblem, CallRejectedData, ContractFindBonosParams, ContractHashesParams, ContractSnapshot,
     ContractSnapshotParams, HashOp, InsufficientFundsData, NameRejectedData, StaleProblem,
@@ -33,6 +33,13 @@ pub(crate) struct Tries {
     /// Of `transient`, the sidecar call timeouts (`RetryPolicy::max_timeouts`).
     timeouts: u32,
     behind: u32,
+}
+
+/// Log line for a transient failure: the operation, the cause (a fixed word), the attempt against the maximum and the
+/// wait before the retry, or `giving up` past the maximum.
+fn transient_line(op: u64, cause: &str, attempt: u32, max: u32, wait: Option<std::time::Duration>) -> String {
+    let next = wait.map_or_else(|| "giving up".to_owned(), |w| format!("retrying in {} s", w.as_secs()));
+    format!("[op {op}] chain: transient failure ({cause}), attempt {attempt}/{max}, {next}")
 }
 
 /// Typed `data` of a remote error; unintelligible `data` is ignored (`.ok()`, see protocol.rs).
@@ -140,25 +147,30 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
                 if tries.timeouts > self.d.config.retry.max_timeouts {
                     return Err(OrchError::MidnightUnavailable);
                 }
-                self.transient(tries).await
+                self.transient(tries, "timeout").await
             }
-            RpcError::Closed => self.transient(tries).await,
-            RpcError::Remote { code: codes::UPSTREAM_UNAVAILABLE | codes::PROVER_UNAVAILABLE, .. } => {
-                self.transient(tries).await
-            }
+            RpcError::Closed => self.transient(tries, "sidecar closed").await,
+            RpcError::Remote { code: codes::UPSTREAM_UNAVAILABLE, .. } => self.transient(tries, "upstream unavailable").await,
+            RpcError::Remote { code: codes::PROVER_UNAVAILABLE, .. } => self.transient(tries, "prover unavailable").await,
             RpcError::Remote { code: codes::STALE_STATE, data, .. } => self.stale(data_of(&data), tries).await,
             RpcError::Remote { code, data, .. } => Err(remote_error(code, &data)),
             RpcError::BadResponse(_) | RpcError::Encode(_) => Err(OrchError::Internal),
         }
     }
 
-    async fn transient(&self, tries: &mut Tries) -> Result<()> {
+    /// A failure that may pass (Blockfrost or the proof server hiccuping): waits and allows a retry, up to
+    /// `max_transient`. `cause` is a fixed word for the log (one line per failure).
+    async fn transient(&self, tries: &mut Tries, cause: &'static str) -> Result<()> {
         tries.transient += 1;
-        if tries.transient > self.d.config.retry.max_transient {
+        let max = self.d.config.retry.max_transient;
+        if tries.transient > max {
+            log::info!("{}", transient_line(types::current_op(), cause, tries.transient, max, None));
             return Err(OrchError::MidnightUnavailable);
         }
+        let delay = self.d.config.retry.transient_delay(tries.transient);
+        log::info!("{}", transient_line(types::current_op(), cause, tries.transient, max, Some(delay)));
         self.emit(Progress::Retrying);
-        self.sleep(self.d.config.retry.transient_delay(tries.transient)).await;
+        self.sleep(delay).await;
         Ok(())
     }
 
@@ -168,7 +180,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         match data {
             Some(d) if d.reason == StaleProblem::Future => Err(OrchError::Clock),
             Some(d) if d.reason == StaleProblem::Behind => self.behind(tries).await,
-            _ => self.transient(tries).await,
+            _ => self.transient(tries, "stale state").await,
         }
     }
 
@@ -352,5 +364,24 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             return Ok(());
         }
         self.wait_head(|h| h.block_timestamp >= head).await.map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::transient_line;
+
+    #[test]
+    fn a_transient_failure_logs_its_cause_and_attempt() {
+        assert_eq!(
+            transient_line(4, "upstream unavailable", 2, 4, Some(Duration::from_secs(6))),
+            "[op 4] chain: transient failure (upstream unavailable), attempt 2/4, retrying in 6 s"
+        );
+        assert_eq!(
+            transient_line(4, "timeout", 5, 4, None),
+            "[op 4] chain: transient failure (timeout), attempt 5/4, giving up"
+        );
     }
 }

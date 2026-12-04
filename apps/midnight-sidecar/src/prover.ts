@@ -51,7 +51,7 @@ function kindOf(error: unknown): string {
 async function post(link: ProverLink, path: string, payload: Uint8Array): Promise<Uint8Array> {
   const { signal } = link;
   try {
-    const res = await net.fetch(`${link.origin}${path}`, {
+    const res = await net.fetch('prover', `${link.origin}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       // The payload is a plain JS Uint8Array (not a view over wasm memory), so it can be sent as is.

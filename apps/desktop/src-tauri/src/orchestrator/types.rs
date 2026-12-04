@@ -2,6 +2,9 @@
 //! into `apps/desktop/src/bindings/` when `cargo test` runs.
 
 use std::future::Future;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -98,6 +101,21 @@ impl From<StoreError> for OrchError {
     }
 }
 
+/// What keeps the wallet busy when the app is asked to close (`Orchestrator::busy_kind`): the UI asks before closing,
+/// with words that fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub enum BusyKind {
+    /// Only syncing the wallet to show it (`wallet_snapshot`). Closing is harmless: the sidecar saves the wallet state
+    /// when it closes (and every minute), and the next sync goes on from there.
+    WalletSync,
+    /// A payment, a plan being obtained, pending purchases being checked, or a `buyBono` that may still be in flight.
+    /// Closing does not lose it (the journal entry and the requested leaf are resumed at the next unlock) but leaves it
+    /// half done until then.
+    Payment,
+}
+
 /// Progress of an operation, for the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(tag = "stage", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -153,18 +171,57 @@ pub enum OrchEvent {
     PendingChanged,
 }
 
+/// The current operation: its id and when it started (for the elapsed time in the log).
+#[derive(Clone, Copy)]
+struct Op {
+    id: u64,
+    started: Instant,
+}
+
 tokio::task_local! {
-    static OP: u64;
+    static OP: Op;
 }
 
 /// Runs `future` with operation id `op`, which its progress events carry.
 pub fn tracked<F: Future>(op: u64, future: F) -> impl Future<Output = F::Output> {
-    OP.scope(op, future)
+    OP.scope(Op { id: op, started: Instant::now() }, future)
+}
+
+/// Like [`tracked`], and writes one line to the log when it ends: `kind` (a fixed word), the outcome (`ok` or the
+/// error code, which is a fixed code: no names, addresses or ids) and the total duration.
+pub async fn logged<T, E: std::fmt::Debug>(
+    kind: &'static str,
+    op: u64,
+    future: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    let started = Instant::now();
+    let result = OP.scope(Op { id: op, started }, future).await;
+    log::info!("{}", end_line(kind, op, result.as_ref().err(), started.elapsed()));
+    result
 }
 
 /// Id of the current operation (0 outside [`tracked`]).
 pub(crate) fn current_op() -> u64 {
-    OP.try_with(|op| *op).unwrap_or(0)
+    OP.try_with(|op| op.id).unwrap_or(0)
+}
+
+/// Time since the current operation started (None outside [`tracked`]).
+pub(crate) fn op_elapsed() -> Option<Duration> {
+    OP.try_with(|op| op.started.elapsed()).ok()
+}
+
+/// Log line for a progress step: the stage (and, for some, a count), never personal data.
+pub(crate) fn progress_line(op: u64, progress: Progress, elapsed: Option<Duration>) -> String {
+    match elapsed {
+        Some(elapsed) => format!("[op {op}] {progress:?} at {} ms", elapsed.as_millis()),
+        None => format!("[op -] {progress:?}"),
+    }
+}
+
+/// Log line for the end of an operation.
+fn end_line<E: std::fmt::Debug>(kind: &str, op: u64, error: Option<&E>, elapsed: Duration) -> String {
+    let outcome = error.map_or_else(|| "ok".to_owned(), |e| format!("{e:?}"));
+    format!("[op {op}] {kind} {outcome} in {} ms", elapsed.as_millis())
 }
 
 /// A slot, for the UI.
@@ -234,6 +291,42 @@ mod tests {
     async fn progress_carries_the_operation_id() {
         assert_eq!(current_op(), 0);
         assert_eq!(tracked(7, async { current_op() }).await, 7);
+    }
+
+    #[tokio::test]
+    async fn an_operation_knows_how_long_it_has_run() {
+        const NAP: Duration = Duration::from_millis(20);
+        assert_eq!(op_elapsed(), None);
+        let elapsed = tracked(7, async {
+            tokio::time::sleep(NAP).await;
+            op_elapsed()
+        })
+        .await;
+        assert!(elapsed.is_some_and(|e| e >= NAP), "{elapsed:?}");
+        let (op, elapsed) = logged("create_alias", 8, async {
+            tokio::time::sleep(NAP).await;
+            Ok::<_, OrchError>((current_op(), op_elapsed()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(op, 8);
+        assert!(elapsed.is_some_and(|e| e >= NAP), "{elapsed:?}");
+        let failed = logged("create_alias", 9, async { Err::<(), _>(OrchError::NameTaken) }).await;
+        assert_eq!(failed, Err(OrchError::NameTaken), "the outcome passes through unchanged");
+    }
+
+    #[test]
+    fn log_lines_carry_only_stage_kind_outcome_and_time() {
+        assert_eq!(progress_line(3, Progress::Relaying, Some(Duration::from_millis(4200))), "[op 3] Relaying at 4200 ms");
+        assert_eq!(progress_line(3, Progress::BonoReady { n: 2 }, Some(Duration::ZERO)), "[op 3] BonoReady { n: 2 } at 0 ms");
+        assert_eq!(progress_line(0, Progress::Retrying, None), "[op -] Retrying");
+        let ok: Option<&OrchError> = None;
+        assert_eq!(end_line("free_plan", 5, ok, Duration::from_millis(31_250)), "[op 5] free_plan ok in 31250 ms");
+        let failed = OrchError::RateLimited { retry_after_s: 60 };
+        assert_eq!(
+            end_line("create_mailbox", 6, Some(&failed), Duration::from_secs(1)),
+            "[op 6] create_mailbox RateLimited { retry_after_s: 60 } in 1000 ms"
+        );
     }
 
     #[test]

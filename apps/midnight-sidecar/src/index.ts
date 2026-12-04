@@ -4,15 +4,22 @@
 // The stdout guard must load before any dependency.
 import { protocolOut } from './stdio.ts';
 import { createHandlers, type SidecarState } from './handlers.ts';
+import { requestSummary } from './net.ts';
 import { serve } from './rpc.ts';
 
 const state: SidecarState = { initialized: null };
+
+/** Requests made to the indexer, node and prover: one summary line every hour and one at shutdown. */
+const SUMMARY_EVERY_MS = 60 * 60_000;
+const logRequests = () => console.error(`[sidecar] ${requestSummary()}`);
+setInterval(logRequests, SUMMARY_EVERY_MS).unref();
 
 serve(createHandlers(state), {
   output: protocolOut,
   isDebug: () => state.initialized?.debug === true,
   // Saves and closes the wallet (if open) and exits once stdout has finished writing the last reply.
   onClose: () => {
+    logRequests();
     const closing = state.closeWallet?.() ?? Promise.resolve();
     closing
       .catch(() => console.error('[sidecar] wallet: could not close cleanly'))

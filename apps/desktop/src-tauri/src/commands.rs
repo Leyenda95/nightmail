@@ -5,6 +5,7 @@
 //! event `nightmail`, type `AppEvent`).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -13,12 +14,12 @@ use ts_rs::TS;
 use crate::accounts::{AccountId, AccountView, Accounts, DeleteError, Deletion, NewAccount};
 use crate::app::{
     App, AppError, AppStatus, CoreError, FlagsInput, LostAddressView, MessageDetail, MessageQuery, MessageView,
-    PlanView, Secret, SeedDraft, SeedPhrase, SentDetail, SentQuery, SentView, ServerHealth, WalletView,
+    PlanView, Secret, SeedDraft, SeedPhrase, SentDetail, SentQuery, SentView, ServerHealth, WalletClose, WalletView,
 };
 use crate::instance::ProfileLock;
 use crate::keys;
 use crate::link::LinkInfo;
-use crate::orchestrator::{AddressView, BonoInfo, NameCheck, PendingSlot, SlotId};
+use crate::orchestrator::{AddressView, BonoInfo, BusyKind, NameCheck, PendingSlot, SlotId};
 use crate::protocol::{Network, PingResult};
 use crate::recovery::RecoveryReport;
 use crate::rpc::RpcError;
@@ -36,6 +37,9 @@ pub struct Profile {
     /// The accounts of this installation and the one open now (`crate::accounts`). `None` without a profile folder
     /// (release builds for now).
     pub accounts: Option<Accounts>,
+    /// The network the open account opened on (`crate::opening_network`): its saved one, or for account 1 of a first
+    /// run the first one available here. `None`: its saved network cannot be read.
+    pub network: Option<Network>,
     /// Single-instance profile lock (`crate::instance`), held as long as the profile is open. `Some` exactly when the
     /// core opened the account (it is the open account's lock).
     pub profile_lock: Option<ProfileLock>,
@@ -71,30 +75,49 @@ pub struct AppState {
     /// The profile list goes first, once: on a cold start with a profile to choose, or after the open account was
     /// deleted (`take_show_accounts`).
     show_accounts: std::sync::atomic::AtomicBool,
+    /// The user chose to close during a wallet operation (`confirm_exit`): exit no longer waits for it.
+    exit_confirmed: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
     pub fn new(profile: Profile, show_accounts: bool) -> Self {
-        Self { profile: tokio::sync::RwLock::new(profile), show_accounts: show_accounts.into() }
+        Self {
+            profile: tokio::sync::RwLock::new(profile),
+            show_accounts: show_accounts.into(),
+            exit_confirmed: false.into(),
+        }
     }
 
     async fn profile(&self) -> tokio::sync::RwLockReadGuard<'_, Profile> {
         self.profile.read().await
     }
 
-    /// The core while a wallet payment is in flight (exit then waits for it). Non-blocking: while another profile is
-    /// being opened there is no session, so no payment.
-    pub fn busy_core(&self) -> Option<Arc<App>> {
+    /// The core, and what keeps its wallet busy, while a wallet operation is in flight and the user has not chosen to
+    /// close anyway: exit then waits for it and the UI asks. Non-blocking: while another profile is being opened there
+    /// is no session, so no payment.
+    pub fn busy_core(&self) -> Option<(Arc<App>, BusyKind)> {
+        if self.exit_confirmed.load(Ordering::SeqCst) {
+            return None;
+        }
         let profile = self.profile.try_read().ok()?;
-        profile.app.as_ref().ok().filter(|core| core.wallet_busy()).cloned()
+        let core = profile.app.as_ref().ok()?;
+        core.busy_kind().map(|busy| (Arc::clone(core), busy))
+    }
+
+    /// The user chose to close now, whatever is running ([`AppState::busy_core`] answers `None` from here on).
+    pub fn confirm_exit(&self) {
+        self.exit_confirmed.store(true, Ordering::SeqCst);
     }
 
     /// On exit: the open profile's core (session, then Midnight), or only Midnight without a core. Waits for a profile
-    /// being opened.
+    /// being opened. If the user chose to close during a wallet operation, nothing waits for it
+    /// ([`WalletClose::BySidecar`]).
     pub async fn shutdown(&self) {
+        let wallet =
+            if self.exit_confirmed.load(Ordering::SeqCst) { WalletClose::BySidecar } else { WalletClose::Orderly };
         let profile = self.profile.read().await;
         match &profile.app {
-            Ok(core) => core.shutdown().await,
+            Ok(core) => core.shutdown_with(wallet).await,
             Err(_) => profile.sidecar.shutdown().await,
         }
     }
@@ -691,12 +714,17 @@ pub async fn switch_account(handle: tauri::AppHandle, state: State<'_>, id: Stri
 
 /// "Nuevo perfil": prepares an empty account on `network`, saved with it for good, and opens it in this window, where
 /// the front screen offers to create or restore. If the open account is itself still empty, that is the one to use: on
-/// the same network nothing changes, on another one it opens again on the chosen network.
+/// the same network it stays open (that network is saved, `Accounts::prepare_new`), on another one it opens again on
+/// the chosen network. A network not available here ([`available_networks`]) is refused: `invalidInput`.
 #[tauri::command]
 pub async fn new_account(handle: tauri::AppHandle, state: State<'_>, network: Network) -> Reply<SwitchOutcome> {
+    // A network that cannot work here would only open a profile with "Configuración incompleta".
+    if !crate::available_networks().contains(&network) {
+        return Err(AppError::Core(CoreError::InvalidInput));
+    }
     let mut profile = hold_locked(&state).await?;
     let accounts = profile.accounts()?.clone();
-    if accounts.prepare_new(network).map_err(account_error)? == NewAccount::AlreadyOpen {
+    if accounts.prepare_new(network, profile.network).map_err(account_error)? == NewAccount::AlreadyOpen {
         return Ok(SwitchOutcome::AlreadyOpen);
     }
     close_profile(&profile).await;
@@ -823,11 +851,27 @@ pub async fn delete_account(
     Ok(DeleteOutcome::Switched { error })
 }
 
+/// The user chose to close during a wallet operation (the question after `exitDeferred`): the app exits now. The
+/// sidecar saves the wallet state as it closes and the journal resumes a payment at the next unlock.
+#[tauri::command]
+pub async fn confirm_exit(handle: tauri::AppHandle, state: State<'_>) -> Reply<()> {
+    state.confirm_exit();
+    handle.exit(0);
+    Ok(())
+}
+
 /// Whether to show the profile list first, once: the app just started with a profile to choose, or the open account
 /// was just deleted.
 #[tauri::command]
 pub async fn take_show_accounts(state: State<'_>) -> Reply<bool> {
     Ok(state.show_accounts.swap(false, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The networks a profile can work on here, in the order "Nuevo perfil" offers them (`crate::available_networks`): the
+/// others are shown but cannot be chosen. Read each time, so a local network set up meanwhile counts.
+#[tauri::command]
+pub async fn available_networks() -> Reply<Vec<Network>> {
+    Ok(crate::available_networks())
 }
 
 /// Names of all commands (the same ones `build.rs` declares for capabilities).
@@ -891,6 +935,8 @@ pub const COMMANDS: &[&str] = &[
     "set_account_name",
     "delete_account",
     "take_show_accounts",
+    "available_networks",
+    "confirm_exit",
 ];
 
 #[cfg(test)]

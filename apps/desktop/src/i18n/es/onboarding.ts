@@ -96,6 +96,8 @@ export default {
       mainnet: { title: 'Mainnet', text: 'La red principal de Midnight.' },
     },
     soon: 'Pronto',
+    // The local network cannot work on this computer (it is not set up here).
+    notInstalled: 'No instalada',
     continue: 'Continuar',
     backToAccounts: 'Volver a mis perfiles',
     failed: 'No se ha podido cambiar de perfil. Vuelve a intentarlo.',

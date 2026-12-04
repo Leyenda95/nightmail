@@ -20,6 +20,21 @@ export default {
     syncing: 'Sincronizando…',
     syncAgain: 'Volver a sincronizar',
     exitDeferred: 'Hay una operación de la cartera de pago en curso: la app se cerrará sola al terminar.',
+    // screens/ExitDialog.tsx: closing the window while the wallet is busy (`exitAsk.ts`).
+    exitAsk: {
+      title: '¿Cerrar NightMail?',
+      sync: [
+        'La cartera se está sincronizando. Si cierras ahora, seguirá donde se quedó la próxima vez que abras NightMail.',
+        'Si prefieres esperar, la app se cerrará sola al terminar.',
+      ],
+      payment: [
+        'Hay un pago o un plan en curso. Si cierras ahora, quedará sin terminar hasta que vuelvas a abrir NightMail, que lo retomará.',
+        'Es más seguro esperar. La app se cerrará sola al terminar.',
+      ],
+      stay: 'Seguir esperando',
+      close: 'Cerrar',
+      closeAnyway: 'Cerrar de todos modos',
+    },
     // components/Campo.tsx: the eye button of the password fields.
     showPassword: 'Mostrar contraseña',
     hidePassword: 'Ocultar contraseña',

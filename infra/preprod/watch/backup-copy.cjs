@@ -1,0 +1,114 @@
+// Runs inside a throwaway container started by backup.ps1 (`docker run --rm -i --network none ... node -`), with the
+// two volumes mounted read-only and the day's backup folder mounted at the destination. It only reads the volumes.
+//
+//   node - <server volume root> <snapshot folder, relative> <operator folder> <issuer snapshot folder, relative> <destination>
+//
+// - Server: every `*.sqlite` of the snapshot folder (written by the server itself with VACUUM INTO, so it is
+//   consistent). Each copy is checked with `PRAGMA integrity_check` before it counts.
+// - Operator: the issuer's own snapshot `issuer.sqlite` (also VACUUM INTO, written by the server). Only if it does not
+//   exist yet (an image older than the snapshots), the live issuer.sqlite with its WAL, checked and rewritten into one
+//   clean file with VACUUM INTO. Then payer-issues.json and contracts.json (checked to be JSON). Never the seed, the
+//   keys or the wallet state.
+// - SHA256SUMS in the `sha256sum -c` format.
+// Prints one JSON line with what it did. Exit 0 = complete, 1 = error (message on stderr).
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const [serverRoot, snapshotRel, operatorDir, issuerSnapshotRel, dst] = process.argv.slice(2);
+if (!serverRoot || !snapshotRel || !operatorDir || !issuerSnapshotRel || !dst) {
+  console.error('usage: node - <server root> <snapshot folder> <operator folder> <issuer snapshot folder> <destination>');
+  process.exit(1);
+}
+// One short line for backup.log instead of a stack trace.
+process.on('uncaughtException', (e) => {
+  console.error(e && e.message ? e.message : String(e));
+  process.exit(1);
+});
+const work = fs.mkdtempSync('/tmp/nightmail-backup-');
+const written = [];
+const notes = [];
+const snapshots = [];
+
+function checkIntegrity(file) {
+  const db = new DatabaseSync(file);
+  try {
+    const rows = db.prepare('PRAGMA integrity_check').all();
+    const result = rows.map((r) => Object.values(r)[0]).join(', ');
+    if (result !== 'ok') throw new Error(`${path.basename(file)}: integrity check failed (${result.slice(0, 200)})`);
+  } finally {
+    db.close();
+  }
+}
+
+function put(fromFile, relative) {
+  const to = path.join(dst, relative);
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  fs.copyFileSync(fromFile, to);
+  written.push(relative);
+}
+
+// 1. Server snapshot(s).
+const snapshotDir = path.join(serverRoot, snapshotRel);
+const names = fs.existsSync(snapshotDir) ? fs.readdirSync(snapshotDir).filter((n) => n.endsWith('.sqlite')) : [];
+if (names.length === 0) {
+  console.error(`no server snapshot in ${snapshotRel} (is the server image the one that writes snapshots, and has it started once?)`);
+  process.exit(1);
+}
+for (const name of names) {
+  const source = path.join(snapshotDir, name);
+  const copy = path.join(work, name);
+  fs.copyFileSync(source, copy);
+  checkIntegrity(copy);
+  put(copy, `server/${name}`);
+  snapshots.push({ name, writtenAt: fs.statSync(source).mtime.toISOString() });
+}
+
+// 2. Issuer database: its snapshot, or else the live file copied with its WAL, checked and rewritten as one file.
+const issuerSnapshot = path.join(operatorDir, issuerSnapshotRel, 'issuer.sqlite');
+const issuer = path.join(operatorDir, 'issuer.sqlite');
+if (fs.existsSync(issuerSnapshot)) {
+  const copy = path.join(work, 'issuer.sqlite');
+  fs.copyFileSync(issuerSnapshot, copy);
+  checkIntegrity(copy);
+  put(copy, 'operator/issuer.sqlite');
+  snapshots.push({ name: 'issuer.sqlite', writtenAt: fs.statSync(issuerSnapshot).mtime.toISOString() });
+} else if (fs.existsSync(issuer)) {
+  notes.push('no issuer snapshot, live issuer.sqlite copied');
+  const dir = fs.mkdtempSync(path.join(work, 'issuer-'));
+  fs.copyFileSync(issuer, path.join(dir, 'issuer.sqlite'));
+  if (fs.existsSync(`${issuer}-wal`)) fs.copyFileSync(`${issuer}-wal`, path.join(dir, 'issuer.sqlite-wal'));
+  checkIntegrity(path.join(dir, 'issuer.sqlite'));
+  const clean = path.join(work, 'issuer.sqlite');
+  const db = new DatabaseSync(path.join(dir, 'issuer.sqlite'));
+  try {
+    db.exec(`VACUUM INTO '${clean.replaceAll("'", "''")}'`);
+  } finally {
+    db.close();
+  }
+  checkIntegrity(clean);
+  put(clean, 'operator/issuer.sqlite');
+} else {
+  notes.push('issuer.sqlite not found (the server has not started yet)');
+}
+
+// 3. Small JSON files of the operator folder.
+for (const name of ['payer-issues.json', 'contracts.json']) {
+  const file = path.join(operatorDir, name);
+  if (!fs.existsSync(file)) {
+    notes.push(`${name} not found`);
+    continue;
+  }
+  JSON.parse(fs.readFileSync(file, 'utf8')); // a torn or broken file stops the backup
+  put(file, `operator/${name}`);
+}
+
+// 4. Checksums.
+const sums = written.map((relative) => {
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(dst, relative))).digest('hex');
+  return `${hash}  ${relative}\n`;
+});
+fs.writeFileSync(path.join(dst, 'SHA256SUMS'), sums.join(''));
+fs.rmSync(work, { recursive: true, force: true });
+process.stdout.write(`${JSON.stringify({ files: written, snapshots, notes })}\n`);

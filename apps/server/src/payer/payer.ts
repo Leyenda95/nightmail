@@ -19,7 +19,7 @@ import { ctx as ctxOf, fromHex, leaf as leafOf, NO_EXPIRY, Plan } from '@nightma
 import { EXPIRY_MARGIN_MS } from '../chain/deploy.ts';
 import { nodeRejectionCode, type OnInBlock, type Outcome, type Prepared, type SentTx } from '../chain/midnight.ts';
 import type { RelayProblem } from '../chain/relayable.ts';
-import { HourlyCap, LostFees, type LostFeesSnapshot } from './accounting.ts';
+import { dustText, HourlyCap, LostFees, type LostFeesSnapshot } from './accounting.ts';
 import type { InFlightIssue, IssueJournal, IssuePlan } from './journal.ts';
 import { QueueFullError, QueueStoppedError, SerialQueue } from './queue.ts';
 
@@ -432,9 +432,16 @@ export class Payer {
     }
     // Relay hashes stay out of the normal line, which would otherwise trace every client transaction
     // (see log.ts); they only appear in lost-fee and unknown-outcome warnings. Issue and advance are operator txs.
+    // The rejection code (a number the Midnight runtime defines, e.g. 104) and the fee are the operator's own data.
     const hash = kind === 'relay' ? '' : `, tx ${sent.txHash}`;
-    this.log.info(`${kind}: ${outcome.status}${hash}, ${Math.round(outcome.blockMs)} ms from submit to result`);
-    if (outcome.status === 'rejected') return { status: 'rejected', code: nodeRejectionCode(outcome.error ?? '') };
+    const ms = `${Math.round(outcome.blockMs)} ms from submit to result`;
+    if (outcome.status === 'rejected') {
+      const code = nodeRejectionCode(outcome.error ?? '');
+      this.log.info(`${kind}: rejected (code ${code ?? 'none'})${hash}, ${ms}`);
+      return { status: 'rejected', code };
+    }
+    const fee = outcome.status === 'not-sent' ? '' : `, fee ${dustText(sent.fee)} DUST`;
+    this.log.info(`${kind}: ${outcome.status}${hash}${fee}, ${ms}`);
     if (outcome.status === 'not-sent') return this.nodeUnavailable(kind, outcome.error);
     this.account(kind, cap, outcome, sent);
     return { status: outcome.status, sent };

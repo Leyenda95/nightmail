@@ -1,9 +1,12 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, rmSync } from 'node:fs';
+import path from 'node:path';
 import { startUpkeep } from '../src/issuer/upkeep.ts';
 import { IssuerStore, type BonoRequest } from '../src/issuer/store.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 import { capturingLogger } from './smtp-helpers.ts';
+import { tempDir } from './temp-dir.ts';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -41,6 +44,37 @@ test('purges issued requests older than 7 days on start and every 24 h', (t) => 
   clock += DAY;
   t.mock.timers.tick(DAY);
   assert.equal(store.get('02'.repeat(32)), undefined);
+});
+
+test('writes the snapshot on start and every 24 h; a failed snapshot is a warning and the upkeep goes on', (t) => {
+  const dir = tempDir(t);
+  const db = openDatabase(path.join(dir, 'issuer.sqlite'));
+  t.after(() => db.close());
+  const store = new IssuerStore(db);
+  const file = path.join(dir, 'snapshots', 'issuer.sqlite');
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const logs: string[] = [];
+  let clock = NOW;
+  const upkeep = startUpkeep({ store, log: capturingLogger(logs), now: () => clock, warnPending: 50, snapshot: { db, file } });
+  t.after(() => upkeep.stop());
+  const written = () => logs.filter((l) => l.startsWith(`info storage: snapshot written to ${file} (`)).length;
+  assert.equal(written(), 1, 'on start');
+  t.mock.timers.tick(DAY - 1);
+  assert.equal(written(), 1);
+  clock += DAY;
+  t.mock.timers.tick(1);
+  assert.equal(written(), 2, 'and 24 h later');
+
+  mkdirSync(`${file}.tmp`); // the next attempt cannot write
+  store.create(row('01'.repeat(32), { state: 'issued', createdAt: clock - 8 * DAY }));
+  clock += DAY;
+  t.mock.timers.tick(DAY);
+  assert.ok(logs.some((l) => l.startsWith(`warn storage: snapshot to ${file} failed (`)), logs.join('\n'));
+  assert.equal(store.get('01'.repeat(32)), undefined, 'the purge still ran');
+  rmSync(`${file}.tmp`, { recursive: true });
+  clock += DAY;
+  t.mock.timers.tick(DAY);
+  assert.equal(written(), 3, 'the next day it works again');
 });
 
 test('with nothing unusual it does not warn', (t) => {

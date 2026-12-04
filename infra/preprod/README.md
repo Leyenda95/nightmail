@@ -10,8 +10,10 @@ Let's Encrypt certificates. Nothing is opened on the router: only devices on the
 | `https://emisor.pruebas.nightmail-test.com` | issuer (bonos) | server:8788 |
 | `https://direcciones.pruebas.nightmail-test.com` | relayer (address creation) | server:8789 |
 
-Containers: `proof-server`, `precheck` (one-shot), `payer`, `server`, `caddy`. Only caddy is published (port 443).
-Details in `docker-compose.yml`.
+Containers: `proof-server`, `precheck` (one-shot), `payer`, `server`, `caddy`. Only caddy is published to the local
+network (port 443). The proof server is published on this PC's loopback only (127.0.0.1:6300, never the local
+network), so that the NightMail app on the Server PC itself reuses it instead of starting a second one next to the
+payer. Details in `docker-compose.yml`.
 
 Two machines are involved. **Main PC**: the one with the repository in WSL (`~/nightmail`). **Server PC**: the
 other Windows PC, address 192.168.1.163. Commands for the Server PC are for PowerShell.
@@ -36,7 +38,7 @@ The images are built on the Main PC and carried over in one file, so the Server 
 
 ```bash
 cd ~/nightmail
-git rev-parse --short HEAD    # note this commit: it is the code inside the images (write it next to images.tar)
+git status --short            # should print nothing: the images are built from this commit
 docker build -f infra/backend/Dockerfile -t nightmail-backend:preprod .
 docker build -t nightmail-caddy:preprod infra/preprod/caddy
 docker pull midnightntwrk/proof-server:9.0.2    # only if the image is not already present (docker image ls)
@@ -44,7 +46,10 @@ docker pull midnightntwrk/proof-server:9.0.2    # only if the image is not alrea
 docker image inspect midnightntwrk/proof-server:9.0.2 --format '{{join .RepoDigests " "}}'
 mkdir -p /mnt/d/nightmail-preprod
 docker save -o /mnt/d/nightmail-preprod/images.tar nightmail-backend:preprod nightmail-caddy:preprod midnightntwrk/proof-server:9.0.2
-cp infra/preprod/docker-compose.yml infra/preprod/Caddyfile infra/preprod/.env.example infra/preprod/README.md /mnt/d/nightmail-preprod/
+git rev-parse --short HEAD > /mnt/d/nightmail-preprod/COMMIT.txt   # the code inside the images
+cp infra/preprod/docker-compose.yml infra/preprod/Caddyfile infra/preprod/.env.example infra/preprod/README.md infra/preprod/actualizar.ps1 /mnt/d/nightmail-preprod/
+mkdir -p /mnt/d/nightmail-preprod/watch
+cp infra/preprod/watch/*.ps1 infra/preprod/watch/*.cjs /mnt/d/nightmail-preprod/watch/   # alerts and backups, see "Watch and backups"
 ```
 
 Carry `D:\nightmail-preprod` to the Server PC (USB drive or a shared folder of the local network). It holds no
@@ -112,11 +117,7 @@ secret.
    New-NetFirewallRule -DisplayName "NightMail HTTPS (local network)" -Direction Inbound -Protocol TCP -LocalPort 443 -Profile Private -RemoteAddress LocalSubnet -Action Allow
    ```
 
-5. Optional: so the PC does not sleep while testers use it (plugged in):
-
-   ```powershell
-   powercfg /change standby-timeout-ac 0
-   ```
+5. Keep the PC awake and set up the alerts and the daily backup: section "Watch and backups" below (W1 to W3).
 
 ## 3. HTTPS first, without keys
 
@@ -215,6 +216,8 @@ The issuer's receipt key is created on the first start. The app's preprod networ
 docker compose exec server node infra/backend/receipt-key.mjs
 ```
 
+Right after this first start, copy that receipt key once to the offline key backup: "Watch and backups", W6.
+
 ## Every day
 
 ```powershell
@@ -228,21 +231,28 @@ docker compose up -d server                     # then the server, once the paye
 
 **Never `docker compose down -v`**: it deletes the volumes, the operator keys included.
 
+At every start and then every 24 h the server writes consistent copies of its databases: mailboxes and address index
+to `/app/.data/server/preprod/snapshots/<registry-address>.sqlite`, issuer requests to
+`/app/.data/operator/preprod/snapshots/issuer.sqlite`. Those copies, not the live `.sqlite` files, are what the daily backup takes.
+
 Nothing starts by itself: not after a crash, not after a restart of the PC or of Docker Desktop. If a container
 stops, it stays stopped (`docker compose ps -a` shows it as exited, `docker compose logs <name>` says why). After a
 restart of the PC, open Docker Desktop and run the two start commands above.
 
-Update: build and export the images again (step 1). Then, on the Server PC:
+Stopping on purpose: create the `PAUSA` file first, so the watch does not alert, and delete it after starting again
+("Watch and backups", W4).
+
+Update: build and export the package again (step 1). On the Server PC, copy the package folder from the USB drive
+anywhere (for example `C:\paquete`) and run:
 
 ```powershell
-cd C:\nightmail-preprod
-docker compose stop
-docker load -i C:\nightmail-preprod\images.tar
-docker compose up -d proof-server payer caddy
-docker compose up -d server                     # once the payer is healthy
+powershell -ExecutionPolicy Bypass -File C:\paquete\actualizar.ps1
 ```
 
-The precheck runs again on every `up` and refuses an image whose contracts are not the deployed ones.
+It pauses the watch, stops the server, copies the new files into `C:\nightmail-preprod` (never `.env` or
+`C:\nightmail-secrets`), loads the images, starts the payer and then the server, checks both addresses and prints
+OK or FALLO for each step. The precheck runs again on every start and refuses an image whose contracts are not the
+deployed ones.
 
 Changed `Caddyfile`: copy the new file over `C:\nightmail-preprod\Caddyfile` (compose mounts it from that folder, it
 is not inside the image, so no rebuild or `docker load` is needed) and recreate caddy, which reads it again. The
@@ -254,11 +264,199 @@ docker compose up -d --force-recreate caddy
 docker compose logs --tail 30 caddy
 ```
 
+## Watch and backups (Server PC)
+
+Two scheduled tasks of Windows, for your user, in the folder `C:\nightmail-preprod\watch`:
+
+- **NightMail vigilancia** (`watch.ps1`): every 10 minutes, and 3 minutes after you sign in, it looks at Docker, the
+  containers, the payer's state, the last log lines, the backups and the free disk space. When something needs you, a
+  notification appears on this PC's screen and stays until you click it. It only reads: it never starts, stops or
+  restarts anything, and it calls nothing on the internet. The same alert comes back at most every 6 hours.
+  Every alert is also written to `C:\nightmail-preprod\watch\alerts.log`.
+- **NightMail copia** (`backup.ps1`): every day at 04:00 (or as soon as the PC is on, if it was off) it copies the
+  mailboxes and the address index, the issuer's database and the small payer and contract files into the backup
+  folder, one folder per day, and keeps the newest 14. It copies the daily snapshots the server writes itself (at
+  every start and every 24 h), so the server is never stopped for it. It never copies the wallet seed, the keys or the
+  wallet state (those are backed up elsewhere, step 4).
+
+### W1. Keep the PC awake (PowerShell as administrator, plugged in)
+
+```powershell
+powercfg /change standby-timeout-ac 0
+powercfg /change hibernate-timeout-ac 0
+powercfg /change disk-timeout-ac 0
+powercfg /change monitor-timeout-ac 15
+Get-NetAdapter -Physical | ForEach-Object { Disable-NetAdapterPowerManagement -Name $_.Name -NoRestart }
+powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE
+powercfg /query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE
+```
+
+The first two lines: the PC never sleeps or hibernates. The third: the disks never switch off. The fourth: the screen
+may switch off after 15 minutes, that is fine. The fifth: the network card never switches itself off to save power.
+The last two show the values: in each, the AC line (on a Spanish Windows, "corriente alterna") must end in
+`0x00000000`. On a laptop, also make closing the
+lid do nothing:
+
+```powershell
+powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+powercfg /setactive SCHEME_CURRENT
+```
+
+Windows Update may still restart the PC. After any restart nothing of NightMail comes back by itself (on purpose):
+the watch's check after you sign in shows "El ordenador se ha reiniciado..." and you start everything by hand as in
+"Every day". Docker Desktop's "Start when you sign in" may stay on: it starts no container.
+
+### W2. Install the watch and the daily backup (normal PowerShell, not administrator)
+
+The scripts came in the `watch` folder of step 1. Choose the backup folder: a second disk is better than `C:` (if the
+Windows disk breaks, the copies survive). The example uses `D:\nightmail-backups`; change the letter to your second
+disk (`Get-PSDrive -PSProvider FileSystem` lists them).
+
+```powershell
+cd C:\nightmail-preprod\watch
+Unblock-File C:\nightmail-preprod\watch\*
+Get-ChildItem C:\nightmail-preprod\watch
+powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\install-tasks.ps1 -BackupFolder D:\nightmail-backups
+```
+
+- `Get-ChildItem` must list exactly `backup-copy.cjs`, `backup.ps1`, `common.ps1`, `install-tasks.ps1`,
+  `payer-health.cjs` and `watch.ps1`. Windows hides file extensions in the file explorer, so check the names here, not
+  there.
+- The last command creates the backup folder (only your user can read it), registers both tasks and shows a test
+  notification ("La vigilancia y la copia diaria están instaladas..."). Running it again (for example with another
+  folder) replaces the tasks.
+- Check it now by hand. The watch, in test mode, prints the alerts instead of showing them:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\watch.ps1 -DryRun
+  ```
+
+- The day after, check the backup log. The last line must say `OK`:
+
+  ```powershell
+  Get-Content D:\nightmail-backups\backup.log -Tail 5
+  ```
+
+  The first backup needs the server started once with an image that writes snapshots; before that the line says
+  `ERROR ... no server snapshot`. A backup can also be made at any time: `Start-ScheduledTask 'NightMail copia'`.
+
+To remove both tasks: `Unregister-ScheduledTask -TaskName 'NightMail vigilancia', 'NightMail copia' -Confirm:$false`.
+
+### W3. What each alert means
+
+| Alert | How it is detected | What to do |
+|---|---|---|
+| Docker Desktop no está en marcha | `docker info` fails | Open Docker Desktop, then start as in "Every day" |
+| El ordenador se ha reiniciado | the PC's start time changed since the last check | Open Docker Desktop, start the payer, then the server |
+| ... se ha parado: Midnight no ha respondido en una hora | container stopped with code 69 (payer or server: no answer from the indexer or the node for 1 hour) | Start it again by hand when preprod works again |
+| ... se ha parado: hay un error de configuración | code 78 (payer: keys, permissions, network or journal) | Read `docker compose logs payer` before starting it |
+| ... se ha parado: ha tenido un error inesperado | code 1 (a crash, or a hung wallet) | Read the log, then start it again |
+| ... se ha quedado sin memoria / Docker lo ha detenido a la fuerza | code 137 | Read the log, then start it again |
+| ... se ha detenido de forma ordenada | code 0 (shown once, as a quiet note) | Nothing, if you stopped it |
+| ... está en marcha pero no responde bien | Docker's health check says `unhealthy` | Read the log |
+| La comprobación previa ha encontrado un problema | the `precheck` container ended with an error | `docker compose logs precheck` |
+| El pagador no contesta / aún no está listo | the payer's state (`/health`) does not answer, or is not ready, 30 minutes after it started | Wait (the first catch-up can take hours) or read the log |
+| Al pagador le queda poco DUST | DUST below 5,000 (warning) | Plan to add DUST |
+| Al pagador le queda muy poco DUST / no tiene DUST disponible | below 1,000, or no spendable DUST coin | Add DUST now: the payer will stop paying |
+| La cola del pagador tiene N operaciones esperando | 16 or more of the 32 the payer accepts | Many users at once: watch it |
+| El servidor ha rechazado N peticiones por estar ocupado | log line `relayer: refused, busy` | Users saw "try later": watch it |
+| El pagador ha llegado a su límite de gasto por hora | log line `hourly DUST cap reached` | Heavy use or abuse |
+| El pagador ha pagado N operaciones que no se aplicaron | the payer's lost-fee count went up, or log line `lost fee:` | Should never happen: keep the payer log |
+| El pagador dio por hechos N envíos que al final no se confirmaron | log line `ANSWERED AS INCLUDED BUT` or its count | Keep the payer log |
+| El servidor ha rechazado N operaciones ... (fallible-transcript) | log line `relayer: refused, not-relayable (fallible-transcript)`, every time | Note the time, to look at it |
+| El registro ya tiene N direcciones, más de 800 | last address count in the server log | Capacity to review (reminded once a day) |
+| El servidor no ha podido guardar su copia diaria de los buzones | log line `storage: snapshot to ... failed` | Read the server log (often a full disk) |
+| La última copia de seguridad ha fallado / es de hace N horas / tiene más de 26 horas | last line of `backup.log`, or the newest daily folder older than 26 hours | Read `backup.log` |
+| Queda poco espacio en el disco | less than 10 GB free on `C:`, or 5 GB on the backup disk | Free some space |
+
+### W4. Stopping on purpose: the PAUSA file
+
+Before stopping the server on purpose, create an empty file named `PAUSA` (no extension) in the watch folder. While it
+exists no alert is shown (they are still written to `alerts.log`), only one reminder a day that the watch is paused.
+Delete it once everything is started again:
+
+```powershell
+New-Item -ItemType File C:\nightmail-preprod\watch\PAUSA      # before stopping
+Remove-Item C:\nightmail-preprod\watch\PAUSA                  # after starting again
+```
+
+Create it with this command rather than with Notepad, which would add `.txt` (and Windows hides the extension).
+
+### W5. Weekly copy off this PC (by hand)
+
+Once a week, copy the newest daily folder to the USB drive or to the Main PC's `D:\Respaldo-NightMail`, and check it
+arrived intact. With the USB drive as `E:` (change the letter):
+
+```powershell
+$Last = Get-ChildItem D:\nightmail-backups -Directory | Sort-Object Name | Select-Object -Last 1
+New-Item -ItemType Directory -Force E:\nightmail-backups | Out-Null
+Copy-Item $Last.FullName "E:\nightmail-backups\$($Last.Name)" -Recurse
+Get-FileHash "$($Last.FullName)\server\*.sqlite", "E:\nightmail-backups\$($Last.Name)\server\*.sqlite" | Format-Table Hash, Path
+```
+
+The hashes of the two lines must be equal. The copies hold the (encrypted) mailboxes: keep them as private as the
+keys.
+
+### W6. Once only: the issuer's receipt key to the offline key backup
+
+The server created `issuer-receipt-key` on its first start on this PC (step 5). It is a secret, so the daily backup
+does not copy it, and it exists nowhere else. If it were lost, the app would need a new version. Copy it once, by
+hand, to the same offline place as the other operator keys (the USB key backup), right after the first start:
+
+```powershell
+docker run --rm --network none --user root -v nightmail-preprod-operator:/v:ro -v "C:\nightmail-secrets:/dst" --entrypoint sh nightmail-backend:preprod -c 'test ! -e /dst/issuer-receipt-key && cp /v/preprod/issuer-receipt-key /dst/ && sha256sum /v/preprod/issuer-receipt-key'
+icacls "C:\nightmail-secrets\issuer-receipt-key" /reset
+Copy-Item C:\nightmail-secrets\issuer-receipt-key E:\
+Get-FileHash C:\nightmail-secrets\issuer-receipt-key, E:\issuer-receipt-key | Format-Table Hash, Path
+Remove-Item C:\nightmail-secrets\issuer-receipt-key
+```
+
+`E:` is the USB key backup (change the letter, and put it in the folder where the other operator keys are). The two
+hashes must be equal (and equal to the one the first command printed, ignoring capitals). Then put the USB drive away.
+Nothing else needs to be done again.
+
+### W7. Restore the mailboxes from a backup (by hand)
+
+Only if the server's database is lost or damaged. Mail that arrived after the copy is lost (at most about a day); the
+address index catches up with preprod by itself. The current database is set aside in the volume, never deleted.
+
+```powershell
+cd C:\nightmail-preprod
+New-Item -ItemType File C:\nightmail-preprod\watch\PAUSA
+docker compose stop server
+$B = 'D:\nightmail-backups\2026-12-10'
+docker run --rm --network none -v "${B}:/b:ro" --entrypoint sh nightmail-backend:preprod -c 'cd /b && sha256sum -c SHA256SUMS'
+```
+
+`$B` is the day to restore. Every line of the last command must end with `OK`; if not, choose another day. Then:
+
+```powershell
+docker run --rm --network none --user root -v nightmail-preprod-server:/v -v "${B}:/b:ro" --entrypoint sh nightmail-backend:preprod -c 'set -e; cd /v/preprod; A=aside-$(date +%Y%m%d-%H%M%S); mkdir $A; for f in *.sqlite *.sqlite-wal *.sqlite-shm; do if [ -e $f ]; then mv $f $A/; fi; done; cp /b/server/*.sqlite .; chown -R node:node /v; chmod 700 /v/preprod; chmod 600 /v/preprod/*.sqlite; ls -la /v/preprod'
+docker compose up -d server
+docker compose logs --tail 50 server
+Remove-Item C:\nightmail-preprod\watch\PAUSA
+```
+
+The old files stay in the volume in a folder `aside-<date and time>`. The server is started again by hand, as every
+day (the payer keeps running). The issuer and payer files of the backup (`operator\`) are restored only if the whole
+operator volume is lost, together with the keys from the offline backup (step 4), and never while the payer runs.
+
+A restore drill on a throwaway volume, once after the setup, is a good idea (nothing running is touched). Create the
+volume, run the second command with `nightmail-restore-test` in place of `nightmail-preprod-server` (skip the
+`compose` lines), check that the `ls` output lists the `.sqlite` file, then delete the volume:
+
+```powershell
+docker run --rm --network none --user root -v nightmail-restore-test:/v --entrypoint sh nightmail-backend:preprod -c 'mkdir -p /v/preprod'
+# here: the second restore command above, with nightmail-restore-test
+docker volume rm nightmail-restore-test
+```
+
 ## Limits
 
 Docker Desktop may show every device of the local network to the containers with one same address. The per-address
 limits are then shared by all testers together:
 
 - Relayer: raised in `.env.example` for testing (100 operations per hour instead of 20, `NIGHTMAIL_RELAYER_*`).
+- Issuer: 3 free plans and 3 paid plans per address per hour (counted apart). These limits have no setting.
 - Mailbox API: its per-address limits have no setting. Known limitation: with many testers at once, some may get
   "too many requests" for a while.

@@ -601,6 +601,29 @@ test('relayer: the log carries no IP, ticket or hash of an included one, but doe
   assert.deepEqual(rejected.logs.filter((l) => /203\.0\.113/.test(l)), [], 'a strike does not log the IP either');
 });
 
+test('relayer: a rejection is logged with its reason only (node code, or the payer error word)', async () => {
+  const node = setup({}, REJECTED);
+  const ticket = ticketOf(node.relayer.submit(tx(1), '203.0.113.9'));
+  await flush();
+  assert.deepEqual(node.logs, ['info relayer: rejected by the node (code 115)']);
+  assert.ok(!node.logs.some((l) => l.includes(ticket)));
+
+  const noCode = setup({}, { status: 200, body: { status: 'rejected', code: null } });
+  noCode.relayer.submit(tx(1), 'k');
+  await flush();
+  assert.deepEqual(noCode.logs, ['info relayer: rejected by the node (code none)']);
+
+  const payer = setup({}, { status: 422, body: { error: 'fee-over-cap' } });
+  payer.relayer.submit(tx(1), 'k');
+  await flush();
+  assert.deepEqual(payer.logs, ['info relayer: refused by the payer, fee-over-cap']);
+
+  const odd = setup({}, { status: 422, body: { error: 'Secret Detail 0xabc' } });
+  odd.relayer.submit(tx(1), 'k');
+  await flush();
+  assert.deepEqual(odd.logs, ['info relayer: refused by the payer, other'], 'free text from the payer is never logged');
+});
+
 test('relayer: an odd status or a payer failure leaves a warn with only the HTTP status / the error class', async () => {
   const odd = setup({}, { status: 418, body: { secret: 'tx-detail' } });
   odd.relayer.submit(tx(1), 'k');

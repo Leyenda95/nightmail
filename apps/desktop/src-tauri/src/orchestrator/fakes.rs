@@ -180,6 +180,8 @@ pub struct World {
     pub script_register: VecDeque<RpcError>,
     /// The next `registerDust` call waits for a permit from this semaphore (later ones do not wait).
     pub register_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// The next `wallet.sync` call waits for a permit from this semaphore (later ones do not wait).
+    pub sync_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// What each successful `registerDust` returned (`registered`).
     pub register_results: Vec<bool>,
     /// NIGHT and DUST coins the next `wallet.sync` calls show instead of `night` and `dust_coins`, as the SDK's
@@ -519,7 +521,11 @@ impl Chain for FakeChain {
     }
 
     async fn wallet_sync(&self) -> Result<WalletBalance, RpcError> {
-        let mut w = self.log("wallet.sync");
+        let gate = self.log("wallet.sync").sync_gate.take();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let mut w = self.0.lock().unwrap();
         let (night, unregistered, dust_coins) = match w.script_sync.pop_front() {
             Some((night, dust_coins)) => (night, w.unregistered_night.min(night), dust_coins),
             None => (w.night, w.unregistered_night, w.dust_coins),

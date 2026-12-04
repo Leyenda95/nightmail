@@ -49,7 +49,10 @@ test('Welcome.tsx: each step passes the step name that gives its drawing', () =>
   // Create: waiting for the words, then the name and the password (the words are `ShowPhrase`).
   assert.deepEqual(steps(between('function Create(', 'function Restore(')), ['frase-espera', 'clave']);
   assert.deepEqual(steps(between('function Restore(', 'interface MenuProps')), ['informe', 'reintento', 'progreso', 'restaurar']);
-  assert.deepEqual(steps(between('function Menu(', 'type Mode = ')), ['menu-espera', 'menu']);
+  assert.deepEqual(steps(between('function Menu(', 'function NetworkStep(')), ['menu-espera', 'menu']);
+  // The network step of creating or restoring on a first run: the same step as "Nuevo perfil", with the brand's night.
+  assert.deepEqual(steps(between('function NetworkStep(', 'type Mode = ')), ['perfil-nuevo']);
+  assert.equal(frontDrawing('perfil-nuevo'), null);
   // The frame puts the step's drawing in the night panel, or the brand's night.
   const frame = between('function Portada(', 'function Back(');
   assert.match(frame, /const drawing = frontDrawing\(paso\);/);

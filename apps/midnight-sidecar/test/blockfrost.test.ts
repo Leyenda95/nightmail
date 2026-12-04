@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createHandlers, type SidecarState } from '../src/handlers.ts';
 import { setFetchForTests } from '../src/net.ts';
 import { AppError, codes } from '../src/codes.ts';
-import { redact, registerSecret } from '../src/secrets.ts';
+import { redact, registerSecret } from '@nightmail/midnight/redact';
 import { serve } from '../src/rpc.ts';
 import { configuration } from '../src/wallet.ts';
 
@@ -189,7 +189,7 @@ test('rpc: replies never carry the key (results, error data, notifications)', as
 test('process: nothing written to stderr or stdout carries the key, whatever prints it', () => {
   const script = `
     const { protocolOut } = await import('./src/stdio.ts');
-    const { registerSecret } = await import('./src/secrets.ts');
+    const { registerSecret } = await import('@nightmail/midnight/redact');
     const { serve } = await import('./src/rpc.ts');
     const { PassThrough } = await import('node:stream');
     const key = ${JSON.stringify(KEY)};

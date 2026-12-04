@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import {
   accountNameTooLong,
   accountRows,
+  asksNetwork,
+  checkedNetwork,
   cleanAccountName,
   coreNetwork,
   deleteFieldError,
@@ -352,17 +354,58 @@ test('"Nuevo perfil": the three networks in order, Local and Preprod can be chos
   }
   // The screen: Local comes checked, Mainnet disabled; "Continuar" sends the chosen network and opens the new profile
   // in this window.
+  assert.equal(checkedNetwork(choices, null), 'local');
+  assert.deepEqual(choices.map((c) => c.unavailable), [null, null, 'Pronto']);
   const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /useState<Network>\('local'\)/);
+  assert.match(screen, /useState<Network \| null>\(null\)/);
+  assert.match(screen, /const choices = networkChoices\(here\);\s*const network = checkedNetwork\(choices, picked\);/);
   assert.match(screen, /checked=\{network === c\.value\}\s*disabled=\{!c\.available\}\s*onChange=\{\(\) => setNetwork\(c\.value\)\}/);
-  assert.match(screen, /!c\.available && <Tag>\{s\.soon\}<\/Tag>/);
+  assert.match(screen, /c\.unavailable !== null && <Tag>\{c\.unavailable\}<\/Tag>/);
   assert.match(screen, /const chosen = coreNetwork\(network\);/);
   assert.match(
     screen,
-    /onClick=\{\(\) => \{\s*if \(chosen !== null\) void open\('new', \(\) => api\.newAccount\(chosen\)\);\s*\}\}\s*>\s*\{s\.continue\}/,
+    /onClick=\{\(\) => \{\s*if \(!asked \|\| chosen === null\) return;\s*void open\('new', async \(\) => \{[\s\S]*?api\.newAccount\(chosen\)[\s\S]*?\}\);\s*\}\}\s*>\s*\{s\.continue\}/,
   );
   const api = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
   assert.match(api, /newAccount: \(network: NonNullable<AccountView\['network'\]>\) => invoke<SwitchOutcome>\('new_account', \{ network \}\)/);
+});
+
+test('"Nuevo perfil" on a computer without the local network: Local is off with "No instalada", Preprod checked', () => {
+  // What the core answers there (`available_networks`).
+  const choices = networkChoices(['preprod']);
+  assert.deepEqual(
+    choices.map((c) => [c.value, c.available, c.unavailable]),
+    [
+      ['local', false, 'No instalada'],
+      ['preprod', true, null],
+      ['mainnet', false, 'Pronto'],
+    ],
+  );
+  assert.equal(checkedNetwork(choices, null), 'preprod', 'the first one that can work here');
+  assert.equal(checkedNetwork(choices, 'local'), 'preprod', 'one that cannot is never checked');
+  assert.equal(checkedNetwork(choices, 'mainnet'), 'preprod');
+  // The developer's computer: as always, Local checked; another one picked stays picked.
+  const everywhere = networkChoices(['undeployed', 'preprod']);
+  assert.deepEqual(everywhere.map((c) => c.available), [true, true, false]);
+  assert.equal(checkedNetwork(everywhere, null), 'local');
+  assert.equal(checkedNetwork(everywhere, 'preprod'), 'preprod');
+  // Until the core answers (or if it cannot): every network it knows, as before.
+  assert.deepEqual(networkChoices(null).map((c) => c.available), [true, true, false]);
+  prefs.setLocale('en');
+  try {
+    assert.equal(networkChoices(['preprod'])[0]?.unavailable, 'Not installed');
+  } finally {
+    prefs.setLocale('es');
+  }
+  // The screen asks the core once and sends nothing it cannot use.
+  const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /api\s*\.availableNetworks\(\)\s*\.then\(\(networks\) => \{\s*if \(live\) setHere\(networks\);/);
+  // "Continuar" is off until the core has answered (or failed to), so Local is never sent before it is known to work.
+  assert.match(screen, /const \[asked, setAsked\] = useState\(false\);/);
+  assert.match(screen, /\.catch\(\(\) => undefined\)\s*\.finally\(\(\) => \{\s*if \(live\) setAsked\(true\);\s*\}\);/);
+  assert.match(screen, /disabled=\{!asked\}\s*onClick=\{\(\) => \{\s*if \(!asked \|\| chosen === null\) return;/);
+  const api = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
+  assert.match(api, /availableNetworks: \(\) => invoke<NonNullable<AccountView\['network'\]>\[\]>\('available_networks'\)/);
 });
 
 test('switching or creating a profile shows no screen in between: the clicked control is busy and clicks wait', () => {
@@ -535,4 +578,48 @@ test('a startup screen about the open profile alone has a way to another profile
   assert.equal(DICTIONARIES.en.onboarding.startup.profileUnreadableTitle, "This profile can't be opened");
   // On the error screen only when there is no "Reintentar".
   assert.match(app, /\{load\.retriable \? \([\s\S]*?\{s\.retry\}\s*<\/button>\s*\) : \(\s*chooseOther\s*\)\}/);
+});
+
+test('creating a profile always asks the network: on a first run, creating or restoring starts with "Nuevo perfil"', () => {
+  // Only account 1 of a first run (no seed, no network saved) is asked; Local is checked there, as on "Nuevo perfil".
+  assert.equal(asksNetwork({ hasSeed: false, networkChosen: false }), true, 'first run');
+  assert.equal(asksNetwork({ hasSeed: false, networkChosen: true }), false, 'network saved ("Nuevo perfil" or this step)');
+  assert.equal(asksNetwork({ hasSeed: true, networkChosen: true }), false, 'a profile with its words');
+  assert.equal(asksNetwork({ hasSeed: true, networkChosen: false }), false, 'never for a profile with a seed');
+  assert.equal(networkChoices().find((c) => c.value === 'local')?.available, true);
+
+  const welcome = readFileSync(new URL('../src/screens/Welcome.tsx', import.meta.url), 'utf8');
+  const step = welcome.slice(welcome.indexOf('function WelcomeStep'));
+  // The front screen stays as it is: its two buttons first ask the network when it is not saved yet.
+  assert.match(step, /const start = \(step: NextStep\) => \(asksNetwork\(status\) \? setAsking\(step\) : setMode\(step\)\);/);
+  assert.match(step, /onCreate=\{\(\) => start\('create'\)\}\s*onRestore=\{\(\) => start\('restore'\)\}/);
+  // "Volver" goes back to the front screen with nothing saved; "Continuar" (Local, same profile) goes on into the step.
+  assert.match(step, /<NetworkStep next=\{asking\} onBack=\{\(\) => setAsking\(null\)\} onDone=\{chosen\} \/>/);
+  assert.match(step, /const chosen = \(\) => \{\s*setAsking\(null\);\s*setMode\(asking\);/);
+  assert.ok(step.indexOf('if (asking !== null)') > step.indexOf('if (status.hasSeed) return <Unlock'), 'a profile with a seed unlocks as before');
+  // After reopening on another network, its front screen goes straight into the step clicked.
+  assert.match(step, /useState<Mode>\(next \?\? 'menu'\)/);
+  // The same step as "Nuevo perfil" (no design of its own), in the same frame.
+  const network = welcome.slice(welcome.indexOf('function NetworkStep'), welcome.indexOf('type Mode = '));
+  assert.match(network, /<Portada paso="perfil-nuevo">\s*<NewProfile onBack=\{onBack\} onDone=\{onDone\} next=\{next\} \/>/);
+  assert.match(welcome, /<Portada paso=\{adding \? 'perfil-nuevo' : 'cuentas'\}>/, '"Nuevo perfil" from the list: the same paso');
+  // "Continuar" saves the network through the same core path as "Nuevo perfil".
+  const screen = readFileSync(new URL('../src/screens/Accounts.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /const network = checkedNetwork\(choices, picked\);/);
+  assert.match(screen, /continueWith\(next \?\? null\);\s*const outcome = await api\.newAccount\(chosen\)/);
+  assert.match(screen, /if \(outcome !== 'switched'\) continueWith\(null\);/);
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /const next = takeNextStep\(\);/);
+  assert.match(app, /next=\{first\?\.next \?\? null\}/);
+});
+
+test('the step to go on with is pending only for the switch that follows the network step', async () => {
+  const { continueWith, takeNextStep } = await import('../src/profileSwitch.ts');
+  assert.equal(takeNextStep(), null, 'nothing pending at first');
+  continueWith('restore');
+  assert.equal(takeNextStep(), 'restore');
+  assert.equal(takeNextStep(), null, 'read once');
+  continueWith('create');
+  continueWith(null);
+  assert.equal(takeNextStep(), null, 'a switch that did not happen leaves nothing');
 });

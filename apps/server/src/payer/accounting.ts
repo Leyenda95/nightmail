@@ -2,6 +2,15 @@
 // callers pass the current time (ms). Amounts are DUST in base units (10^-15), as the wallet reports them.
 
 const HOUR_MS = 60 * 60_000;
+const DUST_DECIMALS = 15;
+
+/** Base units as whole DUST for the log, exact and without trailing zeros: 377000000000000n is '0.377'. */
+export function dustText(units: bigint): string {
+  const sign = units < 0n ? '-' : '';
+  const digits = (units < 0n ? -units : units).toString().padStart(DUST_DECIMALS + 1, '0');
+  const fraction = digits.slice(-DUST_DECIMALS).replace(/0+$/, '');
+  return `${sign}${digits.slice(0, -DUST_DECIMALS)}${fraction ? `.${fraction}` : ''}`;
+}
 
 /**
  * Spending cap over a sliding window (one hour). Only the serial queue uses it, so checking and

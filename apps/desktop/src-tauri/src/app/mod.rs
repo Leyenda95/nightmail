@@ -36,8 +36,8 @@ use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
 use crate::orchestrator::ports::{IssuerError, SystemEnv};
 use crate::orchestrator::sidecar::SidecarChain;
 use crate::orchestrator::{
-    AddressView, BonoInfo, Deps, NameCheck, OrchError, OrchEvent, Orchestrator, OrchestratorConfig, PendingSlot,
-    Progress, ResumeReport, RetryHint, RetryPolicy, ServerParts, SlotId, sync_target, tracked,
+    AddressView, BonoInfo, BusyKind, Deps, NameCheck, OrchError, OrchEvent, Orchestrator, OrchestratorConfig, PendingSlot,
+    Progress, ResumeReport, RetryHint, RetryPolicy, ServerParts, SlotId, logged, sync_target,
 };
 use crate::recovery::RecoveryReport;
 use crate::store::{BonoStatus, LocalStore, SlotStatus, StoreScope};
@@ -68,8 +68,19 @@ fn night_error(error: IssuerError) -> AppError {
 pub type EventSink = Arc<dyn Fn(AppEvent) + Send + Sync>;
 pub type Result<T> = std::result::Result<T, AppError>;
 
+/// How the wallet is closed when the session closes for good ([`App::shutdown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalletClose {
+    /// The orchestrator waits (capped, `SHUTDOWN_WAIT`) for the bono operation running and closes the wallet.
+    Orderly,
+    /// The user chose to close during a wallet operation: nothing waits for it, and the sidecar closes the wallet
+    /// (saving its state) when its input ends.
+    BySidecar,
+}
+
 /// Maximum wait for the orchestrator's orderly shutdown when the session closes. With a payment in flight this is
-/// never reached: exit is postponed ([`App::wallet_busy`]) and locking answers `sessionBusy`.
+/// never reached: exit is postponed ([`App::wallet_busy`]) unless the user chose to close anyway (then the wait is
+/// skipped, [`WalletClose::BySidecar`]), and locking answers `sessionBusy`.
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How often [`App::shutdown_released`] looks whether the database was released.
 const RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
@@ -232,6 +243,26 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
     tokio::task::spawn_blocking(f).await.map_err(|_| AppError::Core(CoreError::Internal))?
 }
 
+/// Writes the seed with `write` (create or restore) once the profile's network is pinned
+/// ([`crate::accounts::pin_network`]): a profile never gets its seed without its network written down. Pinning fails:
+/// nothing is written (`insecureFiles` or `storage`). Writing the seed fails: a network pinned here is taken back, so
+/// the profile is left as it was.
+fn with_pinned_network(
+    dir: &std::path::Path,
+    network: crate::protocol::Network,
+    write: impl FnOnce(&std::path::Path) -> std::result::Result<KeyManager, keys::KeyError>,
+) -> Result<KeyManager> {
+    let pinned = crate::accounts::pin_network(dir, network).map_err(|e| {
+        log::error!("[app] the profile's network could not be written: {}", e.kind());
+        CoreError::from(if fsutil::is_insecure(&e) { keys::KeyError::Permissions } else { keys::KeyError::Io })
+    })?;
+    let saved = write(dir);
+    if saved.is_err() && pinned {
+        crate::accounts::unpin_network(dir);
+    }
+    Ok(saved?)
+}
+
 /// Moves the phrase without copying it: the `Zeroizing` buffer moves into [`SeedPhrase`] (wiped on drop).
 fn take_phrase(phrase: &mut zeroize::Zeroizing<String>) -> SeedPhrase {
     SeedPhrase { phrase: std::mem::take(&mut **phrase) }
@@ -265,7 +296,8 @@ impl App {
 
     pub async fn status(&self) -> AppStatus {
         let has_seed = self.has_seed_file();
-        AppStatus { has_seed, unlocked: self.session.lock().await.is_some() }
+        let network_chosen = has_seed || crate::accounts::network_chosen(self.config.seed_dir());
+        AppStatus { has_seed, network_chosen, unlocked: self.session.lock().await.is_some() }
     }
 
     /// Do the Mailbox API, relayer and Issuer answer? A data-free `GET` to an existing route on each: it need not
@@ -314,8 +346,9 @@ impl App {
             Some((id, held)) if *id == draft => held.duplicate(),
             _ => return Err(AppError::Core(CoreError::NotFound)),
         };
-        let dir = self.config.seed_dir().to_path_buf();
-        let keys = blocking(move || Ok(keys::create(&dir, &chosen, &password.0)?)).await?;
+        let (dir, network) = (self.config.seed_dir().to_path_buf(), self.config.network);
+        let keys = blocking(move || with_pinned_network(&dir, network, |dir| keys::create(dir, &chosen, &password.0)))
+            .await?;
         self.forget_draft();
         match self.open(keys, false).await {
             Ok(session) => self.put(&mut slot, session),
@@ -366,8 +399,9 @@ impl App {
         if self.config.contract.is_none() {
             return Err(AppError::Orch(OrchError::ServerUnreachable));
         }
-        let dir = self.config.seed_dir().to_path_buf();
-        let keys = blocking(move || Ok(keys::restore(&dir, &phrase.0, &password.0)?)).await?;
+        let (dir, network) = (self.config.seed_dir().to_path_buf(), self.config.network);
+        let keys = blocking(move || with_pinned_network(&dir, network, |dir| keys::restore(dir, &phrase.0, &password.0)))
+            .await?;
         let session = self.open(keys, false).await?;
         session.store.with(|s| s.set_meta(RECOVERY_PENDING, b"1")).await?;
         self.forget_draft();
@@ -410,7 +444,7 @@ impl App {
             session.try_close()?;
         }
         if let Some(session) = slot.take() {
-            session.close().await;
+            session.close(WalletClose::Orderly).await;
         }
         Ok(())
     }
@@ -423,30 +457,46 @@ impl App {
         })
     }
 
-    /// Is a wallet payment in flight? If so the app must not exit. Non-blocking: if the session lock is held (unlock
-    /// in progress) there cannot be a payment.
+    /// Is a wallet payment or sync in flight? If so the app does not exit without asking. Non-blocking: if the session
+    /// lock is held (unlock in progress) there cannot be a payment.
     pub fn wallet_busy(&self) -> bool {
-        self.session.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(|s| s.wallet_busy()))
+        self.busy_kind().is_some()
     }
 
-    /// Shutdown on app exit (no payment in flight by now): the session, even with operations running (they resume
-    /// next time), then the sidecar. A password change in progress is not resumable, so it is awaited (seconds of
-    /// Argon2id) to avoid dying with the temp file written and `seed.v1` not replaced. Capped in case the disk hangs;
-    /// even then the atomic `rename` leaves either the old or the new file, complete. First of all, the words of a
-    /// profile being created are wiped (the process ends without dropping the `App`).
+    /// What keeps the wallet busy ([`App::wallet_busy`]), if anything.
+    pub fn busy_kind(&self) -> Option<BusyKind> {
+        self.session.try_lock().ok().and_then(|slot| slot.as_ref().and_then(|s| s.busy_kind()))
+    }
+
+    /// [`App::shutdown_with`] the usual way (the tests).
+    #[cfg(test)]
     pub async fn shutdown(&self) {
-        self.close_for_good().await;
+        self.shutdown_with(WalletClose::Orderly).await;
+    }
+
+    /// Shutdown on app exit: the session, even with operations running (they resume next time), then the sidecar. A
+    /// password change in progress is not resumable, so it is awaited (seconds of Argon2id) to avoid dying with the
+    /// temp file written and `seed.v1` not replaced. Capped in case the disk hangs; even then the atomic `rename` leaves
+    /// either the old or the new file, complete. First of all, the words of a profile being created are wiped (the
+    /// process ends without dropping the `App`).
+    ///
+    /// `wallet`: normally no payment is in flight by now and the orchestrator closes the wallet itself
+    /// ([`WalletClose::Orderly`]). If the user chose to close during a wallet operation ([`WalletClose::BySidecar`]),
+    /// waiting for it would only delay the exit: the sidecar closes the wallet when its input ends (it cancels what is
+    /// running, saves the wallet state and exits), and the journal resumes a payment at the next unlock.
+    pub async fn shutdown_with(&self, wallet: WalletClose) {
+        self.close_for_good(wallet).await;
         self.sidecar.shutdown().await;
     }
 
     /// What [`App::shutdown`] does before stopping the sidecar.
-    async fn close_for_good(&self) {
+    async fn close_for_good(&self, wallet: WalletClose) {
         self.forget_draft();
         let _change = tokio::time::timeout(SHUTDOWN_WAIT, self.password_change.lock()).await;
         let session = self.session.lock().await.take();
         if let Some(session) = session {
             lock_usage(&session.usage).closed = true;
-            session.close().await;
+            session.close(wallet).await;
         }
     }
 
@@ -458,7 +508,7 @@ impl App {
     /// runtime gets to it, or, inside a blocking thread, when that thread finishes its message. Capped
     /// (`SHUTDOWN_WAIT`): returns whether it was released in time.
     pub async fn shutdown_released(&self) -> bool {
-        self.close_for_good().await;
+        self.close_for_good(WalletClose::Orderly).await;
         self.sidecar.kill().await;
         let store = self.last_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
@@ -749,6 +799,10 @@ impl Session {
         Ok(OpGuard { usage: &self.usage })
     }
 
+    fn busy_kind(&self) -> Option<BusyKind> {
+        self.orch.get().and_then(|orch| orch.busy_kind())
+    }
+
     fn wallet_busy(&self) -> bool {
         self.orch.get().is_some_and(|orch| orch.wallet_busy())
     }
@@ -829,13 +883,15 @@ impl Session {
         self.wake.notify_one();
     }
 
-    async fn close(&self) {
+    async fn close(&self, wallet: WalletClose) {
         self.stop.send_replace(true);
         let _ = tokio::time::timeout(SYNC_STOP_WAIT, self.sync.stop()).await;
         let tasks: Vec<_> = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
         // Anything unfinished was saved before each external call and resumes on unlock.
         tasks.iter().for_each(JoinHandle::abort);
-        if let Some(orch) = self.orch.get() {
+        if let Some(orch) = self.orch.get()
+            && wallet == WalletClose::Orderly
+        {
             let _ = tokio::time::timeout(SHUTDOWN_WAIT, orch.shutdown()).await;
         }
     }
@@ -845,7 +901,7 @@ impl Session {
     pub async fn recover(&self, op: u64) -> Result<RecoveryReport> {
         let _op = self.enter()?;
         let orch = self.orchestrator().await?;
-        let report = tracked(op, orch.recover()).await?;
+        let report = logged("recover", op, orch.recover()).await?;
         self.store.with(|s| s.set_meta(RECOVERY_PENDING, b"")).await?;
         self.sync_now();
         Ok(report)
@@ -869,14 +925,14 @@ impl Session {
         let _op = self.enter()?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
-        Ok(tracked(op, orch.request_free_plan()).await?)
+        Ok(logged("free_plan", op, orch.request_free_plan()).await?)
     }
 
     pub async fn pay_fiat(&self, op: u64) -> Result<BonoInfo> {
         let _op = self.enter()?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
-        Ok(tracked(op, orch.pay_fiat()).await?)
+        Ok(logged("pay_fiat", op, orch.pay_fiat()).await?)
     }
 
     pub async fn pay_shielded(&self, amount: String, op: u64) -> Result<BonoInfo> {
@@ -884,7 +940,7 @@ impl Session {
         let _op = self.enter()?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
-        Ok(tracked(op, orch.pay_shielded(&amount)).await?)
+        Ok(logged("pay_shielded", op, orch.pay_shielded(&amount)).await?)
     }
 
     /// The payment wallet (opens, syncs and closes; may be slow the first time). If it holds unregistered NIGHT, it
@@ -893,7 +949,7 @@ impl Session {
     pub async fn wallet(&self, op: u64) -> Result<WalletView> {
         let _op = self.enter()?;
         let orch = self.orchestrator().await?;
-        let (mut snapshot, setup) = tracked(op, orch.wallet_snapshot()).await?;
+        let (mut snapshot, setup) = logged("wallet", op, orch.wallet_snapshot()).await?;
         if let Some(claim) = setup {
             self.setup_dust(&orch, claim);
         }
@@ -917,7 +973,7 @@ impl Session {
         let token = self.config.test_token.clone().ok_or(AppError::Core(CoreError::NoTestToken))?;
         let orch = self.orchestrator().await?;
         let price = orch.current_price().await?;
-        Ok(tracked(op, orch.faucet(&token.address, &price)).await?)
+        Ok(logged("faucet", op, orch.faucet(&token.address, &price)).await?)
     }
 
     /// Test NIGHT (local devnet only) for this profile's own unshielded address: the server's faucet accepts it and
@@ -930,7 +986,7 @@ impl Session {
             return Err(AppError::Core(CoreError::NoTestToken));
         }
         let orch = self.orchestrator().await?;
-        tracked(op, async {
+        logged("request_night", op, async {
             let address = match orch.known_wallet_address() {
                 Some(address) => address,
                 None => {
@@ -988,7 +1044,7 @@ impl Session {
         let _op = self.enter()?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
-        let view = tracked(op, orch.create_mailbox(&name)).await?;
+        let view = logged("create_mailbox", op, orch.create_mailbox(&name)).await?;
         self.sync_now();
         Ok(view)
     }
@@ -997,7 +1053,7 @@ impl Session {
         let _op = self.enter()?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
-        let view = tracked(op, orch.create_alias()).await?;
+        let view = logged("create_alias", op, orch.create_alias()).await?;
         self.sync_now();
         Ok(view)
     }
@@ -1023,7 +1079,7 @@ impl Session {
             return Err(AppError::Core(CoreError::NotFound));
         }
         let orch = self.orchestrator().await?;
-        let view = tracked(op, orch.provide_name(slot, &name)).await?;
+        let view = logged("provide_name", op, orch.provide_name(slot, &name)).await?;
         self.sync_now();
         Ok(view)
     }
@@ -1214,7 +1270,7 @@ impl Session {
         let _op = self.enter()?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
-        let view = tracked(op, orch.resume_paused_slot(slot)).await?;
+        let view = logged("resume_paused_slot", op, orch.resume_paused_slot(slot)).await?;
         self.sync_now();
         Ok(view)
     }

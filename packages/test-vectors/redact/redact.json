@@ -1,0 +1,123 @@
+{
+  "note": "Secret redaction (the Blockfrost project key). Both implementations must turn every `input` into `expected` once every entry of `secrets` is registered: packages/midnight/src/redact.ts (server and sidecar) and apps/desktop/src-tauri/src/redact.rs (the Rust core). Rule: any `project_id=` or `project_id%3D` (any case) has its value masked while it runs over URL value characters (ASCII letters, digits and % . _ ~ * -), then every registered secret is masked in any ASCII letter case. The mask is `***`. The secrets are fake.",
+  "secrets": [
+    "vectorFAKEkeyFAKE0123456789abcdef"
+  ],
+  "cases": [
+    {
+      "name": "literal key",
+      "input": "bare vectorFAKEkeyFAKE0123456789abcdef in a message",
+      "expected": "bare *** in a message"
+    },
+    {
+      "name": "key upper-cased by a library",
+      "input": "x VECTORFAKEKEYFAKE0123456789ABCDEF y",
+      "expected": "x *** y"
+    },
+    {
+      "name": "key lower-cased by a library",
+      "input": "x vectorfakekeyfake0123456789abcdef y",
+      "expected": "x *** y"
+    },
+    {
+      "name": "key in mixed case",
+      "input": "x VECTORfakeKEYfake0123456789ABCDEF y",
+      "expected": "x *** y"
+    },
+    {
+      "name": "key twice, and glued to other text",
+      "input": "vectorFAKEkeyFAKE0123456789abcdef and prevectorFAKEkeyFAKE0123456789abcdefpost",
+      "expected": "*** and pre***post"
+    },
+    {
+      "name": "project_id in a URL",
+      "input": "error sending request for url (https://midnight-preprod.blockfrost.io/api/v0?project_id=vectorFAKEkeyFAKE0123456789abcdef): connection refused",
+      "expected": "error sending request for url (https://midnight-preprod.blockfrost.io/api/v0?project_id=***): connection refused"
+    },
+    {
+      "name": "project_id followed by another parameter",
+      "input": "wss://rpc.midnight-preprod.blockfrost.io/?project_id=vectorFAKEkeyFAKE0123456789abcdef&x=1",
+      "expected": "wss://rpc.midnight-preprod.blockfrost.io/?project_id=***&x=1"
+    },
+    {
+      "name": "parameter name upper-cased",
+      "input": "PROJECT_ID=vectorFAKEkeyFAKE0123456789abcdef",
+      "expected": "PROJECT_ID=***"
+    },
+    {
+      "name": "URL-encoded, %3D separator",
+      "input": "encoded https%3A%2F%2Fx.blockfrost.io%3Fproject_id%3DvectorFAKEkeyFAKE0123456789abcdef",
+      "expected": "encoded https%3A%2F%2Fx.blockfrost.io%3Fproject_id%3D***"
+    },
+    {
+      "name": "URL-encoded, lower-case %3d separator",
+      "input": "project_id%3dvectorFAKEkeyFAKE0123456789abcdef",
+      "expected": "project_id%3d***"
+    },
+    {
+      "name": "double-encoded: the parameter is not recognised, the registered key still is",
+      "input": "project_id%253DvectorFAKEkeyFAKE0123456789abcdef",
+      "expected": "project_id%253D***"
+    },
+    {
+      "name": "header or object form",
+      "input": "headers: { project_id: 'vectorFAKEkeyFAKE0123456789abcdef' }",
+      "expected": "headers: { project_id: '***' }"
+    },
+    {
+      "name": "URLSearchParams as Node prints it",
+      "input": "URLSearchParams { 'project_id' => 'vectorFAKEkeyFAKE0123456789abcdef' }",
+      "expected": "URLSearchParams { 'project_id' => '***' }"
+    },
+    {
+      "name": "JSON",
+      "input": "{\"url\":\"https://x.blockfrost.io/api/v0?PROJECT_ID=vectorFAKEkeyFAKE0123456789abcdef\",\"project_id\":\"vectorFAKEkeyFAKE0123456789abcdef\"}",
+      "expected": "{\"url\":\"https://x.blockfrost.io/api/v0?PROJECT_ID=***\",\"project_id\":\"***\"}"
+    },
+    {
+      "name": "a key never registered is masked as a project_id value; the rest stays",
+      "input": "https://x.blockfrost.io/api/v0?project_id=other0000000000000&y=2 project_identity",
+      "expected": "https://x.blockfrost.io/api/v0?project_id=***&y=2 project_identity"
+    },
+    {
+      "name": "two project_id values",
+      "input": "a?project_id=one111&b?Project_Id%3Dtwo222/c",
+      "expected": "a?project_id=***&b?Project_Id%3D***/c"
+    },
+    {
+      "name": "the value runs over URL value characters only",
+      "input": "project_id=ab%2Fc.d_e~f*g-h/rest",
+      "expected": "project_id=***/rest"
+    },
+    {
+      "name": "empty value",
+      "input": "?project_id=&next=1",
+      "expected": "?project_id=***&next=1"
+    },
+    {
+      "name": "already masked text stays the same",
+      "input": "https://x.io/?project_id=***&y=2 ***",
+      "expected": "https://x.io/?project_id=***&y=2 ***"
+    },
+    {
+      "name": "non-ASCII text around the key",
+      "input": "clé vectorFAKEkeyFAKE0123456789abcdef ñ €",
+      "expected": "clé *** ñ €"
+    },
+    {
+      "name": "no key and no project_id",
+      "input": "nothing secret here",
+      "expected": "nothing secret here"
+    },
+    {
+      "name": "project_id without a value separator",
+      "input": "project_identity project_id: none",
+      "expected": "project_identity project_id: none"
+    },
+    {
+      "name": "empty text",
+      "input": "",
+      "expected": ""
+    }
+  ]
+}

@@ -16,7 +16,7 @@ use ts_rs::TS;
 use super::http::{ExpectedReceipt, verify_receipt};
 use super::prove::Holdup;
 use super::ports::{Chain, IssueReply, IssueRequest, IssueState, Issuer, IssuerError, Receipt, Relayer};
-use super::{OrchError, Orchestrator, Progress, Result, bytes32, to_protocol_plan};
+use super::{BusyKind, OrchError, Orchestrator, Progress, Result, bytes32, to_protocol_plan};
 use crate::protocol::{HashOp, Plan as WirePlan};
 use crate::store::{BonoLeaf, BonoStatus, Plan};
 
@@ -113,7 +113,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Free plan: CAPTCHA (simulated: the configured token) → Issuer → issuance → leaf in the tree. Only one per seed:
     /// with one already included, `AlreadyHasPlan`.
     pub async fn request_free_plan(&self) -> Result<BonoInfo> {
-        let _guard = self.bono_lock()?;
+        let _guard = self.bono_lock(BusyKind::Payment)?;
         let bonos = self.db(|s| s.list_bonos()).await?;
         if bonos.iter().any(|b| b.plan == Plan::Free && b.status == BonoStatus::Included) {
             return Err(OrchError::AlreadyHasPlan);
@@ -125,7 +125,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Simulated card payment of Night Plus (no period, the bono does not expire for now). If the leaf was already
     /// claimed by a card payment (also one from before the period was dropped), that same request is repeated.
     pub async fn pay_fiat(&self) -> Result<BonoInfo> {
-        let _guard = self.bono_lock()?;
+        let _guard = self.bono_lock(BusyKind::Payment)?;
         let (n, k) = self.choose_leaf(Plan::Paid).await?;
         let claimed = self.db(move |s| s.get_meta(&method_key(n, k))).await?;
         let claimed = claimed.and_then(|v| String::from_utf8(v).ok()).filter(|m| is_card_method(m));

@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
-import { installOutputRedaction, makeRedactor } from '../src/redact.ts';
+import { redact } from '@nightmail/midnight/redact';
+import { installOutputRedaction } from '../src/redact.ts';
 import { loadConfig, parseNetwork, walletSeedSource } from '../src/config.ts';
 
 const SECRET = 'nightpreprodFAKEfakeFAKE12345';
 
-test('hides the secret in every format it can appear in', () => {
-  const redact = makeRedactor([SECRET]);
+test('hides the secret in every format it can appear in, in any case', () => {
+  installOutputRedaction([SECRET], []);
   const url = new URL(`wss://rpc.example.io/?project_id=${SECRET}`);
   const samples = [
     `disconnected from ${url.href}: 1006`,

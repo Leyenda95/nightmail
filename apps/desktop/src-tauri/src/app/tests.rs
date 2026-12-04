@@ -73,7 +73,7 @@ async fn a_profile_on_a_network_not_published_yet_opens_without_a_server() {
     let config = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
     let app = app_with(config, Arc::new(|_| {}));
     app.create_seed_now(secret("contraseña")).await.unwrap();
-    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: true });
+    assert_eq!(app.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: true });
     let started = Instant::now();
     assert_eq!(app.server_health().await, ServerHealth { mailbox: false, relayer: false, issuer: false });
     assert!(started.elapsed() < SERVER_PING_WAIT, "nothing is dialled: no waiting for an answer");
@@ -105,9 +105,10 @@ async fn a_restore_is_refused_while_the_network_has_no_contract() {
     let app = app_with(config, Arc::new(|_| {}));
     let err = app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap_err();
     assert_eq!(err, AppError::Orch(OrchError::ServerUnreachable));
-    assert_eq!(app.status().await, AppStatus { has_seed: false, unlocked: false });
+    assert_eq!(app.status().await, AppStatus { has_seed: false, network_chosen: false, unlocked: false });
     assert!(!dir.path().join(keys::SEED_FILE_NAME).exists(), "the seed is not written");
     assert!(!dir.path().join("networks").exists(), "no database, so no restore pending mark");
+    assert!(!dir.path().join(crate::accounts::NETWORK_FILE).exists(), "nor its network");
     // The network decides before the phrase is read, so even an invalid phrase gets the same answer.
     let err = app.restore_seed(secret("no es una frase"), secret("dos")).await.unwrap_err();
     assert_eq!(err, AppError::Orch(OrchError::ServerUnreachable));
@@ -136,9 +137,9 @@ async fn a_preprod_profile_opens_again_once_its_contract_is_published() {
     let contract = published.contract.clone().expect("the record has its contract");
     assert_eq!(published.scope_contract(), contract);
     let app = app_with(published, Arc::new(|_| {}));
-    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: false });
+    assert_eq!(app.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: false });
     app.unlock(secret("contraseña")).await.unwrap();
-    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: true });
+    assert_eq!(app.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: true });
     let session = app.session().await.unwrap();
     assert!(session.plan().await.unwrap().bonos.is_empty());
     assert!(session.addresses().await.unwrap().is_empty());
@@ -212,12 +213,12 @@ Date: Thu, 19 Nov 2026 10:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8
 async fn seed_lifecycle_create_lock_unlock_reveal() {
     let dir = private_tempdir();
     let (app, _) = make_app(dir.path());
-    assert_eq!(app.status().await, AppStatus { has_seed: false, unlocked: false });
+    assert_eq!(app.status().await, AppStatus { has_seed: false, network_chosen: false, unlocked: false });
     assert_eq!(app.unlock(secret("x")).await.unwrap_err(), AppError::Core(CoreError::NoSeed));
 
     let phrase = app.create_seed_now(secret("contraseña")).await.unwrap();
     assert_eq!(phrase.phrase.split(' ').count(), 24);
-    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: true });
+    assert_eq!(app.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: true });
     assert_eq!(app.create_seed_now(secret("otra")).await.unwrap_err(), AppError::Core(CoreError::AlreadyUnlocked));
 
     app.lock().await.unwrap();
@@ -515,7 +516,7 @@ async fn restore_leaves_recovery_pending_until_recover_succeeds() {
     let clean = private_tempdir();
     let (restored, events) = make_app(clean.path());
     restored.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap();
-    assert_eq!(restored.status().await, AppStatus { has_seed: true, unlocked: true });
+    assert_eq!(restored.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: true });
     let session = restored.session().await.unwrap();
     // Not restored: no plan or addresses (slots already used on chain must not be spent).
     let pending = AppError::Core(CoreError::RecoveryPending);
@@ -535,7 +536,7 @@ async fn restore_leaves_recovery_pending_until_recover_succeeds() {
     let (bad, _) = make_app(other.path());
     let err = bad.restore_seed(secret("no es una frase"), secret("dos")).await.unwrap_err();
     assert_eq!(err, AppError::Core(CoreError::InvalidPhrase));
-    assert_eq!(bad.status().await, AppStatus { has_seed: false, unlocked: false });
+    assert_eq!(bad.status().await, AppStatus { has_seed: false, network_chosen: false, unlocked: false });
 }
 
 fn resume_failures(events: &StdMutex<Vec<AppEvent>>) -> usize {
@@ -896,7 +897,7 @@ async fn an_expired_purchase_that_cannot_close_does_not_spin_the_loop() {
     h.world.lock().unwrap().script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]);
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
     h.env.now.fetch_add(40 * 60, std::sync::atomic::Ordering::SeqCst);
-    let _paying = h.orch.bono_lock().unwrap();
+    let _paying = h.orch.bono_lock(crate::orchestrator::BusyKind::Payment).unwrap();
     let report = h.orch.resume().await.unwrap();
     assert_eq!(report.bonos_error, Some(OrchError::Busy));
     assert_eq!(report.retry.due_in_s, Some(0), "due and not closed");
@@ -940,6 +941,20 @@ async fn lock_refuses_with_an_operation_in_flight_and_a_closed_session_is_not_re
     app.shutdown().await;
 }
 
+/// Closing anyway during a wallet operation (`confirm_exit`) still closes the session for good: the keys go and no
+/// command can use it any more. Only the wait for the orchestrator is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_anyway_still_closes_the_session() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert_eq!(app.busy_kind(), None);
+    app.shutdown_with(WalletClose::BySidecar).await;
+    assert!(!app.status().await.unlocked);
+    assert_eq!(session.plan().await.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn create_seed_saves_the_seed_even_if_the_session_cannot_open() {
     let dir = private_tempdir();
@@ -952,9 +967,86 @@ async fn create_seed_saves_the_seed_even_if_the_session_cannot_open() {
 
     let draft = app.draft_seed().await.unwrap();
     app.create_seed(draft.id, secret("clave")).await.unwrap();
-    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: false });
+    assert_eq!(app.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: false });
     // The words shown are the ones saved: unlocking later reveals them.
     assert_eq!(app.reveal_seed(secret("clave")).await.unwrap().phrase, draft.phrase);
+    app.shutdown().await;
+}
+
+fn pinned_network(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(crate::accounts::NETWORK_FILE)).ok()
+}
+
+/// Creating or restoring writes the profile's network down with its seed, so it no longer depends on what a missing
+/// `account-network` means (the first-run network may change one day).
+#[tokio::test(flavor = "multi_thread")]
+async fn creating_or_restoring_pins_the_profiles_network() {
+    let created = private_tempdir();
+    let config = AppConfig::from_spec(&UNPUBLISHED, created.path().to_path_buf(), |_| None, None).unwrap();
+    let app = app_with(config, Arc::new(|_| {}));
+    assert_eq!(pinned_network(created.path()), None);
+    let phrase = app.create_seed_now(secret("uno")).await.unwrap();
+    assert_eq!(pinned_network(created.path()).as_deref(), Some(UNPUBLISHED.network.id()));
+    assert_eq!(crate::accounts::read_network(created.path()), Some(UNPUBLISHED.network));
+    app.shutdown().await;
+
+    let restored = private_tempdir();
+    let (app, _) = make_app(restored.path());
+    app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap();
+    assert_eq!(pinned_network(restored.path()).as_deref(), Some(Network::Undeployed.id()));
+    app.shutdown().await;
+}
+
+/// A save that fails (empty password, invalid phrase) leaves the profile as it was: no seed and no network.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_save_pins_no_network() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    let draft = app.draft_seed().await.unwrap();
+    assert_eq!(app.create_seed(draft.id, secret("")).await.unwrap_err(), AppError::Core(CoreError::EmptyPassword));
+    assert_eq!(pinned_network(dir.path()), None);
+    let err = app.restore_seed(secret("no es una frase"), secret("dos")).await.unwrap_err();
+    assert_eq!(err, AppError::Core(CoreError::InvalidPhrase));
+    assert_eq!(pinned_network(dir.path()), None);
+    assert!(!dir.path().join(keys::SEED_FILE_NAME).exists());
+    app.shutdown().await;
+}
+
+/// A network already written for the profile (chosen on "Nuevo perfil") is kept as is, on create and on restore.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_already_pinned_is_never_replaced() {
+    let created = private_tempdir();
+    std::fs::write(created.path().join(crate::accounts::NETWORK_FILE), "preprod").unwrap();
+    let (app, _) = make_app(created.path());
+    let phrase = app.create_seed_now(secret("uno")).await.unwrap();
+    assert_eq!(pinned_network(created.path()).as_deref(), Some("preprod"));
+    app.shutdown().await;
+
+    let restored = private_tempdir();
+    std::fs::write(restored.path().join(crate::accounts::NETWORK_FILE), "preprod").unwrap();
+    let (app, _) = make_app(restored.path());
+    app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap();
+    assert_eq!(pinned_network(restored.path()).as_deref(), Some("preprod"));
+    app.shutdown().await;
+}
+
+/// A profile from before `account-network` existed (a seed and no such file) is never given one: a create or restore
+/// on it is refused because it has a seed, and it keeps reading as the local network.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_profile_is_left_without_a_network_file() {
+    let dir = private_tempdir();
+    let (old, _) = make_app(dir.path());
+    let phrase = old.create_seed_now(secret("uno")).await.unwrap();
+    old.shutdown().await;
+    std::fs::remove_file(dir.path().join(crate::accounts::NETWORK_FILE)).unwrap();
+
+    let (app, _) = make_app(dir.path());
+    let err = app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap_err();
+    assert_eq!(err, AppError::Core(CoreError::SeedExists));
+    assert_eq!(pinned_network(dir.path()), None);
+    assert_eq!(crate::accounts::read_network(dir.path()), Some(crate::network::LEGACY));
+    app.unlock(secret("uno")).await.unwrap();
+    assert_eq!(pinned_network(dir.path()), None, "unlocking writes nothing either");
     app.shutdown().await;
 }
 
@@ -968,7 +1060,7 @@ async fn the_draft_is_only_in_memory_until_the_password_and_saves_the_words_show
     assert_eq!(draft.phrase.split(' ').count(), 24);
     let again = app.draft_seed().await.unwrap();
     assert_eq!((again.id, &again.phrase), (draft.id, &draft.phrase), "a second ask gives the same words");
-    assert_eq!(app.status().await, AppStatus { has_seed: false, unlocked: false });
+    assert_eq!(app.status().await, AppStatus { has_seed: false, network_chosen: false, unlocked: false });
     assert!(!dir.path().join(keys::SEED_FILE_NAME).exists(), "nothing saved before the password");
 
     // A failed save keeps the draft: the same words can be saved on the next try.
@@ -978,7 +1070,7 @@ async fn the_draft_is_only_in_memory_until_the_password_and_saves_the_words_show
     assert_eq!(app.create_seed(draft.id + 1, secret("clave")).await.unwrap_err(), AppError::Core(CoreError::NotFound));
 
     app.create_seed(draft.id, secret("clave")).await.unwrap();
-    assert_eq!(app.status().await, AppStatus { has_seed: true, unlocked: true });
+    assert_eq!(app.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: true });
     assert_eq!(app.draft_seed().await.unwrap_err(), AppError::Core(CoreError::AlreadyUnlocked));
     app.lock().await.unwrap();
     // Once saved, the draft is gone and this profile has its seed.

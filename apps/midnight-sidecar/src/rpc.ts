@@ -7,8 +7,8 @@
 //   aborts the signal handed to that request's handler.
 // - When input closes, pending requests are answered (within a grace period)
 //   and `onClose` is called.
+import { redact } from '@nightmail/midnight/redact';
 import { AppError, codes } from './codes.ts';
-import { redact } from './secrets.ts';
 
 export type HandlerContext = {
   /** Aborted when the core cancels the request or the process shuts down. */
@@ -200,7 +200,7 @@ export function serve(handlers: Record<string, Handler>, options: ServeOptions =
   const onClose = options.onClose ?? (() => process.exit(0));
   const graceMs = options.closeGraceMs ?? 5000;
 
-  // Every line leaves through here: none may carry the Blockfrost key (secrets.ts).
+  // Every line leaves through here: none may carry the Blockfrost key (@nightmail/midnight/redact).
   const writeLine = (line: string): void => {
     output.write(redact(line) + '\n');
   };

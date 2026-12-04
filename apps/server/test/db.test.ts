@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { compact, DatabaseInUse, inTransaction, MEMORY, openDatabase } from '../src/storage/db.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { compact, type Database, DatabaseInUse, inTransaction, MEMORY, openDatabase, snapshot } from '../src/storage/db.ts';
 
 function inTempDir(work: (dir: string) => void): void {
   const dir = mkdtempSync(path.join(tmpdir(), 'nightmail-db-'));
@@ -59,6 +60,67 @@ test('compact rewrites the database in key order: the arrival order is no longer
     const after = order();
     assert.ok(byKey(after), `after: it depends only on the key (${after})`);
     assert.equal(statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0, 0, 'and the WAL is empty');
+    db.close();
+  });
+});
+
+test('snapshot: while the database is open and being written, the copy is a complete, valid database equal to the live one', () => {
+  inTempDir((dir) => {
+    const file = path.join(dir, 'mail.sqlite');
+    const copy = path.join(dir, 'snapshots', 'mail.sqlite');
+    const db = openDatabase(file);
+    db.exec('CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB NOT NULL) STRICT');
+    const insert = (k: number) => inTransaction(db, () => db.prepare('INSERT INTO t VALUES (?, ?)').run(k, Buffer.alloc(5000, k)));
+    for (let k = 1; k <= 50; k++) insert(k);
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    for (let k = 51; k <= 80; k++) insert(k); // these are only in the WAL
+    assert.ok(statSync(`${file}-wal`).size > 0);
+    const rows = (from: Database) => from.prepare('SELECT k, hex(v) AS v FROM t ORDER BY k').all();
+    const live = rows(db);
+
+    const size = snapshot(db, copy);
+    assert.equal(size, statSync(copy).size);
+    assert.equal(statSync(copy).mode & 0o777, 0o600);
+    assert.equal(statSync(path.dirname(copy)).mode & 0o777, 0o700);
+    for (let k = 81; k <= 90; k++) insert(k); // the live database keeps working; the copy does not change
+
+    const opened = new DatabaseSync(copy, { readOnly: true });
+    assert.equal((opened.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check, 'ok');
+    assert.deepEqual(rows(opened), live);
+    opened.close();
+    assert.equal(rows(db).length, 90);
+    db.close();
+  });
+});
+
+test('snapshot: replaces the previous copy by rename, removes a leftover temporary file, and a failure leaves the previous copy intact', () => {
+  inTempDir((dir) => {
+    const db = openDatabase(path.join(dir, 'mail.sqlite'));
+    db.exec('CREATE TABLE t (k INTEGER PRIMARY KEY) STRICT');
+    const copy = path.join(dir, 'snapshots', 'mail.sqlite');
+    const count = () => {
+      const opened = new DatabaseSync(copy, { readOnly: true });
+      const { n } = opened.prepare('SELECT count(*) AS n FROM t').get() as { n: number };
+      opened.close();
+      return n;
+    };
+    db.prepare('INSERT INTO t VALUES (1)').run();
+    snapshot(db, copy);
+    const first = statSync(copy).ino;
+    writeFileSync(`${copy}.tmp`, 'half a copy left by a crash');
+    db.prepare('INSERT INTO t VALUES (2)').run();
+    snapshot(db, copy);
+    assert.equal(count(), 2);
+    assert.notEqual(statSync(copy).ino, first, 'a new file renamed over the old one, never rewritten in place');
+    assert.equal(existsSync(`${copy}.tmp`), false);
+
+    mkdirSync(`${copy}.tmp`); // the temporary name cannot be used: the attempt fails
+    db.prepare('INSERT INTO t VALUES (3)').run();
+    assert.throws(() => snapshot(db, copy));
+    assert.equal(count(), 2, 'the previous copy is still there and valid');
+    rmSync(`${copy}.tmp`, { recursive: true });
+    snapshot(db, copy);
+    assert.equal(count(), 3);
     db.close();
   });
 });

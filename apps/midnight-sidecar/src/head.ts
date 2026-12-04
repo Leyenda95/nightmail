@@ -41,7 +41,7 @@ export function decodeTimestamp(value: unknown): number {
 async function head(init: InitializeParams, context: HandlerContext): Promise<ChainHead> {
   let res: Response;
   try {
-    res = await net.fetch(nodeHttpUrl(init.endpoints.node), {
+    res = await net.fetch('node', nodeHttpUrl(init.endpoints.node), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'state_getStorage', params: [TIMESTAMP_NOW_KEY] }),

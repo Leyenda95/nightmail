@@ -6,6 +6,7 @@ import { rmSync } from 'node:fs';
 import { ctx as ctxOf, leaf as leafOf, NO_EXPIRY, Plan, toHex } from '@nightmail/midnight';
 import type { Outcome, Prepared, SentTx } from '../src/chain/midnight.ts';
 import type { RelayProblem } from '../src/chain/relayable.ts';
+import { dustText } from '../src/payer/accounting.ts';
 import { IssueJournal } from '../src/payer/journal.ts';
 import {
   InvalidAddressError, InvalidTransactionError, NightNotSentError, NightUnknownError, Payer, type NightPort, type PayerLimits, type PayerPorts,
@@ -249,6 +250,22 @@ test('relay: a node rejection does not charge: returns its code and counts neith
   assert.deepEqual(await w.payer.relay(TX), { status: 'rejected', code: 104 });
   assert.equal(w.payer.health().dustSpentLastHour.relay, 0n);
   assert.equal(w.payer.health().lostFees.count, 0);
+  assert.deepEqual(w.infos, ['relay: rejected (code 104), 1 ms from submit to result'], 'the code is logged, nothing about the client');
+});
+
+test('relay: a successful one logs its fee in DUST on its single result line, without the hash', async (t) => {
+  const w = world(t);
+  w.fee = 377_000_000_000_000n;
+  await w.payer.relay(TX);
+  assert.deepEqual(w.infos, ['relay: SucceedEntirely, fee 0.377 DUST, 1 ms from submit to result']);
+});
+
+test('dustText: base units as exact whole DUST', () => {
+  assert.equal(dustText(0n), '0');
+  assert.equal(dustText(55n), '0.000000000000055');
+  assert.equal(dustText(377_123_000_000_000n), '0.377123');
+  assert.equal(dustText(2n * 10n ** 15n), '2');
+  assert.equal(dustText(-15n * 10n ** 14n), '-1.5');
 });
 
 test('relay: a submission with an unknown outcome carries until when it can land, counts toward the cap but not as a loss', async (t) => {

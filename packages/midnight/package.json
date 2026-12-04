@@ -1,6 +1,6 @@
 {
   "name": "@nightmail/midnight",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Midnight logic shared by the server and the sidecar: hashes via the compiled contract pure circuits, NightMailRegistry state reading and address resolution index",
   "type": "module",
@@ -8,7 +8,8 @@
     "node": ">=24.12.0"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./redact": "./src/redact.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -17,7 +18,7 @@
   },
   "dependencies": {
     "@midnight-ntwrk/compact-runtime": "0.21.0",
-    "@nightmail/contracts": "0.2.1",
+    "@nightmail/contracts": "0.2.2",
     "@scure/bip39": "2.4.0"
   },
   "devDependencies": {

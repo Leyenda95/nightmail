@@ -35,6 +35,15 @@ pub struct IssuerTokens {
     pub card: &'static str,
 }
 
+/// The private payment token of a network's deployment (`TestToken`): the paid plan is bought with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenSpec {
+    /// Token contract address (32-byte hex): the faucet mints from it.
+    pub address: &'static str,
+    /// The token's colour (32-byte hex, `colorOf(address)` in `TestToken.compact`): what the balance counts.
+    pub color: &'static str,
+}
+
 /// The issuer's demo words (`apps/server`).
 const DEMO_ISSUER_TOKENS: IssuerTokens = IssuerTokens { captcha: "nightmail-demo-captcha", card: "tok_nightmail_demo" };
 
@@ -44,6 +53,9 @@ pub struct NetworkSpec {
     pub midnight: MidnightEndpoints,
     /// NightMailRegistry address (32-byte hex).
     pub registry: Option<&'static str>,
+    /// The deployment's payment token. It belongs to [`Self::registry`] (the registry charges in it) and is only used
+    /// with that registry.
+    pub token: Option<TokenSpec>,
     /// Fingerprint of the issuer's receipt key (`sha256:<hex>`).
     pub issuer_receipt_key: Option<&'static str>,
     pub mail_domain: Option<&'static str>,
@@ -70,6 +82,8 @@ pub const LOCAL: NetworkSpec = NetworkSpec {
     },
     // Each local deployment has its own: `contracts.json` or `NIGHTMAIL_REGISTRY_ADDRESS`.
     registry: None,
+    // Each local deployment has its own, next to its registry in `contracts.json`.
+    token: None,
     // Each local server has its own: `NIGHTMAIL_ISSUER_RECEIPT_KEY` (`tools/dev/up.sh` keeps it in `run.env`).
     issuer_receipt_key: None,
     mail_domain: Some("nightmail.local"),
@@ -84,9 +98,9 @@ pub const LOCAL: NetworkSpec = NetworkSpec {
 };
 
 /// Midnight preprod through Blockfrost. Base addresses only: the Blockfrost key is added elsewhere and never stored
-/// here. The deployment and the servers are the preprod server's (`infra/preprod`): its registry
-/// (`.data/operator/preprod/contracts.json`), the fingerprint of its issuer's receipt key (if the server ever makes a
-/// new key, every app must be rebuilt) and the three names its Caddyfile serves.
+/// here. The deployment and the servers are the preprod server's (`infra/preprod`): its registry and payment
+/// token (`.data/operator/preprod/contracts.json`), the fingerprint of its issuer's receipt key (if the server ever
+/// makes a new key, every app must be rebuilt) and the three names its Caddyfile serves.
 pub const PREPROD: NetworkSpec = NetworkSpec {
     network: Network::Preprod,
     midnight: MidnightEndpoints {
@@ -97,6 +111,10 @@ pub const PREPROD: NetworkSpec = NetworkSpec {
         blockfrost_key: true,
     },
     registry: Some("e542c23883df32b115a200e6b4bc25c097f86b0c1853838f8cc739c46a35d2d1"),
+    token: Some(TokenSpec {
+        address: "041c456c4e0ed6ec34e622372e6f281c49dd3c69d2c500b3cbe42b23494c1ed3",
+        color: "9537fd2a710bd368c33c1d89cd942cbf06ace44b0100cfff2984d87b8c206f25",
+    }),
     issuer_receipt_key: Some("sha256:b59b683d613f5f71f4004876d28e9a25af51ca17a2e8041aca0b08d2237d63b4"),
     mail_domain: Some("nightmail-test.com"),
     servers: Servers {
@@ -111,10 +129,11 @@ pub const PREPROD: NetworkSpec = NetworkSpec {
 };
 
 /// A network whose NightMail is not published yet: preprod as it was before its record was filled in (no contract, no
-/// issuer key, no server addresses). Only for tests, which keep covering how such a profile behaves.
+/// payment token, no issuer key, no server addresses). Only for tests, which keep covering how such a profile behaves.
 #[cfg(test)]
 pub(crate) const UNPUBLISHED: NetworkSpec = NetworkSpec {
     registry: None,
+    token: None,
     issuer_receipt_key: None,
     servers: Servers { mail_api: None, issuer: None, relayer: None },
     ..PREPROD
@@ -245,6 +264,7 @@ mod tests {
             (Some("http://127.0.0.1:8787"), Some("http://127.0.0.1:8788"), Some("http://127.0.0.1:8789"))
         );
         assert_eq!((local.registry, local.issuer_receipt_key), (None, None), "each local deployment brings its own");
+        assert_eq!(local.token, None, "the local token comes with its deployment (contracts.json)");
         let tokens = (local.issuer_tokens.captcha, local.issuer_tokens.card);
         assert_eq!(tokens, ("nightmail-demo-captcha", "tok_nightmail_demo"), "the local server's demo words");
         assert!(local.night_faucet && local.dev_overrides);
@@ -270,6 +290,10 @@ mod tests {
     fn preprod_points_to_the_published_deployment_and_servers() {
         let preprod = Network::Preprod.spec();
         assert_eq!(preprod.registry, Some("e542c23883df32b115a200e6b4bc25c097f86b0c1853838f8cc739c46a35d2d1"));
+        // The TestToken deployed with that registry, and its colour (`colorOf`, as `apps/server/src/chain/deploy.ts`).
+        let token = preprod.token.expect("the paid plan's token");
+        assert_eq!(token.address, "041c456c4e0ed6ec34e622372e6f281c49dd3c69d2c500b3cbe42b23494c1ed3");
+        assert_eq!(token.color, "9537fd2a710bd368c33c1d89cd942cbf06ace44b0100cfff2984d87b8c206f25");
         assert_eq!(
             preprod.issuer_receipt_key,
             Some("sha256:b59b683d613f5f71f4004876d28e9a25af51ca17a2e8041aca0b08d2237d63b4")
@@ -286,7 +310,7 @@ mod tests {
     #[test]
     fn the_unpublished_test_network_is_preprod_without_its_deployment() {
         assert_eq!(UNPUBLISHED.network, Network::Preprod);
-        assert_eq!((UNPUBLISHED.registry, UNPUBLISHED.issuer_receipt_key), (None, None));
+        assert_eq!((UNPUBLISHED.registry, UNPUBLISHED.issuer_receipt_key, UNPUBLISHED.token), (None, None, None));
         assert_eq!(UNPUBLISHED.servers, Servers { mail_api: None, issuer: None, relayer: None });
         assert_eq!(UNPUBLISHED.midnight, PREPROD.midnight);
         assert_eq!(UNPUBLISHED.mail_domain, PREPROD.mail_domain);
@@ -299,8 +323,13 @@ mod tests {
             for url in [servers.mail_api, servers.issuer, servers.relayer].into_iter().flatten() {
                 assert!(BaseUrl::parse(url).is_ok(), "{url}");
             }
+            let hex32 = |text: &str| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
             if let Some(registry) = spec.registry {
-                assert!(registry.len() == 64 && registry.bytes().all(|b| b.is_ascii_hexdigit()), "{registry}");
+                assert!(hex32(registry), "{registry}");
+            }
+            if let Some(token) = spec.token {
+                assert!(hex32(token.address) && hex32(token.color), "{token:?}");
+                assert!(spec.registry.is_some(), "a token only comes with the registry that charges in it");
             }
             if let Some(key) = spec.issuer_receipt_key {
                 assert!(parse_fingerprint(key).is_some(), "{key}");

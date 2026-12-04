@@ -115,4 +115,8 @@ export const api = {
   deleteAccount: (id: string, password: string) => invoke<DeleteOutcome>('delete_account', { id, password }),
   // Once, when a profile opens: the open profile was just deleted and the profile list goes in front.
   takeShowAccounts: () => invoke<boolean>('take_show_accounts'),
+  /** The networks a profile can work on here ("Nuevo perfil" shows the others off). */
+  availableNetworks: () => invoke<NonNullable<AccountView['network']>[]>('available_networks'),
+  /** Close now, during the wallet operation that postponed the exit (`exitDeferred`, `screens/ExitDialog.tsx`). */
+  confirmExit: () => invoke<void>('confirm_exit'),
 };

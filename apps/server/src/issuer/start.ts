@@ -5,7 +5,7 @@ import type { Server } from 'node:http';
 import path from 'node:path';
 import { generateSecretKey } from '@nightmail/core-ts';
 import type { Logger } from '../log.ts';
-import { openDatabase, type Database } from '../storage/db.ts';
+import { MEMORY, openDatabase, snapshotFile, type Database } from '../storage/db.ts';
 import { loadOrCreateSecret } from '../wallet/storage.ts';
 import { parseFlag, parseInteger } from '../env.ts';
 import { clientKey, isLoopback } from './client-ip.ts';
@@ -115,7 +115,8 @@ export async function startIssuer(options: StartIssuerOptions): Promise<RunningI
   warnings(options);
   const { value: seed } = loadOrCreateSecret(dataDir, 'issuer-receipt-key', generateSecretKey);
   const signer = createReceiptSigner(seed, options.contract);
-  const db = openDatabase(options.dbFile ?? path.join(dataDir, 'issuer.sqlite'));
+  const dbFile = options.dbFile ?? path.join(dataDir, 'issuer.sqlite');
+  const db = openDatabase(dbFile);
   const store = new IssuerStore(db);
   const issuer = new Issuer({ store, payer, signer, log, closeTimeoutMs: CLOSE_TIMEOUT_MS, ...options.issuerOptions });
   const checks = { captcha: sameToken(config.captchaToken), card: sameToken(config.cardToken) };
@@ -123,7 +124,11 @@ export async function startIssuer(options: StartIssuerOptions): Promise<RunningI
   const server = createIssuerServer({ issuer, signer, checks, log, ...apiDeps(options), ...(faucet && { faucet }) });
   const port = await listen(server, db, config.port, options.host ?? '127.0.0.1');
   issuer.resume();
-  const upkeep = startUpkeep({ store, log, warnPending: Math.ceil(config.maxPending / 2), ...(options.issuerOptions?.now && { now: options.issuerOptions.now }) });
+  const upkeep = startUpkeep({
+    store, log, warnPending: Math.ceil(config.maxPending / 2),
+    ...(dbFile !== MEMORY && { snapshot: { db, file: snapshotFile(dbFile) } }),
+    ...(options.issuerOptions?.now && { now: options.issuerOptions.now }),
+  });
   log.info(`issuer: listening on port ${port} (receipt key ${receiptKeyFingerprint(signer.publicKey)})`);
   if (faucet) log.info(`issuer: test NIGHT faucet on (local devnet), at most ${config.nightPerHour} per hour`);
   return {

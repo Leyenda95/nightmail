@@ -15,8 +15,9 @@ import { Luz } from './components/Luz.tsx';
 import { describeError, isBadConfig, isBootFailure, isProfileInUse, isProfileUnreadable } from './errors.ts';
 import { t } from './i18n/index.ts';
 import { useLocale } from './i18n/locale.ts';
-import { onProfileOpened, QuietEntry } from './profileSwitch.ts';
+import { onProfileOpened, QuietEntry, takeNextStep, type NextStep } from './profileSwitch.ts';
 import { ExitNotice } from './screens/common.tsx';
+import { ExitDialog } from './screens/ExitDialog.tsx';
 import { Main } from './screens/Main.tsx';
 import { AccountsScreen, Welcome } from './screens/Welcome.tsx';
 import { useCoreEvents } from './useCoreEvents.ts';
@@ -72,17 +73,20 @@ interface FirstScreen {
   load: Load;
   showAccounts: boolean;
   accounts: AccountView[] | null | undefined;
+  /** Creating or restoring goes on straight away: its network step reopened the profile on another network. */
+  next: NextStep | null;
 }
 
 /** Never fails: each read that fails ends where it would on startup (the error screen, no list first, no list).
  *  `chooser`: the profile list goes first anyway (deleting the open profile failed). */
 async function readFirstScreen(chooser: boolean): Promise<FirstScreen> {
+  const next = takeNextStep();
   const showAccounts = await api.takeShowAccounts().catch(() => false);
   const load = await api.appStatus().then((status): Load => ({ kind: 'ready', status }), failure);
   const menu = load.kind === 'ready' && !load.status.hasSeed && !load.status.unlocked;
   const list = menu || chooser || showAccounts;
   const accounts = list ? await api.listAccounts().catch(() => null) : undefined;
-  return { load, showAccounts, accounts };
+  return { load, showAccounts, accounts, next };
 }
 
 /** The profile list, read before the list screen is shown so it paints with its rows at once. `undefined` if the read
@@ -274,6 +278,7 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
               <ExitNotice />
             </div>
           )}
+          {events.exitAsk && <ExitDialog busy={events.exitAsk} onStay={events.dismissExitAsk} />}
           <Welcome
             status={load.status}
             events={events}
@@ -282,6 +287,7 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
             onChooser={(open) => void showChooser(open)}
             notice={notice}
             menuAccounts={first?.accounts}
+            next={first?.next ?? null}
             chooserAccounts={chooserList}
           />
         </div>

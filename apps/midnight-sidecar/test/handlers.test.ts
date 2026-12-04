@@ -2,7 +2,7 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHandlers, type SidecarState } from '../src/handlers.ts';
-import { setFetchForTests } from '../src/net.ts';
+import { net, requestSummary, setFetchForTests } from '../src/net.ts';
 import { AppError, codes } from '../src/codes.ts';
 
 const vectors = new URL('../../../packages/test-vectors/rpc/', import.meta.url);
@@ -202,4 +202,17 @@ test('ping: the indexer answers with an HTTP error → unavailable, even if the 
 test('ping: network errors → unavailable, without throwing', async () => {
   const res = await pingWith(async () => { throw new TypeError('fetch failed'); });
   assert.deepEqual([res.pong, res.proofServer, res.indexer], [true, false, false]);
+});
+
+test('net.fetch counts requests per upstream only; the summary is one line and starts counting again', async () => {
+  setFetchForTests(async () => new Response('{}'));
+  requestSummary(0); // a fresh window from t = 0
+  await net.fetch('indexer', 'https://example.invalid/graphql?project_id=SECRET');
+  await net.fetch('indexer', 'https://example.invalid/graphql');
+  await net.fetch('node', 'https://example.invalid/');
+  await net.fetch('prover', 'http://127.0.0.1:6300/version');
+  const line = requestSummary(61 * 60_000);
+  assert.equal(line, 'requests in the last 61 min: indexer 2, node 1, prover 1 (wallet not counted)');
+  assert.doesNotMatch(line, /SECRET|example|127\.0\.0\.1/);
+  assert.equal(requestSummary(61 * 60_000), 'requests in the last 0 min: indexer 0, node 0, prover 0 (wallet not counted)');
 });

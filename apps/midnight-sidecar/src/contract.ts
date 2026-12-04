@@ -139,7 +139,7 @@ export function snapshotPage(state: RegistryAt, at: Offsets, limit: number): Con
 export function indexerGql(url: string, signal: AbortSignal, maxBytes: number): GraphQL {
   return async (query, variables) => {
     try {
-      const res = await net.fetch(url, {
+      const res = await net.fetch('indexer', url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query, variables }),

@@ -4,7 +4,7 @@
 // top corner, the language (Settings only shows after unlocking). Under the logo, the rotating slogans. From here too,
 // the other accounts on this device (the back arrow of the unlock step, `Accounts.tsx`).
 import { useEffect, useState, type ReactNode } from 'react';
-import { accountNameTooLong, hasOtherAccounts, MAX_ACCOUNT_NAME } from '../accounts.ts';
+import { accountNameTooLong, asksNetwork, hasOtherAccounts, MAX_ACCOUNT_NAME } from '../accounts.ts';
 import { api, nextOp } from '../api.ts';
 import type { AccountView } from '../bindings/AccountView.ts';
 import type { AppStatus } from '../bindings/AppStatus.ts';
@@ -22,7 +22,7 @@ import { frontDrawing, type DrawingId } from '../dibujos.ts';
 import { seedWordCount, seedWords } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { NightOpening, useOpeningShown } from '../nightOpening.ts';
-import { useQuietEntry, useSwitchedIn } from '../profileSwitch.ts';
+import { useQuietEntry, useSwitchedIn, type NextStep } from '../profileSwitch.ts';
 import { progressParts } from '../progress.ts';
 import { phraseProblem } from '../seedCheck.ts';
 import { domSloganClock, rotateSlogans, sloganMemory } from '../slogans.ts';
@@ -49,6 +49,8 @@ interface Props {
   menuAccounts?: AccountView[] | null;
   /** The account list, already read before the list is shown, so it paints with its rows at once. */
   chooserAccounts?: AccountView[];
+  /** Creating or restoring goes on straight away (instead of the menu): its network step reopened the profile. */
+  next?: NextStep | null;
 }
 
 const PRIMARY = 'button button-large button-solid-norm nm-btn w-full';
@@ -475,6 +477,19 @@ function Menu({ onCreate, onRestore, onAccounts, initial }: MenuProps) {
   );
 }
 
+/** Account 1 of a first run (`asksNetwork`): the first step of creating or restoring is its network, the same step as
+ *  "Nuevo perfil" (Local checked where it can work, so the local demo is one "Continuar" away). "Continuar" saves it:
+ *  on the network it is open on the profile stays open and `onDone` goes on into `next`, on another network it opens
+ *  again on it and its front screen goes straight into `next` (`continueWith`). "Volver": the front screen, with
+ *  nothing saved. */
+function NetworkStep({ next, onBack, onDone }: { next: NextStep; onBack: () => void; onDone: () => void }) {
+  return (
+    <Portada paso="perfil-nuevo">
+      <NewProfile onBack={onBack} onDone={onDone} next={next} />
+    </Portada>
+  );
+}
+
 type Mode = 'menu' | 'create' | 'restore';
 
 /** The account list on the front screen, and from its "+" the "Nuevo perfil" step. Also for `App` when the account is
@@ -528,17 +543,29 @@ export function Welcome(props: Props) {
   );
 }
 
-function WelcomeStep({ status, events, onDone, chooser, onChooser, notice = null, menuAccounts, chooserAccounts }: Props) {
-  const [mode, setMode] = useState<Mode>('menu');
+function WelcomeStep({ status, events, onDone, chooser, onChooser, notice = null, menuAccounts, chooserAccounts, next = null }: Props) {
+  const [mode, setMode] = useState<Mode>(next ?? 'menu');
+  // Creating or restoring was clicked on a profile with no network yet: its network goes first.
+  const [asking, setAsking] = useState<NextStep | null>(null);
   const back = () => setMode('menu');
+  const start = (step: NextStep) => (asksNetwork(status) ? setAsking(step) : setMode(step));
   if (chooser) return <AccountsScreen onBack={() => onChooser(false)} notice={notice} initial={chooserAccounts} />;
   if (status.hasSeed) return <Unlock onDone={onDone} onAccounts={() => onChooser(true)} />;
+  if (asking !== null) {
+    const chosen = () => {
+      setAsking(null);
+      setMode(asking);
+      // The status again, now with its network saved.
+      onDone();
+    };
+    return <NetworkStep next={asking} onBack={() => setAsking(null)} onDone={chosen} />;
+  }
   if (mode === 'create') return <Create onBack={back} onDone={onDone} />;
   if (mode === 'restore') return <Restore events={events} onBack={back} onDone={onDone} />;
   return (
     <Menu
-      onCreate={() => setMode('create')}
-      onRestore={() => setMode('restore')}
+      onCreate={() => start('create')}
+      onRestore={() => start('restore')}
       onAccounts={() => onChooser(true)}
       initial={menuAccounts}
     />

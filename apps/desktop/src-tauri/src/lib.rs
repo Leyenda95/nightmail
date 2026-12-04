@@ -55,6 +55,7 @@ use accounts::Accounts;
 use app::{App, AppEvent, CoreError};
 use commands::{AppState, Profile};
 use instance::ProfileLock;
+use orchestrator::BusyKind;
 use protocol::{InitializeParams, Network};
 use supervisor::{SidecarConfig, SidecarSupervisor};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
@@ -177,9 +178,10 @@ fn build_app(
     Err(CoreError::BadConfig)
 }
 
-/// Shutdown waits while a wallet payment is in flight: the UI is notified and the app exits once it finishes.
-fn exit_when_idle(handle: &AppHandle, core: Arc<App>, finish: impl FnOnce() + Send + 'static) {
-    let _ = handle.emit(EVENT, AppEvent::ExitDeferred);
+/// Shutdown waits while a wallet operation is in flight (`busy` says which kind): the UI is notified, asks whether to
+/// close now anyway (`commands::confirm_exit`), and otherwise the app exits once it finishes.
+fn exit_when_idle(handle: &AppHandle, core: Arc<App>, busy: BusyKind, finish: impl FnOnce() + Send + 'static) {
+    let _ = handle.emit(EVENT, AppEvent::ExitDeferred { busy });
     tauri::async_runtime::spawn(async move {
         while core.wallet_busy() {
             tokio::time::sleep(EXIT_POLL).await;
@@ -188,7 +190,8 @@ fn exit_when_idle(handle: &AppHandle, core: Arc<App>, finish: impl FnOnce() + Se
     });
 }
 
-fn busy_core(handle: &AppHandle) -> Option<Arc<App>> {
+/// The core and what keeps it busy, unless the user already chose to close anyway (`AppState::busy_core`).
+fn busy_core(handle: &AppHandle) -> Option<(Arc<App>, BusyKind)> {
     handle.state::<AppState>().busy_core()
 }
 
@@ -199,6 +202,50 @@ fn profile_network(accounts: Option<&Accounts>) -> Option<Network> {
     match accounts {
         Some(accounts) => accounts.network(accounts.current()),
         None => Some(network::FIRST_RUN),
+    }
+}
+
+/// The networks a profile can open on with this build on this machine, in [`Network::ALL`] order: those whose
+/// configuration is complete here, the same check `build_app` makes. The local network only where its deployment is
+/// (`dev::deployment_file`): on a PC without it a profile on that network gets `badConfig`. The one answer for both
+/// the first-run network ([`opening_network`]) and the network chooser (`commands::available_networks`).
+pub(crate) fn available_networks() -> Vec<Network> {
+    #[cfg(debug_assertions)]
+    let (env, deployment) = (|name: &str| std::env::var(name).ok(), dev::deployment_file);
+    // Release builds read nothing from the environment or the repository: only what each network's record says.
+    #[cfg(not(debug_assertions))]
+    let (env, deployment) = (|_: &str| None::<String>, |_: Network| None::<String>);
+    configurable_networks(env, deployment)
+}
+
+/// [`available_networks`] with the environment and the deployment files given, so tests can choose them.
+fn configurable_networks(
+    env: impl Fn(&str) -> Option<String>,
+    deployment: impl Fn(Network) -> Option<String>,
+) -> Vec<Network> {
+    let configurable =
+        |network: Network| app::AppConfig::new(network, PathBuf::new(), &env, deployment(network).as_deref()).is_ok();
+    Network::ALL.into_iter().filter(|&network| configurable(network)).collect()
+}
+
+/// The network the open account opens on: its own ([`profile_network`]), except for account 1 of a first run (no
+/// seed, no network saved) when the first-run network cannot work here (`available`, see [`available_networks`]):
+/// then the first one that can, for this opening only. Nothing is written: creating or restoring still asks the
+/// network first and saves the one chosen. Any other account opens on its own network even where it cannot work
+/// (its data lives there) and gets `badConfig`, as before.
+fn opening_network(accounts: Option<&Accounts>, available: impl FnOnce() -> Vec<Network>) -> Option<Network> {
+    let network = profile_network(accounts)?;
+    let first_run = accounts.is_some_and(|a| !accounts::network_chosen(&a.current_dir()));
+    if !first_run {
+        return Some(network);
+    }
+    let available = available();
+    match available.first() {
+        Some(&first) if !available.contains(&network) => {
+            log::info!("[app] {} is not available here: the empty profile opens on {}", network.id(), first.id());
+            Some(first)
+        }
+        _ => Some(network),
     }
 }
 
@@ -228,11 +275,11 @@ fn sidecar_for(network: Option<Network>) -> SidecarSupervisor {
 
 /// Opens the account that `current-account` names under `root` (release builds have no profile folder yet): the
 /// accounts as they are now, a Midnight of its own (started lazily, warmed up in the background) and the app on that
-/// account, on the network saved with it ([`profile_network`]), with its folder locked. At startup and each time
+/// account, on the network saved with it ([`opening_network`]), with its folder locked. At startup and each time
 /// another account opens in the same window (`commands::reopen`). Also returns whether the profile list goes first (`accounts::take_show_accounts`).
 pub(crate) fn open_profile(handle: &AppHandle, root: Option<PathBuf>, lock_wait: Duration) -> (Profile, bool) {
     let accounts = root.map(Accounts::at_startup);
-    let network = profile_network(accounts.as_ref());
+    let network = opening_network(accounts.as_ref(), available_networks);
     let sidecar = Arc::new(sidecar_for(network));
     let show_accounts = accounts.as_ref().is_some_and(|a| accounts::take_show_accounts(a.root()));
     let built = network_or_error(network)
@@ -249,14 +296,25 @@ pub(crate) fn open_profile(handle: &AppHandle, root: Option<PathBuf>, lock_wait:
             let _ = warm.client().await;
         });
     }
-    (Profile { sidecar, app, accounts, profile_lock }, show_accounts)
+    (Profile { sidecar, app, accounts, network, profile_lock }, show_accounts)
 }
 
 /// The log plugin (debug builds, which is what testers run). No log line may carry the Blockfrost key: every line goes
 /// through [`redact::log_format`], the last line of defence for the log file. Pinned by a test.
+/// Files of up to [`LOG_FILE_BYTES`], the current one plus [`LOG_FILES_KEPT`] older ones (the plugin's default, 40 KB
+/// and no older file, lost a day of operation lines).
 fn log_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
-    tauri_plugin_log::Builder::default().level(log::LevelFilter::Info).format(redact::log_format).build()
+    tauri_plugin_log::Builder::default()
+        .level(log::LevelFilter::Info)
+        .format(redact::log_format)
+        .max_file_size(LOG_FILE_BYTES)
+        .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(LOG_FILES_KEPT))
+        .build()
 }
+
+/// Log file size before it rotates, and how many rotated files are kept: about 25 MB at most in all.
+const LOG_FILE_BYTES: u128 = 5_000_000;
+const LOG_FILES_KEPT: usize = 4;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -281,11 +339,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event
-                && let Some(core) = busy_core(window.app_handle())
+                && let Some((core, busy)) = busy_core(window.app_handle())
             {
                 api.prevent_close();
                 let (handle, window) = (window.app_handle().clone(), window.clone());
-                exit_when_idle(&handle, core, move || {
+                exit_when_idle(&handle, core, busy, move || {
                     let _ = window.close();
                 });
             }
@@ -349,16 +407,18 @@ pub fn run() {
             commands::set_account_name,
             commands::delete_account,
             commands::take_show_accounts,
+            commands::available_networks,
+            commands::confirm_exit,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NightMail");
 
     app.run(|handle, event| match event {
         RunEvent::ExitRequested { api, code, .. } => {
-            if let Some(core) = busy_core(handle) {
+            if let Some((core, busy)) = busy_core(handle) {
                 api.prevent_exit();
                 let exit = handle.clone();
-                exit_when_idle(handle, core, move || exit.exit(code.unwrap_or(0)));
+                exit_when_idle(handle, core, busy, move || exit.exit(code.unwrap_or(0)));
             }
         }
         RunEvent::Exit => {
@@ -427,6 +487,69 @@ mod tests {
         std::fs::remove_file(dir.path().join(keys::SEED_FILE_NAME)).unwrap();
         std::fs::write(&file, b"mainnet").unwrap();
         assert_eq!(network_or_error(profile_network(Some(&accounts))), Err(CoreError::ProfileUnreadable));
+    }
+
+    const RECEIPT_KEY: &str = "sha256:2fbf047edf2f486015d47830036fdf78399dee92327208228329e63403590892";
+
+    /// A local deployment's `contracts.json` (its registry only).
+    fn local_deployment(network: Network) -> Option<String> {
+        let registry = "0a739f66e79db0e112edf84dd6569ad674f2c60f6f116d72d2de37f14bf41587";
+        (network == Network::Undeployed).then(|| format!(r#"{{"registry":{{"address":"{registry}"}}}}"#))
+    }
+
+    #[test]
+    fn the_local_network_is_available_only_where_its_deployment_is() {
+        let key = |name: &str| (name == "NIGHTMAIL_ISSUER_RECEIPT_KEY").then(|| RECEIPT_KEY.to_owned());
+        // The developer's PC: the local deployment and its server's key.
+        assert_eq!(configurable_networks(key, local_deployment), Network::ALL.to_vec());
+        // A PC without a local network: preprod only (its record has everything).
+        assert_eq!(configurable_networks(|_| None, |_| None), vec![Network::Preprod]);
+        assert_eq!(configurable_networks(key, |_| None), vec![Network::Preprod], "a key without a deployment");
+        assert_eq!(configurable_networks(|_| None, local_deployment), vec![Network::Preprod], "and the reverse");
+    }
+
+    /// The files in an account's folder, to prove that opening it writes nothing.
+    fn files(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_empty_first_run_profile_opens_on_a_network_available_here_without_saving_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::at_startup(dir.path().to_path_buf());
+        let before = files(dir.path());
+        // Without the first-run network here: the first one available, for this opening only.
+        assert_eq!(opening_network(Some(&accounts), || vec![Network::Preprod]), Some(Network::Preprod));
+        assert_eq!(files(dir.path()), before, "nothing written");
+        assert!(!accounts::network_chosen(dir.path()), "the network step still asks");
+        assert_eq!(profile_network(Some(&accounts)), Some(network::FIRST_RUN), "its saved network did not move");
+        // With it here (the developer's PC): as always. With none available: as always too (`badConfig`).
+        assert_eq!(opening_network(Some(&accounts), || Network::ALL.to_vec()), Some(network::FIRST_RUN));
+        assert_eq!(opening_network(Some(&accounts), Vec::new), Some(network::FIRST_RUN));
+        // No accounts (release builds): the first-run network, without asking.
+        assert_eq!(opening_network(None, || panic!("not asked")), Some(network::FIRST_RUN));
+    }
+
+    #[test]
+    fn a_profile_with_its_network_settled_opens_on_it_even_where_it_cannot_work() {
+        let only_preprod = || vec![Network::Preprod];
+        // Saved on the local network (chosen on "Nuevo perfil"): its own network, and `badConfig` on this PC.
+        let pinned = tempfile::tempdir().unwrap();
+        assert!(accounts::pin_network(pinned.path(), Network::Undeployed).unwrap());
+        let accounts = Accounts::at_startup(pinned.path().to_path_buf());
+        assert_eq!(opening_network(Some(&accounts), only_preprod), Some(Network::Undeployed));
+        // A seed without `account-network` (a profile from before that file): the legacy network.
+        let legacy = tempfile::tempdir().unwrap();
+        std::fs::write(legacy.path().join(keys::SEED_FILE_NAME), b"seed").unwrap();
+        let accounts = Accounts::at_startup(legacy.path().to_path_buf());
+        assert_eq!(opening_network(Some(&accounts), || panic!("not asked")), Some(network::LEGACY));
+        // Damaged: still not guessed.
+        let damaged = tempfile::tempdir().unwrap();
+        std::fs::write(damaged.path().join(accounts::NETWORK_FILE), b"mainnet").unwrap();
+        let accounts = Accounts::at_startup(damaged.path().to_path_buf());
+        assert_eq!(opening_network(Some(&accounts), only_preprod), None);
     }
 
     /// A network that cannot be read borrows none: no Midnight is started for it.

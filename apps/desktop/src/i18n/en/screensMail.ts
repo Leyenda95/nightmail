@@ -21,6 +21,21 @@ export default {
     syncing: 'Syncing…',
     syncAgain: 'Sync again',
     exitDeferred: 'A payment wallet operation is under way. The app will close on its own when it finishes.',
+    // screens/ExitDialog.tsx: closing the window while the wallet is busy (`exitAsk.ts`).
+    exitAsk: {
+      title: 'Close NightMail?',
+      sync: [
+        'The wallet is syncing. If you close now, it will pick up where it left off the next time you open NightMail.',
+        "If you'd rather wait, the app will close on its own when it finishes.",
+      ],
+      payment: [
+        'A payment or a plan is under way. If you close now, it stays unfinished until you open NightMail again, and then it carries on.',
+        "It's safer to wait. The app will close on its own when it finishes.",
+      ],
+      stay: 'Keep waiting',
+      close: 'Close',
+      closeAnyway: 'Close anyway',
+    },
     // components/Campo.tsx: the eye button of the password fields.
     showPassword: 'Show password',
     hidePassword: 'Hide password',

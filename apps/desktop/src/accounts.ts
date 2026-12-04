@@ -3,6 +3,7 @@
 // only "Perfil N", its creation day, its network when it is not the local one and which one is open.
 // Exception: the name the user wrote for the profile (`AccountView.name`) replaces "Perfil N" (see `profileName`).
 import type { AccountView } from './bindings/AccountView.ts';
+import type { AppStatus } from './bindings/AppStatus.ts';
 import { describeError } from './errors.ts';
 import { formatDay } from './format.ts';
 import { t } from './i18n/index.ts';
@@ -79,6 +80,13 @@ export function hasOtherAccounts(list: readonly AccountView[] | null): boolean {
   return list !== null && list.some((a) => !a.current);
 }
 
+/** Whether creating or restoring starts by asking the network (the "Nuevo perfil" step): only on account 1 of a first
+ *  run, still empty and with no network saved, so creating a profile always asks for it. A profile with a seed, or
+ *  with its network already saved, never does. */
+export function asksNetwork(status: Pick<AppStatus, 'hasSeed' | 'networkChosen'>): boolean {
+  return !status.hasSeed && !status.networkChosen;
+}
+
 /** The networks offered on "Nuevo perfil". The chosen one is sent to the core (`new_account`), which saves it with the
  *  profile for good. Mainnet is shown but cannot be chosen yet ("Pronto"): the core does not know it. */
 export type Network = 'local' | 'preprod' | 'mainnet';
@@ -102,17 +110,29 @@ export interface NetworkChoice {
   value: Network;
   title: string;
   text: string;
-  /** `false`: shown disabled, with "Pronto". */
+  /** `false`: shown disabled, with `unavailable` as its tag. */
   available: boolean;
+  /** Why it cannot be chosen, as its tag: "Pronto" (the core does not know it yet) or "No instalada" (it cannot work
+   *  on this computer, `available_networks`). `null` when it can be chosen. */
+  unavailable: string | null;
 }
 
-export function networkChoices(): NetworkChoice[] {
-  const s = t().onboarding.accounts.networks;
-  return (['local', 'preprod', 'mainnet'] as const).map((value) => ({
-    value,
-    ...s[value],
-    available: coreNetwork(value) !== null,
-  }));
+/** The networks offered on "Nuevo perfil", in order. `here`: those the core says can work on this computer
+ *  (`available_networks`), or `null` while it has not answered (then every network it knows counts). */
+export function networkChoices(here: readonly CoreNetwork[] | null = null): NetworkChoice[] {
+  const s = t().onboarding.accounts;
+  return (['local', 'preprod', 'mainnet'] as const).map((value) => {
+    const core = coreNetwork(value);
+    const unavailable = core === null ? s.soon : here !== null && !here.includes(core) ? s.notInstalled : null;
+    return { value, ...s.networks[value], available: unavailable === null, unavailable };
+  });
+}
+
+/** The network checked on "Nuevo perfil": `picked` if it can be chosen, or else the first one that can (Local on a
+ *  computer with its local network, Preprod on one without). */
+export function checkedNetwork(choices: readonly NetworkChoice[], picked: Network | null): Network {
+  const available = choices.filter((c) => c.available);
+  return available.find((c) => c.value === picked)?.value ?? available[0]?.value ?? 'local';
 }
 
 /** Longest name, in characters, the same as the core's (`MAX_NAME_CHARS` in `accounts.rs`). */
