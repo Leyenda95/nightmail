@@ -3,4 +3,4 @@
 /**
  * Progress of an operation, for the UI.
  */
-export type Progress = { "stage": "queued" } | { "stage": "requestingBono" } | { "stage": "waitingIssuer" } | { "stage": "waitingInclusion" } | { "stage": "bonoReady", n: number, } | { "stage": "walletSyncing", percent: number | null, } | { "stage": "registeringDust" } | { "stage": "paying" } | { "stage": "proving" } | { "stage": "relaying" } | { "stage": "retrying" } | { "stage": "serverUnreachable" } | { "stage": "waitingDust" } | { "stage": "walletStateDiscarded" } | { "stage": "addressReady" } | { "stage": "requestingNight" } | { "stage": "recovering", n: number, } | { "stage": "checkingRecipient" };
+export type Progress = { "stage": "queued" } | { "stage": "requestingBono" } | { "stage": "waitingIssuer" } | { "stage": "waitingInclusion" } | { "stage": "bonoReady", n: number, } | { "stage": "walletSyncing", percent: number | null, } | { "stage": "paying" } | { "stage": "proving" } | { "stage": "relaying" } | { "stage": "retrying" } | { "stage": "serverUnreachable" } | { "stage": "walletStateDiscarded" } | { "stage": "addressReady" } | { "stage": "recovering", n: number, } | { "stage": "checkingRecipient" };

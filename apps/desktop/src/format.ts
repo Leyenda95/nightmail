@@ -79,41 +79,6 @@ export function formatPercent(n: number): string {
   return t().format.percent(n);
 }
 
-/** NIGHT decimals: 1 NIGHT = 10^6 base units (STAR). */
-const NIGHT_DECIMALS = 6;
-/** DUST decimals: 1 DUST = 10^15 Specks. The SDK does not export it: it comes from `nightDustRatio` (5·10^9 Specks
- *  per STAR, `LedgerParameters.initialParameters()` of ledger-v9), which is the 5 DUST per NIGHT of the tokenomics. */
-const DUST_DECIMALS = 15;
-/** DUST decimals shown. The rest changes every second (it is generated continuously). */
-const DUST_SHOWN = 2;
-
-/**
- * Amount in base units (decimal, may not fit in a `number`) to "5.000,5 NIGHT" (es), "5,000.5 NIGHT" (en).
- * No trailing zeros; with `shown` < `decimals` extra digits are cut (never rounded up). A string that is not an
- * unsigned integer is shown as is (an amount is never invented). The arithmetic is the same in both languages
- * (strings and `BigInt`): the language only picks the separators. The result is for reading only, nothing
- * converts it back into an amount (amounts always travel in base units).
- */
-function formatUnits(units: string, decimals: number, shown: number, symbol: string): string {
-  const words = t().format;
-  if (!/^\d+$/.test(units)) return words.rawUnits(units);
-  const padded = units.padStart(decimals + 1, '0');
-  // Always group thousands, 4-digit numbers too (es-ES `toLocaleString` does not group "5000" but does "12.345").
-  const whole = BigInt(padded.slice(0, -decimals)).toString().replace(/\B(?=(\d{3})+$)/g, words.thousandsSeparator);
-  const fraction = padded.slice(-decimals, padded.length - decimals + shown).replace(/0+$/, '');
-  return `${whole}${fraction ? `${words.decimalSeparator}${fraction}` : ''} ${symbol}`;
-}
-
-/** NIGHT in base units to "5.000,5 NIGHT", with all its decimals. */
-export function formatNight(units: string): string {
-  return formatUnits(units, NIGHT_DECIMALS, NIGHT_DECIMALS, 'NIGHT');
-}
-
-/** DUST in Specks to "12.345,5 DUST", with at most 2 decimals. */
-export function formatDust(specks: string): string {
-  return formatUnits(specks, DUST_DECIMALS, DUST_SHOWN, 'DUST');
-}
-
 /** A slot that has no name yet, labelled by what it is ("alias en creación"). No number on purpose: "alias 0/3"
  *  and "alias n.º 4" read like a quota or an order the person cannot see. Several slots may say the same, so
  *  nothing may use this label as a key: the key is slotKey. */

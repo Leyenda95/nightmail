@@ -11,8 +11,8 @@ import { AppError, codes } from '../src/codes.ts';
 
 const key = () => new Uint8Array(32).fill(7);
 const otherKey = () => new Uint8Array(32).fill(8);
-const saved = (address = 'addr-1'): SavedWallet => ({ address, shielded: 's', unshielded: 'u', dust: 'd' });
-const purchase = (id = 'p1'): Purchase => ({ id, contractAddress: 'ab'.repeat(32), txHash: 'cd'.repeat(32), ttl: 1_700_000_000_000 });
+const saved = (owner = 'addr-1'): SavedWallet => ({ owner, shielded: 's' });
+const purchase = (id = 'p1'): Purchase => ({ id, contractAddress: 'ab'.repeat(32), ttl: 1_700_000_000_000, balancing: 'cd' });
 
 let root: string;
 let dir: string;
@@ -71,11 +71,29 @@ test('readWallet without a file gives null and sets nothing aside', () => {
   assert.equal(files.discarded, false);
 });
 
-test('readWallet returns the stored state of that wallet', () => {
+test('readWallet returns the stored shielded state of that wallet', () => {
   const files = new WalletFiles(dir, key());
   files.writeWallet(saved());
-  assert.deepEqual(new WalletFiles(dir, key()).readWallet('addr-1'), saved());
+  assert.equal(new WalletFiles(dir, key()).readWallet('addr-1'), 's');
   assert.equal(files.discarded, false);
+});
+
+test('a state saved before 0.3 (NIGHT and DUST wallets too) gives its shielded part, whatever the owner', () => {
+  const files = new WalletFiles(dir, key());
+  files.writeWallet({ address: 'mn_addr_x', shielded: 'old-shielded', unshielded: 'u', dust: 'd' } as unknown as SavedWallet);
+  assert.equal(new WalletFiles(dir, key()).readWallet('addr-1'), 'old-shielded');
+  assert.equal(files.discarded, false);
+  assert.equal(badFiles(STATE_FILE).length, 0, "this profile's: decrypted with its state key");
+  // The next save writes the new shape.
+  files.writeWallet(saved());
+  assert.equal(new WalletFiles(dir, key()).readWallet('addr-1'), 's');
+});
+
+test('a journal written before 0.3 (with a txHash and no balancing) is still read', () => {
+  const files = new WalletFiles(dir, key());
+  const old = { id: 'p1', contractAddress: 'ab'.repeat(32), txHash: 'cd'.repeat(32), ttl: 1_700_000_000_000 };
+  writeFileSync(path.join(dir, JOURNAL_FILE), seal(key(), JOURNAL_FILE, [old]));
+  assert.deepEqual(files.readJournal(1_700_000_000_000).map((p) => [p.id, p.ttl, p.balancing]), [['p1', 1_700_000_000_000, undefined]]);
 });
 
 test('readWallet of another wallet gives null and sets the file aside', () => {
@@ -144,12 +162,12 @@ test('writeJournal prunes what expired PRUNE_AFTER_MS ago or more', () => {
 const writeRawJournal = (value: unknown) => writeFileSync(path.join(dir, JOURNAL_FILE), seal(key(), JOURNAL_FILE, value));
 
 const isBarrier = (list: Purchase[], now: number) =>
-  assert.deepEqual(list, [{ id: BARRIER_ID, contractAddress: '*', txHash: '', ttl: now + LOST_JOURNAL_BARRIER_MS }]);
+  assert.deepEqual(list, [{ id: BARRIER_ID, contractAddress: '*', ttl: now + LOST_JOURNAL_BARRIER_MS }]);
 
 test('a journal with malformed entries is set aside and leaves a persisted barrier', () => {
   const files = new WalletFiles(dir, key());
   const now = 1_700_000_000_000;
-  const bads = [{ not: 'a list' }, [purchase(), { id: 'x' }], [{ ...purchase(), ttl: 1.5 }], [{ ...purchase(), txHash: 3 }]];
+  const bads = [{ not: 'a list' }, [purchase(), { id: 'x' }], [{ ...purchase(), ttl: 1.5 }], [{ ...purchase(), balancing: 3 }]];
   bads.forEach((bad, i) => {
     new WalletFiles(dir, key()); // ensures the folder
     writeRawJournal(bad);
@@ -212,7 +230,7 @@ test('after wipe() reading or writing gives WALLET_UNAVAILABLE not-open and noth
   assert.deepEqual(badFiles(JOURNAL_FILE), []);
   assert.deepEqual(readdirSync(dir).sort(), [JOURNAL_FILE, STATE_FILE]);
   // the file is still intact for whoever has the key
-  assert.deepEqual(new WalletFiles(dir, key()).readWallet('addr-1'), saved());
+  assert.equal(new WalletFiles(dir, key()).readWallet('addr-1'), 's');
 });
 
 test('WalletFiles keeps its own copy of the key', () => {
@@ -220,5 +238,5 @@ test('WalletFiles keeps its own copy of the key', () => {
   const files = new WalletFiles(dir, k);
   files.writeWallet(saved());
   k.fill(0);
-  assert.deepEqual(files.readWallet('addr-1'), saved());
+  assert.equal(files.readWallet('addr-1'), 's');
 });

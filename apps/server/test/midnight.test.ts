@@ -87,10 +87,39 @@ test('sendPrepared notifies before submitting with the signed transaction, if th
   assert.deepEqual([failed.ok, failed.status, failed.error], [false, 'record-error', 'disk full']);
   assert.deepEqual(events, [], 'not submitted');
   assert.equal((reverted[0] as any)?.serialize().length, 1, 'returns to the wallet the DUST the transaction reserved');
-  // If releasing also fails, say so (the reservation expires on its own with the transaction).
+  // If releasing fails, the DUST side is still released on its own (else it stays locked for the DUST grace period).
+  const dustReleased: unknown[] = [];
   ctx.wallet.facade.revertTransaction = async () => { throw new Error('revert failed'); };
+  ctx.wallet.facade.dust = { revertTransaction: async (tx: unknown) => { dustReleased.push(tx); } };
   const both = await sendPrepared(ctx, P, undefined, () => { throw new Error('disk full'); });
   assert.deepEqual([both.status, both.error], ['record-error', 'disk full; revert: revert failed']);
+  assert.equal(dustReleased.length, 1, 'the DUST alone is released');
+  // And if that fails too, say so.
+  ctx.wallet.facade.dust = { revertTransaction: async () => { throw new Error('dust wallet busy'); } };
+  const all = await sendPrepared(ctx, P, undefined, () => { throw new Error('disk full'); });
+  assert.deepEqual([all.status, all.error], ['record-error', 'disk full; revert: revert failed; dust revert: dust wallet busy']);
+});
+
+test('sendPrepared: a sealed client transaction is balanced as sealed (DUST only, never signed); the inclusion watch is optional', async () => {
+  const ctx = fakeCtx();
+  const calls: string[] = [];
+  ctx.wallet.facade.adoptTransaction = (_b: unknown, stage: string) => { calls.push(`adopt ${stage}`); return {}; };
+  ctx.wallet.facade.balanceFinalizedTransaction = async (_h: unknown, o: { tokenKindsToBalance: string[] }) => {
+    calls.push(`balance sealed ${o.tokenKindsToBalance.join()}`);
+    return {};
+  };
+  ctx.wallet.facade.signRecipe = async () => { calls.push('sign'); return {}; };
+  const sealed = { ...P, foreign: true, stage: 'Finalized' as const };
+  assert.equal((await sendPrepared(ctx, sealed)).status, 'SucceedEntirely');
+  assert.deepEqual(calls, ['adopt Finalized', 'balance sealed dust']);
+  // Asked to sign it, or to balance anything but DUST: refused before touching the wallet (nothing booked).
+  calls.length = 0;
+  assert.equal((await sendPrepared(ctx, { ...sealed, foreign: false })).status, 'balance-error');
+  assert.equal((await sendPrepared(ctx, { ...sealed, kinds: ['dust', 'shielded'] })).status, 'balance-error');
+  assert.deepEqual(calls, []);
+  // A watch that cannot be set up does not stop the submission (and nothing is left booked).
+  ctx.wallet.inclusion = { watch: () => { throw new Error('no watch'); } };
+  assert.equal((await sendPrepared(ctx, sealed, undefined, () => {}, () => {})).status, 'SucceedEntirely');
 });
 
 test('sendPrepared: if signing fails, returns to the wallet what balancing reserved (facade.revert of the recipe)', async () => {

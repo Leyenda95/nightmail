@@ -504,7 +504,7 @@ mod tests {
             req = read_request(&mut peer_in) => req,
         };
         assert!(client.pending.lock().unwrap().as_ref().unwrap().is_empty());
-        // Nobody awaits the response any more: the sidecar abandons the work (e.g. a background registerDust on lock).
+        // Nobody awaits the response any more: the sidecar abandons the work (e.g. a background wallet sync on lock).
         let cancel = tokio::time::timeout(T, read_request(&mut peer_in)).await.expect("no $/cancel");
         assert_eq!((cancel["method"].clone(), cancel["params"]["id"].clone()), (json!("$/cancel"), req["id"].clone()));
     }

@@ -172,6 +172,89 @@ for (const { size, mustBeGuaranteed, maxUsage } of SIZES) {
   });
 }
 
+// --- buyBono as the registry grows (the sponsor pays for purchases) -------------------------------------
+//
+// The payer pays for a purchase only if it runs entirely in the guaranteed part (relayer and payer both refuse a
+// fallible transcript), so a purchase that stops fitting is a purchase nobody can make. What grows for buyBono is the
+// roots history of the `bonos` tree (one root per inserted leaf); the price branch adds work too (the old price is a map
+// lookup plus a time check). Measured in the 4.0 rehearsal (worst of 2 x 4 samples):
+// current price 72 / 76 / 77 / 77 %, old price 79 / 82 / 79 / 84 % with 0 / 100 / 1k / 10k roots, against the budget
+// of the shape the ledger derives (one Zswap output, ~13.5 ms). Unlike the two circuits above, it is asserted at every
+// size run: always guaranteed and at most 95 % (a margin for the cost model getting heavier).
+const BUY_MAX_USAGE = 0.95;
+/** Each (size, branch) runs on this many fresh registries, `SAMPLES` purchases each. */
+const BUY_REGISTRIES = QUICK ? 1 : 2;
+
+for (const { size } of SIZES) {
+  for (const branch of ['current price', 'old price'] as const) {
+    test(`devnet cost model, ${size} roots in the bonos history: buyBono at the ${branch} (always guaranteed, at most ${BUY_MAX_USAGE * 100}% of the budget)`, async () => {
+      const params = devnetParams();
+      const failures: string[] = [];
+      for (let reg = 0; reg < BUY_REGISTRIES; reg++) {
+        const c = await deploy();
+        for (let i = 0; i < 40; i++) await c.issue(Plan.free); // a populated tree, not an empty contract
+        if (branch === 'old price') await c.runFull('setPrice', { opSk: c.opSk }, 50n, c.time() + pc.oldPriceGrace());
+        c.editState((root) => {
+          const roots = findMap(root, (m) => m.keys()[0]?.alignment[0]?.value?.tag === 'field') ?? assert.fail('no bonos roots history in the state');
+          return fillMap(root, roots, size, seededRand(`buy-${size}-${branch}-${reg}`));
+        });
+        for (let i = 0; i < SAMPLES; i++) {
+          const executed = await c.prove('buyBono', {}, { nonce: rand(), color: c.paymentColor, value: PRICE }, pc.bonoId(c.ctx, rand(), 0n));
+          const u = budgetUsage(executed, params, budgets.get('buyBono'));
+          if (!budgets.has('buyBono')) budgets.set('buyBono', u.budgetUs);
+          const k = `buyBono (${branch})@${size}`;
+          if (!worst.has(k) || u.usage > worst.get(k)!.usage) worst.set(k, u);
+          if (!u.guaranteed) fallibleCount.set(k, (fallibleCount.get(k) ?? 0) + 1);
+          if (!u.guaranteed || u.usage > BUY_MAX_USAGE) {
+            failures.push(`${u.costUs.toFixed(0)} of ${u.budgetUs.toFixed(0)} µs = ${pct(u)}${u.guaranteed ? '' : ' (FALLIBLE)'}`);
+          }
+        }
+      }
+      assert.deepEqual(failures, [], `${size} roots, ${branch}`);
+    });
+  }
+}
+
+// The largest cost factor for buyBono is where its leaf lands in the `bonos` tree (63 to 86 % in the 4.0 rehearsal):
+// worst just before a power of two (2^k - 1), when the insert rewrites the most nodes. The factors add up, so each
+// branch walks the positions on one registry and, at the last one, also measures with 1000 extra roots in the history.
+// Measured (worst of 4, 2026-12-06): current price 74 / 79 / 82-85 / 82 % at 15 / 255 / 1023 / 4095, old price
+// 76-78 / 81-84 / 84-87 / 86 %. Issuing up to 1023 and 4095 takes minutes: only with NIGHTMAIL_COST_10K=1.
+const LEAF_POSITIONS = QUICK ? [15] : WITH_10K ? [15, 255, 1023, 4095] : [15, 255];
+
+for (const branch of ['current price', 'old price'] as const) {
+  test(`devnet cost model, leaf positions ${LEAF_POSITIONS.join(', ')} (+1000 roots at the last): buyBono at the ${branch} (always guaranteed, at most ${BUY_MAX_USAGE * 100}%)`, async () => {
+    const params = devnetParams();
+    const failures: string[] = [];
+    const c = await deploy();
+    if (branch === 'old price') await c.runFull('setPrice', { opSk: c.opSk }, 50n, c.time() + pc.oldPriceGrace());
+    let leaves = 0;
+    const measure = async (label: string) => {
+      for (let i = 0; i < SAMPLES; i++) {
+        const executed = await c.prove('buyBono', {}, { nonce: rand(), color: c.paymentColor, value: PRICE }, pc.bonoId(c.ctx, rand(), 0n));
+        const u = budgetUsage(executed, params, budgets.get('buyBono'));
+        if (!budgets.has('buyBono')) budgets.set('buyBono', u.budgetUs);
+        const k = `buyBono (${branch})@leaf ${label}`;
+        if (!worst.has(k) || u.usage > worst.get(k)!.usage) worst.set(k, u);
+        if (!u.guaranteed) fallibleCount.set(k, (fallibleCount.get(k) ?? 0) + 1);
+        if (!u.guaranteed || u.usage > BUY_MAX_USAGE) {
+          failures.push(`leaf ${label}: ${u.costUs.toFixed(0)} of ${u.budgetUs.toFixed(0)} µs = ${pct(u)}${u.guaranteed ? '' : ' (FALLIBLE)'}`);
+        }
+      }
+    };
+    for (const position of LEAF_POSITIONS) {
+      for (; leaves < position; leaves++) await c.issue(Plan.free);
+      await measure(String(position));
+    }
+    c.editState((root) => {
+      const roots = findMap(root, (m) => m.keys()[0]?.alignment[0]?.value?.tag === 'field') ?? assert.fail('no bonos roots history in the state');
+      return fillMap(root, roots, 1000, seededRand(`leaf-${branch}`));
+    });
+    await measure(`${leaves} +1000 roots`);
+    assert.deepEqual(failures, [], branch);
+  });
+}
+
 test('cost table (informative): worst share of the guaranteed budget, and fallible calls, per size', (t) => {
   for (const [k, u] of worst) {
     t.diagnostic(`${k}: ${u.costUs.toFixed(0)}/${u.budgetUs.toFixed(0)} µs = ${pct(u)}, fallible ${fallibleCount.get(k) ?? 0}/${REGISTRIES * SAMPLES}`);

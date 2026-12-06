@@ -107,11 +107,6 @@ export default {
       'Termina la restauración. Después podrás usar el plan y las direcciones.',
     ),
     noTestToken: parts(`En esta red no se pueden pedir ${TOKEN_NAME_PLURAL} de prueba.`, null, null),
-    nightAlreadyRequested: parts(
-      'Esta cartera ya recibió su NIGHT de prueba.',
-      null,
-      `Si no aparece en el saldo, pulsa ${REFRESH}.`,
-    ),
     internal: GENERIC,
     // --- Connection to Midnight
     midnightUnavailable: parts('Ahora mismo no hay conexión con Midnight.', null, RETRY_SOON),
@@ -210,7 +205,8 @@ export default {
     wrongName: parts('Ese nombre no es el de este buzón.', null, 'Escríbelo tal como lo elegiste.'),
     // Deterministic (it comes from fixed keys): repeating gives the same, so nothing is proposed.
     aliasSuffixTaken: parts('No se ha podido crear el alias: su terminación ya la usa otro alias.', null, null),
-    // The attempt was already counted on the slot, so it is not released: it stays half-done.
+    // The attempt was already counted on the slot, so it is not released: it stays half-done. The plan payment and the
+    // token request show their own texts instead (`relayerRefusedPayment`).
     relayerRefused: parts(
       'El servicio que envía las operaciones a Midnight ha rechazado esta.',
       'La dirección queda sin terminar, guardada en este dispositivo.',
@@ -322,12 +318,6 @@ export default {
   },
 
   insufficientFunds: {
-    // DUST is missing when balancing the payment, before signing and sending it.
-    dust: parts(
-      'A la cartera de pago le falta DUST para la comisión.',
-      NOT_PAID,
-      'El DUST se genera solo a partir del NIGHT: envía NIGHT a la cartera o, si ya tiene, espera unos minutos.',
-    ),
     // The app does not show how to receive the token: from it, it is only added with the test networks' faucet.
     token: parts(
       'No hay saldo suficiente en la cartera de pago.',
@@ -351,6 +341,24 @@ export default {
     inUseAction: 'Si hay otra ventana de NightMail abierta, ciérrala. Si no hay ninguna, espera un momento y vuelve a intentarlo. Si se repite, reinicia el equipo.',
     /** Only for the reasons the wallet gives BEFORE building a payment (`errors.ts`). */
     notPaid: 'Este intento no ha pagado nada.',
+  },
+
+  // `relayerRefused` after an operation of the payment wallet (`errors.ts`, `refusedPaymentText`): the code's own
+  // text is about an address. Nothing is claimed about what was paid or received: after a submit left unanswered, a
+  // later refusal says nothing about the first copy (`orchestrator/wallet.rs`, `never_sent`).
+  relayerRefusedPayment: {
+    // A retry meets the same purchase (same bono identifier) or waits until it can no longer land: never a second one.
+    purchase: parts(
+      'El servicio que envía las operaciones a Midnight ha rechazado el pago del plan.',
+      'Repetirlo no paga dos veces.',
+      'Vuelve a intentarlo más tarde.',
+    ),
+    // In the rare case above the tokens may still arrive: first look, then ask again.
+    tokens: parts(
+      `El servicio que envía las operaciones a Midnight ha rechazado la petición de ${TOKEN_NAME_PLURAL}.`,
+      null,
+      `Pulsa ${REFRESH} y, si no han llegado, vuelve a pedirlos más tarde.`,
+    ),
   },
 
   // It only comes from Midnight's health query, which changes nothing.

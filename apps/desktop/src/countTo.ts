@@ -1,5 +1,5 @@
-// A balance that changes counts its way to the new value (the wallet's NIGHT and DUST, the token balance before
-// paying): a short run with a braking curve, each frame written with the same format as the final value. Amounts are
+// A balance that changes counts its way to the new value (the wallet's token, the balance before paying):
+// a short run with a braking curve, each frame written with the same format as the final value. Amounts are
 // base units in decimal strings that may not fit in a `number`, so the steps are `BigInt`. The first value is shown as
 // it is: only a change seen afterwards counts. With the window in the background (`data-quieto`) or the view hidden,
 // it jumps straight to the end.

@@ -63,13 +63,15 @@ test('service errors → 422 invalid-tx / not-relayable {reason}, 429 and 503 wi
   const results: SubmitResult[] = [
     { error: 'invalid-tx' }, { error: 'not-relayable', reason: 'wrong-circuit' },
     { error: 'rate-limited', retryAfterS: 3600 }, { error: 'busy', retryAfterS: 60 }, { error: 'bad-request' },
-    { error: 'duplicate' },
+    { error: 'duplicate' }, { error: 'rate-limited', retryAfterS: 1800, limit: 'mint' },
   ];
   let i = 0;
   const s = await start(t, () => results[i++]!);
   const answers = [];
   for (let n = 0; n < results.length; n++) answers.push(await call(s.port, 'POST', '/v1/relay', { tx: 'aa' }));
-  assert.deepEqual(answers.map((a) => a.status), [422, 422, 429, 503, 400, 409]);
+  assert.deepEqual(answers.map((a) => a.status), [422, 422, 429, 503, 400, 409, 429]);
+  assert.deepEqual(answers[6]!.body, { error: 'rate-limited', retryAfterS: 1800, limit: 'mint' }, 'the mint cap is marked');
+  assert.equal(answers[6]!.headers['retry-after'], '1800');
   assert.deepEqual(answers[5]!.body, { error: 'duplicate' });
   assert.deepEqual(answers[0]!.body, { error: 'invalid-tx' });
   assert.deepEqual(answers[1]!.body, { error: 'not-relayable', reason: 'wrong-circuit' });
@@ -88,11 +90,11 @@ test('strict JSON: extra or missing fields, types and malformed ticket → 400, 
   assert.deepEqual(s.submitted, []);
 });
 
-test('415 without JSON, 413 with a large body (32 KiB of hex fits), 405 and 404', async (t) => {
+test('415 without JSON, 413 with a large body (a 64 KiB purchase in hex fits), 405 and 404', async (t) => {
   const s = await start(t);
   assert.equal((await call(s.port, 'POST', '/v1/relay', 'tx=aa', { 'Content-Type': 'text/plain' })).status, 415);
-  assert.equal(DEFAULT_RELAYER_API_LIMITS.maxBodyBytes, 65 * 1024);
-  const big = await call(s.port, 'POST', '/v1/relay', { tx: 'aa'.repeat(32 * 1024) });
+  assert.equal(DEFAULT_RELAYER_API_LIMITS.maxBodyBytes, 129 * 1024);
+  const big = await call(s.port, 'POST', '/v1/relay', { tx: 'aa'.repeat(64 * 1024) });
   assert.equal(big.status, 202);
   assert.equal((await call(s.port, 'POST', '/v1/relay', { tx: 'aa'.repeat(DEFAULT_RELAYER_API_LIMITS.maxBodyBytes) })).status, 413);
   const get = await call(s.port, 'GET', '/v1/relay');

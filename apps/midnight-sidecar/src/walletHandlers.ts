@@ -1,19 +1,18 @@
-// `wallet.*` methods (protocol 1.4): validate parameters and drive the open wallet (one per process). The logic
-// lives in wallet.ts (wallet), walletCall.ts (calls paid by the wallet) and buyBono.ts.
+// `wallet.*` methods: validate parameters and drive the open wallet (one per process, shielded only). The logic
+// lives in wallet.ts (wallet), walletCall.ts (calls sealed for the sponsor) and buyBono.ts.
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fromHex } from '@nightmail/midnight';
-import { buyBono } from './buyBono.ts';
+import { fromHex, toHex } from '@nightmail/midnight';
+import { buyBono, handleRelease } from './buyBono.ts';
 import { contractAddress, invalid, isObject, publicErrors } from './contract.ts';
 import type { Handler, HandlerContext } from './rpc.ts';
 import type { InitializeParams } from './protocol/InitializeParams.ts';
+import type { WalletFaucetResult } from './protocol/WalletFaucetResult.ts';
 import type { WalletOpenResult } from './protocol/WalletOpenResult.ts';
 import { AppError, codes } from './codes.ts';
-import {
-  balanceOf, currentState, type OpenWallet, openWallet, registerDust, submit, waitForSync, walletUnavailable, withTimeout,
-} from './wallet.ts';
-import { amountOf, buildAndPay, type Compiled, compiledAt } from './walletCall.ts';
+import { balanceOf, currentState, type OpenWallet, openWallet, waitForSync, walletUnavailable, withTimeout } from './wallet.ts';
+import { amountOf, buildAndProve, type Compiled, compiledAt, sealAlone } from './walletCall.ts';
 
 export { amountOf };
 
@@ -45,25 +44,26 @@ function loadTestToken(): Promise<Compiled> {
 const withWallet = (wallet: OpenWallet, context: HandlerContext): HandlerContext =>
   ({ ...context, signal: AbortSignal.any([context.signal, wallet.signal]) });
 
-/** `wallet.faucet`: mints TestToken to the wallet's own shielded key (`mint(amount, random nonce)`). Pays DUST. */
-async function faucet(wallet: OpenWallet, init: InitializeParams, params: unknown, context: HandlerContext) {
+/**
+ * `wallet.faucet`: TestToken for the wallet's own shielded key (`mint(amount, random nonce)`), test networks only.
+ * Returns the sealed mint: the core sends it to the relayer, whose payer adds the DUST fee. Not idempotent (each call
+ * is a new mint), and it books no coins, so nothing is recorded.
+ */
+async function faucet(wallet: OpenWallet, init: InitializeParams, params: unknown, context: HandlerContext): Promise<WalletFaucetResult> {
   if (!isObject(params)) throw invalid();
   const address = contractAddress({ contractAddress: params.tokenAddress });
   const amount = amountOf(params.amount);
   const contract = await loadTestToken();
-  const signal = withWallet(wallet, context).signal; // cancelling or closing the wallet stops the mint
-  return wallet.exclusive(async () => {
-    const paid = await buildAndPay(wallet, init, { ...context, signal }, {
-      address, contract, circuit: 'mint', args: [amount, new Uint8Array(randomBytes(32))], kinds: ['dust'],
-    });
-    return { txId: await submit(wallet, paid.finalized, signal) };
+  const call = await buildAndProve(wallet, init, withWallet(wallet, context), {
+    address, contract, circuit: 'mint', args: [amount, new Uint8Array(randomBytes(32))],
   });
+  return { tx: toHex(sealAlone(call.proven)) };
 }
 
 export type WalletHandlers = { handlers: Record<string, Handler>; close: () => Promise<void> };
 
 const opened = (w: OpenWallet): WalletOpenResult => ({
-  unshieldedAddress: w.unshieldedAddress, shieldedAddress: w.shieldedAddress, restored: w.restored, stateDiscarded: w.files.discarded,
+  shieldedAddress: w.shieldedAddress, restored: w.restored, stateDiscarded: w.files.discarded,
 });
 
 /**
@@ -155,18 +155,15 @@ export function walletHandlers(
     'wallet.sync': (_params, context) => run(async () => {
       initialized();
       const wallet = open();
-      return balanceOf(await waitForSync(wallet.facade, withWallet(wallet, context)));
+      return balanceOf(await waitForSync(wallet.wallet, withWallet(wallet, context)));
     }),
     'wallet.balance': () => run(async () => {
       initialized();
-      return balanceOf(await currentState(open().facade));
-    }),
-    'wallet.registerDust': (_params, context) => run(async () => {
-      initialized();
-      return { registered: await registerDust(open(), context) };
+      return balanceOf(await currentState(open().wallet));
     }),
     'wallet.faucet': (params, context) => run(async () => { const init = initialized(); return faucet(open(), init, params, context); }),
     'wallet.buyBono': (params, context) => run(async () => { const init = initialized(); return buyBono(open(), init, params, context); }),
+    'wallet.releasePurchase': (params) => run(async () => { initialized(); return handleRelease(open(), params); }),
   };
   return { handlers, close };
 }

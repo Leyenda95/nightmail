@@ -28,7 +28,8 @@ export default {
     price: 'Price',
     balance: 'Your balance',
     paidFromWallet:
-      "It's paid from your payment wallet, with shielded tokens on the Midnight network: the operator doesn't know who's paying.",
+      "It's paid from your payment wallet, with shielded tokens on the Midnight network: the operator doesn't know who's paying. " +
+      "You don't pay any separate fee.",
     confirmPayment: 'Confirm payment',
     paidTitle: PAID_PLAN,
     shieldedHint: "With shielded tokens on the Midnight network: the operator doesn't know who's paying",
@@ -45,20 +46,13 @@ export default {
   wallet: {
     title: 'Payment wallet',
     intro:
-      'With it you can pay for the plan fully privately, thanks to shielded tokens on the Midnight network.',
-    dustInfo: "DUST is a resource used to pay fees. It regenerates on its own from the wallet's NIGHT.",
-    dustInfoLabel: 'What DUST is',
+      'With it you can pay for the plan fully privately, thanks to shielded tokens on the Midnight network. ' +
+      'Network fees are paid by NightMail.',
     tokenName: TOKEN_NAME,
-    receiveNight: 'Address to receive NIGHT',
-    addressUnavailable: `Not available right now. Press ${REFRESH} later.`,
     refresh: REFRESH,
     view: 'View wallet',
     requestToken: `Request ${TOKEN_NAME}`,
-    tokenNote: `The ${TOKEN_NAME} is a test currency with no real value. It's used to pay for the plan on this test network.`,
-    faucetBlocked: `You need NIGHT. Send it to the address above and press ${REFRESH}.`,
-    requestNight: 'Request test NIGHT',
-    nightSending: 'Sending 5000 test NIGHT to this wallet. The balance will update by itself as soon as it arrives.',
-    nightLate: `The test NIGHT hasn't arrived yet. Press ${REFRESH} in a few minutes.`,
+    tokenNote: `The ${TOKEN_NAME} is a test currency with no real value. It's used to pay for the plan on this test network, and requesting it is free.`,
     faucetDone: `${TOKEN_NAME_PLURAL} requested. If they don't show up yet, press ${REFRESH} in a few seconds.`,
     waitForPlan: 'Wait for the plan operation to finish.',
     opening: 'Opening the wallet',

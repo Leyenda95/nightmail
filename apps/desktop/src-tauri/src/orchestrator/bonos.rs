@@ -325,12 +325,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         position: u32,
         journal: Option<String>,
     ) -> Result<BonoInfo> {
-        let closes_journal = journal.is_some();
         self.db(move |s| s.mark_bono_included_and_raise(n, k, position, journal.as_deref())).await?;
-        if closes_journal {
-            // The purchase is resolved: none of its buyBono calls is still in flight.
-            self.wallet_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
         self.db(move |s| s.set_meta(&method_key(n, k), &[])).await?;
         self.emit(Progress::BonoReady { n });
         Ok(BonoInfo { n, k, plan: to_protocol_plan(plan), position })

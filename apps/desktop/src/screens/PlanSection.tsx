@@ -14,6 +14,7 @@ import { Dialogo } from '../components/Dialogo.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { Progreso } from '../components/Progreso.tsx';
 import { Tag } from '../components/Tag.tsx';
+import { refusedPaymentText } from '../errors.ts';
 import { useMidnightGate, type Needs } from '../health.ts';
 import { bonoParts, cannotPay, offerTitle, planKind, shownBonos, type BonoParts, type PlanKind } from '../payment.ts';
 import { stillPendingText } from '../pending.ts';
@@ -22,7 +23,7 @@ import { quotaPercent } from '../sidebar.ts';
 import { t } from '../i18n/index.ts';
 import type { CoreEvents } from '../useCoreEvents.ts';
 import { ErrorAviso, MidnightWaiting } from './common.tsx';
-import { useAction } from './useAction.ts';
+import { useAction, type Explain } from './useAction.ts';
 
 const SMALL = 'button button-small nm-btn';
 const MEDIUM = 'button button-medium nm-btn';
@@ -355,7 +356,8 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
     setQuote(null);
   }
 
-  async function buy(action: (op: number) => Promise<unknown>, needs: Needs, target: 'free' | 'paid') {
+  /** `explain`: own text for some codes (the shielded payment's refusal by the sending service). */
+  async function buy(action: (op: number) => Promise<unknown>, needs: Needs, target: 'free' | 'paid', explain?: Explain) {
     if (!(await canStart(needs, target))) return;
     const myOp = nextOp();
     setOp(myOp);
@@ -365,9 +367,10 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
         await action(myOp);
         return true;
       },
+      // Called again on every paint when it gives its own text: the note is only taken for `busy`, which gives none.
       (c) => {
-        wasBusy = c === 'busy';
-        return null;
+        if (c === 'busy') wasBusy = true;
+        return explain?.(c) ?? null;
       },
     );
     // With `busy` the payment was never made: the confirmed price stays valid. With any other ending, it does not.
@@ -421,7 +424,7 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
           busy={busy}
           disabled={disabled}
           onAskPrice={() => withWallet(askPrice)}
-          onConfirm={(price) => withWallet(() => buy((o) => api.payShielded(price, o), 'pruebas', 'paid'))}
+          onConfirm={(price) => withWallet(() => buy((o) => api.payShielded(price, o), 'pruebas', 'paid', refusedPaymentText('purchase')))}
           onCancel={cancelQuote}
           onFiat={() => buy((o) => api.payFiat(o), 'red', 'paid')}
         />

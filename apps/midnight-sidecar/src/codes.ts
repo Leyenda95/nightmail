@@ -37,10 +37,8 @@ export const codes = {
   CONTRACT_MISMATCH: -32012,
   /** wallet.*: the wallet cannot be used (`Wallet unavailable`); `data.reason` is not-open | already-open | in-use | not-synced. */
   WALLET_UNAVAILABLE: -32013,
-  /** wallet.*: not enough token or DUST to pay (`Insufficient funds`); `data.asset` is token | dust. */
+  /** wallet.buyBono: not enough token to pay (`Insufficient funds`); `data.asset` is `token` (the sponsor pays the fee). */
   INSUFFICIENT_FUNDS: -32014,
-  /** wallet.*: the node rejected the transaction on receipt (`Transaction rejected`), so it certainly did not land. Retryable. */
-  TX_REJECTED: -32015,
 } as const;
 
 /** Error with a code, a fixed public message and, if needed, structured data (never sensitive). */

@@ -109,7 +109,7 @@ test('balances count with a braking curve, exact and with BigInt', () => {
   assert.equal(countBetween('100', '200', 1), '200');
   assert.equal(countBetween('100', '200', 0.5), '150');
   assert.equal(countBetween('200', '100', 0.25), '175', 'downwards too');
-  // Beyond a number's precision (DUST in Specks).
+  // Beyond a number's precision (amounts in base units).
   const big = '123456789012345678901234567890';
   assert.equal(countBetween('0', big, 0.5), '61728394506172839450617283945');
   assert.equal(canCount('1', '2'), true);
@@ -117,8 +117,7 @@ test('balances count with a braking curve, exact and with BigInt', () => {
   assert.equal(canCount('1', 'x'), false, 'not an amount: shown as is');
   // The wallet's balances and the token balance before paying use it; the final value for the screen reader.
   const wallet = read('screens/WalletSection.tsx');
-  assert.match(wallet, /<Cifra value=\{wallet\.night\} format=\{formatNight\} still=\{hidden\} \/>/);
-  assert.match(wallet, /<Cifra value=\{wallet\.dust\} format=\{formatDust\} still=\{hidden\} \/>/);
+  assert.match(wallet, /<Cifra value=\{wallet\.token\} format=\{\(units\) => t\(\)\.screensPlan\.plan\.amount\(units\)\} still=\{hidden\} \/>/);
   assert.match(read('screens/PlanSection.tsx'), /<Cifra value=\{quote\.wallet\.token\}/);
   const cifra = read('components/Cifra.tsx');
   assert.match(cifra, /<span aria-hidden="true">\{text\}<\/span>\s*<span className="sr-only">\{format\(value\)\}<\/span>/);

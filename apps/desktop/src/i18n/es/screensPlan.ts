@@ -32,7 +32,8 @@ export default {
     price: 'Precio',
     balance: 'Tu saldo',
     paidFromWallet:
-      'Se paga desde tu cartera de pago, con tokens protegidos de la red Midnight: el operador no sabe quién paga.',
+      'Se paga desde tu cartera de pago, con tokens protegidos de la red Midnight: el operador no sabe quién paga. ' +
+      'No pagas ninguna comisión aparte.',
     confirmPayment: 'Confirmar el pago',
     paidTitle: PAID_PLAN,
     shieldedHint: 'Con tokens protegidos de la red Midnight: el operador no sabe quién paga',
@@ -50,21 +51,13 @@ export default {
   wallet: {
     title: 'Cartera de pago',
     intro:
-      'Con ella puedes pagar el plan de forma totalmente privada, gracias a los tokens protegidos de la red Midnight.',
-    dustInfo:
-      'El DUST es un recurso que sirve para pagar las comisiones. Se regenera solo a partir del NIGHT de la cartera.',
-    dustInfoLabel: 'Qué es el DUST',
+      'Con ella puedes pagar el plan de forma totalmente privada, gracias a los tokens protegidos de la red Midnight. ' +
+      'Las comisiones de la red las paga NightMail.',
     tokenName: TOKEN_NAME,
-    receiveNight: 'Dirección para recibir NIGHT',
-    addressUnavailable: `Ahora no está disponible. Pulsa ${REFRESH} más tarde.`,
     refresh: REFRESH,
     view: 'Ver cartera',
     requestToken: `Pedir ${TOKEN_NAME}`,
-    tokenNote: `El ${TOKEN_NAME} es una moneda de prueba, sin valor real. Sirve para pagar el plan en esta red de pruebas.`,
-    faucetBlocked: `Necesitas NIGHT. Envíalo a la dirección de arriba y pulsa ${REFRESH}.`,
-    requestNight: 'Pedir NIGHT de prueba',
-    nightSending: 'Se están enviando 5000 NIGHT de prueba a esta cartera. El saldo se actualizará solo en cuanto lleguen.',
-    nightLate: `El NIGHT de prueba aún no ha llegado. Pulsa ${REFRESH} dentro de unos minutos.`,
+    tokenNote: `El ${TOKEN_NAME} es una moneda de prueba, sin valor real. Sirve para pagar el plan en esta red de pruebas y pedirlo es gratis.`,
     faucetDone: `Se han pedido ${TOKEN_NAME_PLURAL}. Si aún no aparecen, pulsa ${REFRESH} en unos segundos.`,
     waitForPlan: 'Espera a que termine la operación del plan.',
     opening: 'Abriendo la cartera',

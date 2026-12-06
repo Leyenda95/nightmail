@@ -5,7 +5,7 @@ import { Icon } from './Icon.tsx';
 import { useTip } from './useTip.ts';
 
 interface Props {
-  /** Accessible text of the button, e.g. "Qué es el DUST". */
+  /** Accessible text of the button, e.g. "Qué es un bono". */
   label: string;
   /** The explanation. */
   text: string;

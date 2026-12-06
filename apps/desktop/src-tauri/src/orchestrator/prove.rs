@@ -1,4 +1,4 @@
-//! One proof and its submission to the relayer:
+//! One proof and its submission to the relayer (the relay itself also carries what the wallet seals, `wallet.rs`):
 //! - before proving, the relayer must answer (`wait_for_relayer`): nothing is proved while the server is down;
 //! - `busy` or a network failure before the relayer accepts it → the same bytes after a wait, capped;
 //! - each distinct proof counts as a slot attempt once the relayer receives it; a `not-a-bono` rejection counts too
@@ -8,7 +8,7 @@
 //!
 //! The per-slot proof cap is checked by the steps in `addresses.rs`, after looking at the chain.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::ports::{Chain, Issuer, RelayError, RelayOutcome, Relayer, Submitted, TicketState};
 use super::{OrchError, Orchestrator, Progress, Result};
@@ -26,14 +26,31 @@ pub(crate) enum Relayed {
 }
 
 /// What to do after a submission.
-enum RelayEnd {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayEnd {
     Included,
-    Reprove,
+    /// Not known to have landed. `refused`: it certainly never will (the node rejected it, the relayer sent it back
+    /// with `bad-ttl`, or it expired in the relayer's queue without being sent), and no earlier submit of the same
+    /// bytes went unanswered.
+    Reprove { refused: bool },
+}
+
+/// What the relayer may have done with the bytes of one [`Orchestrator::relay`], whatever its end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Sent {
+    /// It queued them at least once (a ticket): from then on they may land.
+    pub ticket: bool,
+    /// A submit got no answer (no reply, 5xx): it may have queued them, and if it then lost its memory (a restart),
+    /// a later answer about the resent copy (`bad-ttl`, 429, 422, `rejected` as a duplicate) says nothing about the
+    /// first one. No end is then a definite refusal.
+    pub unanswered: bool,
 }
 
 fn relay_error(error: RelayError) -> OrchError {
     match error {
-        RelayError::RateLimited { retry_after_s } => OrchError::RateLimited { retry_after_s },
+        RelayError::RateLimited { retry_after_s } | RelayError::MintLimited { retry_after_s } => {
+            OrchError::RateLimited { retry_after_s }
+        }
         RelayError::NotRelayable => OrchError::RelayerRefused,
         RelayError::Unreachable => OrchError::ServerUnreachable,
         RelayError::BadConfig => OrchError::BadConfig,
@@ -94,14 +111,14 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             }
             Err(e) => return Err(e),
         };
-        let end = self.relay(&proved.tx, slot).await.inspect_err(|e| self.note_rate_limit(*e))?;
+        let end = self.relay(&proved.tx, Some(slot), &mut Sent::default()).await?;
         match end {
             RelayEnd::Included => {
                 // One of our proofs was included, so the indexer was up to date.
                 self.db(|s| s.reset_behind_streak()).await?;
                 Ok(Relayed::Included)
             }
-            RelayEnd::Reprove => {
+            RelayEnd::Reprove { .. } => {
                 self.wait_block_after(proved.block_height).await?;
                 Ok(Relayed::Retry)
             }
@@ -109,8 +126,18 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     }
 
     /// With a relayer 429 still in force, `RateLimited` with the remaining time, without proving or counting anything.
-    fn relay_allowed(&self) -> Result<()> {
-        let until = self.relay_not_before.load(Ordering::SeqCst);
+    pub(crate) fn relay_allowed(&self) -> Result<()> {
+        self.not_held(&self.relay_not_before)
+    }
+
+    /// Before a test-token mint: the same, also with the relayer's mint cap (`MintLimited`) still in force.
+    pub(crate) fn mint_allowed(&self) -> Result<()> {
+        self.relay_allowed()?;
+        self.not_held(&self.mint_not_before)
+    }
+
+    fn not_held(&self, not_before: &AtomicI64) -> Result<()> {
+        let until = not_before.load(Ordering::SeqCst);
         let now = self.now();
         if now < until { Err(OrchError::RateLimited { retry_after_s: (until - now) as u64 }) } else { Ok(()) }
     }
@@ -127,12 +154,16 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok(())
     }
 
-    /// Records until when the relayer asked us not to come back.
-    fn note_rate_limit(&self, error: OrchError) {
-        if let OrchError::RateLimited { retry_after_s } = error {
-            let until = self.now().saturating_add(i64::try_from(retry_after_s).unwrap_or(i64::MAX));
-            self.relay_not_before.fetch_max(until, Ordering::SeqCst);
-        }
+    /// Records until when the relayer asked us not to come back: for everything (a shared quota), or only for test-token
+    /// mints (`MintLimited`: payments and addresses go on).
+    fn note_rate_limit(&self, error: RelayError) {
+        let (not_before, retry_after_s) = match error {
+            RelayError::RateLimited { retry_after_s } => (&self.relay_not_before, retry_after_s),
+            RelayError::MintLimited { retry_after_s } => (&self.mint_not_before, retry_after_s),
+            _ => return,
+        };
+        let until = self.now().saturating_add(i64::try_from(retry_after_s).unwrap_or(i64::MAX));
+        not_before.fetch_max(until, Ordering::SeqCst);
     }
 
     async fn count_attempt(&self, slot: SlotKey) -> Result<()> {
@@ -155,7 +186,9 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         .await
     }
 
-    async fn relay(&self, tx: &str, slot: SlotKey) -> Result<RelayEnd> {
+    /// Sends `tx` to the relayer and follows its ticket. With a `slot`, its attempt is counted and its refusals noted;
+    /// `sent` says what the relayer may have done with it ([`Sent`]). A 429 is noted ([`Self::note_rate_limit`]).
+    pub(crate) async fn relay(&self, tx: &str, slot: Option<SlotKey>, sent: &mut Sent) -> Result<RelayEnd> {
         self.emit(Progress::Relaying);
         let mut busy = 0;
         let mut counted = false;
@@ -166,32 +199,47 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             // it); resending the same bytes does not count. If it never got it (no answer, 5xx, "busy", 429), it
             // does not count: the relayer may go down during the proof.
             if !counted && received(&reply) {
-                self.count_attempt(slot).await?;
+                if let Some(slot) = slot {
+                    self.count_attempt(slot).await?;
+                }
                 counted = true;
             }
-            if counted {
+            if let (true, Some(slot)) = (counted, slot) {
                 // Until the outcome is known, the proof may land.
                 self.note_refused(slot, false);
             }
+            sent.ticket |= matches!(reply, Ok(Submitted::Ticket(_)));
+            sent.unanswered |= matches!(reply, Err(RelayError::Unavailable | RelayError::Unreachable));
+            // A refusal is definite only if no earlier copy of these bytes may be queued (`Sent::unanswered`).
+            let refused = !sent.unanswered;
             let (wait, holdup) = match reply {
                 Ok(Submitted::BadTtl) => {
-                    self.note_refused(slot, true);
-                    return Ok(RelayEnd::Reprove);
+                    if let Some(slot) = slot {
+                        self.note_refused(slot, refused);
+                    }
+                    return Ok(RelayEnd::Reprove { refused });
                 }
                 Ok(Submitted::Busy { retry_after_s }) => (retry_after_s, Holdup::Busy),
                 Err(RelayError::Unavailable) => (transient, Holdup::Busy),
                 Err(RelayError::Unreachable) => (transient, Holdup::Unreachable),
-                Err(e) => return Err(relay_error(e)),
+                Err(e) => {
+                    self.note_rate_limit(e);
+                    return Err(relay_error(e));
+                }
                 Ok(Submitted::Ticket(ticket)) => match self.poll_ticket(&ticket).await? {
                     RelayOutcome::Included => return Ok(RelayEnd::Included),
                     RelayOutcome::Refused => return Err(OrchError::RelayerRefused),
                     RelayOutcome::Busy { retry_after_s } => (retry_after_s, Holdup::Busy),
                     RelayOutcome::Rejected => {
-                        self.note_refused(slot, true);
-                        return Ok(RelayEnd::Reprove);
+                        if let Some(slot) = slot {
+                            self.note_refused(slot, refused);
+                        }
+                        return Ok(RelayEnd::Reprove { refused });
                     }
-                    RelayOutcome::Expired | RelayOutcome::Unknown | RelayOutcome::Failed => {
-                        return Ok(RelayEnd::Reprove);
+                    // Expired in the relayer's queue: never sent (the slot still waits for the indexer, as before).
+                    RelayOutcome::Expired => return Ok(RelayEnd::Reprove { refused }),
+                    RelayOutcome::Unknown | RelayOutcome::Failed => {
+                        return Ok(RelayEnd::Reprove { refused: false });
                     }
                 },
             };
@@ -239,7 +287,10 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
                 Ok(TicketState::Done(outcome)) => return Ok(outcome),
                 Ok(TicketState::Queued) | Err(RelayError::Unavailable | RelayError::Unreachable) => {}
                 Err(RelayError::NotFound) => return Ok(RelayOutcome::Unknown),
-                Err(e) => return Err(relay_error(e)),
+                Err(e) => {
+                    self.note_rate_limit(e);
+                    return Err(relay_error(e));
+                }
             }
             self.sleep(self.d.config.pacing.poll).await;
         }

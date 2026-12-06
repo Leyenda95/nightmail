@@ -2,7 +2,7 @@
 // doubles (parse, payer, clock): no network, no timers.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_RELAYER_LIMITS, MAX_TX_BYTES, Relayer, type RelayerDeps } from '../src/relayer/relayer.ts';
+import { DEFAULT_RELAYER_LIMITS, MAX_TX_BYTES, Relayer, refusalText, type RelayerDeps } from '../src/relayer/relayer.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 
 const REGISTRY = 'ab'.repeat(32);
@@ -25,7 +25,7 @@ function fakeParse(clock: { now: number }, parsed: number[], freed: number[]) {
     const ttlMin = bytes[0] === 0xbb ? 5 : bytes[0] === 0xb4 ? 34 : 30;
     const hex = Buffer.from(bytes).toString('hex');
     if (!ttls.has(hex)) ttls.set(hex, clock.now + ttlMin * MIN);
-    return {
+    const tx = {
       intents: new Map([[1, { actions: [{ address: REGISTRY, entryPoint, fallibleTranscript: undefined }], ttl: new Date(ttls.get(hex)!) }]]),
       identifiers: () => {
         if (bytes[0] === 0xcc) throw new Error('no identifiers');
@@ -33,6 +33,7 @@ function fakeParse(clock: { now: number }, parsed: number[], freed: number[]) {
       },
       free: () => { freed.push(bytes[1] ?? -1); },
     };
+    return { tx, stage: 'Unbound' as const };
   };
 }
 const tx = (n: number, first = 0xaa, ...rest: number[]) => Buffer.from([first, n, ...rest]).toString('hex');
@@ -84,22 +85,40 @@ const RATE_LIMITED = { error: 'rate-limited', retryAfterS: 3600 };
 const BAD_TTL = { error: 'not-relayable', reason: 'bad-ttl' };
 const BUSY = { error: 'busy', retryAfterS: 60 };
 
-test('relayer: default limits (provisional) and a 32 KiB maximum size', () => {
-  assert.deepEqual(DEFAULT_RELAYER_LIMITS, { perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100 });
-  assert.equal(MAX_TX_BYTES, 32 * 1024);
+test('relayer: default limits (provisional) and a 64 KiB maximum size (a purchase; 32 KiB for the rest)', () => {
+  assert.deepEqual(DEFAULT_RELAYER_LIMITS, { perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100, mintsPerIpPerHour: 3 });
+  assert.equal(MAX_TX_BYTES, 64 * 1024);
 });
 
-test('relayer: malformed hex (uppercase, odd, not hex, empty, > 32 KiB) → bad-request, without deserializing', () => {
+test('relayer: malformed hex (uppercase, odd, not hex, empty, > 64 KiB) → bad-request, without deserializing', () => {
   const { relayer, parsed } = setup();
-  for (const bad of ['AA01', 'aa0', 'zz', '', 'aa'.repeat(32 * 1024 + 1)]) {
+  for (const bad of ['AA01', 'aa0', 'zz', '', 'aa'.repeat(64 * 1024 + 1)]) {
     assert.deepEqual(relayer.submit(bad, 'k'), { error: 'bad-request' }, bad.slice(0, 8));
   }
   assert.deepEqual(parsed, []);
 });
 
-test('relayer: exactly 32 KiB is accepted when parsing', () => {
+test('relayer: a plain call of exactly 32 KiB is accepted; one byte more is too-large (only a purchase may be bigger)', () => {
   const { relayer } = setup();
   assert.ok('ticket' in relayer.submit('aa'.repeat(32 * 1024), 'k'));
+  assert.deepEqual(relayer.submit(`aa02${'00'.repeat(32 * 1024 - 1)}`, 'k'), { error: 'not-relayable', reason: 'too-large' });
+});
+
+test('relayer: the parsed stage and the token reach the checks (a sealed plain call is wrong-stage; a mint needs a token)', () => {
+  const sealed = setup({ parse: (b: Uint8Array) => ({ ...fakeParse({ now: T0 }, [], [])(b), stage: 'Finalized' as const }) });
+  assert.deepEqual(sealed.relayer.submit(tx(1), 'k'), { error: 'not-relayable', reason: 'wrong-stage' });
+  const TOKEN = { address: 'cd'.repeat(32), color: 'ef'.repeat(32) };
+  const mintTx = (b: Uint8Array) => ({
+    tx: {
+      intents: new Map([[1, { actions: [{ address: TOKEN.address, entryPoint: 'mint', fallibleTranscript: undefined }], ttl: new Date(T0 + 30 * MIN) }]]),
+      guaranteedOffer: { inputs: [], outputs: [{ contractAddress: undefined }], transients: [], deltas: new Map([[TOKEN.color, -100n]]) },
+      imbalances: () => new Map([[{ tag: 'shielded', raw: TOKEN.color }, 0n]]),
+      identifiers: () => [`mint-${b[1]}`],
+    },
+    stage: 'Finalized' as const,
+  });
+  assert.deepEqual(setup({ parse: mintTx }).relayer.submit(tx(1), 'k'), { error: 'not-relayable', reason: 'wrong-contract' }, 'no token: mainnet');
+  assert.ok('ticket' in setup({ parse: mintTx, token: TOKEN }).relayer.submit(tx(1), 'k'), 'with the test token');
 });
 
 test('relayer: parse throws → invalid-tx, checkRelayable rejects → not-relayable with the reason (also bad-ttl)', () => {
@@ -347,6 +366,65 @@ test('relayer: per-client and global limit (only accepted ones count) and it res
   assert.ok('ticket' in relayer.submit(tx(5), 'c'));
 });
 
+// The payer's mint DUST cap is shared by everyone, so one client may only mint a few
+// times per hour. First byte 77 is a valid test-token mint; anything else is fakeParse's plain call.
+const TOKEN = { address: 'cd'.repeat(32), color: 'ef'.repeat(32) };
+function mintSetup(over: Over = {}, reply: Reply | (() => Reply) = INCLUDED) {
+  const clock = { now: T0 };
+  const plain = fakeParse(clock, [], []);
+  const parse = (b: Uint8Array) => (b[0] !== 0x77 ? plain(b) : {
+    tx: {
+      intents: new Map([[1, { actions: [{ address: TOKEN.address, entryPoint: 'mint', fallibleTranscript: undefined }], ttl: new Date(clock.now + 30 * MIN) }]]),
+      guaranteedOffer: { inputs: [], outputs: [{ contractAddress: undefined }], transients: [], deltas: new Map([[TOKEN.color, -100n]]) },
+      imbalances: () => new Map([[{ tag: 'shielded', raw: TOKEN.color }, 0n]]),
+      identifiers: () => [`mint-${b[1]}`],
+    },
+    stage: 'Finalized' as const,
+  });
+  return { ...setup({ token: TOKEN, parse, now: () => clock.now, ...over }, reply), clock };
+}
+const mint = (n: number) => tx(n, 0x77);
+
+test('relayer D: 3 mints per client and hour by default; the 4th is rate-limited until its oldest mint frees', async () => {
+  const { relayer, clock } = mintSetup();
+  for (const n of [1, 2, 3]) {
+    assert.ok('ticket' in relayer.submit(mint(n), 'a'), `mint ${n}`);
+    await flush();
+    clock.now += 10 * MIN;
+  }
+  assert.deepEqual(relayer.submit(mint(4), 'a'), { error: 'rate-limited', retryAfterS: 30 * 60, limit: 'mint' }, 'the first mint frees in 30 min');
+  assert.equal(refusalText({ error: 'rate-limited', retryAfterS: 30 * 60, limit: 'mint' }), 'rate-limited, mints (retry in 1800 s)');
+  assert.ok('ticket' in relayer.submit(tx(5), 'a'), 'plain calls are not mints');
+  assert.ok('ticket' in relayer.submit(mint(6), 'b'), 'other clients still mint');
+  await flush();
+  clock.now += 30 * MIN;
+  assert.ok('ticket' in relayer.submit(mint(7), 'a'), 'an hour after the first mint, one more');
+});
+
+test('relayer D: mints also count against the per-client quota; a mint never sent (busy) is refunded', async () => {
+  const counted = mintSetup({ limits: { perIpPerHour: 2 } });
+  assert.ok('ticket' in counted.relayer.submit(mint(1), 'a'));
+  await flush();
+  assert.ok('ticket' in counted.relayer.submit(tx(2), 'a'));
+  await flush();
+  assert.deepEqual(counted.relayer.submit(mint(3), 'a'), RATE_LIMITED, 'the shared quota: not marked as the mint cap');
+
+  // Over both caps, the shared quota answers (unmarked): the client must hold back everything, not only its mints.
+  const both = mintSetup({ limits: { perIpPerHour: 1, mintsPerIpPerHour: 1 } });
+  assert.ok('ticket' in both.relayer.submit(mint(1), 'a'));
+  await flush();
+  assert.deepEqual(both.relayer.submit(mint(2), 'a'), RATE_LIMITED);
+
+  let busy = true;
+  const refunded = mintSetup({ limits: { mintsPerIpPerHour: 1 } }, () => (busy ? { status: 503, body: { error: 'queue-full', retryAfterS: 30 } } : INCLUDED));
+  assert.ok('ticket' in refunded.relayer.submit(mint(1), 'a'));
+  await flush();
+  busy = false;
+  assert.ok('ticket' in refunded.relayer.submit(mint(2), 'a'), 'the busy mint did not use the quota');
+  await flush();
+  assert.deepEqual(refunded.relayer.submit(mint(3), 'a'), { error: 'rate-limited', retryAfterS: 3600, limit: 'mint' });
+});
+
 // Deserializing (WASM, synchronous) is the expensive part, so attempts are limited per client before it,
 // whether or not they count afterwards.
 test('relayer: attempts per client and hour before deserializing (invalid ones too), then rate-limited without parse', () => {
@@ -460,11 +538,25 @@ test('relayer: the provisional strike is returned if the result is not a rejecti
 });
 
 test('relayer: a refused from the payer counts as a rejection (strike, and returns the global quota)', async () => {
-  const { relayer } = setup({ limits: { faultsPerIpPerHour: 1, globalPerHour: 1 } }, { status: 422, body: { error: 'fee-over-cap' } });
+  const { relayer } = setup({ limits: { faultsPerIpPerHour: 1, globalPerHour: 1 } }, { status: 422, body: { error: 'not-relayable' } });
   relayer.submit(tx(1), 'a');
   await flush();
   assert.deepEqual(relayer.submit(tx(2), 'a'), RATE_LIMITED, 'falta');
   assert.ok('ticket' in relayer.submit(tx(3), 'b'), 'the global quota was returned');
+});
+
+test('relayer: the payer\'s fee-over-cap is the operator\'s limit: no fault, nothing in `rejected`, quotas returned', async () => {
+  const { relayer } = setup(
+    { limits: { faultsPerIpPerHour: 1, rejectedPerHour: 1, perIpPerHour: 1, globalPerHour: 1 } },
+    { status: 422, body: { error: 'fee-over-cap' } },
+  );
+  const first = ticketOf(relayer.submit(tx(1), 'a'));
+  await flush();
+  assert.deepEqual(relayer.status(first), { state: 'done', outcome: 'refused', error: 'fee-over-cap' });
+  const second = relayer.submit(tx(2), 'a');
+  assert.ok('ticket' in second, 'no fault and the client quota returned');
+  await flush();
+  assert.ok('ticket' in relayer.submit(tx(3), 'b'), 'the global quota returned and the global rejected counter untouched');
 });
 
 // With the payer stopped or out of DUST, a retry must not consume quota when nothing was sent.

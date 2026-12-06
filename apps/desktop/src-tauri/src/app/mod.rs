@@ -33,7 +33,7 @@ use crate::mail::parser::{Breaker, parse_once};
 use crate::mail::send::Outbox;
 use crate::mail::sync::{MailSync, SyncTarget};
 use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
-use crate::orchestrator::ports::{IssuerError, SystemEnv};
+use crate::orchestrator::ports::SystemEnv;
 use crate::orchestrator::sidecar::SidecarChain;
 use crate::orchestrator::{
     AddressView, BACKGROUND_OP, BonoInfo, BusyKind, Deps, NameCheck, OrchError, OrchEvent, Orchestrator, OrchestratorConfig, PendingSlot,
@@ -44,27 +44,13 @@ use crate::store::{BonoStatus, LocalStore, SlotStatus, StoreScope};
 use crate::supervisor::SidecarSupervisor;
 use crate::transport::Transport;
 pub use config::AppConfig;
+use config::TestToken;
+use crate::protocol::WalletBalance;
 pub use send::{SentDetail, SentQuery, SentView};
 pub use views::*;
 
 pub type RealOrchestrator = Orchestrator<SidecarChain, HttpIssuer, HttpRelayer>;
 
-/// A test NIGHT request error, in the words the UI already has: already sent to this address, wait (with the time),
-/// the server cannot serve it, or it does not answer.
-fn night_error(error: IssuerError) -> AppError {
-    match error {
-        IssuerError::IdConflict => AppError::Core(CoreError::NightAlreadyRequested),
-        IssuerError::RateLimited { retry_after_s } => AppError::Orch(OrchError::RateLimited { retry_after_s }),
-        IssuerError::Unreachable => AppError::Orch(OrchError::ServerUnreachable),
-        IssuerError::BadConfig => AppError::Core(CoreError::BadConfig),
-        IssuerError::Busy { .. }
-        | IssuerError::Unavailable
-        | IssuerError::NotFound
-        | IssuerError::BadResponse
-        | IssuerError::CaptchaFailed
-        | IssuerError::PaymentFailed => AppError::Orch(OrchError::ServiceUnavailable),
-    }
-}
 pub type EventSink = Arc<dyn Fn(AppEvent) + Send + Sync>;
 pub type Result<T> = std::result::Result<T, AppError>;
 
@@ -688,10 +674,8 @@ fn app_event(event: OrchEvent) -> Option<AppEvent> {
     })
 }
 
-/// When a session opens (unlock, a new profile or a restored one), the wallet syncs in the background, so it is ready
-/// by the time the user pays (from cold it can take most of an hour); the UI shows its percentage. Once synced, if it
-/// holds unregistered NIGHT it is registered for DUST right away even if the wallet page is never opened, so the first
-/// payment does not wait the ~15-30 min for fee DUST. The wallet is closed afterwards (or once the registration ends).
+/// When a session opens (unlock, a new profile or a restored one), the wallet (shielded only) syncs in the
+/// background, so it is ready by the time the user pays; the UI shows its percentage. The wallet is closed afterwards.
 /// Once per session: without Midnight (no contract or issuer key yet, or no sidecar) it does nothing and says nothing,
 /// and it is not repeated until the next session or a wallet view.
 async fn wallet_at_open(session: Arc<Session>) {
@@ -700,11 +684,20 @@ async fn wallet_at_open(session: Arc<Session>) {
     let syncing = Progress::WalletSyncing { percent: None };
     let _ = session.events.send(OrchEvent::Progress(ProgressEvent { op: BACKGROUND_OP, progress: syncing }));
     let ended = BackgroundSyncEnd(Arc::clone(&session));
-    let checked = logged("wallet_at_open", BACKGROUND_OP, orch.check_dust()).await;
-    drop(ended);
-    if let Ok(Some(claim)) = checked {
-        session.setup_dust(&orch, claim);
+    let synced = logged("wallet_at_open", BACKGROUND_OP, orch.sync_at_open()).await;
+    if let Some(event) = background_wallet(&synced, session.config.test_token.as_ref())
+        && !*session.stop.borrow()
+    {
+        (session.sink)(event);
     }
+    drop(ended);
+}
+
+/// What the UI is told of a finished background sync: the balance it synced to (as the wallet view shows it), so the
+/// wallet card fills in by itself. Nothing if it failed: the card keeps its button to read the wallet.
+fn background_wallet(synced: &std::result::Result<WalletBalance, OrchError>, token: Option<&TestToken>) -> Option<AppEvent> {
+    let balance = synced.as_ref().ok()?;
+    Some(AppEvent::WalletBackgroundSynced { wallet: WalletView::build(balance, token) })
 }
 
 /// Tells the UI that the background wallet sync ended (`Ended(BACKGROUND_OP)`) when dropped: at its normal end, and
@@ -994,69 +987,22 @@ impl Session {
         Ok(logged("pay_shielded", op, orch.pay_shielded(&amount)).await?)
     }
 
-    /// The payment wallet (opens, syncs and closes; may be slow the first time). If it holds unregistered NIGHT, it
-    /// is registered for DUST in a session task (not an operation in flight: locking or exiting cuts it off and it is
-    /// retried next session) and the UI is notified when done (`WalletChanged`).
+    /// The payment wallet (opens, syncs and closes; may be slow the first time): the shielded token it holds.
     pub async fn wallet(&self, op: u64) -> Result<WalletView> {
         let _op = self.enter()?;
         let orch = self.orchestrator().await?;
-        let (mut snapshot, setup) = logged("wallet", op, orch.wallet_snapshot()).await?;
-        if let Some(claim) = setup {
-            self.setup_dust(&orch, claim);
-        }
-        // Only an address of this profile's network is shown (never one from another network).
-        snapshot.unshielded_address = self.config.network.own_address(snapshot.unshielded_address.take());
-        Ok(WalletView::build(snapshot, self.config.test_token.as_ref(), self.config.network.spec().night_faucet))
+        let balance = logged("wallet", op, orch.wallet_balance()).await?;
+        Ok(WalletView::build(&balance, self.config.test_token.as_ref()))
     }
 
-    /// Starts the claimed background registration and notifies when done (`WalletChanged`).
-    fn setup_dust(&self, orch: &Arc<RealOrchestrator>, claim: crate::orchestrator::DustClaim) {
-        let (sink, orch) = (Arc::clone(&self.sink), Arc::clone(orch));
-        self.spawn(async move {
-            orch.setup_dust(claim).await;
-            sink(AppEvent::WalletChanged);
-        });
-    }
-
-    /// TestToken faucet (test networks only): mints the current price, just enough for a paid plan.
+    /// TestToken faucet (test networks only): mints the current price, just enough for a paid plan. The mint is sealed
+    /// by the wallet and its fee paid by the relayer's payer, like the purchase.
     pub async fn faucet(&self, op: u64) -> Result<()> {
         let _op = self.enter()?;
         let token = self.config.test_token.clone().ok_or(AppError::Core(CoreError::NoTestToken))?;
         let orch = self.orchestrator().await?;
         let price = orch.current_price().await?;
         Ok(logged("faucet", op, orch.faucet(&token.address, &price)).await?)
-    }
-
-    /// Test NIGHT (local devnet only) for this profile's own unshielded address: the server's faucet accepts it and
-    /// sends it in the background, so this returns before it arrives (the UI re-reads the wallet until it does). The
-    /// address is the one the wallet gave when last opened; if this session has none yet, the wallet is opened for it
-    /// under the same operation `op` (its progress shows, as when reading the wallet).
-    pub async fn request_night(&self, op: u64) -> Result<()> {
-        let _op = self.enter()?;
-        if !self.config.network.spec().night_faucet {
-            return Err(AppError::Core(CoreError::NoTestToken));
-        }
-        let orch = self.orchestrator().await?;
-        logged("request_night", op, async {
-            let address = match orch.known_wallet_address() {
-                Some(address) => address,
-                None => {
-                    let (snapshot, setup) = orch.wallet_snapshot().await?;
-                    if let Some(claim) = setup {
-                        self.setup_dust(&orch, claim);
-                    }
-                    snapshot.unshielded_address.ok_or(AppError::Core(CoreError::Internal))?
-                }
-            };
-            // The server only gives test NIGHT to an address of this network (the local one).
-            if !self.config.network.owns_address(&address) {
-                return Err(AppError::Core(CoreError::Internal));
-            }
-            orch.emit(Progress::RequestingNight);
-            let issuer = HttpIssuer::new(Arc::clone(&self.transport), self.config.issuer.clone());
-            issuer.request_night(&address).await.map_err(night_error)
-        })
-        .await
     }
 
     pub async fn addresses(&self) -> Result<Vec<AddressView>> {

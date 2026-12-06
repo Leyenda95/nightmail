@@ -16,12 +16,12 @@ pub(crate) mod bonos;
 pub(crate) mod chain;
 mod confirm;
 mod directory;
-mod dust;
 pub mod http;
 pub mod ports;
 mod prove;
 mod resume;
 mod settle;
+mod share;
 pub mod sidecar;
 mod types;
 mod wallet;
@@ -48,13 +48,11 @@ pub use addresses::sync_target;
 #[allow(unused_imports)]
 pub use bonos::BonoInfo;
 pub use confirm::ConfirmReport;
-pub use dust::{DustClaim, DustSetup};
 pub(crate) use bonos::NO_EXPIRY;
 #[allow(unused_imports)]
 pub use resume::{PendingSlot, ResumeReport, RetryHint, ServerParts, SlotFailure};
 #[allow(unused_imports)]
 pub use types::{AddressView, BACKGROUND_OP, BusyKind, OrchError, OrchEvent, Progress, ProgressEvent, SlotId, logged, tracked};
-pub use wallet::WalletSnapshot;
 
 /// Sidecar methods the orchestrator needs.
 const REQUIRED_METHODS: &[&str] = &[
@@ -66,9 +64,9 @@ const REQUIRED_METHODS: &[&str] = &[
     "wallet.open",
     "wallet.close",
     "wallet.sync",
-    "wallet.registerDust",
     "wallet.faucet",
     "wallet.buyBono",
+    "wallet.releasePurchase",
 ];
 
 /// Proof cap per slot and operation (reserve or reveal) before the slot is paused. Counts every distinct proof the
@@ -102,12 +100,9 @@ pub struct RetryPolicy {
     /// Consecutive `busy` answers from the relayer or Issuer, and the maximum wait for each.
     pub max_busy: u32,
     pub max_busy_wait: Duration,
-    /// `wallet.buyBono` calls with the same `id` before leaving it "pending".
+    /// Unknown outcomes of `wallet.buyBono` (or of the relay of what it sealed) with the same `id` before leaving it
+    /// "pending".
     pub max_buy_calls: u32,
-    /// Waits for DUST to cover the fee (`INSUFFICIENT_FUNDS dust`, a safe rejection: nothing was sent) in a payment or
-    /// faucet call, and the length of each. Freshly registered NIGHT takes ~1 min on the devnet.
-    pub dust_waits: u32,
-    pub dust_wait: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -126,8 +121,6 @@ impl Default for RetryPolicy {
             max_busy: 5,
             max_busy_wait: Duration::from_secs(300),
             max_buy_calls: 3,
-            dust_waits: 18,
-            dust_wait: Duration::from_secs(10),
         }
     }
 }
@@ -211,15 +204,14 @@ pub struct Orchestrator<C, I, R> {
     /// What the operation holding `bono_ops` is (a [`BusyKind`] as `u8`, set by `bono_lock`). Back to `Payment`, the
     /// cautious answer, before the lock is let go.
     pub(crate) bono_kind: std::sync::atomic::AtomicU8,
-    /// A `wallet.buyBono` may still be running in the sidecar (deadline or closed channel): do not close the wallet.
-    pub(crate) wallet_in_flight: std::sync::atomic::AtomicBool,
-    /// The sidecar wallet, shared between the foreground and the background DUST registration (`dust`).
-    pub(crate) wallet_share: dust::WalletShare,
-    /// Unshielded wallet address, saved when opening it (`wallet.open` does not return it if already open).
-    pub(crate) wallet_address: std::sync::Mutex<Option<String>>,
+    /// The sidecar wallet, shared between the foreground and the background sync at session open (`share`).
+    pub(crate) wallet_share: share::WalletShare,
     /// Unix time before which the relayer asked us not to come back (429): until then nothing is proved or sent, so
     /// no slot attempt is spent. In memory only.
     pub(crate) relay_not_before: std::sync::atomic::AtomicI64,
+    /// The same for test-token mints only (the relayer's per-client mint cap, a 429 marked `limit: "mint"`): payments
+    /// and addresses are not held back by it. In memory only.
+    pub(crate) mint_not_before: std::sync::atomic::AtomicI64,
     /// The slot [`Orchestrator::drive`] is working on right now (one at a time, under `ops`): `pending_slots` marks it
     /// as running so the UI does not offer to retry or abandon it meanwhile. In memory only.
     pub(crate) driving: std::sync::Mutex<Option<crate::store::SlotKey>>,
@@ -258,10 +250,9 @@ impl<C: ports::Chain, I: ports::Issuer, R: ports::Relayer> Orchestrator<C, I, R>
             directory: Default::default(),
             bono_ops: tokio::sync::Mutex::new(()),
             bono_kind: std::sync::atomic::AtomicU8::new(BusyKind::Payment as u8),
-            wallet_in_flight: Default::default(),
             wallet_share: Default::default(),
-            wallet_address: Default::default(),
             relay_not_before: Default::default(),
+            mint_not_before: Default::default(),
             driving: Default::default(),
             stuck: Default::default(),
             refused: Default::default(),

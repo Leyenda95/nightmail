@@ -1,6 +1,6 @@
 {
   "name": "nightmail",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "private": true,
   "description": "Private email provider on Midnight: not even the operator knows which addresses are yours",
   "type": "module",

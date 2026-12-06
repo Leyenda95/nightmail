@@ -1,10 +1,18 @@
 // Payer process limits. The defaults are provisional: a NightMailRegistry transaction costs ~0.4 DUST
 // (measured on devnet), so 100 DUST/h is about 250 client transactions per hour and 50 DUST/h about
-// 125 bonos per hour.
+// 125 bonos per hour. Sponsored purchases (buyBono, 0.53-0.81 DUST measured, up to ~1.05 estimated) and test-token
+// mints (0.33 DUST) have caps of their own: 50 DUST/h is 50 to 95 purchases
+// per hour, 10 DUST/h about 30 mints (mints are free for the user, hence the lower cap).
 //
 // Environment variables (optional, whole DUST):
-//   NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR   hard cap on what `relay` pays per hour
-//   NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR   hard cap on what `issue` pays per hour
+//   NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR      hard cap on what `relay` pays per hour for plain calls (mailbox, alias)
+//   NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR   hard cap on what `relay` pays per hour for purchases (buyBono)
+//   NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR       hard cap on what `relay` pays per hour for test-token mints
+//   NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR      hard cap on what `issue` pays per hour
+//   NIGHTMAIL_PAYER_CALL_MAX_FEE             most one plain call may cost (DUST, up to 3 decimals; default 2)
+//   NIGHTMAIL_PAYER_PURCHASE_MAX_FEE         most one purchase may cost (default 2)
+//   NIGHTMAIL_PAYER_MINT_MAX_FEE             most one test-token mint may cost (default 1)
+//                                            (defaults: DEFAULT_MAX_FEE in payer.ts, with the measurements; "0" pays none of that kind)
 //   NIGHTMAIL_PAYER_MAX_QUEUE             running plus waiting operations (1-10000)
 //   NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER    1 or unset: answer guaranteed-only relays once in a block, before
 //                                         finality (payer.ts), ~13 s sooner. 0: only once final. The app
@@ -22,6 +30,8 @@ export const DUST_UNIT = 10n ** 15n;
 export const DEFAULT_PAYER_LIMITS: PayerLimits = {
   relayDustPerHour: 100n * DUST_UNIT,
   issueDustPerHour: 50n * DUST_UNIT,
+  purchaseDustPerHour: 50n * DUST_UNIT,
+  mintDustPerHour: 10n * DUST_UNIT,
   maxQueue: 32,
   earlyRelayAnswer: true,
 };
@@ -42,6 +52,15 @@ function unsigned(env: Record<string, string | undefined>, name: string): bigint
   return BigInt(value);
 }
 
+/** DUST amount with up to 3 decimals ("1", "0.5"), in base units; anything else is a config error. */
+function dustAmount(env: Record<string, string | undefined>, name: string): bigint | undefined {
+  const value = env[name];
+  if (value === undefined) return undefined;
+  const m = /^(0|[1-9][0-9]{0,8})(?:\.([0-9]{1,3}))?$/.exec(value);
+  if (!m) throw new Error(`${name} must be a DUST amount with at most 3 decimals`);
+  return BigInt(m[1]) * DUST_UNIT + BigInt((m[2] ?? '').padEnd(3, '0')) * (DUST_UNIT / 1000n);
+}
+
 /** NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER alone, for the mail server (which does not use the other payer limits). */
 export function loadEarlyRelayAnswer(env: Record<string, string | undefined> = process.env): boolean {
   return flag(env, 'NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER') ?? DEFAULT_PAYER_LIMITS.earlyRelayAnswer!;
@@ -57,6 +76,14 @@ export function loadPayerLimits(env: Record<string, string | undefined> = proces
   return {
     relayDustPerHour: dust('NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR', DEFAULT_PAYER_LIMITS.relayDustPerHour),
     issueDustPerHour: dust('NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR', DEFAULT_PAYER_LIMITS.issueDustPerHour),
+    purchaseDustPerHour: dust('NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR', DEFAULT_PAYER_LIMITS.purchaseDustPerHour!),
+    mintDustPerHour: dust('NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR', DEFAULT_PAYER_LIMITS.mintDustPerHour!),
+    // Only those set; the rest keep payer.ts's DEFAULT_MAX_FEE. '0' switches that kind off (every fee is over it).
+    maxFeePerTx: Object.fromEntries(
+      (['call', 'purchase', 'mint'] as const)
+        .map((kind) => [kind, dustAmount(env, `NIGHTMAIL_PAYER_${kind.toUpperCase()}_MAX_FEE`)] as const)
+        .filter(([, fee]) => fee !== undefined),
+    ),
     maxQueue: Number(maxQueue),
     earlyRelayAnswer: loadEarlyRelayAnswer(env),
   };

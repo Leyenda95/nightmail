@@ -51,7 +51,7 @@ Check 'dust below 1' ((ConvertTo-WholeDust '999999999999999') -eq 0)
 
 # ---- Payer /health (JSON as the payer serves it) ----
 $started = $now.AddHours(-2)
-$h = '{"ready":true,"dustCoins":12,"dustBalance":"4321000000000000000","queueLength":3,"lostFees":{"count":0,"dust":"0","byCause":{}},"dustSpentLastHour":{"relay":"0","issue":"0"},"dustCapPerHour":{"relay":"100000000000000000","issue":"50000000000000000"},"issuesInFlight":0,"earlyAnswersWrong":0,"earlyAnswersUnconfirmed":0,"contract":null}' | ConvertFrom-Json
+$h = '{"ready":true,"dustCoins":12,"dustBalance":"4321000000000000000","queueLength":3,"lostFees":{"count":0,"dust":"0","byCause":{}},"dustSpentLastHour":{"relay":"0","purchase":"0","mint":"0","issue":"0"},"dustCapPerHour":{"relay":"100000000000000000","purchase":"50000000000000000","mint":"10000000000000000","issue":"50000000000000000"},"issuesInFlight":0,"earlyAnswersWrong":0,"earlyAnswersUnconfirmed":0,"contract":null}' | ConvertFrom-Json
 $a = Keep (Get-PayerAlerts $h $started $now)
 Check 'dust low warning' ($a.Count -eq 1 -and $a[0].Key -eq 'dust-low' -and $a[0].Text -match '4\.321')
 $h.dustBalance = '900000000000000000'

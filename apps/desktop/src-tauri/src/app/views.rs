@@ -11,7 +11,8 @@ use crate::mail::parser::ParsedMessage;
 use crate::mail::parser::inline::InlineImage;
 use crate::mail::sync::SyncReport;
 use super::config::TestToken;
-use crate::orchestrator::{BusyKind, DustSetup, OrchError, ProgressEvent, ResumeReport, WalletSnapshot, slot_limit};
+use crate::orchestrator::{BusyKind, OrchError, ProgressEvent, ResumeReport, slot_limit};
+use crate::protocol::WalletBalance;
 use crate::store::{
     Address, BonoLeaf, BonoStatus, LostAddress, MessageFilter, MessageFlags, MessageSummary, Plan, SlotKind,
 };
@@ -61,8 +62,6 @@ pub enum CoreError {
     RecoveryPending,
     /// This network has no test token, so there is no faucet.
     NoTestToken,
-    /// The server already sent test NIGHT to this wallet's address (once per address).
-    NightAlreadyRequested,
     Internal,
 }
 
@@ -277,58 +276,22 @@ impl PlanView {
     }
 }
 
-/// The embedded payment wallet, for the UI. Amounts in base units as decimal strings (they do not fit in a
-/// `number`). `Debug` omits the address.
-#[derive(Clone, PartialEq, Eq, Serialize, TS)]
+/// The embedded payment wallet, for the UI: shielded only (the fees are paid by our sponsor, so there is no NIGHT or
+/// DUST to show). Amounts in base units as decimal strings (they do not fit in a `number`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../desktop/src/bindings/")]
 pub struct WalletView {
-    /// Unshielded address (Bech32m) to send NIGHT to; `null` if it cannot be known right now.
-    pub unshielded_address: Option<String>,
-    pub night: String,
-    /// DUST balance in Specks (1 DUST = 10^15 Specks), computed when reading the wallet since DUST accrues
-    /// continuously.
-    pub dust: String,
-    /// There are DUST coins to pay fees with.
-    pub dust_ready: bool,
     /// Payment token balance (`"0"` with no test token or no balance).
     pub token: String,
     /// This network has a TestToken faucet.
     pub faucet: bool,
-    /// The NightMail server of this network gives out test NIGHT (local devnet only, `request_night`).
-    pub night_faucet: bool,
-    /// The background registration of NIGHT for DUST generation that the app does on its own.
-    pub dust_setup: DustSetup,
-}
-
-impl std::fmt::Debug for WalletView {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WalletView")
-            .field("night", &self.night)
-            .field("dust", &self.dust)
-            .field("dust_ready", &self.dust_ready)
-            .field("token", &self.token)
-            .field("faucet", &self.faucet)
-            .field("night_faucet", &self.night_faucet)
-            .field("dust_setup", &self.dust_setup)
-            .finish_non_exhaustive()
-    }
 }
 
 impl WalletView {
-    pub fn build(snapshot: WalletSnapshot, token: Option<&TestToken>, night_faucet: bool) -> Self {
-        let balance = snapshot.balance;
+    pub fn build(balance: &WalletBalance, token: Option<&TestToken>) -> Self {
         let amount = token.and_then(|t| balance.tokens.iter().find(|b| b.color.eq_ignore_ascii_case(&t.color)));
-        Self {
-            unshielded_address: snapshot.unshielded_address,
-            night: balance.night,
-            dust: balance.dust,
-            dust_ready: balance.dust_coins > 0,
-            token: amount.map_or_else(|| "0".into(), |b| b.amount.clone()),
-            faucet: token.is_some(),
-            night_faucet,
-            dust_setup: snapshot.dust_setup,
-        }
+        Self { token: amount.map_or_else(|| "0".into(), |b| b.amount.clone()), faucet: token.is_some() }
     }
 }
 
@@ -673,13 +636,14 @@ pub enum AppEvent {
     /// The address list changed (one was abandoned, or one shown as created never reached the chain): re-read
     /// addresses, plan, messages and the lost addresses.
     AddressesChanged,
-    /// The background NIGHT-for-DUST registration finished: the wallet on screen is stale.
-    WalletChanged,
     /// The wallet sync started in the background when the session opened is running: `percent` (0-100) once the
     /// sidecar knows it. Apart from the operations the UI starts (`Progress`).
     WalletBackgroundSync { percent: Option<u8> },
     /// That background sync ended (synced or failed): nothing of it is shown any more.
     WalletBackgroundSyncEnded,
+    /// That background sync finished well: the balance it read, shown without pressing a button. Sent before
+    /// `WalletBackgroundSyncEnded`, and not when it failed.
+    WalletBackgroundSynced { wallet: WalletView },
 }
 
 #[cfg(test)]
@@ -695,35 +659,13 @@ mod tests {
             TokenBalance { color: "ff".into(), amount: "7".into() },
             TokenBalance { color: "C0".into(), amount: "100".into() },
         ];
-        let balance = WalletBalance {
-            synced: true,
-            night: "5000000000".into(),
-            unregistered_night: "5000000000".into(),
-            dust: "9".into(),
-            dust_coins: 1,
-            tokens,
-        };
-        let snapshot =
-            WalletSnapshot { unshielded_address: Some("mn_addr".into()), balance, dust_setup: DustSetup::Activating };
-        let view = WalletView::build(snapshot.clone(), Some(&token), true);
-        let expected = WalletView {
-            unshielded_address: Some("mn_addr".into()),
-            night: "5000000000".into(),
-            dust: "9".into(),
-            dust_ready: true,
-            token: "100".into(),
-            faucet: true,
-            night_faucet: true,
-            dust_setup: DustSetup::Activating,
-        };
-        assert_eq!(view, expected);
-        let without = WalletView::build(snapshot.clone(), None, false);
-        assert_eq!((without.token.as_str(), without.faucet, without.night_faucet), ("0", false, false));
-        let mut empty = snapshot;
-        empty.balance.dust_coins = 0;
-        empty.balance.tokens.clear();
-        let view = WalletView::build(empty, Some(&token), false);
-        assert_eq!((view.token.as_str(), view.dust_ready), ("0", false));
+        let mut balance = WalletBalance { synced: true, tokens };
+        let view = WalletView::build(&balance, Some(&token));
+        assert_eq!(view, WalletView { token: "100".into(), faucet: true });
+        let without = WalletView::build(&balance, None);
+        assert_eq!((without.token.as_str(), without.faucet), ("0", false));
+        balance.tokens.clear();
+        assert_eq!(WalletView::build(&balance, Some(&token)).token, "0");
     }
 
     fn leaf(n: u32, k: u32, plan: Plan, status: BonoStatus) -> BonoLeaf {

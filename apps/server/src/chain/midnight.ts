@@ -29,8 +29,12 @@ type TokenKind = 'dust' | 'shielded' | 'unshielded';
 /**
  * A proven, unbalanced, serialized transaction, ready for the wallet to pay for and submit.
  * `foreign`: built by someone else (relay); the wallet balances it but does not sign it (see balanceAndSign).
+ * `stage`: 'Finalized' if it came sealed (a client purchase or mint): the wallet can only add to it. Absent:
+ * 'Unbound' (proved, not sealed), as everything before.
  */
-export type Prepared = { bytes: Uint8Array; proveMs: number; kinds: TokenKind[]; result?: unknown; foreign?: boolean };
+export type Prepared = {
+  bytes: Uint8Array; proveMs: number; kinds: TokenKind[]; result?: unknown; foreign?: boolean; stage?: 'Unbound' | 'Finalized';
+};
 export type Outcome = {
   ok: boolean;
   /** SucceedEntirely, FailFallible…; 'rejected' if the node refused it; 'local-reject' if building it failed. */
@@ -104,8 +108,19 @@ export function memoryPrivateStateProvider() {
  * `foreign` (a client transaction) skips `signRecipe`, which would sign every unsigned unshielded input
  * with the operator key, whoever owns it (see relayable.ts). Paying DUST alone needs no signatures: a
  * DUST spend is authorized by its proof. Verified on the devnet.
+ * A sealed one ('Finalized', only ever foreign) goes through `balanceFinalizedTransaction`: the wallet merges its own
+ * DUST part next to it without touching it (4.0 rehearsal). Balancing it releases its
+ * bookings itself if it fails (`#releasingOnFailure`, wallet-sdk-facade 5.0.1).
  */
-async function balanceAndSign(wallet: OperatorWallet, bytes: Uint8Array, kinds: TokenKind[], ttl: Date, foreign = false): Promise<any> {
+async function balanceAndSign(
+  wallet: OperatorWallet, bytes: Uint8Array, kinds: TokenKind[], ttl: Date, foreign = false, stage: 'Unbound' | 'Finalized' = 'Unbound',
+): Promise<any> {
+  if (stage === 'Finalized') {
+    // Never signed, and never anything but DUST: whatever the caller asked, a sealed transaction is someone else's.
+    if (!foreign || kinds.length !== 1 || kinds[0] !== 'dust') throw new Error('a sealed transaction is only paid for with DUST, unsigned');
+    const sealed = wallet.facade.adoptTransaction(bytes, 'Finalized');
+    return wallet.facade.finalizeRecipe(await wallet.facade.balanceFinalizedTransaction(sealed, { ttl, tokenKindsToBalance: ['dust'] }));
+  }
   const handle = wallet.facade.adoptTransaction(bytes, 'Unbound');
   const recipe = await wallet.facade.balanceUnboundTransaction(handle, { ttl, tokenKindsToBalance: kinds });
   if (foreign) return wallet.facade.finalizeRecipe(recipe);
@@ -339,15 +354,23 @@ type BeforeSubmit = (finalized: unknown) => void | Promise<void>;
 export type OnInBlock = (ms: number) => void;
 
 /**
- * Releases the DUST reserved by a signed tx that will not be submitted; otherwise it stays reserved
- * until the tx expires. Returns the error to report.
+ * Releases the DUST reserved by a finalized tx that will not be submitted; otherwise it stays reserved for the network's
+ * DUST grace period (3 h on the devnet, `dustGracePeriodSeconds`), not just until the tx expires: the 4.0 rehearsal
+ * locked 4 operator coins that way. `facade.revertTransaction` releases every wallet's bookings (DUST included) and
+ * records the tx as reverted; if it fails, the DUST side is released on its own. Returns the error to report.
  */
 async function giveBack(wallet: OperatorWallet, finalized: unknown, cause: unknown): Promise<unknown> {
   try {
     await wallet.facade.revertTransaction(finalized as any, 'not submitted');
     return cause;
   } catch (e) {
-    return `${causes(cause)}; revert: ${causes(e)}`;
+    let dust = '';
+    try {
+      await wallet.facade.dust.revertTransaction(finalized as any);
+    } catch (d) {
+      dust = `; dust revert: ${causes(d)}`;
+    }
+    return `${causes(cause)}; revert: ${causes(e)}${dust}`;
   }
 }
 
@@ -449,19 +472,25 @@ export async function sendPrepared(
     ({ ok: false, status, proveMs: p.proveMs, blockMs: 0, bytes: p.bytes.length, error: causes(e) });
   let finalized: unknown;
   try {
-    finalized = await balanceAndSign(ctx.wallet, p.bytes, p.kinds, new Date(Date.now() + TTL_MS), p.foreign);
+    finalized = await balanceAndSign(ctx.wallet, p.bytes, p.kinds, new Date(Date.now() + TTL_MS), p.foreign, p.stage);
   } catch (e) {
-    return fail('balance-error', e);
+    return fail('balance-error', e); // the wallet released its bookings itself (see balanceAndSign)
   }
+  // From here on the DUST is booked: every way out that does not submit releases it (giveBack, releaseDust). Only a
+  // submission of unknown result keeps it, since that transaction may still land.
   try {
     await beforeSubmit(finalized);
   } catch (e) {
     return fail('record-error', await giveBack(ctx.wallet, finalized, e));
   }
   const t1 = performance.now();
-  const unwatch = onInBlock && ctx.wallet.inclusion
-    ? ctx.wallet.inclusion.watch(finalized as object, () => onInBlock(performance.now() - t1))
-    : () => {};
+  // The early answer is optional: if the watch cannot be set up, it goes on without it (the final answer still comes).
+  let unwatch = () => {};
+  try {
+    if (onInBlock && ctx.wallet.inclusion) unwatch = ctx.wallet.inclusion.watch(finalized as object, () => onInBlock(performance.now() - t1));
+  } catch {
+    unwatch = () => {};
+  }
   let txId: string;
   try {
     // The wallet waits for 'Finalized' on a subscription that is not recreated on reconnect: without a limit it might never return.

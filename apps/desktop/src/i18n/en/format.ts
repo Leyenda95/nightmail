@@ -18,10 +18,8 @@ export default {
   yesterday: 'Yesterday',
   dayMonth: (day: number, month: string): string => `${month} ${day}`,
   dayMonthYear: (day: number, month: string, year: number): string => `${month} ${day}, ${year}`,
-  // format.ts: figures. "1,234.56".
-  thousandsSeparator: ',',
+  // format.ts: figures. "1.5".
   decimalSeparator: '.',
-  rawUnits: (units: string): string => `${units} (units)`,
   percent: (n: number): string => `${n}%`,
   // format.ts: sender.
   unknownSender: '(unknown sender)',

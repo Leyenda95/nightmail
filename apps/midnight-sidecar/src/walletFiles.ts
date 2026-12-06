@@ -62,23 +62,39 @@ export function unseal(key: Uint8Array, name: string, sealed: string): unknown {
   }
 }
 
-/** SDK state (what each wallet's `serializeState` returns) and which wallet it belongs to. */
-export type SavedWallet = { address: string; shielded: string; unshielded: string; dust: string };
+/**
+ * The shielded wallet's state (what its `serializeState` returns) and whose it is: `owner` is the coin public key of
+ * the seed (hex). It names no NIGHT or DUST address.
+ */
+export type SavedWallet = { owner: string; shielded: string };
+/**
+ * The state saved before 0.3 (one per wallet of the facade; `address` was the NIGHT address). Only its shielded part
+ * is read: it is the same SDK class, so it restores as it is. The next save writes a `SavedWallet`.
+ */
+type LegacySavedWallet = { address: string; shielded: string; unshielded: string; dust: string };
 
 /**
- * A bono purchase that was sent (or is about to be) and whose outcome is unknown. Until its TTL it can still land in
- * a block, so the same `id` is not paid twice (see buyBono.ts). `ttl` is in ms since 1970.
+ * A bono purchase sealed and handed to the core for the relayer, whose outcome is unknown. Until its TTL it can still
+ * land in a block, so the same `id` is not paid twice (see buyBono.ts). `ttl` is in ms since 1970: that of the intent
+ * the app built (the sponsor's fee intent cannot make the final transaction land later). `balancing` is the wallet's
+ * part (unproven, hex), kept to give its coins back if the purchase is definitely refused (`wallet.releasePurchase`).
+ * Entries written before 0.3 carry a `txHash` instead, which is ignored.
  */
-export type Purchase = { id: string; contractAddress: string; txHash: string; ttl: number };
+export type Purchase = { id: string; contractAddress: string; ttl: number; balancing?: string };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function isSavedWallet(v: unknown): v is SavedWallet {
+  return isRecord(v) && ['owner', 'shielded'].every((k) => typeof v[k] === 'string');
+}
+
+function isLegacySavedWallet(v: unknown): v is LegacySavedWallet {
   return isRecord(v) && ['address', 'shielded', 'unshielded', 'dust'].every((k) => typeof v[k] === 'string');
 }
 
 function isPurchase(v: unknown): v is Purchase {
-  return isRecord(v) && ['id', 'contractAddress', 'txHash'].every((k) => typeof v[k] === 'string') && Number.isSafeInteger(v.ttl);
+  return isRecord(v) && ['id', 'contractAddress'].every((k) => typeof v[k] === 'string') && Number.isSafeInteger(v.ttl)
+    && (v.balancing === undefined || typeof v.balancing === 'string');
 }
 
 export class WalletFiles {
@@ -124,15 +140,18 @@ export class WalletFiles {
     writePrivateFile(this.dir, name, seal(this.#key, name, value));
   }
 
-  /** The saved state of that wallet; an unreadable one, or one from another wallet, is set aside and yields null. */
-  readWallet(address: string): SavedWallet | null {
+  /**
+   * The saved shielded state of the wallet whose coin public key is `owner`; an unreadable one, or one from another
+   * wallet, is set aside and yields null. A state saved before 0.3 gives its shielded part: it decrypted with this
+   * profile's state key (AES-GCM, derived from the same master as the seed), so it is this profile's.
+   */
+  readWallet(owner: string): string | null {
     const saved = this.#read(STATE_FILE);
     if (saved === undefined || saved === UNREADABLE) return null;
-    if (!isSavedWallet(saved) || saved.address !== address) {
-      this.#setAside(STATE_FILE);
-      return null;
-    }
-    return saved;
+    if (isSavedWallet(saved) && saved.owner === owner) return saved.shielded;
+    if (isLegacySavedWallet(saved)) return saved.shielded;
+    this.#setAside(STATE_FILE);
+    return null;
   }
 
   /** Sets the state aside (it could not be restored into the SDK): the next write starts from scratch. */
@@ -154,7 +173,7 @@ export class WalletFiles {
     if (saved === undefined) return [];
     if (saved === UNREADABLE || !Array.isArray(saved) || !saved.every(isPurchase)) {
       const dest = saved === UNREADABLE ? this.#lastSetAside : this.#setAside(JOURNAL_FILE);
-      const barrier = [{ id: BARRIER_ID, contractAddress: BARRIER_ID, txHash: '', ttl: now + LOST_JOURNAL_BARRIER_MS }];
+      const barrier = [{ id: BARRIER_ID, contractAddress: BARRIER_ID, ttl: now + LOST_JOURNAL_BARRIER_MS }];
       try {
         this.writeJournal(barrier, now);
       } catch (e) {

@@ -18,16 +18,22 @@ type Coin = { value: bigint };
  * the fee is covered, so every other call hands over a coin with value 0 to make it ask again; the SDK
  * then re-reads the real values by nonce. A surplus coin is spent with a zero fee (renewed at the same
  * value). Ending each payment on a real coin leaves no state between transactions.
+ * The second coin is only asked for when there is a second coin WITH VALUE: a coin worth 0 cannot pay, so with one
+ * valued coin and a zero-valued one, zeroing the first made the SDK ask again, get nothing and fail ("the configured
+ * coin selection declined the remaining 1 dust coin(s)") every other payment (seen in the 4.0 rehearsal).
  */
 export function twoCoinSelection() {
   let lastWasZeroed = false;
   return <TCoin extends Coin>(coins: readonly TCoin[]): TCoin | undefined => {
-    const coin = coins
+    const valued = coins
       .filter((c) => c.value > 0n)
-      .sort((a, b) => (a.value < b.value ? -1 : a.value > b.value ? 1 : 0))
-      .at(0);
-    if (!coin) return undefined;
-    if (!lastWasZeroed && coins.length > 1) {
+      .sort((a, b) => (a.value < b.value ? -1 : a.value > b.value ? 1 : 0));
+    const coin = valued.at(0);
+    if (!coin) {
+      lastWasZeroed = false;
+      return undefined;
+    }
+    if (!lastWasZeroed && valued.length > 1) {
       lastWasZeroed = true;
       return { ...coin, value: 0n };
     }

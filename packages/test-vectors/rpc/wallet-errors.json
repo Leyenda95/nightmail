@@ -17,15 +17,10 @@
     "code": -32014,
     "message": "Insufficient funds",
     "data": {
-      "asset": "dust"
+      "asset": "token"
     }
   },
   "assets": [
-    "token",
-    "dust"
-  ],
-  "txRejected": {
-    "code": -32015,
-    "message": "Transaction rejected"
-  }
+    "token"
+  ]
 }

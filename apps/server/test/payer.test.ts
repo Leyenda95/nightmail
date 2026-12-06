@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { ctx as ctxOf, leaf as leafOf, NO_EXPIRY, Plan, toHex } from '@nightmail/midnight';
 import type { Outcome, Prepared, SentTx } from '../src/chain/midnight.ts';
-import type { RelayProblem } from '../src/chain/relayable.ts';
+import type { RelayProblem, Screened } from '../src/chain/relayable.ts';
 import { dustText } from '../src/payer/accounting.ts';
 import { IssueJournal } from '../src/payer/journal.ts';
 import {
-  InvalidAddressError, InvalidTransactionError, NightNotSentError, NightUnknownError, Payer, type NightPort, type PayerLimits, type PayerPorts,
+  DEFAULT_MAX_FEE, InvalidTransactionError, Payer, type PayerLimits, type PayerPorts,
 } from '../src/payer/payer.ts';
 import { tempDir } from './temp-dir.ts';
 
@@ -26,7 +26,7 @@ type Step = string | (() => Promise<string> | string);
 
 /** Fake wallet and chain. `script`: the outcome of each submission, in order (SucceedEntirely by default). */
 function world(t: TestContext, o: {
-  limits?: Partial<PayerLimits>; registry?: boolean; dir?: string; script?: Step[]; jobDeadlineMs?: number; night?: NightPort;
+  limits?: Partial<PayerLimits>; registry?: boolean; dir?: string; script?: Step[]; jobDeadlineMs?: number;
 } = {}) {
   const dir = o.dir ?? tempDir(t);
   const w = {
@@ -49,6 +49,10 @@ function world(t: TestContext, o: {
     failEstimate: undefined as Error | undefined,
     /** What relayable.ts would say about a client transaction (null: payable). */
     problem: null as RelayProblem | null,
+    /** What it is paid for as when there is no problem (a plain unsealed call by default). */
+    screened: { kind: 'call', stage: 'Unbound' } as Screened,
+    /** The stage each fee estimate was asked at. */
+    estimatedAt: [] as (string | undefined)[],
     screenError: undefined as Error | undefined,
     /** What relayable.ts `guaranteedOnly` would say (whether a relay may be answered once in a block). */
     guaranteed: false,
@@ -64,13 +68,14 @@ function world(t: TestContext, o: {
     screen: (tx) => {
       if (w.screenError) throw w.screenError;
       if (tx.length === 0) throw new InvalidTransactionError('not a transaction');
-      return w.problem;
+      return w.problem ?? w.screened;
     },
     guaranteedOnly: () => {
       if (w.guaranteedError) throw w.guaranteedError;
       return w.guaranteed;
     },
-    estimateFee: async (tx) => {
+    estimateFee: async (tx, stage) => {
+      w.estimatedAt.push(stage);
       if (w.failEstimate) throw w.failEstimate;
       if (tx.length === 0) throw new InvalidTransactionError('not a transaction');
       return w.estimate;
@@ -109,13 +114,12 @@ function world(t: TestContext, o: {
       hasLeaves: async (leaves) => leaves.map((l) => w.tree.has(toHex(l))),
       indexedTime: async () => new Date(w.clock - w.indexerLag),
     },
-    night: o.night ?? null,
   };
   w.journal = IssueJournal.open(dir);
   w.payer = new Payer({
     ports,
     journal: w.journal,
-    limits: { relayDustPerHour: 1000n, issueDustPerHour: 1000n, maxQueue: 8, ...o.limits },
+    limits: { relayDustPerHour: 1000n, issueDustPerHour: 1000n, purchaseDustPerHour: 1000n, mintDustPerHour: 1000n, maxQueue: 8, ...o.limits },
     now: () => w.clock,
     log: { info: (m) => { w.infos.push(m); }, warn: (m) => { w.warnings.push(m); } },
     ...(o.jobDeadlineMs !== undefined && { jobDeadlineMs: o.jobDeadlineMs }),
@@ -129,7 +133,7 @@ function world(t: TestContext, o: {
 test('relay: pays, submits and returns the block status with the hash', async (t) => {
   const w = world(t);
   assert.deepEqual(await w.payer.relay(TX), { status: 'SucceedEntirely', txHash: id(0xf000) });
-  assert.deepEqual(w.sends[0]!.tx, { bytes: TX, proveMs: 0, kinds: ['dust'], foreign: true }, 'balances only DUST and does not sign it');
+  assert.deepEqual(w.sends[0]!.tx, { bytes: TX, proveMs: 0, kinds: ['dust'], foreign: true, stage: 'Unbound' }, 'balances only DUST and does not sign it');
   const health = w.payer.health();
   assert.deepEqual(health.lostFees, { count: 0, dust: 0n, byCause: {} });
   assert.equal(health.dustSpentLastHour.relay, 55n, 'records the actual fee, not the estimate');
@@ -318,8 +322,8 @@ test('relay: the relay cap does not consume the issue cap, nor the other way rou
   assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' });
   assert.equal(((await w.payer.issue(id(1), 'free')) as { status: string }).status, 'issued');
   assert.deepEqual(await w.payer.issue(id(2), 'free'), { error: 'dust-cap', retryAfterS: 3600 });
-  assert.deepEqual(w.payer.health().dustSpentLastHour, { relay: 0n, issue: 55n });
-  assert.deepEqual(w.payer.health().dustCapPerHour, { relay: 0n, issue: 60n });
+  assert.deepEqual(w.payer.health().dustSpentLastHour, { relay: 0n, purchase: 0n, mint: 0n, issue: 55n });
+  assert.deepEqual(w.payer.health().dustCapPerHour, { relay: 0n, purchase: 1000n, mint: 1000n, issue: 60n });
 });
 
 test('relay: an estimated fee that alone exceeds the hourly cap → fee-over-cap (will never fit), without submitting', async (t) => {
@@ -526,6 +530,112 @@ test('issue without a deployed contract → no-contract, relay works the same', 
   assert.equal(w.payer.health().contract, null);
 });
 
+// --- sponsored purchases and test-token mints ------------------------------------------------------------
+
+const PURCHASE: Screened = { kind: 'purchase', stage: 'Finalized' };
+const MINT: Screened = { kind: 'mint', stage: 'Finalized' };
+const D = 10n ** 15n;
+
+test('purchase: paid as sealed with DUST only and unsigned, estimated as sealed, counted against its own cap', async (t) => {
+  const w = world(t);
+  w.screened = PURCHASE;
+  const answer = await w.payer.relay(TX);
+  assert.deepEqual(answer, { status: 'SucceedEntirely', txHash: id(0xf000) });
+  assert.deepEqual(w.sends[0]!.tx, { bytes: TX, proveMs: 0, kinds: ['dust'], foreign: true, stage: 'Finalized' });
+  assert.deepEqual(w.estimatedAt, ['Finalized']);
+  assert.deepEqual(w.payer.health().dustSpentLastHour, { relay: 0n, purchase: 55n, mint: 0n, issue: 0n });
+  assert.match(w.infos.join('\n'), /purchase: SucceedEntirely, fee/);
+  assert.doesNotMatch(w.infos.join('\n'), new RegExp(id(0xf000)), 'a client transaction: no hash in the normal line');
+});
+
+test('mint: counted against its own cap; the caps do not consume each other', async (t) => {
+  const w = world(t, { limits: { purchaseDustPerHour: 60n, mintDustPerHour: 60n, relayDustPerHour: 60n } });
+  w.screened = MINT;
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely');
+  assert.deepEqual(await w.payer.relay(TX), { error: 'dust-cap', retryAfterS: 3600 }, 'the mint cap is spent');
+  w.screened = PURCHASE;
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'purchases have their own');
+  w.screened = { kind: 'call', stage: 'Unbound' };
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'plain calls too');
+  assert.deepEqual(w.payer.health().dustSpentLastHour, { relay: 55n, purchase: 55n, mint: 55n, issue: 0n });
+});
+
+test('purchase and mint: without a configured hourly cap nothing of that kind is paid for (fee-over-cap)', async (t) => {
+  const w = world(t, { limits: { purchaseDustPerHour: undefined, mintDustPerHour: undefined } });
+  for (const screened of [PURCHASE, MINT]) {
+    w.screened = screened;
+    assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' }, screened.kind);
+  }
+  assert.equal(w.sends.length, 0);
+});
+
+test('purchase and mint: per-transaction fee caps, 2 and 1 DUST by default, on the estimate (nothing balanced)', async (t) => {
+  const w = world(t, { limits: { purchaseDustPerHour: 100n * D, mintDustPerHour: 100n * D } });
+  w.fee = 5n;
+  w.screened = PURCHASE;
+  w.estimate = 2n * D;
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'exactly the cap');
+  w.estimate = 2n * D + 1n;
+  assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' });
+  w.screened = MINT;
+  w.estimate = 1n * D + 1n;
+  assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' });
+  assert.equal(w.sends.length, 1);
+  assert.match(w.warnings.join('\n'), /mint: the estimated fee \(1\.000000000000001 DUST\) is over the per-transaction cap \(1 DUST\)/);
+});
+
+test('purchase: a real fee over the per-transaction cap once balanced → fee-over-cap, not sent (its DUST is released)', async (t) => {
+  const w = world(t, { limits: { maxFeePerTx: { purchase: 50n } } });
+  w.screened = PURCHASE;
+  w.estimate = 40n;
+  w.fee = 51n; // the balanced transaction costs more than estimated
+  assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' });
+  assert.equal(w.sends.length, 0, 'not submitted: sendPrepared gives the DUST back on a failed hook (record-error)');
+  assert.equal(w.payer.health().dustSpentLastHour.purchase, 0n);
+  assert.match(w.warnings.join('\n'), /purchase: the fee \(0\.000000000000051 DUST\) is over the per-transaction cap/);
+});
+
+test('plain calls: default per-transaction cap of 2 DUST (the fee follows gas the client declares), configurable', async (t) => {
+  assert.equal(DEFAULT_MAX_FEE.call, 2n * D);
+  const plain = world(t, { limits: { relayDustPerHour: 100n * D } });
+  plain.fee = 2n * D;
+  plain.estimate = 2n * D;
+  assert.equal(((await plain.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'exactly the cap is paid');
+  plain.estimate = 2n * D + 1n;
+  assert.deepEqual(await plain.payer.relay(TX), { error: 'fee-over-cap' }, 'an inflated gas budget is not paid');
+  assert.equal(plain.sends.length, 1);
+  const raised = world(t, { limits: { relayDustPerHour: 100n * D, maxFeePerTx: { call: 3n * D } } });
+  raised.fee = 3n * D;
+  raised.estimate = 3n * D;
+  assert.equal(((await raised.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely');
+});
+
+test('purchase and mint: never answered early, even with the early answer on and a guaranteed-only transaction', async (t) => {
+  for (const screened of [PURCHASE, MINT]) {
+    let finalize!: (status: string) => void;
+    const w = world(t, { limits: { earlyRelayAnswer: true } });
+    w.guaranteed = true;
+    w.screened = screened;
+    w.script.push(inBlockThen(w, new Promise((resolve) => { finalize = resolve; })));
+    let answered = false;
+    const answer = w.payer.relay(TX).then((r) => { answered = true; return r; });
+    for (let i = 0; i < 5; i++) await tick();
+    assert.equal(w.sends.length, 1);
+    assert.equal(answered, false, `${screened.kind}: in a block is not an answer`);
+    finalize('SucceedEntirely');
+    assert.deepEqual(await answer, { status: 'SucceedEntirely', txHash: id(0xf000) });
+  }
+});
+
+test('purchase: refused shapes come back as not-relayable with the reason, without estimating or sending', async (t) => {
+  const w = world(t);
+  for (const problem of ['bad-offer', 'unbalanced', 'wrong-stage', 'mint-too-large', 'fallible-transcript'] as const) {
+    w.problem = problem;
+    assert.deepEqual(await w.payer.relay(TX), { error: 'not-relayable', reason: problem });
+  }
+  assert.deepEqual([w.sends.length, w.estimatedAt.length], [0, 0]);
+});
+
 // --- stop and stuck jobs ------------------------------------------------------------------------------
 
 test('stop: waiting and incoming work → stopping without submitting, waits for the running work to finish', async (t) => {
@@ -570,8 +680,8 @@ test('health: ready only with a synced wallet and spendable DUST, exposes coins,
   assert.deepEqual(w.payer.health(), {
     ready: true, dustCoins: 5, dustBalance: 1250n, queueLength: 0,
     lostFees: { count: 0, dust: 0n, byCause: {} },
-    dustSpentLastHour: { relay: 0n, issue: 0n },
-    dustCapPerHour: { relay: 1000n, issue: 1000n },
+    dustSpentLastHour: { relay: 0n, purchase: 0n, mint: 0n, issue: 0n },
+    dustCapPerHour: { relay: 1000n, purchase: 1000n, mint: 1000n, issue: 1000n },
     issuesInFlight: 0,
     earlyAnswersWrong: 0,
     earlyAnswersUnconfirmed: 0,
@@ -581,107 +691,4 @@ test('health: ready only with a synced wallet and spendable DUST, exposes coins,
   assert.equal(w.payer.health().ready, false);
   w.wallet = { synced: true, dustCoins: 0, dustBalance: 1n };
   assert.equal(w.payer.health().ready, false);
-});
-
-// --- sendNight (local devnet faucet) ------------------------------------------------------------------
-
-const NIGHT_TO = `mn_addr_undeployed1${'q'.repeat(58)}`;
-
-/** A NIGHT port that records transfers, or fails with `fail`. */
-function nightPort(o: { fail?: Error } = {}) {
-  const sent: [string, bigint][] = [];
-  const port: NightPort = {
-    send: async (address, amount) => {
-      if (o.fail) throw o.fail;
-      sent.push([address, amount]);
-      return id(0xabc);
-    },
-  };
-  return { port, sent };
-}
-
-test('sendNight: sends through the port and answers sent with the hash, its fee counts toward no cap', async (t) => {
-  const night = nightPort();
-  const w = world(t, { night: night.port });
-  assert.deepEqual(await w.payer.sendNight(NIGHT_TO, 5_000_000_000n), { status: 'sent', txHash: id(0xabc) });
-  assert.deepEqual(night.sent, [[NIGHT_TO, 5_000_000_000n]]);
-  assert.deepEqual(w.payer.health().dustSpentLastHour, { relay: 0n, issue: 0n });
-  assert.match(w.infos.join('\n'), /night: sent 5000000000 units/);
-  assert.doesNotMatch(w.infos.join('\n'), new RegExp(NIGHT_TO), 'the address is not logged');
-});
-
-test('sendNight: without a NIGHT port (any network but the local devnet) → no-faucet, nothing is queued', async (t) => {
-  const w = world(t);
-  assert.deepEqual(await w.payer.sendNight(NIGHT_TO, 1n), { error: 'no-faucet' });
-});
-
-test('sendNight: an address the port rejects → invalid-address; any other failure → internal, details only in the log', async (t) => {
-  const bad = world(t, { night: nightPort({ fail: new InvalidAddressError('not one') }).port });
-  assert.deepEqual(await bad.payer.sendNight(NIGHT_TO, 1n), { error: 'invalid-address' });
-  const broken = world(t, { night: nightPort({ fail: new Error('submit failed: secret') }).port });
-  assert.deepEqual(await broken.payer.sendNight(NIGHT_TO, 1n), { error: 'internal' });
-  assert.match(broken.warnings.join('\n'), /submit failed/);
-});
-
-test('sendNight: submitted with no known result → night-unknown, and a later spend sees its DUST as maybe reserved', async (t) => {
-  const w = world(t, { night: nightPort({ fail: new NightUnknownError('x', { cause: new Error('socket closed: secret') }) }).port });
-  assert.deepEqual(await w.payer.sendNight(NIGHT_TO, 1n), { error: 'night-unknown' });
-  assert.match(w.warnings.join('\n'), /night: sent but the result is unknown: .*socket closed/);
-  w.wallet = { synced: true, dustCoins: 0, dustBalance: 0n };
-  assert.deepEqual(await w.payer.sendNight(NIGHT_TO, 1n), { error: 'dust-unavailable', transient: true, retryAfterS: 60 });
-});
-
-test('sendNight: a transfer still running keeps the queue, past the job deadline too (onStuck restarts the payer)', async (t) => {
-  let finish!: (txHash: string) => void;
-  const night: NightPort = { send: () => new Promise<string>((resolve) => { finish = resolve; }) };
-  const w = world(t, { night, script: ['SucceedEntirely'], jobDeadlineMs: 5 });
-  const sending = w.payer.sendNight(NIGHT_TO, 1n);
-  const relay = w.payer.relay(TX);
-  while (w.stuck === 0) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(w.payer.health().queueLength, 2, 'the relay still waits behind the transfer');
-  assert.equal(w.sends.length, 0, 'nothing else spends from the wallet meanwhile');
-  finish(id(0xabc));
-  assert.equal(((await sending) as { status: string }).status, 'sent');
-  assert.equal(((await relay) as { status: string }).status, 'SucceedEntirely');
-});
-
-test('sendNight: a wallet not synced or without DUST coins → dust-unavailable, nothing is sent', async (t) => {
-  const night = nightPort();
-  const w = world(t, { night: night.port });
-  w.wallet = { synced: false, dustCoins: 5, dustBalance: 1n };
-  assert.equal(((await w.payer.sendNight(NIGHT_TO, 1n)) as { error: string }).error, 'dust-unavailable');
-  w.wallet = { synced: true, dustCoins: 0, dustBalance: 1n };
-  assert.equal(((await w.payer.sendNight(NIGHT_TO, 1n)) as { error: string }).error, 'dust-unavailable');
-  assert.deepEqual(night.sent, []);
-});
-
-test('sendNight: goes through the single queue, after the operation in progress', async (t) => {
-  let release!: (status: string) => void;
-  const blocked = new Promise<string>((resolve) => { release = resolve; });
-  const night = nightPort();
-  const w = world(t, { script: [() => blocked], night: night.port });
-  const relay = w.payer.relay(TX);
-  const sending = w.payer.sendNight(NIGHT_TO, 1n);
-  await tick();
-  assert.deepEqual(night.sent, [], 'waits for the relay');
-  assert.equal(w.payer.health().queueLength, 2);
-  release('SucceedEntirely');
-  await relay;
-  assert.equal(((await sending) as { status: string }).status, 'sent');
-});
-
-test('relay and issue: the node not answering (not sent) → node-unavailable with Retry-After, nothing in flight, no charge', async (t) => {
-  const w = world(t, { script: ['not-sent', 'not-sent'] });
-  assert.deepEqual(await w.payer.relay(TX), { error: 'node-unavailable', retryAfterS: 60 });
-  assert.deepEqual(await w.payer.issue(id(1), 'free'), { error: 'node-unavailable', retryAfterS: 60 });
-  assert.equal(w.journal.size, 0, 'the issue is not left pending: it never left the process');
-  assert.equal(w.payer.health().dustSpentLastHour.relay, 0n);
-  assert.equal(w.payer.health().lostFees.count, 0);
-  assert.match(w.warnings.join('\n'), /relay: not sent, the node is not answering/);
-  assert.equal(((await w.payer.issue(id(1), 'free')) as { status: string }).status, 'issued', 'and it can be asked again');
-});
-
-test('sendNight: the node not answering → node-unavailable (the faucet may ask again), not night-unknown', async (t) => {
-  const w = world(t, { night: nightPort({ fail: new NightNotSentError('x', { cause: new Error('no answer') }) }).port });
-  assert.deepEqual(await w.payer.sendNight(NIGHT_TO, 1n), { error: 'node-unavailable', retryAfterS: 60 });
 });

@@ -1,6 +1,9 @@
 // Public relayer API, on its own port, separate from the Mailbox and Issuer APIs:
 //
-//   POST /v1/relay         {tx}       -> 202 {ticket}   (tx: the proved, unbalanced transaction, lowercase hex)
+//   POST /v1/relay         {tx}       -> 202 {ticket}   (tx: the proved transaction without its fee, lowercase hex:
+//                                                        unsealed for registerMailbox/createAlias, sealed for buyBono,
+//                                                        either for the test token's mint; up to 64 KiB for a purchase,
+//                                                        32 KiB otherwise)
 //   POST /v1/relay/status  {ticket}   -> 200 {state: 'queued'} | {state: 'done', outcome, ...} | 404 {error: 'not-found'}
 //     outcome: included | rejected | unknown | failed | refused | busy | expired (never sent; prove again)
 //
@@ -48,8 +51,9 @@ const TICKET_NOT_FOUND = fail(404, 'not-found');
 const BAD_REQUEST = fail(400, 'bad_request');
 const METHOD_NOT_ALLOWED = fail(405, 'method_not_allowed', { Allow: 'POST' });
 
-const retryReply = (status: number, error: string, retryAfterS: number) =>
-  json(status, { error, retryAfterS }, { 'Retry-After': String(retryAfterS) });
+/** `limit: 'mint'` (only the per-client test-token cap): the client holds back only its mints, not its other relays. */
+const retryReply = (status: number, error: string, retryAfterS: number, limit?: 'mint') =>
+  json(status, { error, retryAfterS, ...(limit && { limit }) }, { 'Retry-After': String(retryAfterS) });
 
 /** The body has exactly this one field, and it is a string. */
 const onlyString = (body: Record<string, unknown>, key: string): string | undefined =>
@@ -62,7 +66,7 @@ function submitReply(result: SubmitResult): Reply {
     case 'invalid-tx': return fail(422, 'invalid-tx');
     case 'duplicate': return fail(409, 'duplicate');
     case 'not-relayable': return json(422, result);
-    case 'rate-limited': return retryReply(429, 'rate-limited', result.retryAfterS);
+    case 'rate-limited': return retryReply(429, 'rate-limited', result.retryAfterS, result.limit);
     case 'busy': return retryReply(503, 'busy', result.retryAfterS);
   }
 }

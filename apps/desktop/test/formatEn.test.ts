@@ -7,8 +7,6 @@ import {
   attachmentRows,
   formatDateTime,
   formatDay,
-  formatDust,
-  formatNight,
   formatPercent,
   formatReceived,
   formatShortDate,
@@ -86,27 +84,6 @@ test('es dates stay exactly as before, also after switching language back and fo
   });
   assert.equal(formatDateTime(at), '11/19/2026, 19:28');
   inLocale('es', () => assert.equal(formatDateTime(at), '19/11/2026, 19:28'));
-});
-
-test('en NIGHT and DUST: «,» for thousands and «.» for decimals, same arithmetic as Spanish', () => {
-  assert.equal(formatNight('5000000000'), '5,000 NIGHT');
-  assert.equal(formatNight('5000500000'), '5,000.5 NIGHT');
-  assert.equal(formatNight('12345500000'), '12,345.5 NIGHT');
-  assert.equal(formatNight('1'), '0.000001 NIGHT');
-  assert.equal(formatNight('0'), '0 NIGHT');
-  assert.equal(formatNight('123456789012345678901234567890'), '123,456,789,012,345,678,901,234.56789 NIGHT');
-  assert.equal(formatNight('-5'), '-5 (units)');
-  assert.equal(formatDust('12345500000000000000'), '12,345.5 DUST');
-  assert.equal(formatDust('1999999999999999'), '1.99 DUST', 'cut, never rounded up');
-  assert.equal(formatDust('10000000000000'), '0.01 DUST');
-  assert.equal(formatDust('9999999999999'), '0 DUST');
-  assert.equal(formatDust('x'), 'x (units)');
-  // The same figures in both languages: only the separators change.
-  for (const units of ['1', '999', '1000000', '5000500000', '123456789012345678901234567890']) {
-    const en = formatNight(units);
-    const es = inLocale('es', () => formatNight(units));
-    assert.equal(en.replace(/[,.]/g, (c) => (c === ',' ? '.' : ',')), es, units);
-  }
 });
 
 test('en sizes and percentages', () => {

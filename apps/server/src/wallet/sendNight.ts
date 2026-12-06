@@ -1,7 +1,7 @@
 // Sends NIGHT from the operator wallet to an unshielded address on the local devnet (undeployed), acting as a
-// NIGHT faucet (on preprod the official faucet is a website). Used by bin/send-night.ts, bin/fund-night.ts (called
-// by the app e2e tests), the sidecar wallet's devnet test and the payer's /send-night route (the app's
-// "Request test NIGHT" button, through the issuer's POST /v1/faucet/night).
+// NIGHT faucet (on preprod the official faucet is a website). Used only by the operator commands bin/send-night.ts and
+// bin/fund-night.ts, which open the wallet themselves (the payer must be stopped). The app never asks for NIGHT: its
+// wallet is shielded-only and the sponsor pays every fee.
 //
 // External input (arguments, address, amount) is validated here, before any wallet is opened.
 import { lstatSync } from 'node:fs';
@@ -128,10 +128,9 @@ export async function sendNight(
 }
 
 /**
- * Builds, signs and submits the NIGHT transfer, with the wallet already synced and holding DUST (the payer checks
- * that itself). Returns the tx id once the wallet reports it final. `beforeSubmit` is told right before submitting.
+ * Builds, signs and submits the NIGHT transfer, with the wallet already synced and holding DUST. Returns the tx id once the wallet reports it final. `beforeSubmit` is told right before submitting.
  */
-export async function transferNight(
+async function transferNight(
   wallet: OperatorWallet,
   receiver: UnshieldedAddress,
   amount: bigint,

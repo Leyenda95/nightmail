@@ -59,10 +59,9 @@ test('the wallet SDK receives the authenticated URLs', async () => {
   const state: SidecarState = { initialized: null };
   await createHandlers(state).initialize(preprod(), ctx());
   const config = configuration(state.initialized!);
-  assert.equal(config.relayURL.searchParams.get('project_id'), KEY);
   assert.ok(config.indexerClientConnection.indexerHttpUrl.endsWith(`?project_id=${KEY}`));
   assert.ok(config.indexerClientConnection.indexerWsUrl.endsWith(`?project_id=${KEY}`));
-  assert.equal(config.provingServerUrl.search, '');
+  assert.ok(!('relayURL' in config) && !('provingServerUrl' in config), 'the shielded wallet talks to the indexer only');
 });
 
 test('the local network stays exactly as today: no key, same endpoints', async () => {

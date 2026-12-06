@@ -92,11 +92,6 @@ export default {
       'Finish the restore. After that you can use the plan and the addresses.',
     ),
     noTestToken: parts(`${TOKEN_NAME_PLURAL} can't be requested on this network.`, null, null),
-    nightAlreadyRequested: parts(
-      'This wallet already received its test NIGHT.',
-      null,
-      `If it doesn't show in the balance, press ${REFRESH}.`,
-    ),
     internal: GENERIC,
     // --- Connection to Midnight
     midnightUnavailable: parts("There's no connection to Midnight right now.", null, RETRY_SOON),
@@ -282,11 +277,6 @@ export default {
   },
 
   insufficientFunds: {
-    dust: parts(
-      "The payment wallet doesn't have enough DUST for the fee.",
-      NOT_PAID,
-      'DUST is generated automatically from NIGHT: send NIGHT to the wallet or, if it already has some, wait a few minutes.',
-    ),
     token: parts(
       "There isn't enough balance in the payment wallet.",
       NOT_PAID,
@@ -306,6 +296,19 @@ export default {
     unknown: 'unknown reason',
     inUseAction: "If another NightMail window is open, close it. If there isn't one, wait a moment and try again. If it happens again, restart the computer.",
     notPaid: "This attempt hasn't paid anything.",
+  },
+
+  relayerRefusedPayment: {
+    purchase: parts(
+      'The service that sends operations to Midnight has refused the plan payment.',
+      "Repeating it won't pay twice.",
+      'Try again later.',
+    ),
+    tokens: parts(
+      `The service that sends operations to Midnight has refused the ${TOKEN_NAME_PLURAL} request.`,
+      null,
+      `Press ${REFRESH} and, if they haven't arrived, request them again later.`,
+    ),
   },
 
   midnightError: {

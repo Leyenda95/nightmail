@@ -18,11 +18,8 @@ export default {
   dayMonth: (day: number, month: string): string => `${day} ${month}`,
   /** "14 nov 2025". */
   dayMonthYear: (day: number, month: string, year: number): string => `${day} ${month} ${year}`,
-  // format.ts: figures. Thousands always with a dot (4-digit numbers too: "5.000"), decimals with a comma.
-  thousandsSeparator: '.',
+  // format.ts: figures. Decimals with a comma.
   decimalSeparator: ',',
-  /** What is not an unsigned integer is shown as is (an amount is never invented). */
-  rawUnits: (units: string): string => `${units} (unidades)`,
   /** "115 %", with a space. */
   percent: (n: number): string => `${n} %`,
   // format.ts: sender.

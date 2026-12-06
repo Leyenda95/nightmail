@@ -2,29 +2,43 @@
 // live in payer.ts (unit-tested) and chain/midnight.ts; this glue is exercised on devnet
 // (test-devnet/payer.devnet.ts).
 import { NO_EXPIRY, Plan } from '@nightmail/midnight';
-import { Transaction } from '@midnightntwrk/ledger-v9';
-import { guaranteedOnly, relayProblem } from '../chain/relayable.ts';
-import { readRegistryAddress, type ServerConfig } from '../config.ts';
-import { notSentToNode, openChain, refusedByNode, type Chain } from '../chain/midnight.ts';
+import { NotAClientTxError, withClientTx } from '../chain/clientTx.ts';
+import { guaranteedOnly, screenSponsored, type TxStage } from '../chain/relayable.ts';
+import { readRegistryAddress, readTokenContract, type ServerConfig } from '../config.ts';
+import { openChain, type Chain } from '../chain/midnight.ts';
 import { hasBonoLeaf, registryWitnesses, type RegistryPrivateState } from '../chain/registry.ts';
 import type { OperatorWallet } from '../wallet/operatorWallet.ts';
-import { parseUndeployedAddress, transferNight } from '../wallet/sendNight.ts';
 import { loadOrCreateSecret } from '../wallet/storage.ts';
-import {
-  InvalidAddressError, InvalidTransactionError, NightNotSentError, NightUnknownError, type NightPort, type PayerLog, type PayerPorts, type RegistryPort,
-} from './payer.ts';
+import { InvalidTransactionError, type PayerLog, type PayerPorts, type RegistryPort } from './payer.ts';
 
 /** The data dir doesn't match the chain (operator key, contract); restarting won't fix it. */
 export class PayerConfigError extends Error {}
 
 const sameBytes = (a: Uint8Array, b: Uint8Array) => Buffer.from(a).equals(Buffer.from(b));
 
-/** A client transaction as the wallet adopts it ('Unbound', wallet-sdk-facade 5.0.1); InvalidTransactionError if it is not one. */
-function unbound(tx: Uint8Array) {
+/**
+ * The ledger's error for a transaction whose declared gas exceeds the block limits ("exceeded block limit in
+ * transaction fee computation", ledger-v9 1.0.2), anywhere in the cause chain.
+ */
+export function overBlockLimit(e: unknown): boolean {
+  for (let cause = e, depth = 0; cause !== undefined && cause !== null && depth < 8; depth++) {
+    const message = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '';
+    if (/exceeded block limit|exceeding the block limit/.test(message)) return true;
+    cause = cause instanceof Error ? cause.cause : undefined;
+  }
+  return false;
+}
+
+/**
+ * A client transaction as the wallet adopts it: 'Unbound' (proved) or 'Finalized' (proved and sealed by the user),
+ * wallet-sdk-facade 5.0.1. InvalidTransactionError if it is neither.
+ */
+function withTx<T>(bytes: Uint8Array, use: Parameters<typeof withClientTx<T>>[1]): T {
   try {
-    return Transaction.deserialize('signature', 'proof', 'pre-binding', tx);
-  } catch {
-    throw new InvalidTransactionError('not an unbound transaction of the current protocol version');
+    return withClientTx(bytes, use);
+  } catch (e) {
+    if (e instanceof NotAClientTxError) throw new InvalidTransactionError(e.message);
+    throw e;
   }
 }
 
@@ -71,52 +85,32 @@ export async function openPayerPorts(config: ServerConfig, wallet: OperatorWalle
   const chain = await openChain(config, wallet);
   let last = await wallet.facade.waitForSyncedState();
   const following = wallet.facade.state().subscribe({ next: (state) => { last = state; }, error: () => {} });
+  const registry = await openRegistry(config, chain, log);
+  // Mints of the test token are paid for only on test networks (readTokenContract is null elsewhere).
+  const token = readTokenContract(config);
+  log.info(token ? `mint: test token ${token.address} is sponsored` : 'mint: no test token is sponsored on this network');
   return {
     status: () => ({ synced: last.isSynced, dustCoins: last.dust.availableCoins.length, dustBalance: last.dust.balance(new Date()) }),
-    screen: (tx) => relayProblem(unbound(tx)),
-    guaranteedOnly: (tx) => guaranteedOnly(unbound(tx)),
-    estimateFee: async (tx) => {
+    screen: (bytes) => withTx(bytes, (tx, stage) => screenSponsored(tx as never, stage, { registry: registry?.address ?? null, token })),
+    guaranteedOnly: (bytes) => withTx(bytes, (tx) => guaranteedOnly(tx as never)),
+    estimateFee: async (tx, stage: TxStage = 'Unbound') => {
       let handle;
       try {
-        handle = wallet.facade.adoptTransaction(tx, 'Unbound');
+        handle = wallet.facade.adoptTransaction(tx, stage);
       } catch {
-        throw new InvalidTransactionError('not an unbound transaction of the current protocol version');
+        throw new InvalidTransactionError(`not a ${stage === 'Unbound' ? 'proved' : 'sealed'} transaction of the current protocol version`);
       }
-      return wallet.facade.estimateTransactionFee(handle);
-    },
-    send: (tx, beforeSubmit, onInBlock) => chain.send(tx, beforeSubmit, onInBlock),
-    registry: await openRegistry(config, chain, log),
-    night: config.network === 'undeployed' ? nightPort(wallet) : null,
-    close: () => following.unsubscribe(),
-  };
-}
-
-/**
- * NIGHT transfers from the operator wallet (sendNight.ts). Only wired on the local devnet.
- *
- * No time limit of its own: the transfer cannot be cancelled once started, so the queue job waits for it, and the
- * next wallet spend never runs beside it. If it hangs (the wallet waits for 'Finalized' on a subscription that is not
- * recreated on reconnect, see sendPrepared in chain/midnight.ts), the payer's job deadline (withDeadline, onStuck)
- * restarts the payer, as for any other stuck job. A failure after the submission started, other than the node
- * refusing it on arrival, may still have landed: NightUnknownError.
- */
-export function nightPort(wallet: OperatorWallet, transfer: typeof transferNight = transferNight): NightPort {
-  return {
-    send: async (address, amount) => {
-      let receiver;
       try {
-        receiver = parseUndeployedAddress(address);
-      } catch {
-        throw new InvalidAddressError('not an unshielded local devnet address');
-      }
-      let submitting = false;
-      try {
-        return await transfer(wallet, receiver, amount, () => { submitting = true; });
+        return await wallet.facade.estimateTransactionFee(handle);
       } catch (e) {
-        if (submitting && notSentToNode(e)) throw new NightNotSentError('NIGHT transfer not sent: the node did not answer', { cause: e });
-        if (submitting && !refusedByNode(e)) throw new NightUnknownError('NIGHT transfer submitted with no known result', { cause: e });
+        // Declared gas above the block limit (a client choice, see DEFAULT_MAX_FEE in payer.ts): the transaction is
+        // invalid, not the wallet unable to pay.
+        if (overBlockLimit(e)) throw new InvalidTransactionError('declared gas exceeds the block limit', { cause: e });
         throw e;
       }
     },
+    send: (tx, beforeSubmit, onInBlock) => chain.send(tx, beforeSubmit, onInBlock),
+    registry,
+    close: () => following.unsubscribe(),
   };
 }

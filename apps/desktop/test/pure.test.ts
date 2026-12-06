@@ -12,14 +12,12 @@ import {
   isProfileInUse,
   isProfileUnreadable,
   joinParts,
+  refusedPaymentText,
 } from '../src/errors.ts';
-import { senderAddress, formatDateTime, formatDust, formatNight, formatSize, recoveryFacts, seedWordCount, seedWords, slotKindName, slotLabel } from '../src/format.ts';
+import { senderAddress, formatDateTime, formatSize, recoveryFacts, seedWordCount, seedWords, slotKindName, slotLabel } from '../src/format.ts';
 import type { Progress } from '../src/bindings/Progress.ts';
 import type { WalletView } from '../src/bindings/WalletView.ts';
-import {
-  cannotPay, dustSetupLine, faucetBlocked, NIGHT_READ_EVERY_MS, NIGHT_READS, nextNightRead, NO_NIGHT_REQUEST, nightArrived,
-  offerTestNight, type NightRequest,
-} from '../src/payment.ts';
+import { cannotPay, walletLoadButton } from '../src/payment.ts';
 import { buildSrcDoc, cidImage, isAllowedImageSrc, isCidSrc, isRiskyCss, READER_CSP } from '../src/srcdoc.ts';
 import { backgroundSyncParts, progressParts } from '../src/progress.ts';
 import { prefs } from '../src/prefs.ts';
@@ -48,7 +46,6 @@ test('describeError: variants with data', () => {
   assert.match(describeError({ code: 'rateLimited', retryAfterS: 30 }), /dentro de 30 s\./);
   assert.match(describeError({ code: 'rateLimited', retryAfterS: 3600 }), /dentro de 60 min\./, 'an hour is not given in seconds');
   assert.match(describeError({ code: 'nameRejected', reason: 'reserved' }), /reservado/);
-  assert.match(describeError({ code: 'insufficientFunds', asset: 'dust' }), /DUST/);
   assert.match(describeError({ code: 'midnightError', rpcCode: -32000 }), /-32000/);
   assert.match(describeError({ code: 'bonoNotReady' }), /aún no/);
   assert.match(describeError({ code: 'insufficientFunds', asset: 'token' }), /saldo/);
@@ -122,7 +119,7 @@ const ALL_ERRORS = ERROR_CODES.flatMap(samples);
 test('errors: the table covers exactly the codes and reasons of the core bindings', () => {
   assert.equal(new Set(ERROR_CODES).size, ERROR_CODES.length);
   assert.deepEqual([...ERROR_CODES].sort(), [...new Set(CORE_CODES)].sort());
-  assert.ok(CORE_CODES.length > 50 && REASONS.callRejected.length >= 8 && ASSETS.length >= 2, 'the bindings were read');
+  assert.ok(CORE_CODES.length > 50 && REASONS.callRejected.length >= 8 && ASSETS.length >= 1, 'the bindings were read');
   // Each known reason has its text: it does not fall into that of "motivo que esta versión no conoce".
   for (const [code, reasons] of Object.entries(REASONS)) {
     const unknown = errorParts({ code, reason: 'motivo-nuevo' }).what;
@@ -254,6 +251,39 @@ test('errors: literal, no exclamations and with the brand vocabulary', () => {
   }
 });
 
+test('refusedPaymentText: a refused payment or token request is not told about an address', () => {
+  const purchase = refusedPaymentText('purchase');
+  const tokens = refusedPaymentText('tokens');
+  assert.equal(
+    purchase('relayerRefused'),
+    'El servicio que envía las operaciones a Midnight ha rechazado el pago del plan. Repetirlo no paga dos veces. ' +
+      'Vuelve a intentarlo más tarde.',
+  );
+  assert.equal(
+    tokens('relayerRefused'),
+    'El servicio que envía las operaciones a Midnight ha rechazado la petición de NightMail tokens. ' +
+      'Pulsa Actualizar y, si no han llegado, vuelve a pedirlos más tarde.',
+  );
+  // Any other code keeps its usual text.
+  for (const code of ['busy', 'stillPending', null]) {
+    assert.equal(purchase(code), null);
+    assert.equal(tokens(code), null);
+  }
+  // The address text stays for the operations on addresses.
+  assert.match(describeError({ code: 'relayerRefused' }), /La dirección queda sin terminar/);
+  inEnglish(() => {
+    assert.equal(
+      purchase('relayerRefused'),
+      "The service that sends operations to Midnight has refused the plan payment. Repeating it won't pay twice. Try again later.",
+    );
+    assert.equal(
+      tokens('relayerRefused'),
+      'The service that sends operations to Midnight has refused the NightMail tokens request. ' +
+        "Press Refresh and, if they haven't arrived, request them again later.",
+    );
+  });
+});
+
 // --- Errors in English. The rest of this file is in Spanish (`./idioma-es.ts`).
 
 /** Runs `body` with the app in English and restores the previous language. */
@@ -353,26 +383,6 @@ test('English errors: glossary vocabulary and nothing in Spanish or raw', () => 
   assert.equal(describeError({ code: 'wrongPassword' }), 'Contraseña incorrecta. Vuelve a intentarlo.', 'Spanish is back');
 });
 
-test('formatNight: smallest units → NIGHT', () => {
-  assert.equal(formatNight('5000000000'), '5.000 NIGHT');
-  assert.equal(formatNight('5000500000'), '5.000,5 NIGHT');
-  assert.equal(formatNight('12345500000'), '12.345,5 NIGHT');
-  assert.equal(formatNight('1'), '0,000001 NIGHT');
-  assert.equal(formatNight('0'), '0 NIGHT');
-  assert.equal(formatNight('123456789012345678901234567890'), '123.456.789.012.345.678.901.234,56789 NIGHT');
-  assert.equal(formatNight('-5'), '-5 (unidades)', 'anything that is not an unsigned integer is not converted');
-});
-
-test('formatDust: Specks → DUST (10^15), with at most 2 decimals and never rounded up', () => {
-  assert.equal(formatDust('5000000000000000'), '5 DUST');
-  assert.equal(formatDust('12345500000000000000'), '12.345,5 DUST');
-  assert.equal(formatDust('1999999999999999'), '1,99 DUST', 'it is cut, never shows more than there is');
-  assert.equal(formatDust('10000000000000'), '0,01 DUST');
-  assert.equal(formatDust('9999999999999'), '0 DUST', 'less than the last digit shown');
-  assert.equal(formatDust('0'), '0 DUST');
-  assert.equal(formatDust('x'), 'x (unidades)', 'anything that is not an unsigned integer is not converted');
-});
-
 test('seedWords and seedWordCount: words in order, separated by any whitespace', () => {
   assert.deepEqual(seedWords('  lumber\tpencil\n\nharbor  '), ['lumber', 'pencil', 'harbor']);
   assert.deepEqual(seedWords(''), []);
@@ -423,66 +433,19 @@ test('slotKindName and slotLabel: mailbox or alias, "en creación" and without a
   assert.doesNotMatch(slotLabel({ n: 1, kind: 'alias', j: 19 }), /\d/);
 });
 
-test('cannotPay and faucetBlocked: a payment that cannot go through is not confirmed', () => {
-  const wallet: WalletView = {
-    unshieldedAddress: null, night: '5000000000', dust: '1', dustReady: true, token: '100', faucet: true, nightFaucet: true,
-    dustSetup: 'idle',
-  };
+test('cannotPay: a payment that cannot go through is not confirmed (the user never pays the fee)', () => {
+  const wallet: WalletView = { token: '100', faucet: true };
   assert.equal(cannotPay('100', wallet), null);
-  assert.equal(cannotPay('100', { ...wallet, dustReady: false }), null, 'with NIGHT, DUST is waited for');
   assert.match(cannotPay('101', wallet)!, /insuficiente.*100.*101/);
   assert.match(cannotPay('100000000000000000000', wallet)!, /insuficiente/, 'BigInt, no rounding');
-  assert.match(cannotPay('100', { ...wallet, dustReady: false, night: '0' })!, /NIGHT/);
   assert.match(cannotPay('1e3', wallet)!, /No se pudo leer/);
-  assert.equal(faucetBlocked(wallet), false);
-  assert.equal(faucetBlocked({ ...wallet, dustReady: false, night: '0' }), true);
-  assert.equal(faucetBlocked({ ...wallet, night: '0' }), false, 'with DUST there is already a fee');
 });
 
-test('test NIGHT: offered under the "you need NIGHT" notice on a test network, re-read until it arrives or the reads run out', () => {
-  const empty: WalletView = {
-    unshieldedAddress: 'mn_addr_undeployed1x', night: '0', dust: '0', dustReady: false, token: '0', faucet: true, nightFaucet: true,
-    dustSetup: 'idle',
-  };
-  assert.equal(offerTestNight(empty, NO_NIGHT_REQUEST), true);
-  assert.equal(offerTestNight({ ...empty, faucet: false }, NO_NIGHT_REQUEST), false, 'not on a network without a faucet');
-  assert.equal(
-    offerTestNight({ ...empty, nightFaucet: false }, NO_NIGHT_REQUEST), false, 'not where the server gives out no test NIGHT (preprod)',
-  );
-  assert.equal(offerTestNight({ ...empty, night: '1' }, NO_NIGHT_REQUEST), false, 'it already has NIGHT');
-  assert.equal(offerTestNight({ ...empty, dustReady: true }, NO_NIGHT_REQUEST), false, 'no notice: it has DUST');
-  const sending: NightRequest = { state: 'sending', reads: 0 };
-  assert.equal(offerTestNight(empty, sending), false, 'not twice while on its way');
-  assert.equal(offerTestNight(empty, { state: 'late', reads: NIGHT_READS }), true, 'once late it can be asked again');
-
-  let request = sending;
-  for (let i = 0; i < NIGHT_READS; i++) request = nextNightRead(request);
-  assert.deepEqual(request, { state: 'sending', reads: NIGHT_READS });
-  assert.deepEqual(nextNightRead(request), { state: 'late', reads: NIGHT_READS });
-  assert.equal(nextNightRead(NO_NIGHT_REQUEST), NO_NIGHT_REQUEST, 'nothing to read without a request');
-  assert.ok(NIGHT_READS * NIGHT_READ_EVERY_MS >= 5 * 60_000, 'it waits about five minutes');
-
-  assert.equal(nightArrived(sending, { ...empty, night: '5000000000' }), true);
-  assert.equal(nightArrived({ state: 'late', reads: 3 }, { ...empty, night: '1' }), true);
-  assert.equal(nightArrived(sending, empty), false);
-  assert.equal(nightArrived(sending, null), false, 'an unread wallet says nothing');
-  assert.equal(nightArrived(NO_NIGHT_REQUEST, { ...empty, night: '1' }), false);
-});
-
-test('dustSetupLine: the background registration line next to DUST, only when there is something to say', () => {
-  assert.equal(dustSetupLine('idle'), null);
-  assert.deepEqual(dustSetupLine('activating'), { icon: 'espera', text: 'Activando la generación de DUST' });
-  const failed = dustSetupLine('failed')!;
-  assert.equal(failed.icon, 'pause');
-  assert.equal(
-    failed.text,
-    'No se ha podido activar la generación de DUST. Se volverá a intentar cuando vuelvas a abrir la aplicación.',
-    'says when it will be retried',
-  );
-});
-
-test('describeError: test NIGHT already requested names the Refresh button as the button says it', () => {
-  assert.match(describeError({ code: 'nightAlreadyRequested' }), /pulsa Actualizar\./);
+test('walletLoadButton: the balance comes by itself after the background sync, the button only as a fallback', () => {
+  assert.equal(walletLoadButton(false, true), null, 'while the background sync runs: its progress, no button');
+  assert.equal(walletLoadButton(false, false), 'view', 'no balance and no sync bringing one: "Ver cartera"');
+  assert.equal(walletLoadButton(true, false), 'refresh');
+  assert.equal(walletLoadButton(true, true), 'refresh');
 });
 
 test('describeError: no test token (named "NightMail token")', () => {
@@ -584,16 +547,13 @@ const STAGES: Progress[] = [
   { stage: 'waitingInclusion' },
   { stage: 'bonoReady', n: 2 },
   { stage: 'walletSyncing', percent: null },
-  { stage: 'registeringDust' },
   { stage: 'paying' },
   { stage: 'proving' },
   { stage: 'relaying' },
   { stage: 'retrying' },
-  { stage: 'waitingDust' },
   { stage: 'serverUnreachable' },
   { stage: 'walletStateDiscarded' },
   { stage: 'addressReady' },
-  { stage: 'requestingNight' },
   { stage: 'recovering', n: 2 },
   { stage: 'checkingRecipient' },
 ];
@@ -612,7 +572,7 @@ test('progress: the stage is a heading (initial capital, no full stop) and the r
 
 test('progress: there is text for exactly the stages of the core bindings', () => {
   const stages = tagged('../src/bindings/Progress.ts', 'stage');
-  assert.ok(stages.length >= 16, 'the binding was read');
+  assert.ok(stages.length >= 15, 'the binding was read');
   assert.deepEqual(STAGES.map((p) => p.stage as string).sort(), [...stages].sort());
   for (const stage of stages) {
     // "En marcha" is the text of a stage this version does not know.
@@ -659,14 +619,12 @@ test('progress: the notes explain the wait without promising what the core does 
     note: 'Se calcula en este dispositivo, con datos recién leídos de Midnight. Es un cálculo pesado: por eso tarda.',
   });
   assert.doesNotMatch(note('proving'), /segundo|minuto|suele/i);
-  // The payment may wait half an hour or more to enter the chain: "minutos" is not said either.
+  // The payment is built and proved here (the sponsor sends it afterwards, under "Enviando a Midnight"): no duration.
   assert.equal(
     note('paying'),
-    'Midnight tiene que confirmar el pago y la confirmación puede tardar. Mientras tanto, puedes seguir leyendo tu correo.',
+    'El pago se prepara en este dispositivo y puede tardar. Mientras tanto, puedes seguir leyendo tu correo.',
   );
   assert.doesNotMatch(note('paying'), /minuto/i);
-  // Registration may wait up to half an hour: no "un poco" or "minutos".
-  assert.doesNotMatch(note('registeringDust'), /un poco|minuto/i);
   // It is also emitted when the service DID answer ("ocupado").
   assert.equal(note('retrying'), 'Un servicio no ha podido atender la petición. Se vuelve a probar tras una pausa.');
   // It is also emitted if what was unreadable was only the purchase journal: it is not said that it resyncs entirely.

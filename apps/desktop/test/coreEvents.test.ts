@@ -21,6 +21,17 @@ test('the background wallet sync: shown from its start, its percentage follows, 
   assert.deepEqual(run([sync(null), ended, sync(3)]).walletSync, { percent: 3 }, 'a later one (next session) shows again');
 });
 
+test('the balance the background sync read is kept for the wallet card, and forgotten on locking', () => {
+  assert.equal(INITIAL.walletRead, null);
+  const wallet = { token: '40', faucet: true };
+  const read: AppEvent = { kind: 'walletBackgroundSynced', wallet };
+  const state = run([sync(null), sync(90), read, ended]);
+  assert.deepEqual(state.walletRead, wallet);
+  assert.equal(state.walletSync, null, 'its end still clears the progress');
+  assert.equal(run([sync(null), ended]).walletRead, null, 'a failed sync brings no balance');
+  assert.equal(withoutSession(state).walletRead, null);
+});
+
 test('the background wallet sync is not an operation: it never reaches the per-operation progress', () => {
   const state = run([sync(null), sync(80), ended]);
   assert.deepEqual(state.progress, {}, 'no operation card shows it as its own progress');
@@ -45,13 +56,13 @@ test('only the wallet card shows the background sync', () => {
 
 test('locking forgets the background sync (its end never arrives) and the resume notice, nothing else', () => {
   const failed: AppEvent = { kind: 'resumeFailed', error: { code: 'internal' } };
-  const before = run([sync(null), sync(33), { kind: 'resumeStarted' }, failed, { kind: 'walletChanged' }]);
+  const before = run([sync(null), sync(33), { kind: 'resumeStarted' }, failed, { kind: 'pendingChanged' }]);
   assert.notEqual(before.walletSync, null);
   assert.notEqual(before.resumeError, null);
   const after = withoutSession(before);
   assert.equal(after.walletSync, null, 'cleared on lock');
   assert.deepEqual([after.resume, after.resumeError, after.resumePass], [null, null, IDLE_PASS]);
-  assert.equal(after.walletTick, before.walletTick, 'the rest stays');
+  assert.equal(after.pendingTick, before.pendingTick, 'the rest stays');
   assert.equal(withoutSession(INITIAL).walletSync, null, 'nothing running: still nothing');
   // After the lock, the next session starts its own sync.
   assert.deepEqual(reduce(after, sync(null)).walletSync, { percent: null });

@@ -73,7 +73,7 @@ function waitText(secs: unknown): string {
 /** Funds are missing. With a balance this version does not know, which step lacked them is unknown, so nothing is claimed to be safe. */
 function insufficientFunds(asset: unknown): ErrorParts {
   const funds = t().errors.insufficientFunds;
-  const known: Record<ByCode<'insufficientFunds'>['asset'], ErrorText> = { dust: funds.dust, token: funds.token };
+  const known: Record<ByCode<'insufficientFunds'>['asset'], ErrorText> = { token: funds.token };
   return full(typeof asset === 'string' && Object.hasOwn(known, asset) ? known[asset as keyof typeof known] : funds.unknown);
 }
 
@@ -138,6 +138,13 @@ export function joinParts({ what, safe, action }: ErrorParts): string {
 /** Message in the current language for any core error, with its three parts in a single text. */
 export function describeError(e: unknown): string {
   return joinParts(errorParts(e));
+}
+
+/** Own text for `relayerRefused` after a payment-wallet operation (an `Explain` of `useAction`): the code's own
+ *  text speaks of an unfinished address, the only other operation that goes through the same service. Any other code
+ *  gives `null` (the usual text). */
+export function refusedPaymentText(operation: 'purchase' | 'tokens'): (code: string | null) => string | null {
+  return (code) => (code === 'relayerRefused' ? joinParts(full(t().errors.relayerRefusedPayment[operation])) : null);
 }
 
 /** Is it the "incomplete configuration" error (from either layer)? */

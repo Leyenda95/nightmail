@@ -1,12 +1,27 @@
 {
-  "note": "wallet.buyBono: amount is the price accepted by the user (decimal).",
+  "note": "wallet.buyBono: amount is the price accepted by the user (decimal). The result is the leaf already in the tree (included) or the sealed purchase for the relayer (sealed, tx in hex, expiresAt in Unix ms). wallet.releasePurchase takes contractAddress, id and that expiresAt.",
   "params": {
     "contractAddress": "adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad",
     "id": "2525252525252525252525252525252525252525252525252525252525252525",
     "amount": "1000000"
   },
   "result": {
-    "blockHeight": 1234,
-    "alreadyIncluded": false
+    "outcome": "sealed",
+    "tx": "0badc0de",
+    "expiresAt": 1765000000000
+  },
+  "included": {
+    "outcome": "included",
+    "blockHeight": 1234
+  },
+  "release": {
+    "params": {
+      "contractAddress": "adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad",
+      "id": "2525252525252525252525252525252525252525252525252525252525252525",
+      "expiresAt": 1765000000000
+    },
+    "result": {
+      "released": true
+    }
   }
 }

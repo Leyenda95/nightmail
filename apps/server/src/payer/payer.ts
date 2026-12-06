@@ -1,7 +1,7 @@
 // The payer: the only thing that spends the operator's DUST. Its operations, through one serial queue:
-//   relay         pays for a transaction a client proved (balances DUST only)
+//   relay         pays for a transaction a client proved (balances DUST only): a plain call, a sealed purchase
+//                 (buyBono) or a test-token mint, each against its own hourly DUST cap
 //   issue         issues a `bono` leaf (issueBono), idempotent per id
-//   sendNight     local devnet only: sends test NIGHT from the operator wallet (the app's faucet button)
 // No network or SDK here: wallet and chain come in through `PayerPorts` (ports.ts wires the real ones,
 // tests use doubles). Results never carry SDK messages, only fixed codes; details go to the operator log.
 //
@@ -18,7 +18,7 @@
 import { ctx as ctxOf, fromHex, leaf as leafOf, NO_EXPIRY, Plan } from '@nightmail/midnight';
 import { EXPIRY_MARGIN_MS } from '../chain/deploy.ts';
 import { nodeRejectionCode, type OnInBlock, type Outcome, type Prepared, type SentTx } from '../chain/midnight.ts';
-import type { RelayProblem } from '../chain/relayable.ts';
+import type { RelayProblem, Screened, SponsorKind, TxStage } from '../chain/relayable.ts';
 import { dustText, HourlyCap, LostFees, type LostFeesSnapshot } from './accounting.ts';
 import type { InFlightIssue, IssueJournal, IssuePlan } from './journal.ts';
 import { QueueFullError, QueueStoppedError, SerialQueue } from './queue.ts';
@@ -41,17 +41,18 @@ export type PayerPorts = {
   /** Latest known wallet state, without waiting. */
   status(): { synced: boolean; dustCoins: number; dustBalance: bigint };
   /**
-   * Why a client transaction won't be paid for (relayable.ts), or null. Throws InvalidTransactionError
-   * if the bytes are not an unbalanced transaction of the current version.
+   * What a client transaction is paid for as (relayable.ts `screenSponsored`: a plain call, a purchase or a mint, and
+   * whether it came sealed), or why it won't be. Throws InvalidTransactionError if the bytes are not a proved
+   * transaction of the current version, sealed or not.
    */
-  screen(tx: Uint8Array): RelayProblem | null;
+  screen(tx: Uint8Array): Screened | RelayProblem;
   /**
    * Whether all its calls run in the guaranteed part (relayable.ts `guaranteedOnly`), so it can be answered once in
    * a block. Called only after `screen` accepted it.
    */
   guaranteedOnly(tx: Uint8Array): boolean;
-  /** Estimated DUST fee to pay for the transaction. Throws InvalidTransactionError on invalid bytes. */
-  estimateFee(tx: Uint8Array): Promise<bigint>;
+  /** Estimated DUST fee to pay for the transaction, read at `stage`. Throws InvalidTransactionError on invalid bytes. */
+  estimateFee(tx: Uint8Array, stage?: TxStage): Promise<bigint>;
   /**
    * Balances DUST only, signs, submits and waits for the final result (sendPrepared). Calls back right before
    * submitting and, if `onInBlock` is given, when the transaction enters a block (before the final result).
@@ -59,31 +60,23 @@ export type PayerPorts = {
   send(tx: Prepared, beforeSubmit: (sent: SentTx) => void | Promise<void>, onInBlock?: OnInBlock): Promise<Outcome>;
   /** null if no contracts are deployed on this network yet (only relay works). */
   registry: RegistryPort | null;
-  /** NIGHT transfers from the operator wallet: only on the local devnet (undeployed), null or absent elsewhere. */
-  night?: NightPort | null;
 };
-
-export type NightPort = {
-  /**
-   * Sends `amount` base units of unshielded NIGHT to `address` and returns the tx id once final. Throws
-   * InvalidAddressError if the address is not an unshielded address of this network (nothing is sent then), and
-   * NightUnknownError if it was submitted but its result is unknown (it may still land).
-   */
-  send(address: string, amount: bigint): Promise<string>;
-};
-
-/** Not an unshielded NIGHT address of the payer's network. */
-export class InvalidAddressError extends Error {}
-
-/** The NIGHT transfer was submitted but its result is unknown: it may be in a block, and it may hold DUST coins. */
-export class NightUnknownError extends Error {}
-/** The NIGHT transfer never left this process: the node could not be reached. It may be asked for again. */
-export class NightNotSentError extends Error {}
 
 export type PayerLimits = {
-  /** Hard hourly DUST caps (base units), one for relay and one for issue. */
+  /** Hard hourly DUST caps (base units), one for relay (plain calls) and one for issue. */
   relayDustPerHour: bigint;
   issueDustPerHour: bigint;
+  /**
+   * Hard hourly DUST caps for sponsored purchases (buyBono) and test-token mints, apart from plain calls.
+   * Absent: 0, nothing of that kind is paid for (config.ts sets the real defaults).
+   */
+  purchaseDustPerHour?: bigint;
+  mintDustPerHour?: bigint;
+  /**
+   * Most DUST one transaction of that kind may cost (base units), checked on the estimate and again on the real fee
+   * once balanced (then its DUST is released). Absent: DEFAULT_MAX_FEE.
+   */
+  maxFeePerTx?: Partial<Record<SponsorKind, bigint>>;
   /** Running plus waiting operations the queue accepts. */
   maxQueue: number;
   /** Answer guaranteed-only relays once in a block (see the top of this file). Off when absent. */
@@ -94,13 +87,11 @@ export type PayerLog = { info(message: string): void; warn(message: string): voi
 
 /**
  * Why an operation was not served. `fee-over-cap`: the estimated fee alone exceeds the hourly cap (it
- * will never be paid under that cap). `indexer-behind`: the indexer lags too far to tell whether the leaf
- * is in the tree. `stopping`: the process is shutting down. `night-unknown`: the NIGHT transfer was submitted but its
- * result is unknown (it may still land), so the caller must not send it again.
+ * will never be paid under that cap), or the estimated or real fee exceeds its kind's per-transaction cap. `indexer-behind`: the indexer lags too far to tell whether the leaf
+ * is in the tree. `stopping`: the process is shutting down.
  */
 export type PayerError =
   | { error: 'invalid-tx' | 'no-contract' | 'id-conflict' | 'queue-full' | 'fee-over-cap' | 'stopping' | 'internal' }
-  | { error: 'no-faucet' | 'invalid-address' | 'night-unknown' }
   | { error: 'not-relayable'; reason: RelayProblem }
   | { error: 'dust-cap' | 'indexer-behind' | 'node-unavailable'; retryAfterS: number }
   | { error: 'dust-unavailable'; transient: boolean; retryAfterS: number };
@@ -117,8 +108,6 @@ export type IssueResult =
   | { status: 'already-issued' }
   | { status: 'pending'; txHash: string; retryAfterS: number }
   | Failed;
-/** The NIGHT transfer is final. */
-export type NightResult = { status: 'sent'; txHash: string };
 
 export type Health = {
   ready: boolean;
@@ -126,8 +115,8 @@ export type Health = {
   dustBalance: bigint;
   queueLength: number;
   lostFees: LostFeesSnapshot;
-  dustSpentLastHour: { relay: bigint; issue: bigint };
-  dustCapPerHour: { relay: bigint; issue: bigint };
+  dustSpentLastHour: Record<Kind, bigint>;
+  dustCapPerHour: Record<Kind, bigint>;
   issuesInFlight: number;
   /** Relays answered as included (in a block) whose final result says otherwise: each one is a wrong answer. */
   earlyAnswersWrong: number;
@@ -136,7 +125,23 @@ export type Health = {
   contract: string | null;
 };
 
-type Kind = 'relay' | 'issue';
+/** What a spend is counted against: plain client calls ('relay'), purchases, mints, or our own bono issues. */
+type Kind = 'relay' | 'purchase' | 'mint' | 'issue';
+const KIND_OF: Record<SponsorKind, Kind> = { call: 'relay', purchase: 'purchase', mint: 'mint' };
+/** Client transactions: their hashes never go in the normal log line (see log.ts). */
+const CLIENT_KINDS: ReadonlySet<Kind> = new Set(['relay', 'purchase', 'mint']);
+const DUST = 10n ** 15n;
+/**
+ * Default per-transaction fee caps (config.ts reads overrides from the environment). A purchase cost the payer 0.53
+ * and 0.81 DUST on the devnet (it depends on where the bono lands in the tree), estimated up to 1.05; a mint 0.33; a
+ * plain call 0.31 to 0.4 in the 4.0 rehearsal, and up to 0.716 (createAlias; registerMailbox 0.341) in the end-to-end
+ * run (the fee depends on the bytes written, so on where the key lands in the tries). About
+ * twice the worst case or more: 2 DUST is 2.8 times the dearest call seen, yet a tenth of what an inflated gas
+ * budget can reach.
+ * The fee follows the transcript gas the client declares (a budget it chooses, up to the block limit: about 22 DUST),
+ * so every kind needs one.
+ */
+export const DEFAULT_MAX_FEE: Record<SponsorKind, bigint> = { call: 2n * DUST, purchase: 2n * DUST, mint: 1n * DUST };
 /** Outcome of a transaction the wallet got as far as signing. */
 type Paid = { status: string; sent: SentTx };
 
@@ -172,7 +177,8 @@ export class Payer {
   private readonly now: () => number;
   private readonly log: PayerLog;
   private readonly queue: SerialQueue;
-  private readonly caps: { relay: HourlyCap; issue: HourlyCap };
+  private readonly caps: Record<Kind, HourlyCap>;
+  private readonly maxFee: Partial<Record<Kind, bigint>>;
   private readonly lostFees = new LostFees();
   private readonly jobDeadlineMs: number;
   private readonly onStuck: () => void;
@@ -196,7 +202,13 @@ export class Payer {
     this.jobDeadlineMs = deps.jobDeadlineMs ?? JOB_DEADLINE_MS;
     this.onStuck = deps.onStuck ?? (() => {});
     this.queue = new SerialQueue(deps.limits.maxQueue);
-    this.caps = { relay: new HourlyCap(deps.limits.relayDustPerHour), issue: new HourlyCap(deps.limits.issueDustPerHour) };
+    const l = deps.limits;
+    this.caps = {
+      relay: new HourlyCap(l.relayDustPerHour), purchase: new HourlyCap(l.purchaseDustPerHour ?? 0n),
+      mint: new HourlyCap(l.mintDustPerHour ?? 0n), issue: new HourlyCap(l.issueDustPerHour),
+    };
+    const perTx = { ...DEFAULT_MAX_FEE, ...l.maxFeePerTx };
+    this.maxFee = Object.fromEntries(Object.entries(perTx).map(([k, v]) => [KIND_OF[k as SponsorKind], v]));
   }
 
   health(): Health {
@@ -208,8 +220,10 @@ export class Payer {
       dustBalance: wallet.dustBalance,
       queueLength: this.queue.length,
       lostFees: this.lostFees.snapshot(),
-      dustSpentLastHour: { relay: this.caps.relay.spent(now), issue: this.caps.issue.spent(now) },
-      dustCapPerHour: { relay: this.limits.relayDustPerHour, issue: this.limits.issueDustPerHour },
+      dustSpentLastHour: {
+        relay: this.caps.relay.spent(now), purchase: this.caps.purchase.spent(now), mint: this.caps.mint.spent(now), issue: this.caps.issue.spent(now),
+      },
+      dustCapPerHour: { relay: this.caps.relay.cap, purchase: this.caps.purchase.cap, mint: this.caps.mint.cap, issue: this.caps.issue.cap },
       issuesInFlight: this.journal.size,
       earlyAnswersWrong: this.earlyAnswersWrong,
       earlyAnswersUnconfirmed: this.earlyAnswersUnconfirmed,
@@ -231,26 +245,29 @@ export class Payer {
   }
 
   /**
-   * Pays for and submits a client-proved, unbalanced transaction. Only contract calls that move no value
-   * are accepted (relayable.ts); the wallet balances it without signing the client's part.
-   * With `earlyRelayAnswer`, a guaranteed-only one is answered `SucceedEntirely` as soon as it is in a block; its
+   * Pays for and submits a client-proved transaction: a plain call that moves no value (unsealed), a purchase (sealed)
+   * or a test-token mint (relayable.ts `screenSponsored`). The wallet only adds DUST and never signs the client's part.
+   * Each kind has its own hourly cap; purchases and mints also a per-transaction fee cap.
+   * With `earlyRelayAnswer`, a guaranteed-only plain call is answered `SucceedEntirely` as soon as it is in a block; its
    * queue job goes on to the final result in the background (see the top of this file). A final result that
    * contradicts the answer is logged loudly and counted (`earlyAnswersWrong`); one that never came, too
-   * (`earlyAnswersUnconfirmed`).
+   * (`earlyAnswersUnconfirmed`). Purchases and mints are answered only once final.
    */
   relay(tx: Uint8Array): Promise<RelayResult | PayerError> {
-    const refused = this.unrelayable(tx);
-    if (refused) return Promise.resolve(refused);
+    const screened = this.screened(tx);
+    if ('error' in screened) return Promise.resolve(screened);
+    const kind = KIND_OF[screened.kind];
     let answerEarly: ((result: RelayResult) => void) | undefined;
     const early = new Promise<RelayResult>((resolve) => { answerEarly = resolve; });
     let answered: RelayResult | undefined;
-    const onInBlock = this.answersEarly(tx) ? (sent: SentTx, ms: number) => {
+    const onInBlock = kind === 'relay' && this.answersEarly(tx) ? (sent: SentTx, ms: number) => {
       answered = { status: 'SucceedEntirely', txHash: sent.txHash };
       this.log.info(`relay: in a block, ${Math.round(ms)} ms from submit, answered; waiting for finality in the background`);
       answerEarly!(answered);
     } : undefined;
-    const final = this.enqueue('relay', async () => {
-      const paid = await this.pay('relay', { bytes: tx, proveMs: 0, kinds: ['dust'], foreign: true }, () => {}, onInBlock);
+    const final = this.enqueue(kind, async () => {
+      const prepared: Prepared = { bytes: tx, proveMs: 0, kinds: ['dust'], foreign: true, stage: screened.stage };
+      const paid = await this.pay(kind, prepared, () => {}, onInBlock);
       const result = 'sent' in paid ? sentResult(paid) : paid;
       if (answered && !('status' in result && result.status === 'SucceedEntirely')) this.wrongEarlyAnswer(answered, result);
       return result;
@@ -285,10 +302,10 @@ export class Payer {
     this.log.warn(`relay: ANSWERED AS INCLUDED BUT THE FINAL RESULT IS ${what} (tx ${hash}): the client was told it succeeded`);
   }
 
-  private unrelayable(tx: Uint8Array): PayerError | undefined {
+  private screened(tx: Uint8Array): Screened | PayerError {
     try {
-      const reason = this.ports.screen(tx);
-      return reason ? { error: 'not-relayable', reason } : undefined;
+      const screened = this.ports.screen(tx);
+      return typeof screened === 'string' ? { error: 'not-relayable', reason: screened } : screened;
     } catch (e) {
       if (e instanceof InvalidTransactionError) return { error: 'invalid-tx' };
       this.log.warn(`relay: could not inspect the transaction: ${describe(e)}`);
@@ -301,33 +318,6 @@ export class Payer {
     const registry = this.ports.registry;
     if (!registry) return Promise.resolve({ error: 'no-contract' });
     return this.enqueue('issue', () => this.issueNow(registry, id, plan));
-  }
-
-  /**
-   * Local devnet faucet: sends `amount` NIGHT base units to `address` from the operator wallet, through the same
-   * queue as every other spend, and answers once the transfer is final. Not idempotent: the caller (the issuer's
-   * faucet) asks once per address. Its fee is not counted against the relay or issue caps. A transfer submitted with
-   * no known result is `night-unknown` and, like any other send of unknown result, may keep DUST coins reserved.
-   */
-  sendNight(address: string, amount: bigint): Promise<NightResult | PayerError> {
-    const night = this.ports.night;
-    if (!night) return Promise.resolve({ error: 'no-faucet' });
-    return this.enqueue('night', async (): Promise<NightResult | PayerError> => {
-      const wallet = this.ports.status();
-      if (!wallet.synced || wallet.dustCoins === 0) return this.dustUnavailable('night', 'not synced or no DUST coins');
-      try {
-        const txHash = await night.send(address, amount);
-        this.log.info(`night: sent ${amount} units, tx ${txHash}`);
-        return { status: 'sent', txHash };
-      } catch (e) {
-        if (e instanceof InvalidAddressError) return { error: 'invalid-address' };
-        if (e instanceof NightNotSentError) return this.nodeUnavailable('night', describe(e.cause ?? e));
-        if (!(e instanceof NightUnknownError)) throw e;
-        this.lastUnknownAt = this.now();
-        this.log.warn(`night: sent but the result is unknown: ${describe(e.cause ?? e)}`);
-        return { error: 'night-unknown' };
-      }
-    });
   }
 
   private async issueNow(registry: RegistryPort, id: string, plan: IssuePlan): Promise<IssueResult | PayerError> {
@@ -417,14 +407,25 @@ export class Payer {
     kind: Kind, tx: Prepared, beforeSubmit: (sent: SentTx) => void = () => {}, onInBlock?: (sent: SentTx, ms: number) => void,
   ): Promise<Paid | Rejected | PayerError> {
     const cap = this.caps[kind];
-    const refused = await this.refusal(kind, cap, tx.bytes);
+    const maxFee = this.maxFee[kind];
+    const refused = await this.refusal(kind, cap, tx, maxFee);
     if (refused) return refused;
     let sent: SentTx | undefined;
+    let overFee: bigint | undefined;
     const outcome = await this.ports.send(tx, (s) => {
+      // The real fee, once balanced: over the per-transaction cap it is not sent (sendPrepared releases its DUST).
+      if (maxFee !== undefined && s.fee > maxFee) {
+        overFee = s.fee;
+        throw new Error('fee over the per-transaction cap');
+      }
       beforeSubmit(s);
       sent = s;
     }, onInBlock && ((ms) => { if (sent) onInBlock(sent, ms); }));
     if (outcome.status === 'balance-error') return this.dustUnavailable(kind, outcome.error);
+    if (overFee !== undefined) {
+      this.log.warn(`${kind}: the fee (${dustText(overFee)} DUST) is over the per-transaction cap (${dustText(maxFee!)} DUST), not sent`);
+      return { error: 'fee-over-cap' };
+    }
     if (!sent) {
       // 'record-error': the signed transaction could not be recorded or read, so sendPrepared did not submit it.
       this.log.warn(`${kind}: not sent (${outcome.status}): ${outcome.error ?? ''}`);
@@ -433,7 +434,7 @@ export class Payer {
     // Relay hashes stay out of the normal line, which would otherwise trace every client transaction
     // (see log.ts); they only appear in lost-fee and unknown-outcome warnings. Issue and advance are operator txs.
     // The rejection code (a number the Midnight runtime defines, e.g. 104) and the fee are the operator's own data.
-    const hash = kind === 'relay' ? '' : `, tx ${sent.txHash}`;
+    const hash = CLIENT_KINDS.has(kind) ? '' : `, tx ${sent.txHash}`;
     const ms = `${Math.round(outcome.blockMs)} ms from submit to result`;
     if (outcome.status === 'rejected') {
       const code = nodeRejectionCode(outcome.error ?? '');
@@ -447,13 +448,20 @@ export class Payer {
     return { status: outcome.status, sent };
   }
 
-  /** Why the transaction won't be paid (invalid, wallet can't pay, or hourly cap); undefined if it will. */
-  private async refusal(kind: Kind, cap: HourlyCap | undefined, tx: Uint8Array): Promise<PayerError | undefined> {
+  /**
+   * Why the transaction won't be paid (invalid, wallet can't pay, per-transaction or hourly cap); undefined if it will.
+   * `maxFee`: the per-transaction cap of its kind, if it has one.
+   */
+  private async refusal(kind: Kind, cap: HourlyCap | undefined, tx: Prepared, maxFee?: bigint): Promise<PayerError | undefined> {
     let estimate: bigint;
     try {
-      estimate = await this.ports.estimateFee(tx);
+      estimate = await this.ports.estimateFee(tx.bytes, tx.stage);
     } catch (e) {
       return e instanceof InvalidTransactionError ? { error: 'invalid-tx' } : this.dustUnavailable(kind, describe(e));
+    }
+    if (maxFee !== undefined && estimate > maxFee) {
+      this.log.warn(`${kind}: the estimated fee (${dustText(estimate)} DUST) is over the per-transaction cap (${dustText(maxFee)} DUST), not paying`);
+      return { error: 'fee-over-cap' };
     }
     return cap && this.overCap(kind, cap, estimate);
   }
@@ -486,19 +494,19 @@ export class Payer {
   }
 
   /** The node did not answer, so nothing was sent (no fee, nothing in flight): the caller may try again later. */
-  private nodeUnavailable(kind: Kind | 'night', detail: string | undefined): PayerError {
+  private nodeUnavailable(kind: Kind, detail: string | undefined): PayerError {
     this.log.warn(`${kind}: not sent, the node is not answering: ${detail ?? ''}`);
     return { error: 'node-unavailable', retryAfterS: RETRY_AFTER_S };
   }
 
-  private dustUnavailable(kind: Kind | 'night', detail: string | undefined): PayerError {
+  private dustUnavailable(kind: Kind, detail: string | undefined): PayerError {
     const transient = this.now() - this.lastUnknownAt < UNKNOWN_HOLD_MS;
     this.log.warn(`${kind}: the wallet could not pay${transient ? ' (DUST may be reserved by a send of unknown result)' : ''}: ${detail ?? ''}`);
     return { error: 'dust-unavailable', transient, retryAfterS: RETRY_AFTER_S };
   }
 
   /** Runs through the serial queue. Failures never leak their message: 'internal' to the caller, details to the log. */
-  private enqueue<T extends object>(kind: Kind | 'night', job: () => Promise<T | PayerError>): Promise<T | PayerError> {
+  private enqueue<T extends object>(kind: Kind, job: () => Promise<T | PayerError>): Promise<T | PayerError> {
     return this.queue.run(() => this.withDeadline(kind, job)).catch((e: unknown): PayerError => {
       if (e instanceof QueueFullError) return { error: 'queue-full' };
       if (e instanceof QueueStoppedError) return { error: 'stopping' };
@@ -508,7 +516,7 @@ export class Payer {
   }
 
   /** Past the deadline, warns once (onStuck) without aborting the job: it may be mid-submit. */
-  private async withDeadline<T>(kind: Kind | 'night', job: () => Promise<T>): Promise<T> {
+  private async withDeadline<T>(kind: Kind, job: () => Promise<T>): Promise<T> {
     const timer = setTimeout(() => {
       this.log.warn(`${kind}: still running after ${Math.round(this.jobDeadlineMs / 1000)} s: stuck, the queue is blocked`);
       this.onStuck();

@@ -62,8 +62,6 @@ pub struct NetworkSpec {
     pub servers: Servers,
     /// What the issuer accepts as the free plan's captcha answer and as the simulated card payment.
     pub issuer_tokens: IssuerTokens,
-    /// Whether the server gives out test NIGHT (`request_night`).
-    pub night_faucet: bool,
     /// Whether debug builds may change the values from the environment and read the deployment's `contracts.json`
     /// from the repository (`app::config`). Only for the local network, whose deployment changes each time it is
     /// redeployed. Other networks only ever use what is written here, exactly as a release build would.
@@ -93,7 +91,6 @@ pub const LOCAL: NetworkSpec = NetworkSpec {
         relayer: Some("http://127.0.0.1:8789"),
     },
     issuer_tokens: DEMO_ISSUER_TOKENS,
-    night_faucet: true,
     dev_overrides: true,
 };
 
@@ -124,7 +121,6 @@ pub const PREPROD: NetworkSpec = NetworkSpec {
     },
     // Provisional: the same demo words as the local server, until the preprod server decides its own.
     issuer_tokens: DEMO_ISSUER_TOKENS,
-    night_faucet: false,
     dev_overrides: false,
 };
 
@@ -167,18 +163,6 @@ impl Network {
         }
     }
 
-    /// Whether `address` is an unshielded Midnight address of this network. Addresses are Bech32m and carry the
-    /// network in their prefix (`mn_addr_<network>1...`), so one of another network (a local address on preprod) is
-    /// no good here. The wallet derives them from the network it was opened with: this is the core's own check.
-    pub fn owns_address(self, address: &str) -> bool {
-        address.strip_prefix("mn_addr_").and_then(|rest| rest.strip_prefix(self.id())).is_some_and(|rest| rest.starts_with('1'))
-    }
-
-    /// `address` only if it belongs to this network.
-    pub fn own_address(self, address: Option<String>) -> Option<String> {
-        address.filter(|a| self.owns_address(a))
-    }
-
     /// Identifier, as the sidecar receives it and as profile folders and the database name it. Must match the
     /// serde `rename_all = "lowercase"` name of `Network`: the test
     /// `every_network_has_one_record_and_an_id_that_matches_the_wire` pins the two together.
@@ -208,25 +192,6 @@ mod tests {
     use crate::transport::BaseUrl;
 
     const NETWORKS: [&NetworkSpec; 2] = [&LOCAL, &PREPROD];
-
-    #[test]
-    fn an_address_belongs_to_the_network_that_names_it() {
-        // Midnight addresses are Bech32m and carry the network in their prefix: `mn_addr_<network>1...`.
-        assert!(Network::Undeployed.owns_address("mn_addr_undeployed1qq"));
-        assert!(Network::Preprod.owns_address("mn_addr_preprod1qq"));
-        assert!(!Network::Preprod.owns_address("mn_addr_undeployed1qq"), "a local address is no good on preprod");
-        assert!(!Network::Undeployed.owns_address("mn_addr_preprod1qq"));
-        assert!(!Network::Preprod.owns_address("mn_addr1qq"), "mainnet has no network in its prefix");
-        assert!(!Network::Preprod.owns_address("mn_addr_preprodx1qq"), "the name must be exactly the network");
-        assert!(!Network::Preprod.owns_address("mn_shield-addr_preprod1qq"), "not an unshielded address");
-        assert!(!Network::Preprod.owns_address(""));
-        assert_eq!(Network::Preprod.own_address(Some("mn_addr_undeployed1qq".into())), None);
-        assert_eq!(
-            Network::Preprod.own_address(Some("mn_addr_preprod1qq".into())).as_deref(),
-            Some("mn_addr_preprod1qq")
-        );
-        assert_eq!(Network::Preprod.own_address(None), None);
-    }
 
     #[test]
     fn every_network_has_one_record_and_an_id_that_matches_the_wire() {
@@ -267,7 +232,7 @@ mod tests {
         assert_eq!(local.token, None, "the local token comes with its deployment (contracts.json)");
         let tokens = (local.issuer_tokens.captcha, local.issuer_tokens.card);
         assert_eq!(tokens, ("nightmail-demo-captcha", "tok_nightmail_demo"), "the local server's demo words");
-        assert!(local.night_faucet && local.dev_overrides);
+        assert!(local.dev_overrides);
         assert!(!local.midnight.blockfrost_key, "no key on the local network");
     }
 
@@ -282,7 +247,6 @@ mod tests {
             assert!(!url.contains("project_id") && !url.contains('?'), "no Blockfrost key in the table: {url}");
         }
         assert!(preprod.midnight.blockfrost_key, "the sidecar adds the key apart");
-        assert!(!preprod.night_faucet, "no test NIGHT button outside the local network");
         assert!(!preprod.dev_overrides, "preprod only uses its record, as a release build would");
     }
 

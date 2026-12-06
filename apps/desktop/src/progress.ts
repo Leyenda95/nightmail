@@ -24,10 +24,8 @@ const parts = (text: ProgressText): ProgressParts => ({ stage: text.stage, note:
 
 // Why each stage says what it says (the texts live in `i18n/*/status.ts`):
 // - queued: only address operations queue (bono operations answer "busy").
-// - registeringDust: registration waits for generated DUST with a half-hour cap (sidecar): neither "a little" nor
-//   "a few minutes".
-// - paying: `wallet.buyBono` proves, sends and waits to see the bono on chain, all inside this stage: it can take
-//   half an hour or more, so "minutes" is not said either.
+// - paying: `wallet.buyBono` proves and seals the purchase and the relayer sends it, all inside this stage. If an
+//   earlier purchase of the same bono may still land it waits for it (up to half an hour), so "minutes" is not said.
 // - proving: the proof server can only be local, and the contract state is read before proving. No duration: there
 //   are only measurements from one devnet and one machine.
 // - retrying: a service answered "busy" or with an error (or Midnight was slow). If the NightMail server answers
@@ -37,7 +35,7 @@ const parts = (text: ProgressText): ProgressParts => ({ stage: text.stage, note:
 // - recovering: the core sends the start of each batch of candidates, not a bono that exists: the number is not
 //   shown. Recovery needs the session open, and the session only exists with the phrase already stored.
 // - bonoReady: the bono is on chain ("confirmado"); it may still need a wait before use, so it is not "ready".
-// - walletSyncing: the percentage is the sidecar's (the part of the wallet furthest behind), shown once it knows it.
+// - walletSyncing: the percentage is the sidecar's, shown once it knows it.
 //   It is a real measure, not an estimate of time, so it goes in the headline.
 // - unknown: a stage this version does not know (newer core): it says it continues, without inventing what it does.
 

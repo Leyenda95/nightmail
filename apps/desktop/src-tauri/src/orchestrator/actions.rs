@@ -36,17 +36,14 @@ impl<C, I, R> Orchestrator<C, I, R> {
         Ok(BonoGuard { kind: &self.bono_kind, _ops: ops })
     }
 
-    /// Is a payment or a wallet sync running, or a `buyBono` that may still be in flight? Then the app does not close
-    /// without asking ([`Orchestrator::busy_kind`] says which).
+    /// Is a payment or a wallet sync running? Then the app does not close without asking ([`Orchestrator::busy_kind`]
+    /// says which).
     pub fn wallet_busy(&self) -> bool {
         self.busy_kind().is_some()
     }
 
-    /// What keeps the wallet busy, if anything. A `buyBono` that may still be in flight is a payment whatever runs now.
+    /// What keeps the wallet busy, if anything.
     pub fn busy_kind(&self) -> Option<BusyKind> {
-        if self.wallet_in_flight.load(Ordering::SeqCst) {
-            return Some(BusyKind::Payment);
-        }
         // Held: read what it is. Free: nothing (the kind is not read then).
         self.bono_ops.try_lock().is_err().then(|| match self.bono_kind.load(Ordering::SeqCst) {
             k if k == BusyKind::WalletSync as u8 => BusyKind::WalletSync,
@@ -144,10 +141,10 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         self.db(move |s| s.forget_bono_request(n, k, &[&method_key(n, k), &receipt_key(n, k)])).await
     }
 
-    /// Orderly shutdown (on app exit): waits for the running bono operation and closes the wallet, unless a `buyBono`
-    /// may still be in flight (its journal entry protects it; it closes with the sidecar).
+    /// Orderly shutdown (on app exit): waits for the running bono operation and closes the wallet. A purchase whose
+    /// outcome is unknown is protected by its journal entries (here and in the sidecar), not by the wallet staying open.
     pub async fn shutdown(&self) {
         let _guard = self.bono_ops.lock().await;
-        self.close_wallet_if_idle().await;
+        self.close_wallet().await;
     }
 }

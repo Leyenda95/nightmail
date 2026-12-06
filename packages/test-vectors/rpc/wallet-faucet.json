@@ -1,10 +1,10 @@
 {
-  "note": "wallet.faucet: TestToken only, on test networks.",
+  "note": "wallet.faucet: TestToken only, on test networks. The result is the sealed mint (hex) for the relayer.",
   "params": {
     "tokenAddress": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
     "amount": "5000000"
   },
   "result": {
-    "txId": "abababababababababababababababababababababababababababababababab"
+    "tx": "0badc0de"
   }
 }

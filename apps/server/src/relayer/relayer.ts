@@ -6,13 +6,16 @@
 // Abuse: attempts are counted before deserializing, the expensive step. Node rejections cost the sender
 // nothing, so each one refunds the global quota but counts as a client fault, with its own global cap.
 // Faults are charged provisionally on accept, or a burst would get in before the first rejection.
+// Test-token mints (the faucet) have their own small per-client cap inside the per-client one: the payer's hourly mint
+// DUST cap is shared by everyone, so without it one or two clients could use the whole hour.
 // Validating proofs here is required before opening the service to the public.
 //
 // Privacy: IPs, tickets and included transaction hashes are never logged; client keys live in memory only.
 import { createHash, randomBytes } from 'node:crypto';
 import { RateLimiter } from '../limits.ts';
 import { errorKind, type Logger, silentLogger } from '../log.ts';
-import { checkRelayable, intentTtlMs, type RelayRefusal } from './validate.ts';
+import { offerKindOf, onlyCall, type TxStage } from '../chain/relayable.ts';
+import { checkRelayable, intentTtlMs, MAX_PURCHASE_TX_BYTES, type RelayContracts, type RelayRefusal } from './validate.ts';
 
 export type RelayerLimits = {
   /** Accepted submissions per client per hour. */
@@ -22,21 +25,28 @@ export type RelayerLimits = {
   /** Submissions that reach deserialization per client per hour, valid or not. */
   attemptsPerIpPerHour: number;
   /**
-   * Rejections (node, or payer 422) per client per hour, then blocked for the rest of the hour. In-flight
+   * Rejections (node, or payer 422 but fee-over-cap) per client per hour, then blocked for the rest of the hour. In-flight
    * submissions count as provisional faults, so this also caps concurrent submissions per key (behind a shared
    * IP or an untrusted proxy, the next one waits 60 s).
    */
   faultsPerIpPerHour: number;
-  /** Rejections (node, or payer 422) per hour in total; on reaching it, `busy` for everyone for the rest of the hour. */
+  /** Rejections (node, or payer 422 but fee-over-cap) per hour in total; on reaching it, `busy` for everyone for the rest of the hour. */
   rejectedPerHour: number;
+  /** Accepted test-token mints per client per hour (also counted in `perIpPerHour`, and refunded like it). */
+  mintsPerIpPerHour: number;
 };
+
+/** A deserialized client transaction and how it came: proved only ('Unbound') or also sealed ('Finalized'). */
+export type ParsedTx = { tx: object; stage: TxStage };
 
 export type RelayerDeps = {
   payer: { relay(txHex: string): Promise<{ status: number; body: unknown }> };
   /** Address (hex) of our registry. */
   registry: string;
-  /** Deserializes a transaction; throws if the bytes are not one. */
-  parse(bytes: Uint8Array): object;
+  /** The test token (address and color, hex) on test networks, whose `mint` is relayed; absent or null elsewhere. */
+  token?: { address: string; color: string } | null;
+  /** Deserializes a transaction at whichever stage it is; throws if the bytes are not one. */
+  parse(bytes: Uint8Array): ParsedTx;
   /** Missing ones default to DEFAULT_RELAYER_LIMITS. */
   limits?: Partial<RelayerLimits>;
   maxInFlight?: number;
@@ -50,7 +60,9 @@ export type SubmitResult =
   | { ticket: string }
   | { error: 'bad-request' | 'invalid-tx' | 'duplicate' }
   | { error: 'not-relayable'; reason: RelayRefusal }
-  | { error: 'rate-limited' | 'busy'; retryAfterS: number };
+  | { error: 'busy'; retryAfterS: number }
+  /** `limit: 'mint'`: only this client's test-token mint cap (its other submissions are still accepted); absent for the shared quotas. */
+  | { error: 'rate-limited'; retryAfterS: number; limit?: 'mint' };
 
 /** How a forward ended (what the client sees in `status`). */
 export type RelayOutcome =
@@ -67,10 +79,13 @@ export type TicketStatus = { state: 'queued' } | ({ state: 'done' } & RelayOutco
 
 /** Provisional values: production limits are not decided yet. */
 export const DEFAULT_RELAYER_LIMITS: RelayerLimits = {
-  perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100,
+  perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100, mintsPerIpPerHour: 3,
 };
-/** Real calls are ~6 KiB; the payer accepts up to 256 KiB of JSON. */
-export const MAX_TX_BYTES = 32 * 1024;
+/**
+ * Largest transaction read at all (a purchase, see validate.ts): each kind then has its own cap, 32 KiB for the rest.
+ * Real calls are ~6 KiB, purchases 21.5 KB with one input. The payer accepts up to 256 KiB of JSON.
+ */
+export const MAX_TX_BYTES = MAX_PURCHASE_TX_BYTES;
 
 const HOUR_MS = 3_600_000;
 const HOUR_S = 3600;
@@ -100,18 +115,22 @@ const seconds = (ms: number) => Math.max(1, Math.ceil(ms / 1000));
 /** Loggable reason of a refusal: fixed words only (the error, the not-relayable reason, the retry delay). */
 export function refusalText(r: Refused): string {
   if (r.error === 'not-relayable') return `not-relayable (${r.reason})`;
+  if (r.error === 'rate-limited' && r.limit === 'mint') return `rate-limited, mints (retry in ${r.retryAfterS} s)`;
   if (r.error === 'rate-limited' || r.error === 'busy') return `${r.error} (retry in ${r.retryAfterS} s)`;
   return r.error;
 }
 
 /**
  * How an outcome is charged: never sent costs no quota; a rejection (node or payer) refunds the global quota
- * and is a client fault; anything sent is charged.
+ * and is a client fault; anything sent is charged. Except the payer's `fee-over-cap`: that is the operator's limit
+ * (per-transaction or hourly), not a bad transaction, so it is charged like `busy` (no fault, nothing in `rejected`).
  */
 type Charge = 'not-sent' | 'fault' | 'sent';
 const CHARGE: Record<RelayOutcome['outcome'], Charge> = {
   busy: 'not-sent', expired: 'not-sent', rejected: 'fault', refused: 'fault', included: 'sent', failed: 'sent', unknown: 'sent',
 };
+const chargeOf = (result: RelayOutcome): Charge =>
+  result.outcome === 'refused' && result.error === 'fee-over-cap' ? 'not-sent' : CHARGE[result.outcome];
 const INVALID_TX: Refused = { error: 'invalid-tx' };
 
 type Entry = { state: 'queued' } | { state: 'done'; result: RelayOutcome; expires: number };
@@ -120,9 +139,10 @@ type Entry = { state: 'queued' } | { state: 'done'; result: RelayOutcome; expire
  * without forwarding again. `ids`: the transaction identifiers (the same intent with other bytes is a duplicate).
  */
 type Hold = { ticket: string; until: number | null; ids: string[] };
-type Job = { ticket: string; hash: string; txHex: string; key: string; acceptedAt: number; ttl: number; ids: string[] };
+type Job = { ticket: string; hash: string; txHex: string; key: string; acceptedAt: number; ttl: number; ids: string[]; mint: boolean };
 type Reply = { status: number; body: unknown };
-type Inspected = { ids: string[]; ttl: number };
+/** `mint`: a test-token mint (also counted against `mintsPerIpPerHour`). */
+type Inspected = { ids: string[]; ttl: number; mint: boolean };
 
 const field = (body: unknown, key: string): unknown => (typeof body === 'object' && body !== null ? (body as Record<string, unknown>)[key] : undefined);
 const text = (body: unknown, key: string) => (typeof field(body, key) === 'string' ? (field(body, key) as string) : undefined);
@@ -158,6 +178,7 @@ function mapReply({ status, body }: Reply): RelayOutcome | undefined {
 
 export class Relayer {
   private readonly deps: RelayerDeps;
+  private readonly contracts: RelayContracts;
   private readonly maxInFlight: number;
   private readonly now: () => number;
   private readonly log: Logger;
@@ -167,6 +188,8 @@ export class Relayer {
   /** Faults per client: confirmed ones plus, provisionally, its submissions still in flight. */
   private readonly faults: RateLimiter;
   private readonly rejected: RateLimiter;
+  /** Accepted test-token mints per client. */
+  private readonly mints: RateLimiter;
   /** In-flight submissions per client (their faults are provisional). */
   private readonly pending = new Map<string, number>();
   private readonly tickets = new Map<string, Entry>();
@@ -180,6 +203,7 @@ export class Relayer {
 
   constructor(deps: RelayerDeps) {
     this.deps = deps;
+    this.contracts = { registry: deps.registry, token: deps.token ?? null };
     const limits = { ...DEFAULT_RELAYER_LIMITS, ...deps.limits };
     this.maxInFlight = deps.maxInFlight ?? 8;
     this.now = deps.now ?? Date.now;
@@ -190,6 +214,7 @@ export class Relayer {
     this.attempts = perHour(limits.attemptsPerIpPerHour);
     this.faults = perHour(limits.faultsPerIpPerHour);
     this.rejected = perHour(limits.rejectedPerHour);
+    this.mints = perHour(limits.mintsPerIpPerHour);
   }
 
   /**
@@ -197,18 +222,26 @@ export class Relayer {
    * Top-level fields are read once: every read of a WASM object creates a copy that only the GC frees.
    */
   private inspect(bytes: Uint8Array, time: number): Inspected | Refused {
-    let tx: Record<string, unknown> & { identifiers(): unknown[] };
+    type Tx = Record<string, unknown> & { identifiers(): unknown[]; imbalances?: (segment: number) => Map<unknown, bigint> };
+    let tx: Tx;
+    let stage: TxStage;
     try {
-      tx = this.deps.parse(bytes) as typeof tx;
+      const parsed = this.deps.parse(bytes);
+      tx = parsed.tx as Tx;
+      stage = parsed.stage;
     } catch {
       return INVALID_TX;
     }
     try {
-      const view = { intents: tx['intents'], guaranteedOffer: tx['guaranteedOffer'], fallibleOffer: tx['fallibleOffer'], rewards: tx['rewards'] } as Parameters<typeof checkRelayable>[0];
-      const reason = checkRelayable(view, this.deps.registry, time);
+      const view = {
+        intents: tx['intents'], guaranteedOffer: tx['guaranteedOffer'], fallibleOffer: tx['fallibleOffer'], rewards: tx['rewards'],
+        ...(typeof tx.imbalances === 'function' && { imbalances: (segment: number) => tx.imbalances!(segment) }),
+      } as Parameters<typeof checkRelayable>[0];
+      const reason = checkRelayable(view, this.contracts, time, { stage, bytes: bytes.length });
       if (reason) return { error: 'not-relayable', reason };
       const ids = tx.identifiers().map(String);
-      return ids.length > 0 ? { ids, ttl: intentTtlMs(view)! } : INVALID_TX;
+      const mint = offerKindOf(onlyCall(view), { registry: this.contracts.registry, token: this.contracts.token ?? null }) === 'mint';
+      return ids.length > 0 ? { ids, ttl: intentTtlMs(view)!, mint } : INVALID_TX;
     } catch {
       return INVALID_TX;
     } finally {
@@ -237,9 +270,14 @@ export class Relayer {
     return this.attempts.hit(key, time) ? undefined : rateLimited(seconds(this.attempts.resetIn(key, time)));
   }
 
-  /** Quota refusal (without consuming quota), or undefined. */
-  private overQuota(key: string, time: number): Refused | undefined {
-    return this.global.allows('all', time) && this.perIp.allows(key, time) ? undefined : RATE_LIMITED;
+  /**
+   * Quota refusal (without consuming quota), or undefined. Over its mint cap, a client is told when its oldest mint frees,
+   * marked `limit: 'mint'` (only its mints wait). The shared quotas come first: over both, the unmarked refusal holds all.
+   */
+  private overQuota(key: string, time: number, mint: boolean): Refused | undefined {
+    if (!this.global.allows('all', time) || !this.perIp.allows(key, time)) return RATE_LIMITED;
+    if (!mint || this.mints.allows(key, time)) return undefined;
+    return { error: 'rate-limited', retryAfterS: seconds(this.mints.resetIn(key, time)), limit: 'mint' };
   }
 
   submit(txHex: string, clientKey: string): SubmitResult {
@@ -259,7 +297,7 @@ export class Relayer {
     const inspected = this.unavailable(time) ?? this.blocked(clientKey, time) ?? this.inspect(bytes, time);
     if ('error' in inspected) return inspected;
     if (inspected.ids.some((id) => this.heldIds.has(id))) return { error: 'duplicate' };
-    const refused = this.overQuota(clientKey, time);
+    const refused = this.overQuota(clientKey, time, inspected.mint);
     if (refused) return refused;
     return this.accept({ ticket: randomBytes(16).toString('hex'), hash, txHex, key: clientKey, acceptedAt: time, ...inspected });
   }
@@ -267,6 +305,7 @@ export class Relayer {
   private accept(job: Job): SubmitResult {
     this.global.hit('all', job.acceptedAt);
     this.perIp.hit(job.key, job.acceptedAt);
+    if (job.mint) this.mints.hit(job.key, job.acceptedAt);
     this.faults.hit(job.key, job.acceptedAt); // provisional until the outcome is known
     this.pending.set(job.key, (this.pending.get(job.key) ?? 0) + 1);
     this.tickets.set(job.ticket, { state: 'queued' });
@@ -302,7 +341,7 @@ export class Relayer {
     for (const [hash, hold] of this.holds) if (hold.until !== null && hold.until <= time) this.release(hash);
     if (time - this.sweptAt < SWEEP_EVERY_MS) return;
     this.sweptAt = time;
-    for (const limiter of [this.perIp, this.global, this.attempts, this.faults, this.rejected]) limiter.sweep(time);
+    for (const limiter of [this.perIp, this.global, this.attempts, this.faults, this.rejected, this.mints]) limiter.sweep(time);
   }
 
   private pump(): void {
@@ -365,12 +404,12 @@ export class Relayer {
     }
   }
 
-  /** Settles client and global counters according to the outcome (CHARGE). */
+  /** Settles client and global counters according to the outcome (chargeOf). */
   private settle(job: Job, result: RelayOutcome, time: number): void {
     const left = (this.pending.get(job.key) ?? 1) - 1;
     if (left > 0) this.pending.set(job.key, left);
     else this.pending.delete(job.key);
-    const charge = CHARGE[result.outcome];
+    const charge = chargeOf(result);
     if (charge === 'fault') {
       this.global.refund('all', job.acceptedAt);
       this.rejected.hit('all', time);
@@ -383,6 +422,7 @@ export class Relayer {
     if (charge === 'sent') return;
     this.global.refund('all', job.acceptedAt);
     this.perIp.refund(job.key, job.acceptedAt);
+    if (job.mint) this.mints.refund(job.key, job.acceptedAt);
   }
 
   private finish(job: Job, result: RelayOutcome): void {

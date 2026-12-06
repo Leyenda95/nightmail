@@ -1,7 +1,0 @@
-{
-  "note": "wallet.registerDust (params {}).",
-  "params": {},
-  "result": {
-    "registered": true
-  }
-}

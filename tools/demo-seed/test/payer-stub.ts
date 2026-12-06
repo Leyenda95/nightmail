@@ -28,8 +28,8 @@ export const READY: Health = {
   dustBalance: 1n,
   queueLength: 0,
   lostFees: { count: 0, dust: 0n, byCause: {} },
-  dustSpentLastHour: { relay: 0n, issue: 0n },
-  dustCapPerHour: { relay: 100n, issue: 50n },
+  dustSpentLastHour: { relay: 0n, purchase: 0n, mint: 0n, issue: 0n },
+  dustCapPerHour: { relay: 100n, purchase: 100n, mint: 100n, issue: 50n },
   issuesInFlight: 0,
   earlyAnswersWrong: 0,
   earlyAnswersUnconfirmed: 0,
@@ -63,7 +63,6 @@ export async function startStubPayer(): Promise<StubPayer> {
   const ops: PayerOps = {
     health: () => stub.health,
     relay: () => Promise.resolve({ error: "internal" }),
-    sendNight: () => Promise.resolve({ error: "no-faucet" }),
     issue: (id, plan) => {
       stub.issues.push({ id, plan });
       return answer(stub.issue(id, plan, stub.issues.length));

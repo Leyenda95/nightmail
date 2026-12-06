@@ -27,6 +27,8 @@ pub const CONTRACT: &str = "0a739f6611111111111111111111111111111111111111111111
 pub const PRICE: &str = "1000000";
 /// Initial time of the fake clock (Unix seconds).
 pub const START: u64 = 1_800_000_000;
+/// Color of the fake TestToken the wallet holds.
+pub const TOKEN_COLOR: &str = "07";
 const ISSUER_SEED: [u8; 32] = [7; 32];
 
 pub fn remote(code: i64, data: serde_json::Value) -> RpcError {
@@ -128,6 +130,10 @@ fn hash_op(w: &World, op: &HashOp) -> Result<String, RpcError> {
 enum Effect {
     Mailbox { entry: AddressEntry },
     Alias { entry: AddressEntry },
+    /// A sealed `buyBono` of this bono id: landing issues the bono (the contract inserts the leaf).
+    Buy { id: String },
+    /// A sealed TestToken mint: landing gives the wallet the price.
+    Mint,
 }
 
 /// How far the block time moves on each state read with [`World::auto_time`].
@@ -153,7 +159,6 @@ pub struct World {
     issuing: HashMap<String, (Plan, u32)>,
     pub issue_delay: u32,
     pub wallet_open: bool,
-    pub dust_coins: u32,
     pub methods: Vec<String>,
     pub protocol: String,
     /// Calls made (method), in order.
@@ -169,17 +174,16 @@ pub struct World {
     pub script_buy: VecDeque<RpcError>,
     pub script_open: VecDeque<RpcError>,
     pub script_faucet: VecDeque<RpcError>,
-    /// Wallet NIGHT (units) and whether `registerDust` finds nothing to register.
-    pub night: u64,
-    pub register_nothing: bool,
+    /// Errors for the next `wallet.releasePurchase` calls.
+    pub script_release: VecDeque<RpcError>,
+    /// Bono ids whose sealed purchase the wallet was told to release (`wallet.releasePurchase`), in order.
+    pub released: Vec<String>,
+    /// Sealed transactions handed out by the wallet (`buyBono`, `faucet`), to name them.
+    pub sealed: u32,
+    /// TestToken the wallet holds (base units), raised by each landed mint.
+    pub tokens: u64,
     /// Answers of `Relayer::reachable` (empty: it answers).
     pub script_reachable: VecDeque<bool>,
-    /// The part of `night` not registered for DUST (`wallet.sync`); `registerDust` sets it to 0.
-    pub unregistered_night: u64,
-    /// Errors for the next `registerDust` calls.
-    pub script_register: VecDeque<RpcError>,
-    /// The next `registerDust` call waits for a permit from this semaphore (later ones do not wait).
-    pub register_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The next `wallet.sync` call waits for a permit from this semaphore (later ones do not wait).
     pub sync_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The next `wallet.open` call waits for a permit from this semaphore (later ones do not wait).
@@ -188,11 +192,10 @@ pub struct World {
     pub script_sync_errors: VecDeque<RpcError>,
     /// Sync percentages every `wallet.sync` call reports before answering.
     pub sync_percents: Vec<Option<u8>>,
-    /// What each successful `registerDust` returned (`registered`).
-    pub register_results: Vec<bool>,
-    /// NIGHT and DUST coins the next `wallet.sync` calls show instead of `night` and `dust_coins`, as the SDK's
-    /// available balance does while a transaction holds the NIGHT coins it spends (e.g. a registration in flight).
-    pub script_sync: VecDeque<(u64, u32)>,
+    /// `wallet.buyBono` takes this long (seconds of the fake clock) before sealing.
+    pub buy_delay_s: i64,
+    /// The next relayer `submit` waits for a permit from this semaphore (later ones do not wait).
+    pub submit_gate: Option<Arc<tokio::sync::Semaphore>>,
     pub script_submit: VecDeque<Result<Submitted, RelayError>>,
     pub script_status: VecDeque<Result<TicketState, RelayError>>,
     pub script_issue: VecDeque<Result<IssueReply, IssuerError>>,
@@ -245,7 +248,6 @@ pub type Shared = Arc<Mutex<World>>;
 pub fn world() -> Shared {
     Arc::new(Mutex::new(World {
         page: 2,
-        dust_coins: 1,
         insert_by: START + 3000,
         protocol: crate::protocol::PROTOCOL_VERSION.into(),
         methods: super::REQUIRED_METHODS.iter().map(|m| m.to_string()).collect(),
@@ -313,6 +315,19 @@ impl World {
             Effect::Mailbox { entry } => {
                 !self.nullifiers.contains(&entry.slot_nul) && !self.addresses.iter().any(|a| a.addr_key == entry.addr_key)
             }
+            Effect::Buy { id } => {
+                // A second purchase of a bono already issued fails on chain (the leaf is already there).
+                let fresh = !self.leaves.contains(&leaf(id, Plan::Paid));
+                if fresh {
+                    self.issue(id, Plan::Paid);
+                }
+                return fresh;
+            }
+            Effect::Mint => {
+                self.tokens += PRICE.parse::<u64>().unwrap();
+                self.block += 1;
+                return true;
+            }
         };
         if ok {
             self.block += 1;
@@ -325,7 +340,7 @@ impl World {
                     clock.now.fetch_max((landed / 1000) as i64, Ordering::SeqCst);
                 }
             }
-            let (Effect::Alias { entry } | Effect::Mailbox { entry }) = effect;
+            let (Effect::Alias { entry } | Effect::Mailbox { entry }) = effect else { unreachable!() };
             self.nullifiers.insert(entry.slot_nul.clone());
             self.addresses.push(entry);
             let others = std::mem::take(&mut self.after_apply);
@@ -339,6 +354,14 @@ impl World {
             Some(m) if (self.leaves.len() as u32) < m => Err(stale("behind", 1000)),
             _ => Ok(()),
         }
+    }
+
+    /// Names a proven (and, for the wallet, sealed) transaction: what the relayer later receives.
+    fn seal(&mut self, effect: Effect) -> String {
+        self.sealed += 1;
+        let tx = format!("tx{}", self.sealed);
+        self.txs.insert(tx.clone(), effect);
+        tx
     }
 
     /// Issues a bono (what the operator's payer would do).
@@ -484,8 +507,7 @@ impl Chain for FakeChain {
         w.timeline.push(("contract.proveCall", head));
         w.behind(p.min_leaf_count)?;
         let effect = w.effect(&p.call)?;
-        let tx = format!("tx{}", w.txs.len());
-        w.txs.insert(tx.clone(), effect);
+        let tx = w.seal(effect);
         Ok(ContractProveCallResult { tx, block_height: w.block })
     }
 
@@ -517,7 +539,6 @@ impl Chain for FakeChain {
         }
         w.wallet_open = true;
         Ok(WalletOpenResult {
-            unshielded_address: "u".into(),
             shielded_address: "s".into(),
             restored: false,
             state_discarded: w.state_discarded,
@@ -545,38 +566,11 @@ impl Chain for FakeChain {
         if let Some(e) = w.script_sync_errors.pop_front() {
             return Err(e);
         }
-        let (night, unregistered, dust_coins) = match w.script_sync.pop_front() {
-            Some((night, dust_coins)) => (night, w.unregistered_night.min(night), dust_coins),
-            None => (w.night, w.unregistered_night, w.dust_coins),
+        let tokens = match w.tokens {
+            0 => vec![],
+            amount => vec![TokenBalance { color: TOKEN_COLOR.into(), amount: amount.to_string() }],
         };
-        Ok(WalletBalance {
-            synced: true,
-            night: night.to_string(),
-            unregistered_night: unregistered.to_string(),
-            dust: "0".into(),
-            dust_coins,
-            tokens: vec![],
-        })
-    }
-
-    async fn wallet_register_dust(&self) -> Result<WalletRegisterDustResult, RpcError> {
-        let gate = self.log("wallet.registerDust").register_gate.take();
-        if let Some(gate) = gate {
-            gate.acquire().await.unwrap().forget();
-        }
-        let mut w = self.0.lock().unwrap();
-        if let Some(e) = w.script_register.pop_front() {
-            return Err(e);
-        }
-        // With NIGHT modelled (night > 0) and nothing unregistered there is nothing to do, as in the sidecar.
-        let nothing = w.register_nothing || (w.night > 0 && w.unregistered_night == 0);
-        w.register_results.push(!nothing);
-        if nothing {
-            return Ok(WalletRegisterDustResult { registered: false });
-        }
-        w.unregistered_night = 0;
-        w.dust_coins = 1;
-        Ok(WalletRegisterDustResult { registered: true })
+        Ok(WalletBalance { synced: true, tokens })
     }
 
     async fn wallet_faucet(&self, _p: &WalletFaucetParams) -> Result<WalletFaucetResult, RpcError> {
@@ -584,7 +578,8 @@ impl Chain for FakeChain {
         if let Some(e) = w.script_faucet.pop_front() {
             return Err(e);
         }
-        Ok(WalletFaucetResult { tx_id: "00".repeat(32) })
+        let tx = w.seal(Effect::Mint);
+        Ok(WalletFaucetResult { tx })
     }
 
     async fn wallet_buy_bono(&self, p: &WalletBuyBonoParams) -> Result<WalletBuyBonoResult, RpcError> {
@@ -598,9 +593,26 @@ impl Chain for FakeChain {
         if p.amount != PRICE {
             return Err(rejected("wrong-amount"));
         }
-        let already_included = w.leaves.contains(&leaf(&p.id, Plan::Paid));
-        w.issue(&p.id, Plan::Paid);
-        Ok(WalletBuyBonoResult { block_height: w.block, already_included })
+        if w.leaves.contains(&leaf(&p.id, Plan::Paid)) {
+            return Ok(WalletBuyBonoResult::Included { block_height: w.block });
+        }
+        if let Some(clock) = &w.clock {
+            clock.now.fetch_add(w.buy_delay_s, Ordering::SeqCst);
+        }
+        let tx = w.seal(Effect::Buy { id: p.id.clone() });
+        Ok(WalletBuyBonoResult::Sealed { tx, expires_at: START * 1000 + 3_600_000 })
+    }
+
+    async fn wallet_release_purchase(
+        &self,
+        p: &WalletReleasePurchaseParams,
+    ) -> Result<WalletReleasePurchaseResult, RpcError> {
+        let mut w = self.log("wallet.releasePurchase");
+        if let Some(e) = w.script_release.pop_front() {
+            return Err(e);
+        }
+        w.released.push(p.id.clone());
+        Ok(WalletReleasePurchaseResult { released: true })
     }
 }
 
@@ -614,10 +626,17 @@ impl Relayer for FakeRelayer {
     }
 
     async fn submit(&self, tx: &str) -> Result<Submitted, RelayError> {
+        let gate = {
+            let mut w = self.0.lock().unwrap();
+            w.calls.push("relay".into());
+            let head = w.head_ms();
+            w.timeline.push(("relay", head));
+            w.submit_gate.take()
+        };
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
         let mut w = self.0.lock().unwrap();
-        w.calls.push("relay".into());
-        let head = w.head_ms();
-        w.timeline.push(("relay", head));
         w.script_submit.pop_front().unwrap_or_else(|| Ok(Submitted::Ticket(tx.into())))
     }
 
@@ -630,6 +649,8 @@ impl Relayer for FakeRelayer {
         let kind = match &effect {
             Effect::Mailbox { .. } => "mailbox",
             Effect::Alias { .. } => "alias",
+            Effect::Buy { .. } => "buy",
+            Effect::Mint => "mint",
         };
         if w.refuse_next.front() == Some(&kind) {
             w.refuse_next.pop_front();

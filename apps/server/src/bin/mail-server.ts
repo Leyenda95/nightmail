@@ -4,7 +4,7 @@
 // public relayer. Those two pay through the payer, a separate process
 // (`npm run operator-wallet`); without it they still start and retry. Anything that cannot be fixed without a config
 // change (an invalid value, a payer for another registry) is checked before the mail server opens.
-import { loadConfig, loadMailServerConfig, redactUrl } from '../config.ts';
+import { loadConfig, loadMailServerConfig, readTokenContract, redactUrl } from '../config.ts';
 import { createLogger, errorKind } from '../log.ts';
 import { GaveUpError, loadRetryPolicy } from '../retry.ts';
 import { indexerChain, startMailServer } from '../mail-server.ts';
@@ -64,9 +64,7 @@ try {
   });
   closers.push(() => server.close());
   const services = await startOperatorServices({
-    dataDir: config.dataDir, registry: mail.registryAddress, log, setup, host: mail.listenHost,
-    // Test NIGHT for the app's button: only on the local devnet (the payer refuses on any other network too).
-    nightFaucet: config.network === 'undeployed',
+    dataDir: config.dataDir, registry: mail.registryAddress, token: readTokenContract(config), log, setup, host: mail.listenHost,
     ...(inclusions && { onRelayIncluded: () => inclusions.note() }),
   });
   closers.push(() => services.close());

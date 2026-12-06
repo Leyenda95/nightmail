@@ -13,7 +13,7 @@ import { abandonButton, abandonedNote, abandonedText, abandonLabel, abandonNote,
 import { midnightBlocker, midnightWaitingText, noNetworkText, noProofServerText } from '../src/health.ts';
 import { DICTIONARIES } from '../src/i18n/index.ts';
 import { lostNotice, resumeBusy, resumeSummary, resumeTitle, retryNowButton, serverBackText, serverDownText } from '../src/notices.ts';
-import { bonoParts, cannotPay, dustSetupLine, offerTitle } from '../src/payment.ts';
+import { bonoParts, cannotPay, offerTitle } from '../src/payment.ts';
 import { actionLabels, inProcessText, pendingButton, pendingParts, stillPendingText, stopGenericText, stoppedText, stopReasonText } from '../src/pending.ts';
 import { prefs } from '../src/prefs.ts';
 import { progressParts } from '../src/progress.ts';
@@ -62,7 +62,6 @@ test('en progress: every stage has an English heading, and the same notes as Spa
     note: 'Waiting for Midnight to confirm the operation.',
   });
   assert.deepEqual(progressParts({ stage: 'requestingBono' }), { stage: 'Requesting the voucher', note: null });
-  assert.deepEqual(progressParts({ stage: 'requestingNight' }), { stage: 'Requesting test NIGHT', note: null });
   assert.equal(progressParts({ stage: 'bonoReady', n: 2 }).stage, 'Voucher confirmed');
   assert.deepEqual(progressParts({ stage: 'walletSyncing', percent: 42 }), {
     stage: 'Syncing the wallet (42%)',
@@ -109,14 +108,20 @@ test('en pending buttons: the glossary names, and texts that name the button the
   assert.doesNotMatch(stillPendingText('bono'), /Retry|Resume|\d+ min/);
 });
 
-test('en payment: balance, DUST line, offer and voucher rows', () => {
-  const wallet: WalletView = { unshieldedAddress: null, night: '5', dust: '0', dustReady: true, token: '100', faucet: true, dustSetup: 'idle' };
+test('en payment: balance, offer and voucher rows', () => {
+  const wallet: WalletView = { token: '100', faucet: true };
   assert.equal(cannotPay('100', wallet), null);
-  assert.equal(cannotPay('101', wallet), 'Insufficient balance: you have 100 NightMail tokens and the plan costs 101.');
-  assert.equal(cannotPay('2', { ...wallet, token: '1' }), 'Insufficient balance: you have 1 NightMail token and the plan costs 2.');
-  assert.match(cannotPay('100', { ...wallet, dustReady: false, night: '0' })!, /NIGHT/);
+  // On a test network it says where to get more; elsewhere only the amounts.
+  assert.equal(
+    cannotPay('101', wallet),
+    'Insufficient balance: you have 100 NightMail tokens and the plan costs 101 NightMail tokens. ' +
+      'Request NightMail tokens in the payment wallet and try again.',
+  );
+  assert.equal(
+    cannotPay('2', { token: '1', faucet: false }),
+    'Insufficient balance: you have 1 NightMail token and the plan costs 2 NightMail tokens.',
+  );
   assert.equal(cannotPay('1e3', wallet), "The price or the balance couldn't be read.");
-  assert.deepEqual(dustSetupLine('activating'), { icon: 'espera', text: 'Activating DUST generation' });
   assert.equal(offerTitle('none'), 'Choose a plan');
   assert.equal(offerTitle('free'), 'Switch to Night Plus');
   const confirmed = bonoParts({ paid: true, included: true });

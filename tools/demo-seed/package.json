@@ -1,6 +1,6 @@
 {
   "name": "@nightmail/demo-seed",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "private": true,
   "description": "Prepares the NightMail demo network: fake bonos",
   "type": "module",

@@ -28,15 +28,8 @@ test('en screensPlan: the fixed glossary', () => {
   assert.equal(en.plan.opening, 'Opening the wallet…');
   assert.equal(en.plan.buyAnother, 'Buy another voucher');
   // The button is named without quotes.
-  assert.equal(en.wallet.addressUnavailable, 'Not available right now. Press Refresh later.');
-  assert.equal(en.wallet.faucetBlocked, 'You need NIGHT. Send it to the address above and press Refresh.');
   assert.equal(en.wallet.faucetDone, "NightMail tokens requested. If they don't show up yet, press Refresh in a few seconds.");
-  assert.equal(en.wallet.requestNight, 'Request test NIGHT');
-  assert.equal(en.wallet.nightLate, "The test NIGHT hasn't arrived yet. Press Refresh in a few minutes.");
-  assert.equal(en.wallet.nightSending, 'Sending 5000 test NIGHT to this wallet. The balance will update by itself as soon as it arrives.');
-  for (const text of [en.wallet.addressUnavailable, en.wallet.faucetBlocked, en.wallet.faucetDone, en.wallet.nightLate]) {
-    assert.doesNotMatch(text, /[“”"]/, text);
-  }
+  assert.doesNotMatch(en.wallet.faucetDone, /[“”"]/);
   assert.equal(en.wallet.refresh, 'Refresh');
 });
 
@@ -56,10 +49,9 @@ test('en screensPlan: what it says about payment matches the Spanish', () => {
   }
   assert.equal(en.plan.payShielded, 'Pay with shielded tokens…');
   assert.equal(es.plan.payShielded, 'Pagar con tokens protegidos…');
-  assert.equal(
-    es.wallet.intro,
-    'Con ella puedes pagar el plan de forma totalmente privada, gracias a los tokens protegidos de la red Midnight.',
-  );
+  // The sponsor pays the network fee: the confirmation says no fee is added, the wallet intro says who pays it.
+  assert.match(es.plan.paidFromWallet, /No pagas ninguna comisión aparte\.$/);
+  assert.match(en.plan.paidFromWallet, /You don't pay any separate fee\.$/);
   // The test token is called "NightMail token" in both languages, and it still says it has no real value.
   // The amounts take the plural, the brand keeps its capitals.
   assert.equal(en.plan.amount('100'), '100 NightMail tokens');
@@ -74,15 +66,26 @@ test('en screensPlan: what it says about payment matches the Spanish', () => {
   assert.equal(es.wallet.requestToken, 'Pedir NightMail token');
   assert.equal(
     en.wallet.tokenNote,
-    "The NightMail token is a test currency with no real value. It's used to pay for the plan on this test network.",
+    "The NightMail token is a test currency with no real value. It's used to pay for the plan on this test network, and requesting it is free.",
   );
   // The paid plan is "Night Plus" in both languages.
   assert.equal(en.plan.paid, 'Night Plus');
   assert.equal(es.plan.paid, 'Night Plus');
   assert.equal(en.plan.paidTitle, 'Night Plus');
   assert.equal(es.plan.paidTitle, 'Night Plus');
-  assert.equal(en.wallet.intro, 'With it you can pay for the plan fully privately, thanks to shielded tokens on the Midnight network.');
-  assert.equal(es.wallet.intro, 'Con ella puedes pagar el plan de forma totalmente privada, gracias a los tokens protegidos de la red Midnight.');
+  assert.equal(
+    en.wallet.intro,
+    'With it you can pay for the plan fully privately, thanks to shielded tokens on the Midnight network. Network fees are paid by NightMail.',
+  );
+  assert.equal(
+    es.wallet.intro,
+    'Con ella puedes pagar el plan de forma totalmente privada, gracias a los tokens protegidos de la red Midnight. ' +
+      'Las comisiones de la red las paga NightMail.',
+  );
+  // Nothing left of the old fee resources.
+  for (const text of [es.wallet.intro, en.wallet.intro, es.plan.paidFromWallet, en.plan.paidFromWallet]) {
+    assert.doesNotMatch(text, /NIGHT\b|DUST/);
+  }
   assert.match(en.wallet.intro, /shielded tokens/);
   assert.doesNotMatch(en.wallet.intro, /private tokens|trace/i);
   assert.match(en.wallet.tokenNote, /no real value/);
@@ -101,12 +104,7 @@ test('es screensPlan: the usual Spanish', () => {
   assert.equal(es.newAddress.available('ana'), '«ana» está disponible');
   assert.equal(es.service.down(1), 'caído (1 intento fallido)');
   assert.equal(es.service.down(3), 'caído (3 intentos fallidos)');
-  assert.equal(es.wallet.addressUnavailable, 'Ahora no está disponible. Pulsa Actualizar más tarde.');
   assert.equal(es.wallet.faucetDone, 'Se han pedido NightMail tokens. Si aún no aparecen, pulsa Actualizar en unos segundos.');
-  assert.equal(es.wallet.faucetBlocked, 'Necesitas NIGHT. Envíalo a la dirección de arriba y pulsa Actualizar.');
-  assert.equal(es.wallet.requestNight, 'Pedir NIGHT de prueba');
-  assert.equal(es.wallet.nightLate, 'El NIGHT de prueba aún no ha llegado. Pulsa Actualizar dentro de unos minutos.');
-  assert.equal(es.wallet.nightSending, 'Se están enviando 5000 NIGHT de prueba a esta cartera. El saldo se actualizará solo en cuanto lleguen.');
-  assert.equal(es.wallet.tokenNote, 'El NightMail token es una moneda de prueba, sin valor real. Sirve para pagar el plan en esta red de pruebas.');
+  assert.equal(es.wallet.tokenNote, 'El NightMail token es una moneda de prueba, sin valor real. Sirve para pagar el plan en esta red de pruebas y pedirlo es gratis.');
   assert.equal(es.addresses.createdBold + es.addresses.createdRest, 'Dirección creada. Ya puede recibir correo. Nadie puede relacionarla con tus otras direcciones.');
 });

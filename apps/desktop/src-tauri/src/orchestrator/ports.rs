@@ -11,7 +11,7 @@ use crate::protocol::{
     ChainHead, ContractFindBonosParams, ContractFindBonosResult, ContractHashesParams, ContractHashesResult,
     ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult, Plan,
     WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams, WalletFaucetResult, WalletOpenParams,
-    WalletOpenResult, WalletRegisterDustResult,
+    WalletOpenResult, WalletReleasePurchaseParams, WalletReleasePurchaseResult,
 };
 use crate::rpc::RpcError;
 
@@ -67,15 +67,21 @@ pub trait Chain: Send + Sync {
         &self,
         on_progress: &(dyn Fn(Option<u8>) + Send + Sync),
     ) -> impl Future<Output = Result<WalletBalance, RpcError>> + Send;
-    fn wallet_register_dust(&self) -> impl Future<Output = Result<WalletRegisterDustResult, RpcError>> + Send;
+    /// `wallet.faucet`: the sealed TestToken mint, for the relayer.
     fn wallet_faucet(
         &self,
         p: &WalletFaucetParams,
     ) -> impl Future<Output = Result<WalletFaucetResult, RpcError>> + Send;
+    /// `wallet.buyBono`: the leaf already there, or the sealed purchase for the relayer.
     fn wallet_buy_bono(
         &self,
         p: &WalletBuyBonoParams,
     ) -> impl Future<Output = Result<WalletBuyBonoResult, RpcError>> + Send;
+    /// `wallet.releasePurchase`: a sealed purchase that can never land; its coins go back to the wallet.
+    fn wallet_release_purchase(
+        &self,
+        p: &WalletReleasePurchaseParams,
+    ) -> impl Future<Output = Result<WalletReleasePurchaseResult, RpcError>> + Send;
 }
 
 // --- Issuer (apps/server/src/issuer/issuer-api.ts) -----------------------------------------------------------
@@ -209,7 +215,12 @@ pub enum TicketState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayError {
+    /// 429 from the shared quotas (per client or global): nothing more is relayed until then.
     RateLimited {
+        retry_after_s: u64,
+    },
+    /// 429 marked `limit: "mint"`: only this client's test-token mint cap; its other relays are still accepted.
+    MintLimited {
         retry_after_s: u64,
     },
     /// 422 (except `bad-ttl`), 400 or 409: the relayer does not accept it.

@@ -12,13 +12,13 @@ use crate::protocol::{
     ChainHead, ContractFindBonosParams, ContractFindBonosResult, ContractHashesParams, ContractHashesResult,
     ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult, ProgressParams,
     WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams, WalletFaucetResult, WalletOpenParams,
-    WalletOpenResult, WalletRegisterDustResult,
+    WalletOpenResult, WalletReleasePurchaseParams, WalletReleasePurchaseResult,
 };
 use crate::rpc::{RpcClient, RpcError};
 use crate::supervisor::{SidecarError, SidecarSupervisor};
 
-/// Per-method deadlines. `wallet.buyBono` can take 30 min or more (waiting for inclusion) and
-/// `wallet.registerDust` waits for DUST to be generated (~15 min on the devnet).
+/// Per-method deadlines. `wallet.buyBono` can take 30 min or more (waiting for an earlier purchase of the same `id` to
+/// land or expire).
 const SHORT: Duration = Duration::from_secs(60);
 /// `chain.head` is polled every second while a proof waits to be sent: a slow answer is not waited for long (the core
 /// falls back to the indexer).
@@ -33,9 +33,10 @@ const WALLET_OPEN: Duration = Duration::from_secs(3 * 60);
 /// `wallet.close` first waits for an open still in progress (`WALLET_OPEN`), then for running work (up to 30 s) and the
 /// final save.
 const WALLET_CLOSE: Duration = Duration::from_secs(4 * 60);
-/// `wallet.sync` from cold (a new or restored profile, or state left far behind) catches up the whole chain: on
-/// preprod about 40 min for DUST plus about 8 for the shielded part. Room above that, so it does not hit the deadline.
-const WALLET_SYNC: Duration = Duration::from_secs(120 * 60);
+/// `wallet.sync` from cold (a new or restored profile, or state left far behind) catches up the whole chain's shielded
+/// events: on preprod about 8 min before 0.3 (measured with the facade; the shielded wallet alone not yet measured
+/// there). Ample room above that, so it does not hit the deadline.
+const WALLET_SYNC: Duration = Duration::from_secs(60 * 60);
 
 /// Where the JSON-RPC client comes from: the supervisor (the app) or an already connected client (tests, tools).
 enum Source {
@@ -129,16 +130,19 @@ impl Chain for SidecarChain {
         self.client().await?.call_observing("wallet.sync", &json!({}), WALLET_SYNC, &forward).await
     }
 
-    async fn wallet_register_dust(&self) -> Result<WalletRegisterDustResult, RpcError> {
-        self.call("wallet.registerDust", &json!({}), WALLET_LONG).await
-    }
-
     async fn wallet_faucet(&self, p: &WalletFaucetParams) -> Result<WalletFaucetResult, RpcError> {
         self.call("wallet.faucet", p, PROVE).await
     }
 
     async fn wallet_buy_bono(&self, p: &WalletBuyBonoParams) -> Result<WalletBuyBonoResult, RpcError> {
         self.call("wallet.buyBono", p, WALLET_LONG).await
+    }
+
+    async fn wallet_release_purchase(
+        &self,
+        p: &WalletReleasePurchaseParams,
+    ) -> Result<WalletReleasePurchaseResult, RpcError> {
+        self.call("wallet.releasePurchase", p, SHORT).await
     }
 }
 
@@ -157,13 +161,11 @@ mod tests {
             "contract.findBonos" => json!({ "blockHeight": 1, "leafCount": 2, "positions": [1] }),
             "contract.proveCall" => json!({ "tx": "ff", "blockHeight": 3 }),
             "chain.head" => json!({ "timestamp": 1_800_000_006_000_u64 }),
-            "wallet.sync" => json!({ "synced": true, "night": "0", "unregisteredNight": "0", "dust": "0", "dustCoins": 1, "tokens": [] }),
-            "wallet.registerDust" => json!({ "registered": true }),
-            "wallet.faucet" => json!({ "txId": "00" }),
-            "wallet.buyBono" => json!({ "blockHeight": 4, "alreadyIncluded": false }),
-            "wallet.open" => {
-                json!({ "unshieldedAddress": "u", "shieldedAddress": "s", "restored": false, "stateDiscarded": false })
-            }
+            "wallet.sync" => json!({ "synced": true, "tokens": [{ "color": "cc", "amount": "7" }] }),
+            "wallet.faucet" => json!({ "tx": "00" }),
+            "wallet.buyBono" => json!({ "outcome": "sealed", "tx": "0b", "expiresAt": 9 }),
+            "wallet.releasePurchase" => json!({ "released": true }),
+            "wallet.open" => json!({ "shieldedAddress": "s", "restored": false, "stateDiscarded": false }),
             "wallet.close" => json!({}),
             _ => Value::Null,
         }
@@ -224,12 +226,14 @@ mod tests {
         let open =
             WalletOpenParams { seed: SecretHex::new("01"), state_key: SecretHex::new("02"), state_dir: "/x".into() };
         assert!(!chain.wallet_open(&open).await.unwrap().state_discarded);
-        assert_eq!(chain.wallet_sync(&|_| {}).await.unwrap().dust_coins, 1);
-        assert!(chain.wallet_register_dust().await.unwrap().registered);
+        assert_eq!(chain.wallet_sync(&|_| {}).await.unwrap().tokens[0].amount, "7");
         let faucet = WalletFaucetParams { token_address: "t".into(), amount: "1".into() };
-        assert_eq!(chain.wallet_faucet(&faucet).await.unwrap().tx_id, "00");
+        assert_eq!(chain.wallet_faucet(&faucet).await.unwrap().tx, "00");
         let buy = WalletBuyBonoParams { contract_address: "c".into(), id: "aa".into(), amount: "1".into() };
-        assert!(!chain.wallet_buy_bono(&buy).await.unwrap().already_included);
+        let sealed = WalletBuyBonoResult::Sealed { tx: "0b".into(), expires_at: 9 };
+        assert_eq!(chain.wallet_buy_bono(&buy).await.unwrap(), sealed);
+        let release = WalletReleasePurchaseParams { contract_address: "c".into(), id: "aa".into(), expires_at: 9 };
+        assert!(chain.wallet_release_purchase(&release).await.unwrap().released);
         chain.wallet_close().await.unwrap();
         let methods = seen.lock().unwrap().clone();
         let expected = [
@@ -240,9 +244,9 @@ mod tests {
             "contract.snapshot",
             "wallet.open",
             "wallet.sync",
-            "wallet.registerDust",
             "wallet.faucet",
             "wallet.buyBono",
+            "wallet.releasePurchase",
             "wallet.close",
         ];
         assert_eq!(methods, expected);

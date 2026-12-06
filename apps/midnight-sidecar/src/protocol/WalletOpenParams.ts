@@ -2,7 +2,7 @@
 
 /**
  * `wallet.open`: the core derives the wallet seed and the state key (both 32-byte hex) from the master. While the
- * wallet is open they live in sidecar memory (the SDK needs them to sync and sign) until `wallet.close` or process
+ * wallet is open they live in sidecar memory (the SDK needs them to sync and spend) until `wallet.close` or process
  * exit. Hidden from `Debug`.
  */
 export type WalletOpenParams = { seed: string, stateKey: string, 

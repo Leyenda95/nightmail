@@ -62,7 +62,7 @@ async fn reserving_mailbox(h: &Harness, name: &str) -> SlotKey {
 // --- Startup ----------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn start_requires_protocol_1_5_wallet_methods_and_an_absolute_wallet_dir() {
+async fn start_requires_the_wallet_methods_and_an_absolute_wallet_dir() {
     let dir = tempfile::TempDir::new().unwrap();
     let scope = crate::store::StoreScope::new("undeployed", CONTRACT).unwrap();
     let store = Arc::new(crate::store::LocalStore::open(&dir.path().join("db"), &[1; 32], &scope).unwrap());
@@ -104,7 +104,8 @@ fn orchestrator_futures_are_send() {
     assert_send(&h.orch.pay_fiat());
     assert_send(&h.orch.faucet("t", "1"));
     assert_send(&h.orch.current_price());
-    assert_send(&h.orch.wallet_snapshot());
+    assert_send(&h.orch.wallet_balance());
+    assert_send(&h.orch.sync_at_open());
     assert_send(&h.orch.retry_stale());
     assert_send(&h.orch.resume_paused_slot(id));
     assert_send(&h.orch.abandon_slot(id));
@@ -268,16 +269,14 @@ fn pending_reply(id: &str) -> ports::IssueReply {
 }
 
 #[tokio::test]
-async fn shielded_payment_journals_and_closes_the_wallet() {
+async fn shielded_payment_seals_relays_and_closes_the_wallet() {
     let mut h = harness().await;
-    set(&h, |w| {
-        w.dust_coins = 0;
-        w.state_discarded = true;
-    });
+    set(&h, |w| w.state_discarded = true);
     let bono = h.orch.pay_shielded(PRICE).await.unwrap();
     assert_eq!((bono.n, bono.k, bono.plan), (0, 0, crate::protocol::Plan::Paid));
     assert!(h.store.list_journal().unwrap().is_empty(), "journal closed with the leaf in the tree");
-    assert_eq!((h.calls("wallet.registerDust"), h.calls("wallet.close")), (1, 1));
+    assert_eq!((h.calls("wallet.buyBono"), h.calls("relay"), h.calls("wallet.close")), (1, 1, 1));
+    assert_eq!(h.calls("wallet.releasePurchase"), 0, "it landed: nothing to give back");
     assert!(h.progress().contains(&Progress::WalletStateDiscarded));
     assert!(!h.world.lock().unwrap().wallet_open, "closed after the purchase");
 }
@@ -290,11 +289,11 @@ async fn shielded_payment_errors() {
     assert_eq!(journal.len(), 1, "recorded before paying and still there");
     let purchase: wallet::Purchase = serde_json::from_slice(&journal[0].payload).unwrap();
     assert_eq!((purchase.network.as_str(), purchase.amount.as_str(), purchase.n), ("undeployed", "5", 0));
-    assert_eq!(h.calls("wallet.close"), 1, "nothing in flight: it closes");
+    assert_eq!((h.calls("wallet.close"), h.calls("relay")), (1, 0), "nothing sealed, nothing sent");
     set(&h, |w| w.script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]));
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
     assert_eq!(h.calls("wallet.buyBono"), 4, "same id retried with a cap");
-    assert_eq!(h.calls("wallet.close"), 1, "a buyBono may still be in flight: it does not close");
+    assert_eq!(h.calls("wallet.close"), 2, "the sidecar never submits: nothing is left in flight, it closes");
     let no_funds = remote(codes::INSUFFICIENT_FUNDS, serde_json::json!({ "asset": "token" }));
     set(&h, |w| w.script_buy.push_back(no_funds));
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::InsufficientFunds { asset: FundsAsset::Token }));
@@ -321,6 +320,146 @@ async fn shielded_payment_reopens_and_resyncs_the_wallet() {
     });
     assert!(h.orch.pay_shielded(PRICE).await.is_ok());
     assert_eq!(h.calls("wallet.open"), 2);
+}
+
+/// The node (or the relayer's payer) turned the sealed purchase down: it can never land, so its coins are given back
+/// at once and the next `buyBono` seals a new one with the same id.
+#[tokio::test]
+async fn a_refused_purchase_is_released_and_sealed_again() {
+    let h = harness().await;
+    set(&h, |w| w.refuse_next.push_back("buy"));
+    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
+    assert_eq!((h.calls("wallet.buyBono"), h.calls("relay")), (2, 2));
+    let id = id_k(h.orch.bono_secret(0).expose(), 0);
+    assert_eq!(h.world.lock().unwrap().released, vec![id], "released once, with the purchase id");
+    assert!(h.store.list_journal().unwrap().is_empty());
+}
+
+/// An unknown relay end is never released (it may still land): the next `buyBono` finds the leaf and pays nothing.
+#[tokio::test]
+async fn an_unknown_relay_end_is_kept_and_found_by_the_next_call() {
+    let h = harness().await;
+    set(&h, |w| w.report_unknown = 1);
+    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
+    assert_eq!((h.calls("wallet.buyBono"), h.calls("relay")), (2, 1), "the second call saw the leaf");
+    assert!(h.world.lock().unwrap().released.is_empty());
+}
+
+/// A release that fails is harmless: the wallet frees those coins by itself once the TTL passes.
+#[tokio::test]
+async fn a_failed_release_does_not_stop_the_purchase() {
+    let h = harness().await;
+    set(&h, |w| {
+        w.refuse_next.push_back("buy");
+        w.script_release.push_back(RpcError::Timeout);
+    });
+    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
+    assert_eq!((h.calls("wallet.releasePurchase"), h.calls("wallet.buyBono")), (1, 2));
+}
+
+/// With the relayer down nothing is sealed, so no coin is booked for a purchase that cannot be sent.
+#[tokio::test]
+async fn with_the_relayer_down_no_purchase_is_sealed() {
+    let h = harness().await;
+    set(&h, |w| w.script_reachable.extend([false; 6]));
+    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::ServerUnreachable));
+    assert_eq!((h.calls("wallet.buyBono"), h.calls("relay")), (0, 0));
+}
+
+/// `buyBono` may take many minutes and the sealed purchase may land until its TTL (30 min after sealing): the journal
+/// is stamped at the seal, so a relay cut off there (the app locked) keeps the leaf protected for 35 min from the seal,
+/// not from the call.
+#[tokio::test]
+async fn a_purchase_cut_off_while_relaying_stays_protected_35_min_from_its_seal() {
+    use std::sync::atomic::Ordering;
+    let h = harness().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    set(&h, |w| {
+        w.buy_delay_s = 27 * 60;
+        w.submit_gate = Some(gate.clone());
+    });
+    let called = h.env.now.load(Ordering::SeqCst);
+    let relaying = async {
+        while h.calls("relay") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let cut = async {
+        tokio::select! {
+            _ = h.orch.pay_shielded(PRICE) => panic!("the relay is held"),
+            _ = relaying => {}
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), cut).await.unwrap();
+    let sealed = called + 27 * 60;
+    h.env.now.store(called + resume::BUY_CLEANUP_S + 1, Ordering::SeqCst);
+    assert_eq!(h.orch.forget_pending_bono(0, 0).await, Err(OrchError::StillPending), "it may still land");
+    assert_eq!(h.orch.pay_fiat().await, Err(OrchError::StillPending));
+    h.env.now.store(sealed + resume::BUY_CLEANUP_S + 1, Ordering::SeqCst);
+    h.orch.forget_pending_bono(0, 0).await.unwrap();
+    assert!(h.store.list_journal().unwrap().is_empty());
+    assert!(h.world.lock().unwrap().released.is_empty());
+}
+
+/// A `422` on submit: the relayer never took it, so its coins are given back at once.
+#[tokio::test]
+async fn a_purchase_turned_down_with_422_is_released() {
+    let h = harness().await;
+    set(&h, |w| w.script_submit.push_back(Err(RelayError::NotRelayable)));
+    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::RelayerRefused));
+    let id = id_k(h.orch.bono_secret(0).expose(), 0);
+    assert_eq!(h.world.lock().unwrap().released, vec![id]);
+}
+
+/// A `429` before any ticket: never taken, given back. The same answer while reading the ticket is not.
+#[tokio::test]
+async fn a_purchase_rate_limited_before_its_ticket_is_released() {
+    let h = harness().await;
+    let limited = RelayError::RateLimited { retry_after_s: 5 };
+    set(&h, |w| w.script_submit.push_back(Err(limited)));
+    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::RateLimited { retry_after_s: 5 }));
+    assert_eq!(h.world.lock().unwrap().released.len(), 1);
+    set(&h, |w| w.script_status.push_back(Err(limited)));
+    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::RateLimited { retry_after_s: 5 }));
+    assert_eq!(h.world.lock().unwrap().released.len(), 1, "queued: it may land");
+}
+
+/// After a submit of the same bytes went unanswered, the relayer may hold that copy (and may have forgotten it, as on
+/// a restart): no later answer about the resent copy is a definite refusal, so nothing is released and the next call
+/// cannot pay a second time.
+#[tokio::test]
+async fn after_an_unanswered_submit_no_refusal_releases_the_purchase() {
+    let h = harness().await;
+    // `bad-ttl`, then a duplicate `rejected` by the node: kept, and the next call goes on.
+    set(&h, |w| w.script_submit.extend([Err(RelayError::Unreachable), Ok(Submitted::BadTtl)]));
+    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
+    assert_eq!((h.calls("wallet.buyBono"), h.calls("relay")), (2, 3));
+    assert!(h.world.lock().unwrap().released.is_empty());
+    let h = harness().await;
+    set(&h, |w| {
+        w.script_submit.push_back(Err(RelayError::Unavailable));
+        w.refuse_next.push_back("buy");
+    });
+    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
+    assert!(h.world.lock().unwrap().released.is_empty());
+    // A `429` or a `422` after it: the error stands, the purchase stays in the journal.
+    for refusal in [RelayError::RateLimited { retry_after_s: 5 }, RelayError::NotRelayable] {
+        let h = harness().await;
+        set(&h, |w| w.script_submit.extend([Err(RelayError::Unreachable), Err(refusal)]));
+        assert!(h.orch.pay_shielded(PRICE).await.is_err());
+        assert!(h.world.lock().unwrap().released.is_empty(), "{refusal:?}");
+        assert_eq!(h.store.list_journal().unwrap().len(), 1, "{refusal:?}");
+    }
+}
+
+/// Definite refusals have their own cap: nothing is pending after them, so the error is the service, not
+/// `StillPending`.
+#[tokio::test]
+async fn repeated_refusals_end_as_service_unavailable() {
+    let h = harness().await;
+    set(&h, |w| w.refuse_next.extend(["buy"; 3]));
+    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::ServiceUnavailable));
+    assert_eq!((h.calls("wallet.buyBono"), h.world.lock().unwrap().released.len()), (3, 3));
 }
 
 #[tokio::test]
@@ -367,7 +506,6 @@ async fn resume_settles_purchases_from_the_journal() {
     set(&h, |w| w.issue(&id, crate::protocol::Plan::Paid));
     assert_eq!(h.orch.resume().await.unwrap().bonos_included, 1);
     assert!(h.store.list_journal().unwrap().is_empty());
-    assert!(!h.orch.wallet_busy(), "journal closed: no buyBono is still in flight");
     // Another purchase that never lands: forgotten after 35 min.
     set(&h, |w| w.script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]));
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
@@ -378,112 +516,73 @@ async fn resume_settles_purchases_from_the_journal() {
     assert!(h.store.list_journal().unwrap().is_empty());
 }
 
+// --- TestToken faucet (sealed by the wallet, relayed like the purchase) ----------------------------------------
+
 #[tokio::test]
-async fn faucet_is_called_once_without_retries() {
+async fn the_faucet_mint_is_relayed_and_the_token_arrives() {
     let h = harness().await;
     assert!(h.orch.faucet("aa", "5").await.is_ok());
-    assert_eq!(h.calls("wallet.faucet"), 1);
+    assert_eq!((h.calls("wallet.faucet"), h.calls("relay"), h.calls("wallet.close")), (1, 1, 1));
     assert_eq!(h.orch.current_price().await.unwrap(), PRICE);
+    let balance = h.orch.wallet_balance().await.unwrap();
+    assert_eq!(balance.tokens.len(), 1);
+    assert_eq!((balance.tokens[0].color.as_str(), balance.tokens[0].amount.as_str()), (TOKEN_COLOR, PRICE));
 }
 
-fn no_dust() -> RpcError {
-    remote(codes::INSUFFICIENT_FUNDS, serde_json::json!({ "asset": "dust" }))
-}
-
+/// The relayer's mint cap (a 429 marked `limit: "mint"`) holds back only further mints until it allows one: payments
+/// and addresses go on. A 429 from its shared quotas on a mint still holds back everything.
 #[tokio::test]
-async fn faucet_registers_dust_first_and_waits_for_it() {
-    let mut h = harness().await;
-    set(&h, |w| {
-        w.dust_coins = 0;
-        w.script_faucet.extend([no_dust(), no_dust()]);
-    });
+async fn the_mint_cap_holds_back_only_mints() {
+    let h = harness().await;
+    free_bono(&h).await;
+    set(&h, |w| w.script_submit.push_back(Err(RelayError::MintLimited { retry_after_s: 1800 })));
+    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::RateLimited { retry_after_s: 1800 }));
+    let mints = h.calls("wallet.faucet");
+    h.env.now.fetch_add(600, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::RateLimited { retry_after_s: 1200 }));
+    assert_eq!(h.calls("wallet.faucet"), mints, "nothing sealed while held back");
+    assert!(h.orch.create_alias().await.is_ok(), "addresses go on");
+    assert!(h.orch.pay_shielded(PRICE).await.is_ok(), "payments go on");
+    h.env.now.fetch_add(1200, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.orch.faucet("aa", "5").await.is_ok(), "once the cap allows it");
+
+    set(&h, |w| w.script_submit.push_back(Err(RelayError::RateLimited { retry_after_s: 3600 })));
+    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::RateLimited { retry_after_s: 3600 }));
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::RateLimited { retry_after_s: 3600 }), "a shared quota");
+    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::RateLimited { retry_after_s: 3600 }));
+}
+
+/// A refused mint minted nothing: one more is sealed, then it gives up. An unknown ending is never repeated (the
+/// token may still arrive).
+#[tokio::test]
+async fn a_refused_mint_is_sealed_again_once_and_an_unknown_one_never() {
+    let h = harness().await;
+    set(&h, |w| w.refuse_next.push_back("mint"));
     assert!(h.orch.faucet("aa", "5").await.is_ok());
-    assert_eq!((h.calls("wallet.registerDust"), h.calls("wallet.faucet")), (1, 3), "safe rejection: retried");
-    assert_eq!(h.progress().iter().filter(|p| **p == Progress::WaitingDust).count(), 2);
-    assert_eq!(h.calls("wallet.close"), 1);
+    assert_eq!((h.calls("wallet.faucet"), h.calls("relay")), (2, 2));
+    set(&h, |w| w.refuse_next.extend(["mint", "mint"]));
+    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::ServiceUnavailable));
+    assert_eq!(h.calls("wallet.faucet"), 4);
+    set(&h, |w| w.report_unknown = 1);
+    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::StillPending));
+    assert_eq!(h.calls("wallet.faucet"), 5);
 }
 
 #[tokio::test]
-async fn faucet_gives_up_waiting_for_dust() {
+async fn faucet_is_not_retried_after_an_unknown_sidecar_ending() {
     let h = harness().await;
-    let waits = RetryPolicy::default().dust_waits as usize;
-    set(&h, |w| w.script_faucet.extend(std::iter::repeat_with(no_dust).take(waits + 1)));
-    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::InsufficientFunds { asset: FundsAsset::Dust }));
-    assert_eq!(h.calls("wallet.faucet"), waits + 1);
-    let other = remote(codes::INSUFFICIENT_FUNDS, serde_json::json!({ "asset": "token" }));
-    set(&h, |w| w.script_faucet.push_back(other));
-    let error = OrchError::InsufficientFunds { asset: FundsAsset::Token };
-    assert_eq!(h.orch.faucet("aa", "5").await, Err(error), "other error: no retry");
-    assert_eq!(h.calls("wallet.faucet"), waits + 2);
-}
-
-#[tokio::test]
-async fn shielded_payment_waits_for_dust() {
-    let mut h = harness().await;
-    set(&h, |w| w.script_buy.extend([no_dust(), no_dust()]));
-    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
-    assert_eq!(h.calls("wallet.buyBono"), 3, "DUST waits do not use up the call cap");
-    assert!(h.progress().contains(&Progress::WaitingDust));
-}
-
-#[tokio::test]
-async fn without_night_there_is_no_dust_to_wait_for() {
-    let mut h = harness().await;
-    set(&h, |w| {
-        w.dust_coins = 0;
-        w.register_nothing = true;
-    });
-    let expected = OrchError::InsufficientFunds { asset: FundsAsset::Dust };
-    assert_eq!(h.orch.faucet("aa", "5").await, Err(expected), "right away, no waits");
-    assert_eq!(h.calls("wallet.faucet"), 0);
-    assert_eq!(h.calls("wallet.sync"), 2, "decided on a fresh read after registerDust");
-    assert_eq!(h.orch.pay_shielded(PRICE).await.map(drop), Err(expected));
-    assert_eq!(h.calls("wallet.buyBono"), 0);
-    assert!(!h.progress().contains(&Progress::WaitingDust));
-    // With NIGHT already registered (but no DUST coins yet) it does wait.
-    set(&h, |w| {
-        w.night = 5_000_000_000;
-        w.script_faucet.push_back(no_dust());
-    });
-    assert!(h.orch.faucet("aa", "5").await.is_ok());
-    assert_eq!(h.calls("wallet.faucet"), 2);
-}
-
-#[tokio::test]
-async fn shielded_payment_gives_up_waiting_for_dust() {
-    let h = harness().await;
-    let waits = RetryPolicy::default().dust_waits as usize;
-    set(&h, |w| w.script_buy.extend(std::iter::repeat_with(no_dust).take(waits + 1)));
-    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::InsufficientFunds { asset: FundsAsset::Dust }));
-    assert_eq!(h.calls("wallet.buyBono"), waits + 1);
-    assert_eq!(h.calls("wallet.close"), 1, "nothing in flight: it closes");
-    let journal = h.store.list_journal().unwrap();
-    assert_eq!(journal.len(), 1, "the purchase stays recorded");
-    let first: wallet::Purchase = serde_json::from_slice(&journal[0].payload).unwrap();
-    // With funds, the next attempt pays the same leaf with the same id.
-    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
-    assert_eq!(h.calls("wallet.buyBono"), waits + 2);
-    let bonos = h.store.list_bonos().unwrap();
-    assert_eq!(bonos.iter().filter(|b| b.plan == crate::store::Plan::Paid).count(), 1);
-    assert_eq!((bonos[0].n, bonos[0].k), (first.n, first.k));
-}
-
-#[tokio::test]
-async fn faucet_is_not_retried_after_an_unknown_ending() {
-    let h = harness().await;
-    set(&h, |w| w.script_faucet.extend([no_dust(), RpcError::Timeout]));
+    set(&h, |w| w.script_faucet.push_back(RpcError::Timeout));
     assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::MidnightUnavailable));
-    assert_eq!(h.calls("wallet.faucet"), 2, "after the deadline, not one more");
-    for error in [
-        RpcError::Closed,
-        remote(codes::TX_REJECTED, serde_json::json!(null)),
-        remote(codes::CANCELLED, serde_json::json!(null)),
-    ] {
+    assert_eq!((h.calls("wallet.faucet"), h.calls("relay")), (1, 0));
+    for error in [RpcError::Closed, remote(codes::CANCELLED, serde_json::json!(null))] {
         let before = h.calls("wallet.faucet");
         set(&h, |w| w.script_faucet.push_back(error));
         assert!(h.orch.faucet("aa", "5").await.is_err());
-        assert_eq!(h.calls("wallet.faucet"), before + 1, "an uncertain outcome is not retried");
+        assert_eq!(h.calls("wallet.faucet"), before + 1, "not retried");
     }
+    let no_funds = remote(codes::INSUFFICIENT_FUNDS, serde_json::json!({ "asset": "token" }));
+    set(&h, |w| w.script_faucet.push_back(no_funds));
+    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::InsufficientFunds { asset: FundsAsset::Token }));
 }
 
 #[tokio::test]
@@ -498,51 +597,31 @@ async fn faucet_resyncs_when_the_wallet_is_behind() {
     assert_eq!(h.orch.faucet("aa", "5").await, Err(error), "capped");
 }
 
+// --- Reading the wallet -----------------------------------------------------------------------------------
+
 #[tokio::test]
-async fn wallet_snapshot_opens_syncs_and_closes() {
+async fn wallet_balance_opens_syncs_and_closes() {
     let h = harness().await;
-    set(&h, |w| w.dust_coins = 2);
-    set(&h, |w| w.night = 5_000);
-    let (snapshot, claim) = h.orch.wallet_snapshot().await.unwrap();
-    assert_eq!((snapshot.unshielded_address.as_deref(), snapshot.balance.dust_coins), (Some("u"), 2));
-    assert_eq!((snapshot.dust_setup, claim.is_none()), (DustSetup::Idle, true), "all NIGHT already generates DUST");
+    let balance = h.orch.wallet_balance().await.unwrap();
+    assert!(balance.synced && balance.tokens.is_empty());
     assert_eq!((h.calls("wallet.open"), h.calls("wallet.sync"), h.calls("wallet.close")), (1, 1, 1));
-    assert_eq!(h.calls("wallet.registerDust"), 0, "only looks: spends nothing");
 }
 
 #[tokio::test]
-async fn wallet_snapshot_shows_the_sync_percentage_the_sidecar_reports() {
+async fn wallet_balance_shows_the_sync_percentage_the_sidecar_reports() {
     let mut h = harness().await;
     set(&h, |w| w.sync_percents = vec![None, Some(40), Some(100)]);
-    h.orch.wallet_snapshot().await.unwrap();
+    h.orch.wallet_balance().await.unwrap();
     let syncing: Vec<_> = h.progress().into_iter().filter(|p| matches!(p, Progress::WalletSyncing { .. })).collect();
     let expected = [None, None, Some(40), Some(100)].map(|percent| Progress::WalletSyncing { percent });
     assert_eq!(syncing, expected, "first without a figure, then each one the sidecar sends");
 }
 
 #[tokio::test]
-async fn wallet_snapshot_with_the_wallet_left_open() {
-    let h = harness().await;
-    // A buyBono may still be in flight: the wallet stays open and is not closed by a read.
-    set(&h, |w| w.script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]));
-    assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
-    let (snapshot, _) = h.orch.wallet_snapshot().await.unwrap();
-    assert_eq!(snapshot.unshielded_address.as_deref(), Some("u"), "the one from the previous open");
-    assert!(h.world.lock().unwrap().wallet_open, "does not close with a buyBono in flight");
-}
-
-#[tokio::test]
-async fn wallet_snapshot_without_a_known_address() {
-    let h = harness().await;
-    set(&h, |w| w.wallet_open = true);
-    assert_eq!(h.orch.wallet_snapshot().await.unwrap().0.unshielded_address, None, "not made up");
-}
-
-#[tokio::test]
-async fn wallet_snapshot_waits_for_no_bono_operation() {
+async fn wallet_balance_waits_for_no_bono_operation() {
     let h = harness().await;
     let _guard = h.orch.bono_lock(crate::orchestrator::BusyKind::Payment).unwrap();
-    assert_eq!(h.orch.wallet_snapshot().await.err(), Some(OrchError::Busy));
+    assert_eq!(h.orch.wallet_balance().await.err(), Some(OrchError::Busy));
     assert_eq!(h.calls("wallet.open"), 0);
 }
 
@@ -570,8 +649,8 @@ async fn busy_kind_while_syncing<T>(h: &Harness, work: impl std::future::Future<
 async fn busy_kind_tells_a_wallet_sync_from_a_payment() {
     let h = harness().await;
     assert_eq!(h.orch.busy_kind(), None);
-    let (seen, snapshot) = busy_kind_while_syncing(&h, h.orch.wallet_snapshot()).await;
-    assert!(snapshot.is_ok());
+    let (seen, balance) = busy_kind_while_syncing(&h, h.orch.wallet_balance()).await;
+    assert!(balance.is_ok());
     assert_eq!(seen, Some(BusyKind::WalletSync));
     assert_eq!(h.orch.busy_kind(), None);
     let (seen, paid) = busy_kind_while_syncing(&h, h.orch.pay_shielded(PRICE)).await;
@@ -580,15 +659,14 @@ async fn busy_kind_tells_a_wallet_sync_from_a_payment() {
     assert_eq!((h.orch.busy_kind(), h.orch.wallet_busy()), (None, false));
 }
 
-/// A `buyBono` that may still be in flight is a payment even while only a sync runs.
+/// A purchase whose outcome is unknown keeps nothing busy: it lives in the journals, not in the open wallet.
 #[tokio::test]
-async fn a_buy_bono_left_in_flight_counts_as_a_payment() {
+async fn an_unknown_purchase_keeps_nothing_busy() {
     let h = harness().await;
     set(&h, |w| w.script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]));
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
-    assert_eq!(h.orch.busy_kind(), Some(BusyKind::Payment));
-    let (seen, _) = busy_kind_while_syncing(&h, h.orch.wallet_snapshot()).await;
-    assert_eq!(seen, Some(BusyKind::Payment));
+    assert_eq!(h.orch.busy_kind(), None);
+    assert!(!h.world.lock().unwrap().wallet_open);
 }
 
 /// The kind goes back to `Payment` when the lock is let go: whoever holds it without saying what it is (the orderly
@@ -604,99 +682,15 @@ async fn the_bono_lock_without_a_kind_reads_as_a_payment() {
     assert_eq!(h.orch.busy_kind(), Some(BusyKind::Payment));
 }
 
-// --- Background NIGHT-for-DUST registration ---------------------------------------------------------------
+// --- Background sync at session open ----------------------------------------------------------------------
 
-fn night(h: &Harness, total: u64, unregistered: u64) {
-    set(h, |w| {
-        (w.night, w.unregistered_night) = (total, unregistered);
-        w.dust_coins = 0;
-    });
-}
-
+/// At session open: a sync without the bono lock (does not clash with `resume` or hold up a payment), then closed.
 #[tokio::test]
-async fn unregistered_night_is_registered_in_the_background_once() {
+async fn the_background_sync_at_open_takes_no_bono_lock_and_closes() {
     let h = harness().await;
-    night(&h, 5_000, 5_000);
-    let (snapshot, claim) = h.orch.wallet_snapshot().await.unwrap();
-    let claim = claim.expect("unregistered NIGHT: the background registration is claimed");
-    assert_eq!(snapshot.dust_setup, DustSetup::Activating);
-    assert_eq!(h.calls("wallet.close"), 0, "the wallet stays open for the registration");
-    // Another read meanwhile: no second registration and the wallet stays open.
-    let (again, second) = h.orch.wallet_snapshot().await.unwrap();
-    assert_eq!((again.dust_setup, second.is_none(), h.calls("wallet.close")), (DustSetup::Activating, true, 0));
-    assert!(h.orch.setup_dust(claim).await);
-    assert_eq!((h.calls("wallet.registerDust"), h.calls("wallet.close")), (1, 1), "closes with the last use");
-    assert!(!h.world.lock().unwrap().wallet_open);
-    let (done, none) = h.orch.wallet_snapshot().await.unwrap();
-    assert_eq!((done.dust_setup, none.is_none()), (DustSetup::Idle, true));
-    // More NIGHT arrives: it gets registered too.
-    night(&h, 6_000, 1_000);
-    assert!(h.orch.wallet_snapshot().await.unwrap().1.is_some());
-}
-
-#[tokio::test]
-async fn a_failed_background_setup_is_not_retried_until_more_night_arrives() {
-    let h = harness().await;
-    night(&h, 10, 10);
-    set(&h, |w| w.script_register.push_back(no_dust()));
-    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
-    assert!(!h.orch.setup_dust(claim).await);
-    for _ in 0..3 {
-        let (snapshot, claim) = h.orch.wallet_snapshot().await.unwrap();
-        assert_eq!((snapshot.dust_setup, claim.is_none()), (DustSetup::Failed, true), "no loop and no more attempts");
-    }
-    assert_eq!(h.calls("wallet.registerDust"), 1);
-    assert!(!h.world.lock().unwrap().wallet_open);
-    night(&h, 20, 20);
-    let (snapshot, claim) = h.orch.wallet_snapshot().await.unwrap();
-    assert_eq!((snapshot.dust_setup, claim.is_some()), (DustSetup::Activating, true), "with more NIGHT, again");
-}
-
-#[tokio::test]
-async fn an_abandoned_claim_is_claimed_again_by_the_next_look() {
-    let h = harness().await;
-    night(&h, 10, 10);
-    let claim = h.orch.wallet_snapshot().await.unwrap().1;
-    drop(claim); // the task was aborted (lock or exit)
-    // Dropping the use only decrements: the session close (`shutdown`), right after, closes the wallet.
-    assert!(h.world.lock().unwrap().wallet_open);
-    h.orch.shutdown().await;
-    assert!(!h.world.lock().unwrap().wallet_open, "closing the session closes the wallet");
-    let (snapshot, claim) = h.orch.wallet_snapshot().await.unwrap();
-    assert_eq!((snapshot.dust_setup, claim.is_some()), (DustSetup::Activating, true));
-    assert_eq!(h.calls("wallet.registerDust"), 0);
-}
-
-#[tokio::test]
-async fn a_background_setup_behind_the_chain_resyncs_and_retries_once() {
-    let h = harness().await;
-    night(&h, 10, 10);
-    let not_synced = || remote(codes::WALLET_UNAVAILABLE, serde_json::json!({ "reason": "not-synced" }));
-    set(&h, |w| w.script_register.push_back(not_synced()));
-    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
-    assert!(h.orch.setup_dust(claim).await);
-    assert_eq!((h.calls("wallet.registerDust"), h.calls("wallet.sync")), (2, 2));
-    // Twice in a row: only one retry, and it counts as a failure.
-    night(&h, 20, 20);
-    set(&h, |w| w.script_register.extend([not_synced(), not_synced()]));
-    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
-    assert!(!h.orch.setup_dust(claim).await);
-    assert_eq!(h.calls("wallet.registerDust"), 4);
-    assert_eq!(h.orch.wallet_snapshot().await.unwrap().0.dust_setup, DustSetup::Failed);
-}
-
-/// At session open: a read without the bono lock (does not clash with `resume` or hold up a payment).
-#[tokio::test]
-async fn the_background_check_at_open_claims_without_the_bono_lock_and_closes_when_there_is_nothing() {
-    let h = harness().await;
-    night(&h, 10, 0);
-    assert!(h.orch.check_dust().await.unwrap().is_none());
-    assert_eq!((h.calls("wallet.open"), h.calls("wallet.sync"), h.calls("wallet.close")), (1, 1, 1));
-    night(&h, 10, 10);
     let _paying = h.orch.bono_lock(crate::orchestrator::BusyKind::Payment).unwrap();
-    let claim = h.orch.check_dust().await.unwrap().expect("with unregistered NIGHT");
-    assert!(h.world.lock().unwrap().wallet_open, "stays open for the registration");
-    assert!(h.orch.setup_dust(claim).await);
+    h.orch.sync_at_open().await.unwrap();
+    assert_eq!((h.calls("wallet.open"), h.calls("wallet.sync"), h.calls("wallet.close")), (1, 1, 1));
     assert!(!h.world.lock().unwrap().wallet_open);
 }
 
@@ -706,15 +700,15 @@ async fn the_background_check_at_open_claims_without_the_bono_lock_and_closes_wh
 async fn the_background_sync_gives_up_at_the_first_timeout_and_the_foreground_retries() {
     let h = harness().await;
     set(&h, |w| w.script_sync_errors.push_back(RpcError::Timeout));
-    assert!(matches!(h.orch.check_dust().await, Err(OrchError::MidnightUnavailable)));
+    assert!(matches!(h.orch.sync_at_open().await, Err(OrchError::MidnightUnavailable)));
     assert_eq!(h.calls("wallet.sync"), 1, "no retry in the background");
     assert_eq!(h.calls("wallet.close"), 1);
     set(&h, |w| w.script_sync_errors.extend([RpcError::Timeout, RpcError::Timeout]));
-    assert!(h.orch.wallet_snapshot().await.is_ok());
+    assert!(h.orch.wallet_balance().await.is_ok());
     assert_eq!(h.calls("wallet.sync"), 4, "the foreground retried twice and synced");
 }
 
-/// Locking right after unlocking, while the background check is still opening the wallet: its task is dropped
+/// Locking right after unlocking, while the background sync is still opening the wallet: its task is dropped
 /// mid-open and the orderly shutdown still sends `wallet.close`. (What the sidecar does with that close while an open
 /// is in progress is tested in the sidecar, `wallet.test.ts`.)
 #[tokio::test]
@@ -728,7 +722,7 @@ async fn closing_while_the_wallet_opens_still_asks_the_sidecar_to_close_it() {
         }
     };
     tokio::select! {
-        _ = h.orch.check_dust() => panic!("the open is held"),
+        _ = h.orch.sync_at_open() => panic!("the open is held"),
         () = opening => {}
     }
     assert_eq!(h.calls("wallet.close"), 0);
@@ -741,9 +735,9 @@ async fn closing_while_the_wallet_opens_still_asks_the_sidecar_to_close_it() {
 #[tokio::test]
 async fn only_the_background_sync_running_keeps_nothing_busy() {
     let h = harness().await;
-    let (seen, checked) = busy_kind_while_syncing(&h, h.orch.check_dust()).await;
+    let (seen, synced) = busy_kind_while_syncing(&h, h.orch.sync_at_open()).await;
     assert_eq!(seen, None, "a background-only sync is not a payment nor a wallet view");
-    assert!(checked.unwrap().is_none());
+    assert!(synced.is_ok());
     assert_eq!((h.orch.busy_kind(), h.orch.wallet_busy()), (None, false));
     assert_eq!(h.calls("wallet.close"), 1);
 }
@@ -771,35 +765,35 @@ async fn overlap<A, B>(
     (a, b, left)
 }
 
-/// The background check ending during a payment (each holds its own use of the shared wallet) does not close the
+/// The background sync ending during a payment (each holds its own use of the shared wallet) does not close the
 /// wallet under the payment: the payment buys with it, and the last of the two closes it, once.
 #[tokio::test]
-async fn the_background_check_ending_mid_payment_leaves_the_wallet_open_for_it() {
+async fn the_background_sync_ending_mid_payment_leaves_the_wallet_open_for_it() {
     let h = harness().await;
-    let (paid, checked, left) = overlap(&h, h.orch.pay_shielded(PRICE), h.orch.check_dust()).await;
-    assert!(checked.unwrap().is_none());
-    assert_eq!(left, (0, true), "the check left without closing the wallet the payment is using");
+    let (paid, synced, left) = overlap(&h, h.orch.pay_shielded(PRICE), h.orch.sync_at_open()).await;
+    assert!(synced.is_ok());
+    assert_eq!(left, (0, true), "the sync left without closing the wallet the payment is using");
     assert!(paid.is_ok(), "{paid:?}");
     assert_eq!((h.calls("wallet.buyBono"), h.calls("wallet.close")), (1, 1), "closed once, by the payment");
     assert!(!h.world.lock().unwrap().wallet_open);
 }
 
-/// The other way round: a payment ending while the background check is still syncing leaves the wallet open for
-/// it, and the check closes it when it ends.
+/// The other way round: a payment ending while the background sync is still running leaves the wallet open for it,
+/// and the sync closes it when it ends.
 #[tokio::test]
-async fn a_payment_ending_mid_background_check_leaves_the_wallet_open_for_it() {
+async fn a_payment_ending_mid_background_sync_leaves_the_wallet_open_for_it() {
     let h = harness().await;
-    let (checked, paid, left) = overlap(&h, h.orch.check_dust(), h.orch.pay_shielded(PRICE)).await;
+    let (synced, paid, left) = overlap(&h, h.orch.sync_at_open(), h.orch.pay_shielded(PRICE)).await;
     assert!(paid.is_ok(), "{paid:?}");
-    assert_eq!(left, (0, true), "the payment left without closing the wallet the check is using");
-    assert!(checked.unwrap().is_none());
-    assert_eq!(h.calls("wallet.close"), 1, "closed once, by the check");
+    assert_eq!(left, (0, true), "the payment left without closing the wallet the sync is using");
+    assert!(synced.is_ok());
+    assert_eq!(h.calls("wallet.close"), 1, "closed once, by the sync");
     assert!(!h.world.lock().unwrap().wallet_open);
     assert_eq!((h.orch.busy_kind(), h.orch.wallet_busy()), (None, false));
 }
 
-/// Lock or exit while the background check syncs: its task is aborted (the future dropped), which gives its use back
-/// without closing; the orderly shutdown right after closes the wallet. The use is really given back: a later check
+/// Lock or exit while the background sync runs: its task is aborted (the future dropped), which gives its use back
+/// without closing; the orderly shutdown right after closes the wallet. The use is really given back: a later sync
 /// opens and closes the wallet by itself.
 #[tokio::test]
 async fn lock_or_exit_mid_background_sync_closes_the_wallet_and_gives_its_use_back() {
@@ -812,7 +806,7 @@ async fn lock_or_exit_mid_background_sync_closes_the_wallet_and_gives_its_use_ba
         }
     };
     tokio::select! {
-        _ = h.orch.check_dust() => panic!("the sync is held"),
+        _ = h.orch.sync_at_open() => panic!("the sync is held"),
         () = syncing => {}
     }
     assert_eq!((h.calls("wallet.close"), h.world.lock().unwrap().wallet_open), (0, true));
@@ -820,119 +814,22 @@ async fn lock_or_exit_mid_background_sync_closes_the_wallet_and_gives_its_use_ba
     tokio::time::timeout(std::time::Duration::from_secs(10), h.orch.shutdown()).await.unwrap();
     assert_eq!(h.calls("wallet.close"), 1);
     assert!(!h.world.lock().unwrap().wallet_open, "closed by the shutdown");
-    // The aborted check holds no use any more: the next one is the only user, and closes the wallet itself.
-    assert!(h.orch.check_dust().await.unwrap().is_none());
+    // The aborted sync holds no use any more: the next one is the only user, and closes the wallet itself.
+    h.orch.sync_at_open().await.unwrap();
     assert_eq!((h.calls("wallet.open"), h.calls("wallet.close")), (2, 2));
     assert!(!h.world.lock().unwrap().wallet_open);
     drop(gate);
 }
 
 /// A `wallet.open` past its deadline is asked again, and when the retry answers with the opened wallet the operation
-/// goes on with it and its address. (That the sidecar answers such a retry with the open in progress is tested in the
-/// sidecar, `wallet.test.ts`.)
+/// goes on with it. (That the sidecar answers such a retry with the open in progress is tested in the sidecar,
+/// `wallet.test.ts`.)
 #[tokio::test]
 async fn an_open_past_its_deadline_is_asked_again_and_the_wallet_is_used() {
     let h = harness().await;
     set(&h, |w| w.script_open.push_back(RpcError::Timeout));
-    let (snapshot, _) = h.orch.wallet_snapshot().await.unwrap();
-    assert_eq!(snapshot.unshielded_address.as_deref(), Some("u"));
+    assert!(h.orch.wallet_balance().await.is_ok());
     assert_eq!((h.calls("wallet.open"), h.calls("wallet.sync"), h.calls("wallet.close")), (2, 1, 1));
-}
-
-/// A payment during a background registration: it does not wait for the bono lock or register concurrently. Its
-/// `registerDust` comes after the background one, and the wallet closes once, at the end.
-#[tokio::test]
-async fn a_payment_during_the_background_setup_waits_for_it_without_registering_twice() {
-    let h = harness().await;
-    night(&h, 5_000, 5_000);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    set(&h, |w| w.register_gate = Some(gate.clone()));
-    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
-    let control = async {
-        // The payment already synced (second sync): now it waits for the background registration.
-        while h.calls("wallet.sync") < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!((h.calls("wallet.registerDust"), h.calls("wallet.buyBono")), (1, 0));
-        assert_eq!(h.calls("wallet.close"), 0);
-        gate.add_permits(1);
-    };
-    let work = async { tokio::join!(h.orch.setup_dust(claim), h.orch.pay_shielded(PRICE), control) };
-    let (registered, paid, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), work).await.unwrap();
-    assert!(registered && paid.is_ok());
-    let calls = h.world.lock().unwrap().calls.clone();
-    let registers: Vec<usize> = (0..calls.len()).filter(|i| calls[*i] == "wallet.registerDust").collect();
-    let buy = calls.iter().position(|c| c == "wallet.buyBono").unwrap();
-    assert_eq!(registers.len(), 2);
-    assert!(registers[1] < buy);
-    assert_eq!(h.world.lock().unwrap().register_results, [true, false], "the payment one no longer registers anything");
-    assert_eq!(h.calls("wallet.close"), 1);
-    assert!(!h.world.lock().unwrap().wallet_open);
-}
-
-/// The background registration holds the NIGHT coins it spends, so a payment that starts meanwhile reads neither NIGHT
-/// nor DUST. After waiting for the registration it reads again: no false "insufficient DUST", it waits for the DUST.
-#[tokio::test]
-async fn a_payment_that_reads_no_night_during_the_background_setup_reads_again_after_it() {
-    let mut h = harness().await;
-    night(&h, 5_000, 5_000);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    set(&h, |w| w.register_gate = Some(gate.clone()));
-    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
-    set(&h, |w| {
-        // The payment's first read, with the NIGHT held; the next one, with it back but no DUST coin yet.
-        w.script_sync.extend([(0, 0), (5_000, 0)]);
-        w.script_buy.push_back(no_dust());
-    });
-    let control = async {
-        while h.calls("wallet.sync") < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!((h.calls("wallet.registerDust"), h.calls("wallet.sync")), (1, 2), "waiting for the background one");
-        gate.add_permits(1);
-    };
-    let work = async { tokio::join!(h.orch.setup_dust(claim), h.orch.pay_shielded(PRICE), control) };
-    let (registered, paid, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), work).await.unwrap();
-    assert!(registered);
-    assert!(paid.is_ok(), "{paid:?}");
-    assert_eq!(h.world.lock().unwrap().register_results, [true, false]);
-    assert_eq!((h.calls("wallet.sync"), h.calls("wallet.buyBono")), (3, 2));
-    assert!(h.progress().contains(&Progress::WaitingDust));
-}
-
-/// Registration done but not synced by the wallet yet: the NIGHT still reads 0 on the fresh read. The finished
-/// registration says there is NIGHT, so the payment waits for the DUST instead of failing.
-#[tokio::test]
-async fn a_payment_right_after_the_background_setup_waits_for_the_dust() {
-    let mut h = harness().await;
-    night(&h, 5_000, 5_000);
-    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
-    assert!(h.orch.setup_dust(claim).await);
-    set(&h, |w| {
-        w.script_sync.extend([(0, 0), (0, 0)]);
-        w.script_buy.push_back(no_dust());
-    });
-    assert!(h.orch.pay_shielded(PRICE).await.is_ok());
-    assert_eq!(h.world.lock().unwrap().register_results, [true, false]);
-    assert_eq!((h.calls("wallet.sync"), h.calls("wallet.buyBono")), (3, 2));
-    assert!(h.progress().contains(&Progress::WaitingDust));
-    // A failed one says nothing: with no NIGHT and no DUST, right away.
-    night(&h, 6_000, 1_000);
-    set(&h, |w| w.script_register.push_back(no_dust()));
-    let claim = h.orch.wallet_snapshot().await.unwrap().1.unwrap();
-    assert!(!h.orch.setup_dust(claim).await);
-    set(&h, |w| {
-        w.script_sync.extend([(0, 0), (0, 0)]);
-        w.register_nothing = true;
-    });
-    assert_eq!(h.orch.faucet("aa", "5").await, Err(OrchError::InsufficientFunds { asset: FundsAsset::Dust }));
-    assert_eq!(h.calls("wallet.faucet"), 0);
 }
 
 // --- Addresses ----------------------------------------------------------------------------------------------
@@ -1647,13 +1544,13 @@ fn the_report_says_how_long_a_retry_is_pointless() {
 }
 
 /// Pending work without an error (journal purchase, leaf with a valid receipt) is looked at again, and the turn that
-/// closes an expired purchase comes on time (and clears `wallet_in_flight`).
+/// closes an expired purchase comes on time.
 #[tokio::test]
 async fn resume_keeps_looking_at_a_purchase_in_the_journal_until_it_closes() {
     let h = harness().await;
     set(&h, |w| w.script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]));
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
-    assert!(h.orch.wallet_busy(), "a buyBono may still be in flight");
+    assert!(!h.orch.wallet_busy(), "nothing is left in flight in the wallet");
     assert_eq!(h.orch.payment_pending().await, Ok(true));
     let report = h.orch.resume().await.unwrap();
     assert!(report.failed.is_empty() && report.bonos_error.is_none(), "{report:?}");
@@ -1663,13 +1560,13 @@ async fn resume_keeps_looking_at_a_purchase_in_the_journal_until_it_closes() {
     h.env.now.fetch_add(due as i64, std::sync::atomic::Ordering::SeqCst);
     let report = h.orch.resume().await.unwrap();
     assert!(h.store.list_journal().unwrap().is_empty());
-    assert!(!h.orch.wallet_busy(), "the round at its due time settles it: 'Lock' and exit no longer wait");
+    assert!(!h.orch.wallet_busy());
     assert!(!report.needs_retry() && report.retry.due_in_s.is_none());
     assert_eq!(h.orch.payment_pending().await, Ok(false));
 }
 
-/// With Midnight down (the leaf lookup fails) the turn still closes expired purchases: `wallet_in_flight` clears and
-/// no expired entry is left in the journal.
+/// With Midnight down (the leaf lookup fails) the turn still closes expired purchases: no expired entry is left in
+/// the journal.
 #[tokio::test]
 async fn resume_closes_expired_purchases_even_if_the_leaves_cannot_be_checked() {
     let h = harness().await;
@@ -1685,18 +1582,15 @@ async fn resume_closes_expired_purchases_even_if_the_leaves_cannot_be_checked() 
     assert_eq!(h.store.get_bono(0, 0).unwrap().unwrap().status, BonoStatus::Requested, "the leaf is not touched");
 }
 
-/// Abandoning with a `buyBono` that may still be in flight.
+/// Abandoning a purchase whose outcome is unknown waits for its window.
 #[tokio::test]
-async fn forgetting_a_purchase_left_in_flight_waits_for_its_window_and_frees_the_wallet() {
+async fn forgetting_a_purchase_of_unknown_outcome_waits_for_its_window() {
     let h = harness().await;
     set(&h, |w| w.script_buy.extend([RpcError::Timeout, RpcError::Timeout, RpcError::Timeout]));
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
-    assert!(h.orch.wallet_busy());
     assert_eq!(h.orch.forget_pending_bono(0, 0).await, Err(OrchError::StillPending), "it can still get in");
-    assert!(h.orch.wallet_busy(), "still in flight: neither 'Lock' nor exit");
     h.env.now.fetch_add(resume::BUY_CLEANUP_S + 1, std::sync::atomic::Ordering::SeqCst);
     h.orch.forget_pending_bono(0, 0).await.unwrap();
-    assert!(!h.orch.wallet_busy(), "with the journal closed, no buyBono is still in flight");
     assert!(h.store.get_bono(0, 0).unwrap().is_none());
 }
 
@@ -1976,9 +1870,8 @@ async fn the_journal_is_restamped_before_every_buy_call() {
     assert_eq!(h.orch.pay_shielded(PRICE).await, Err(OrchError::StillPending));
     assert_eq!(h.store.list_journal().unwrap()[0].started_at, h.env.now(), "time of the last call");
     assert!(h.env.now() > START as i64);
-    assert!(h.orch.wallet_busy(), "a buyBono may still be in flight");
-    h.orch.shutdown().await;
-    assert_eq!(h.calls("wallet.close"), 0, "does not close with a buyBono in flight");
+    assert!(!h.orch.wallet_busy(), "nothing is left in flight in the wallet");
+    assert_eq!(h.calls("wallet.close"), 1, "closed with its last use");
 }
 
 #[tokio::test]

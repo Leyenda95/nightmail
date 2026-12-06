@@ -7,9 +7,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { idK, leaf as leafOf, NO_EXPIRY, Plan } from '@nightmail/midnight';
 import type { ServerConfig } from '../src/config.ts';
-import { MidnightBech32m, UnshieldedAddress } from '@midnightntwrk/wallet-sdk';
-import { InvalidAddressError, NightUnknownError } from '../src/payer/payer.ts';
-import { nightPort, openRegistry, PayerConfigError } from '../src/payer/ports.ts';
+import { openRegistry, overBlockLimit, PayerConfigError } from '../src/payer/ports.ts';
 import { deployRegistrySim, rand } from './registry-sim.ts';
 import { tempDir } from './temp-dir.ts';
 
@@ -87,51 +85,14 @@ test('with everything in order: proves calls with the operator key, checks the l
   assert.deepEqual(await registry.indexedTime(), new Date(1_234_000), 'the indexer time of the connection');
 });
 
-// --- nightPort (local devnet NIGHT transfers) ---------------------------------------------------------
-
-const RECEIVER = new UnshieldedAddress(Buffer.alloc(32, 7));
-const DEVNET_ADDRESS = MidnightBech32m.encode('undeployed', RECEIVER).asString();
-const WALLET = {} as never;
-
-test('nightPort: a valid devnet address is decoded and sent, and the tx id comes back', async () => {
-  const calls: [UnshieldedAddress, bigint][] = [];
-  const port = nightPort(WALLET, async (_wallet, receiver, amount, beforeSubmit) => {
-    calls.push([receiver, amount]);
-    beforeSubmit?.();
-    return 'tx-1';
-  });
-  assert.equal(await port.send(DEVNET_ADDRESS, 5n), 'tx-1');
-  assert.equal(calls.length, 1);
-  assert.ok(calls[0]![0].equals(RECEIVER));
-  assert.equal(calls[0]![1], 5n);
-});
-
-test('nightPort: an address of another network, shielded or not bech32m is InvalidAddressError, nothing is sent', async () => {
-  let transfers = 0;
-  const port = nightPort(WALLET, async () => { transfers += 1; return 'tx'; });
-  const bad = [
-    MidnightBech32m.encode('preprod', RECEIVER).asString(), 'hola', DEVNET_ADDRESS.slice(0, -1) + (DEVNET_ADDRESS.endsWith('q') ? 'p' : 'q'),
-  ];
-  for (const address of bad) await assert.rejects(port.send(address, 1n), InvalidAddressError, address);
-  assert.equal(transfers, 0);
-});
-
-test('nightPort: a failure before submitting is a plain error (nothing sent); after submitting, NightUnknownError', async () => {
-  const before = nightPort(WALLET, async () => { throw new Error('balancing failed'); });
-  await assert.rejects(before.send(DEVNET_ADDRESS, 1n), (e: unknown) => !(e instanceof NightUnknownError) && /balancing failed/.test((e as Error).message));
-  const lost = new Error('socket closed while waiting for Finalized');
-  const after = nightPort(WALLET, async (_w, _r, _a, beforeSubmit) => { beforeSubmit?.(); throw lost; });
-  await assert.rejects(after.send(DEVNET_ADDRESS, 1n), (e: unknown) => e instanceof NightUnknownError && e.cause === lost);
-});
-
-test('nightPort: no time limit of its own, it waits for the transfer however long it takes (the job deadline covers a hang)', async () => {
-  let finish!: (txHash: string) => void;
-  const port = nightPort(WALLET, () => new Promise<string>((resolve) => { finish = resolve; }));
-  const sending = port.send(DEVNET_ADDRESS, 1n);
-  let settled = false;
-  void sending.finally(() => { settled = true; });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(settled, false);
-  finish('late-tx');
-  assert.equal(await sending, 'late-tx');
+test('overBlockLimit: the ledger error for declared gas above the block limits, also as a cause; nothing else', () => {
+  // Text from ledger-v9 1.0.2 (bytesWritten 60000 makes Transaction.fees throw it).
+  const ledger = new Error('exceeded block limit in transaction fee computation');
+  assert.equal(overBlockLimit(ledger), true);
+  assert.equal(overBlockLimit('exceeded block limit in transaction fee computation'), true);
+  assert.equal(overBlockLimit(new Error('fee estimate failed', { cause: ledger })), true);
+  assert.equal(overBlockLimit(new Error('Transaction declares gas exceeding the block limits (compute: 2)')), true);
+  for (const other of [new Error('Insufficient funds'), new Error('timeout', { cause: new Error('socket') }), undefined, null, 7]) {
+    assert.equal(overBlockLimit(other), false);
+  }
 });

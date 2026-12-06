@@ -186,18 +186,6 @@ async fn an_unpublished_preprod_profile_starts_the_real_sidecar_and_shows_no_ser
     app.shutdown().await;
 }
 
-/// The test NIGHT request exists only on the local network: the core refuses it on any other, called directly, before
-/// reaching Midnight or any server (the sidecar is unavailable here, so reaching it would be a different error).
-#[tokio::test(flavor = "multi_thread")]
-async fn test_night_is_refused_off_the_local_network() {
-    let dir = private_tempdir();
-    let config = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
-    let app = app_with(config, Arc::new(|_| {}));
-    app.create_seed_now(secret("contraseña")).await.unwrap();
-    let session = app.session().await.unwrap();
-    assert_eq!(session.request_night(1).await.unwrap_err(), AppError::Core(CoreError::NoTestToken));
-    app.shutdown().await;
-}
 
 /// Private (0700) temp directory, like the profile's.
 pub(super) fn private_tempdir() -> tempfile::TempDir {
@@ -622,6 +610,19 @@ fn the_wallet_sync_at_open_has_its_own_events() {
     let user = ProgressEvent { op: 7, progress: syncing(Some(42)) };
     assert_eq!(app_event(OrchEvent::Progress(user)), Some(AppEvent::Progress { event: user }));
     assert_eq!(app_event(OrchEvent::PendingChanged), Some(AppEvent::PendingChanged));
+}
+
+/// A background sync that finished well gives the UI the balance it read (the payment token, and whether this network
+/// has the faucet), so the wallet card fills in by itself. A failed one gives nothing.
+#[test]
+fn the_background_sync_hands_its_balance_to_the_ui() {
+    use crate::protocol::TokenBalance;
+    let token = TestToken { address: "aa".into(), color: "c0".into() };
+    let balance = WalletBalance { synced: true, tokens: vec![TokenBalance { color: "C0".into(), amount: "40".into() }] };
+    let wallet = |token: &str, faucet| AppEvent::WalletBackgroundSynced { wallet: WalletView { token: token.into(), faucet } };
+    assert_eq!(background_wallet(&Ok(balance.clone()), Some(&token)), Some(wallet("40", true)));
+    assert_eq!(background_wallet(&Ok(balance), None), Some(wallet("0", false)));
+    assert_eq!(background_wallet(&Err(OrchError::MidnightUnavailable), Some(&token)), None);
 }
 
 /// A new or restored profile also starts the background wallet check (not only an unlock): here Midnight is asked
@@ -1384,26 +1385,6 @@ async fn server_health_says_which_service_answers() {
     let mut targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
     targets.sort();
     assert_eq!(targets, ["/v1/relay", "/v1/time"]);
-}
-
-/// A test NIGHT request error comes out in words the UI already has: only an address that already got it is new.
-#[test]
-fn test_night_errors_map_to_ui_codes() {
-    let cases = [
-        (IssuerError::IdConflict, AppError::Core(CoreError::NightAlreadyRequested)),
-        (IssuerError::RateLimited { retry_after_s: 90 }, AppError::Orch(OrchError::RateLimited { retry_after_s: 90 })),
-        (IssuerError::Unreachable, AppError::Orch(OrchError::ServerUnreachable)),
-        (IssuerError::Busy { retry_after_s: 60 }, AppError::Orch(OrchError::ServiceUnavailable)),
-        (IssuerError::NotFound, AppError::Orch(OrchError::ServiceUnavailable)),
-        (IssuerError::Unavailable, AppError::Orch(OrchError::ServiceUnavailable)),
-        (IssuerError::BadResponse, AppError::Orch(OrchError::ServiceUnavailable)),
-        (IssuerError::BadConfig, AppError::Core(CoreError::BadConfig)),
-        (IssuerError::CaptchaFailed, AppError::Orch(OrchError::ServiceUnavailable)),
-        (IssuerError::PaymentFailed, AppError::Orch(OrchError::ServiceUnavailable)),
-    ];
-    for (error, expected) in cases {
-        assert_eq!(night_error(error), expected, "{error:?}");
-    }
 }
 
 /// Polls `done` for up to ~2 s.

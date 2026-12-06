@@ -3,9 +3,8 @@
 /**
  * Progress notification sidecar → core (`{"method":"progress","params":...}`, no `id`).
  * `contract.proveCall` stages, in order: `reading-state`, `building` and `proving` (no percentage).
- * `wallet.sync`: `syncing` (with percentage). `wallet.registerDust`: `waiting-dust`, `submitting`. `wallet.faucet`:
- * the proveCall stages plus `paying`. `wallet.buyBono`: the proveCall stages, `paying` and `waiting-inclusion`
- * (with `expiresAt`).
+ * `wallet.sync`: `syncing` (with percentage). `wallet.faucet`: the proveCall stages. `wallet.buyBono`: the proveCall
+ * stages and `paying`, or `waiting-inclusion` (with `expiresAt`) while an earlier purchase of the same `id` may land.
  */
 export type ProgressParams = { 
 /**
@@ -17,6 +16,6 @@ requestId: number, stage: string,
  */
 percent: number | null, 
 /**
- * `waiting-inclusion`: until when (Unix ms, block time) the submitted transaction can still land.
+ * `waiting-inclusion`: until when (Unix ms, block time) the purchase handed out earlier can still land.
  */
 expiresAt?: number, };

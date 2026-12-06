@@ -19,7 +19,7 @@ import type { InitializeParams } from './protocol/InitializeParams.ts';
 import type { InitializeResult } from './protocol/InitializeResult.ts';
 import type { PingResult } from './protocol/PingResult.ts';
 
-export const PROTOCOL_VERSION = '2.0';
+export const PROTOCOL_VERSION = '3.0';
 export const SIDECAR_VERSION: string = pkg.version;
 
 const major = (v: string) => v.split('.')[0];

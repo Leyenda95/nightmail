@@ -457,6 +457,7 @@ Docker Desktop may show every device of the local network to the containers with
 limits are then shared by all testers together:
 
 - Relayer: raised in `.env.example` for testing (100 operations per hour instead of 20, `NIGHTMAIL_RELAYER_*`).
+  Test-token requests stay at 3 per address per hour (`NIGHTMAIL_RELAYER_MINTS_PER_IP_PER_HOUR`).
 - Issuer: 3 free plans and 3 paid plans per address per hour (counted apart). These limits have no setting.
 - Mailbox API: its per-address limits have no setting. Known limitation: with many testers at once, some may get
   "too many requests" for a while.

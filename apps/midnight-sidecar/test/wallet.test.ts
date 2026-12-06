@@ -3,89 +3,57 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import * as ledger from '@midnightntwrk/ledger-v9';
-import type { FacadeState, WalletFacade } from '@midnightntwrk/wallet-sdk';
+import { ShieldedWallet, WalletSeeds } from '@midnightntwrk/wallet-sdk';
 import { AppError, codes } from '../src/codes.ts';
 import {
-  SubmitPending, abortable, balanceOf, configuration, currentState, deriveKeystore, findInError, insufficientFunds, missingAsset,
-  payFor, refusedByNode, registerDust, restorer, serialQueue, submit, syncedState, syncPercent, txRejected, waitForSync,
+  abortable, balanceOf, cancelled, configuration, currentState, findInError, insufficientFunds, isInsufficientFunds,
+  quietHistory, quietShieldedWallet, restoreOr, serialQueue, shieldedKeys, syncedState, syncPercent, waitForSync,
   walletUnavailable, wipeSeeds, withPersistence, withTimeout,
-  type OpenWallet,
+  type OpenWallet, type Shielded,
 } from '../src/wallet.ts';
-import { WalletFiles } from '../src/walletFiles.ts';
+import { type SavedWallet, WalletFiles } from '../src/walletFiles.ts';
 import { amountOf, walletHandlers } from '../src/walletHandlers.ts';
 import { createHandlers } from '../src/handlers.ts';
 import { appError, ctx, json, type Notification } from './helpers.ts';
 
-const NIGHT = ledger.unshieldedToken().raw;
-const progress = (applied: bigint, highest: bigint) => ({ appliedIndex: applied, highestRelevantWalletIndex: highest });
+/** The SDK's sync progress: `isStrictlyComplete` once every relevant event is applied. */
+const progress = (applied: bigint, highest: bigint) =>
+  ({ appliedIndex: applied, highestRelevantWalletIndex: highest, isStrictlyComplete: () => highest > 0n && applied >= highest });
 
 // --- syncPercent ---------------------------------------------------------------------------------
 
-test('syncPercent gives null if any highest index is 0', () => {
-  assert.equal(syncPercent({ shielded: { progress: progress(0n, 0n) }, dust: { progress: progress(5n, 10n) } }), null);
-  assert.equal(syncPercent({ shielded: { progress: progress(5n, 10n) }, dust: { progress: progress(0n, 0n) } }), null);
+test('syncPercent gives null while the highest index is 0', () => {
+  assert.equal(syncPercent({ progress: progress(0n, 0n) }), null);
 });
 
-test('syncPercent gives the percentage of the most lagging part and does not exceed 100', () => {
-  assert.equal(syncPercent({ shielded: { progress: progress(50n, 100n) }, dust: { progress: progress(10n, 100n) } }), 10);
-  assert.equal(syncPercent({ shielded: { progress: progress(1n, 3n) }, dust: { progress: progress(3n, 3n) } }), 33);
-  assert.equal(syncPercent({ shielded: { progress: progress(200n, 100n) }, dust: { progress: progress(300n, 100n) } }), 100);
+test('syncPercent gives the percentage and does not exceed 100', () => {
+  assert.equal(syncPercent({ progress: progress(10n, 100n) }), 10);
+  assert.equal(syncPercent({ progress: progress(1n, 3n) }), 33);
+  assert.equal(syncPercent({ progress: progress(300n, 100n) }), 100);
 });
 
 // --- balanceOf -----------------------------------------------------------------------------------
 
-test('balanceOf gives NIGHT, unregistered NIGHT, DUST, DUST coins and non-empty shielded tokens in decimal', () => {
-  let dustAt: Date | undefined;
-  const now = new Date('2026-01-01T00:00:00Z');
-  const utxo = (type: string, value: bigint, registered: boolean) =>
-    ({ utxo: { type, value }, meta: { registeredForDustGeneration: registered } });
-  const state = {
-    isSynced: true,
-    unshielded: {
-      balances: { [NIGHT]: 123456789012345678901n, other: 5n },
-      // Only unregistered NIGHT counts: neither the registered one nor other tokens.
-      availableCoins: [utxo(NIGHT, 7n, false), utxo(NIGHT, 100n, true), utxo('other', 9n, false), utxo(NIGHT, 18446744073709551616n, false)],
-    },
-    shielded: { balances: { aa: 10n, bb: 0n, cc: 18446744073709551615n } },
-    dust: { balance: (d: Date) => { dustAt = d; return 42n; }, availableCoins: [{}, {}, {}] },
-  } as unknown as FacadeState;
-  assert.deepEqual(balanceOf(state, now), {
-    synced: true, night: '123456789012345678901', unregisteredNight: '18446744073709551623', dust: '42', dustCoins: 3,
-    tokens: [{ color: 'aa', amount: '10' }, { color: 'cc', amount: '18446744073709551615' }],
+test('balanceOf gives the non-empty shielded tokens in decimal, and nothing else', () => {
+  const state = { progress: progress(5n, 5n), balances: { aa: 10n, bb: 0n, cc: 18446744073709551615n } };
+  assert.deepEqual(balanceOf(state as never), {
+    synced: true, tokens: [{ color: 'aa', amount: '10' }, { color: 'cc', amount: '18446744073709551615' }],
   });
-  assert.equal(dustAt, now);
 });
 
-test('balanceOf without NIGHT or tokens gives zeros', () => {
-  const state = {
-    isSynced: false, unshielded: { balances: {}, availableCoins: [] }, shielded: { balances: {} },
-    dust: { balance: () => 0n, availableCoins: [] },
-  } as unknown as FacadeState;
-  assert.deepEqual(balanceOf(state), { synced: false, night: '0', unregisteredNight: '0', dust: '0', dustCoins: 0, tokens: [] });
+test('balanceOf without tokens gives an empty list, and not synced while it lags', () => {
+  assert.deepEqual(balanceOf({ progress: progress(1n, 5n), balances: {} } as never), { synced: false, tokens: [] });
 });
 
 // --- errors --------------------------------------------------------------------------------------
 
-test('missingAsset recognizes the SDK tag inside the error', () => {
-  assert.equal(missingAsset({ _tag: 'Wallet.InsufficientDustForFee' }), 'dust');
-  assert.equal(missingAsset(new Error('x', { cause: { _tag: 'Wallet.InsufficientDustForFee' } })), 'dust');
-  assert.equal(missingAsset({ _tag: 'Wallet.InsufficientFunds', tokenType: 'ab'.repeat(32) }), 'token');
-  assert.equal(missingAsset({ _tag: 'Wallet.InsufficientFunds', tokenType: 'dust' }), 'dust');
-  // What the DUST wallet throws without enough DUST (seen on the devnet).
-  assert.equal(missingAsset({ _tag: 'Wallet.InsufficientFunds', message: 'Insufficient Funds: could not balance dust' }), 'dust');
-  // Structural: also inside a cause or under a symbol key (where Effect keeps the cause).
-  assert.equal(missingAsset(new Error('x', { cause: { _tag: 'Wallet.InsufficientFunds', tokenType: 'dust' } })), 'dust');
-  assert.equal(missingAsset({ [Symbol('cause')]: { _tag: 'Wallet.InsufficientFunds', tokenType: 'ab'.repeat(32) } }), 'token');
-  assert.equal(missingAsset({ [Symbol('cause')]: { _tag: 'Wallet.InsufficientDustForFee' } }), 'dust');
-});
-
-test('missingAsset gives null for other errors and for text without the tag', () => {
-  assert.equal(missingAsset(new Error('boom')), null);
-  assert.equal(missingAsset(new Error('Wallet.InsufficientFunds')), null);
-  assert.equal(missingAsset(new Error('Wallet.InsufficientFunds: could not balance dust')), null);
-  assert.equal(missingAsset(null), null);
-  assert.equal(missingAsset('texto'), null);
+test('isInsufficientFunds recognizes the SDK tag inside the error, not in text', () => {
+  assert.equal(isInsufficientFunds({ _tag: 'Wallet.InsufficientFunds', tokenType: 'ab'.repeat(32) }), true);
+  assert.equal(isInsufficientFunds(new Error('x', { cause: { _tag: 'Wallet.InsufficientFunds' } })), true);
+  assert.equal(isInsufficientFunds({ [Symbol('cause')]: { _tag: 'Wallet.InsufficientFunds' } }), true);
+  assert.equal(isInsufficientFunds(new Error('Wallet.InsufficientFunds')), false);
+  assert.equal(isInsufficientFunds(null), false);
+  assert.equal(isInsufficientFunds('texto'), false);
 });
 
 test('findInError finds the object, respects the depth limit and does not get lost in cycles', () => {
@@ -110,29 +78,6 @@ test('findInError finds the object, respects the depth limit and does not get lo
   assert.equal(findInError(a, isHit), target);
   // does not look inside message or stack
   assert.equal(findInError({ message: target, stack: target }, isHit), undefined);
-});
-
-test('refusedByNode is false for any Error and for text with 1010 without a numeric code', () => {
-  assert.equal(refusedByNode(new Error('boom')), false);
-  assert.equal(refusedByNode({ message: 'Transaction Pool: 1010: Invalid Transaction', cause: 'code: 1010' }), false);
-  assert.equal(refusedByNode(new Error('rpc error :1010: bad')), false);
-});
-
-// Shape read by classifySubmissionFailure (wallet-sdk-capabilities/submission): a SubmissionError whose cause is
-// the node's SubmissionError carrying the numeric JSON-RPC code.
-const submissionError = (cause: unknown) => ({ _tag: 'SubmissionError', cause });
-const poolRefusal = (code: number) => submissionError({ _tag: 'SubmissionError', cause: { code } });
-
-test('refusedByNode: the pool rejected it with 1010 (bare or inside an AggregateError)', () => {
-  assert.equal(refusedByNode(poolRefusal(1010)), true);
-  assert.equal(refusedByNode(new AggregateError([poolRefusal(1010), new Error('otro')])), true);
-});
-
-test('refusedByNode: NotIncluded without 1010, or 1010 without NotIncluded, is not a node rejection', () => {
-  assert.equal(refusedByNode(poolRefusal(1011)), false, 'NotIncluded with another code');
-  // Dropped leaves inclusion open (Undetermined) even if it carries 1010 inside.
-  assert.equal(refusedByNode(submissionError({ _tag: 'TransactionDroppedError', cause: { code: 1010 } })), false);
-  assert.equal(refusedByNode(new AggregateError([new Error('primero'), poolRefusal(1010)])), false, 'only the first one counts');
 });
 
 // --- abortable / withTimeout ---------------------------------------------------------------------
@@ -183,21 +128,19 @@ test('the public wallet errors carry their code and data', () => {
   assert.ok(u instanceof AppError);
   assert.equal(u.code, codes.WALLET_UNAVAILABLE);
   assert.deepEqual(u.data, { reason: 'not-synced' });
-  const f = insufficientFunds('dust');
+  const f = insufficientFunds();
   assert.equal(f.code, codes.INSUFFICIENT_FUNDS);
-  assert.deepEqual(f.data, { asset: 'dust' });
-  const t = txRejected();
-  assert.equal(t.code, codes.TX_REJECTED);
-  assert.equal(t.data, undefined);
+  assert.deepEqual(f.data, { asset: 'token' }, 'the token is the only asset the user ever holds');
+  assert.equal(cancelled().code, codes.CANCELLED);
 });
 
 // --- currentState / waitForSync ------------------------------------------------------------------
 
-/** Fake wallet: `state()` emits the given values, one per tick, on subscription. */
-function fakeFacade(states: unknown[]) {
+/** Fake wallet: its `state` observable emits the given values, one per tick, on subscription. */
+function fakeWallet(states: unknown[]) {
   const tracker = { unsubscribed: 0 };
-  const facade = {
-    state: () => ({
+  const wallet = {
+    state: {
       subscribe: (next: (s: unknown) => void) => {
         let stopped = false;
         (async () => {
@@ -209,34 +152,34 @@ function fakeFacade(states: unknown[]) {
         })();
         return { unsubscribe: () => { stopped = true; tracker.unsubscribed++; } };
       },
-    }),
+    },
   };
-  return { facade: facade as unknown as WalletFacade, tracker };
+  return { wallet: wallet as unknown as Shielded, tracker };
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
-const unsynced = (a: bigint, h: bigint) =>
-  ({ isSynced: false, shielded: { progress: progress(a, h) }, dust: { progress: progress(a, h) } });
+const unsynced = (a: bigint, h: bigint) => ({ progress: progress(a, h) });
+const synced = () => ({ progress: progress(1n, 1n) });
 
 test('currentState gives the first value and cancels the subscription', async () => {
-  const { facade, tracker } = fakeFacade([{ n: 1 }, { n: 2 }]);
-  assert.deepEqual(await currentState(facade), { n: 1 });
+  const { wallet, tracker } = fakeWallet([{ n: 1 }, { n: 2 }]);
+  assert.deepEqual(await currentState(wallet), { n: 1 });
   await tick();
   assert.equal(tracker.unsubscribed, 1);
 });
 
 test('currentState without a value in time gives APP_INTERNAL', async () => {
-  const { facade } = fakeFacade([]);
-  const e = await appError(currentState(facade, 20));
+  const { wallet } = fakeWallet([]);
+  const e = await appError(currentState(wallet, 20));
   assert.equal(e.code, codes.APP_INTERNAL);
 });
 
 test('waitForSync reports progress only when it changes and returns the synced state', async () => {
-  const synced = { isSynced: true };
-  const { facade, tracker } = fakeFacade([unsynced(0n, 0n), unsynced(0n, 0n), unsynced(10n, 100n), unsynced(10n, 100n), unsynced(50n, 100n), synced]);
+  const done = synced();
+  const { wallet, tracker } = fakeWallet([unsynced(0n, 0n), unsynced(0n, 0n), unsynced(10n, 100n), unsynced(10n, 100n), unsynced(50n, 100n), done]);
   const sent: Notification[] = [];
-  const state = await waitForSync(facade, ctx(undefined, sent));
-  assert.equal(state as unknown, synced);
+  const state = await waitForSync(wallet, ctx(undefined, sent));
+  assert.equal(state as unknown, done);
   assert.deepEqual(sent.map((n) => n.params), [
     { requestId: 7, stage: 'syncing', percent: null },
     { requestId: 7, stage: 'syncing', percent: 10 },
@@ -248,9 +191,9 @@ test('waitForSync reports progress only when it changes and returns the synced s
 });
 
 test('waitForSync cancelled gives CANCELLED and unsubscribes', async () => {
-  const { facade, tracker } = fakeFacade([unsynced(1n, 10n), unsynced(2n, 10n), unsynced(3n, 10n)]);
+  const { wallet, tracker } = fakeWallet([unsynced(1n, 10n), unsynced(2n, 10n), unsynced(3n, 10n)]);
   const abort = new AbortController();
-  const p = waitForSync(facade, ctx(abort.signal));
+  const p = waitForSync(wallet, ctx(abort.signal));
   setTimeout(() => abort.abort(), 0);
   assert.equal((await appError(p)).code, codes.CANCELLED);
   await tick();
@@ -258,10 +201,10 @@ test('waitForSync cancelled gives CANCELLED and unsubscribes', async () => {
 });
 
 test('waitForSync with the signal already cancelled gives CANCELLED', async () => {
-  const { facade } = fakeFacade([{ isSynced: true }]);
+  const { wallet } = fakeWallet([synced()]);
   const abort = new AbortController();
   abort.abort();
-  assert.equal((await appError(waitForSync(facade, ctx(abort.signal)))).code, codes.CANCELLED);
+  assert.equal((await appError(waitForSync(wallet, ctx(abort.signal)))).code, codes.CANCELLED);
 });
 
 // --- amountOf ------------------------------------------------------------------------------------
@@ -287,11 +230,12 @@ async function ready() {
 
 const GOOD_OPEN = { seed: '00'.repeat(32), stateKey: '11'.repeat(32), stateDir: '/tmp/nm-never-created' };
 const FAUCET = { tokenAddress: 'ab'.repeat(32), amount: '1' };
+const RELEASE = { contractAddress: 'ab'.repeat(32), id: 'cd'.repeat(32), expiresAt: 1_800_000_000_000 };
 
-test('wallet.balance, sync, registerDust and faucet without an open wallet give WALLET_UNAVAILABLE not-open', async () => {
+test('wallet.balance, sync, faucet and releasePurchase without an open wallet give WALLET_UNAVAILABLE not-open', async () => {
   const h = await ready();
-  for (const [method, params] of [['wallet.balance', null], ['wallet.sync', null], ['wallet.registerDust', null],
-    ['wallet.faucet', FAUCET]] as const) {
+  for (const [method, params] of [['wallet.balance', null], ['wallet.sync', null], ['wallet.faucet', FAUCET],
+    ['wallet.releasePurchase', RELEASE]] as const) {
     const e = await appError(h[method](params, ctx()));
     assert.equal(e.code, codes.WALLET_UNAVAILABLE, method);
     assert.deepEqual(e.data, { reason: 'not-open' }, method);
@@ -306,7 +250,7 @@ test('wallet.close without an open wallet gives {}', async () => {
 test('the wallet.* methods before initialize give NOT_INITIALIZED', async () => {
   const h = createHandlers({ initialized: null });
   for (const [method, params] of [['wallet.open', GOOD_OPEN], ['wallet.close', null], ['wallet.sync', null], ['wallet.balance', null],
-    ['wallet.registerDust', null]] as const) {
+    ['wallet.releasePurchase', RELEASE]] as const) {
     assert.equal((await appError(h[method](params, ctx()))).code, codes.NOT_INITIALIZED, method);
   }
 });
@@ -343,7 +287,7 @@ function deferred<T>() {
 function fakeOpenWallet(name: string, closeGate?: Promise<void>) {
   const state = { closed: 0 };
   const wallet = {
-    unshieldedAddress: `u-${name}`, shieldedAddress: `s-${name}`, restored: false, files: { discarded: false },
+    shieldedAddress: `s-${name}`, restored: false, files: { discarded: false },
     close: async () => { await closeGate; state.closed++; },
   } as unknown as OpenWallet;
   return { wallet, state };
@@ -372,7 +316,7 @@ test('wallet.close while the wallet is still opening waits for the open and clos
   assert.equal(closed, false, 'the close waits for the open');
   const fake = fakeOpenWallet('a');
   first.resolve(fake.wallet);
-  assert.deepEqual(await opening, { unshieldedAddress: 'u-a', shieldedAddress: 's-a', restored: false, stateDiscarded: false });
+  assert.deepEqual(await opening, { shieldedAddress: 's-a', restored: false, stateDiscarded: false });
   assert.deepEqual(await closing, {});
   assert.equal(fake.state.closed, 1, 'the wallet that finished opening was closed');
   assert.deepEqual((await appError(h['wallet.balance'](null, ctx()))).data, { reason: 'not-open' });
@@ -388,7 +332,7 @@ test('wallet.close during an open that fails closes nothing and a later open sta
   first.reject(walletUnavailable('in-use'));
   assert.deepEqual((await appError(opening)).data, { reason: 'in-use' });
   assert.deepEqual(await closing, {});
-  assert.equal((await h['wallet.open'](GOOD_OPEN, ctx()) as { unshieldedAddress: string }).unshieldedAddress, 'u-b');
+  assert.equal((await h['wallet.open'](GOOD_OPEN, ctx()) as { shieldedAddress: string }).shieldedAddress, 's-b');
   assert.equal(started.count, 2);
 });
 
@@ -403,7 +347,7 @@ test('a wallet.open asked again while the first is still opening gets the same w
   first.resolve(fakeOpenWallet('c').wallet);
   const [a, b] = await Promise.all([opening, retried]);
   assert.deepEqual(a, b);
-  assert.equal((a as { unshieldedAddress: string }).unshieldedAddress, 'u-c');
+  assert.equal((a as { shieldedAddress: string }).shieldedAddress, 's-c');
   // Once open, another open is `already-open` as before.
   assert.deepEqual((await appError(h['wallet.open'](GOOD_OPEN, ctx()))).data, { reason: 'already-open' });
 });
@@ -420,7 +364,7 @@ test('a wallet.open while the wallet is closing waits for the close and opens ag
   assert.equal(started.count, 1, 'the new open waits for the close (the folder lock)');
   closeGate.resolve();
   await closing;
-  assert.equal((await reopening as { unshieldedAddress: string }).unshieldedAddress, 'u-e');
+  assert.equal((await reopening as { shieldedAddress: string }).shieldedAddress, 's-e');
   assert.equal(started.count, 2);
   assert.equal(old.state.closed, 1);
 });
@@ -465,7 +409,7 @@ test('an open that never ends fails after the cap, later opens do not join it, a
   const { handlers: h } = walletHandlers(() => ({}) as never, () => opens[count++]!, 20);
   const e = await appError(h['wallet.open'](GOOD_OPEN, ctx()));
   assert.equal(e.code, codes.UPSTREAM_UNAVAILABLE);
-  assert.equal((await h['wallet.open'](GOOD_OPEN, ctx()) as { unshieldedAddress: string }).unshieldedAddress, 'u-j');
+  assert.equal((await h['wallet.open'](GOOD_OPEN, ctx()) as { shieldedAddress: string }).shieldedAddress, 's-j');
   assert.equal(count, 2, 'a new open, not the hung one');
   const late = fakeOpenWallet('late');
   hung.resolve(late.wallet);
@@ -474,49 +418,72 @@ test('an open that never ends fails after the cap, later opens do not join it, a
   assert.equal(fresh.state.closed, 0, 'the open wallet is untouched');
 });
 
-// --- restorer ------------------------------------------------------------------------------------
+// --- restoreOr and the state saved before 0.3 ----------------------------------------------------
 
 function tmpFiles() {
   const dir = mkdtempSync(path.join(tmpdir(), 'nm-wallet-test-'));
   return { dir, files: new WalletFiles(dir, new Uint8Array(32).fill(7)), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
-const SAVED = { address: 'addr', shielded: 's', unshielded: 'u', dust: 'd' };
 
-test('restorer without a stored state starts from scratch', async () => {
+test('restoreOr without a stored state starts from scratch', async () => {
   let discards = 0;
-  const restoreOr = restorer({ discardWallet: () => { discards++; } } as unknown as WalletFiles, null);
-  assert.equal(await restoreOr(() => 'restored', () => 'fresh'), 'fresh');
+  const files = { discardWallet: () => { discards++; } } as unknown as WalletFiles;
+  assert.equal(await restoreOr(files, null, () => 'restored', () => 'fresh'), 'fresh');
   assert.equal(discards, 0);
 });
 
-test('restorer with a stored state restores', () => {
-  const restoreOr = restorer({} as WalletFiles, SAVED);
-  assert.equal(restoreOr((s) => s.shielded, () => 'fresh'), 's');
+test('restoreOr with a stored state restores it', async () => {
+  assert.equal(await restoreOr({} as WalletFiles, 's', (s) => `restored ${s}`, () => 'fresh'), 'restored s');
 });
 
-test('restorer: if restoring fails it sets the state aside once and that part and the following ones start from scratch', async () => {
-  let discards = 0;
-  const restoreOr = restorer({ discardWallet: () => { discards++; } } as unknown as WalletFiles, SAVED);
-  assert.equal(await restoreOr(() => { throw new Error('mal'); }, () => 'fresh1'), 'fresh1');
-  assert.equal(discards, 1);
-  let restored = 0;
-  assert.equal(await restoreOr(() => { restored++; return 'r'; }, async () => 'fresh2'), 'fresh2');
-  assert.equal(restored, 0);
-  assert.equal(discards, 1);
-});
-
-test('restorer with a real WalletFiles marks discarded', () => {
+test('restoreOr: if restoring fails it sets the state aside and starts from scratch', async () => {
   const t = tmpFiles();
   try {
-    t.files.writeWallet(SAVED);
-    const saved = t.files.readWallet('addr');
-    const restoreOr = restorer(t.files, saved);
-    restoreOr(() => { throw new Error('mal'); }, () => 1);
+    t.files.writeWallet({ owner: 'o', shielded: 's' });
+    const saved = t.files.readWallet('o');
+    assert.equal(await restoreOr(t.files, saved, () => { throw new Error('mal'); }, async () => 'fresh'), 'fresh');
     assert.equal(t.files.discarded, true);
-    assert.equal(t.files.readWallet('addr'), null);
+    assert.equal(t.files.readWallet('o'), null);
   } finally {
     t.cleanup();
   }
+});
+
+/**
+ * A profile from before 0.3: the facade saved its shielded part with the SDK's default `ShieldedWallet(cfg)`, next to
+ * the NIGHT and DUST ones. The quiet wallet restores that shielded part as it is (same class, same keys), so the
+ * profile opens without a resync. No network: a wallet is only created, serialized and restored here, never started.
+ */
+test('a shielded state saved by the facade before 0.3 restores in the quiet wallet unchanged', async () => {
+  const t = tmpFiles();
+  try {
+    const cfg = configuration(json('rpc/initialize.json'));
+    const seed = WalletSeeds.fromMasterSeed(new Uint8Array(32).fill(3)).shielded;
+    const before = await ShieldedWallet(cfg).startWithSeed(seed);
+    const oldState = await before.serializeState();
+    await before.stop();
+    const legacy = { address: 'mn_addr_undeployed1x', shielded: oldState, unshielded: 'u', dust: 'd' };
+    t.files.writeWallet(legacy as unknown as SavedWallet);
+    const owner = shieldedKeys(seed).v9.coinPublicKey;
+    const saved = new WalletFiles(t.dir, new Uint8Array(32).fill(7)).readWallet(owner);
+    assert.equal(saved, oldState);
+    const after = quietShieldedWallet(cfg).restore(saved!);
+    assert.equal(await after.serializeState(), oldState, 'the same state, nothing reset');
+    const [a, b] = [await currentState(before as never), await currentState(after)];
+    assert.equal(b.address.coinPublicKeyString(), a.address.coinPublicKeyString(), 'the same wallet');
+    await after.stop();
+  } finally {
+    t.cleanup();
+  }
+});
+
+test('quietHistory stores nothing and asks the indexer nothing', async () => {
+  const { Effect } = await import('effect');
+  const history = quietHistory();
+  assert.equal(await Effect.runPromise(history.put() as never), undefined);
+  const details = await Effect.runPromise(history.getTransactionDetails('ab'));
+  assert.deepEqual(details.identifiers, []);
+  assert.equal(details.hash, 'ab');
 });
 
 // --- serialQueue ---------------------------------------------------------------------------------
@@ -548,21 +515,19 @@ test('serialQueue: a rejected operation does not block the next one', async () =
 function persistent() {
   const t = tmpFiles();
   const tracker = { stopped: 0, released: 0, serialized: 0 };
-  const part = (v: string) => ({ serializeState: async () => { tracker.serialized++; return v; } });
-  const facade = { shielded: part('S'), unshielded: part('U'), dust: part('D'), stop: async () => { tracker.stopped++; } };
-  const wallet = withPersistence({
-    facade: facade as unknown as WalletFacade, keystore: {} as never, files: t.files, unshieldedAddress: 'addr', shieldedAddress: 'sh',
-    restored: false,
+  const wallet = { serializeState: async () => { tracker.serialized++; return 'S'; }, stop: async () => { tracker.stopped++; } };
+  const open = withPersistence({
+    wallet: wallet as unknown as Shielded, files: t.files, owner: 'own', shieldedAddress: 'sh', restored: false,
   }, () => { tracker.released++; });
-  return { wallet, tracker, ...t };
+  return { wallet: open, tracker, ...t };
 }
 
-test('withPersistence: save writes the state of the three wallets', async () => {
+test('withPersistence: save writes the shielded state with its owner, and no NIGHT or DUST', async () => {
   const p = persistent();
   try {
     await p.wallet.save();
-    assert.deepEqual(p.files.readWallet('addr'), { address: 'addr', shielded: 'S', unshielded: 'U', dust: 'D' });
-    assert.equal(typeof p.wallet.exclusive, 'function');
+    assert.equal(p.files.readWallet('own'), 'S');
+    assert.equal(p.files.readWallet('other'), null, 'another seed does not take it');
     assert.equal(await p.wallet.exclusive(async () => 5), 5);
   } finally {
     await p.wallet.close();
@@ -574,15 +539,10 @@ test('withPersistence: close saves, stops the SDK, deletes the key and releases 
   const p = persistent();
   try {
     await p.wallet.close();
-    assert.equal(p.tracker.serialized, 3);
-    assert.equal(p.tracker.stopped, 1);
-    assert.equal(p.tracker.released, 1);
-    const again = new WalletFiles(p.dir, new Uint8Array(32).fill(7));
-    assert.deepEqual(again.readWallet('addr'), { address: 'addr', shielded: 'S', unshielded: 'U', dust: 'D' });
+    assert.deepEqual([p.tracker.serialized, p.tracker.stopped, p.tracker.released], [1, 1, 1]);
+    assert.equal(new WalletFiles(p.dir, new Uint8Array(32).fill(7)).readWallet('own'), 'S');
     await p.wallet.close();
-    assert.equal(p.tracker.stopped, 1);
-    assert.equal(p.tracker.released, 1);
-    assert.equal(p.tracker.serialized, 3);
+    assert.deepEqual([p.tracker.serialized, p.tracker.stopped, p.tracker.released], [1, 1, 1]);
   } finally {
     p.cleanup();
   }
@@ -594,7 +554,7 @@ test('withPersistence: close aborts signal and after closing the files throw not
     assert.equal(p.wallet.signal.aborted, false);
     await p.wallet.close();
     assert.equal(p.wallet.signal.aborted, true);
-    assert.throws(() => p.files.readWallet('addr'), (e: unknown) =>
+    assert.throws(() => p.files.readWallet('own'), (e: unknown) =>
       e instanceof AppError && e.code === codes.WALLET_UNAVAILABLE && (e.data as { reason: string }).reason === 'not-open');
   } finally {
     p.cleanup();
@@ -612,13 +572,12 @@ test('withPersistence: close waits for what is in the queue to finish before the
       serializedAtEnd = p.tracker.serialized;
       log.push('op-end');
     });
-    await tick(); // the operation is already running
+    await tick();
     const closing = p.wallet.close().then(() => log.push('closed'));
     await Promise.all([op, closing]);
     assert.deepEqual(log, ['op-end', 'closed']);
-    assert.equal(serializedAtEnd, 0); // the final save came afterwards
-    assert.equal(p.tracker.serialized, 3);
-    assert.equal(p.tracker.stopped, 1);
+    assert.equal(serializedAtEnd, 0);
+    assert.deepEqual([p.tracker.serialized, p.tracker.stopped], [1, 1]);
   } finally {
     p.cleanup();
   }
@@ -639,11 +598,9 @@ test('withPersistence: save after close gives WALLET_UNAVAILABLE not-open', asyn
 test('withPersistence: close releases even if saving or stopping fail', async () => {
   const t = tmpFiles();
   let released = 0;
-  const failing = { serializeState: async () => { throw new Error('serialize'); } };
-  const facade = { shielded: failing, unshielded: failing, dust: failing, stop: async () => { throw new Error('stop'); } };
+  const failing = { serializeState: async () => { throw new Error('serialize'); }, stop: async () => { throw new Error('stop'); } };
   const wallet = withPersistence({
-    facade: facade as unknown as WalletFacade, keystore: {} as never, files: t.files, unshieldedAddress: 'addr', shieldedAddress: 'sh',
-    restored: false,
+    wallet: failing as unknown as Shielded, files: t.files, owner: 'own', shieldedAddress: 'sh', restored: false,
   }, () => { released++; });
   try {
     await assert.rejects(wallet.close(), /serialize/);
@@ -653,279 +610,28 @@ test('withPersistence: close releases even if saving or stopping fail', async ()
   }
 });
 
-// --- payFor --------------------------------------------------------------------------------------
-
-function payFacade(over: Record<string, unknown> = {}) {
-  const calls: { balance?: unknown[]; reverted?: unknown[]; adopted?: unknown[]; signed?: unknown[] } = {};
-  const facade = {
-    adoptTransaction: (...a: unknown[]) => { calls.adopted = a; return 'handle'; },
-    balanceUnboundTransaction: async (...a: unknown[]) => { calls.balance = a; return 'recipe'; },
-    signRecipe: async (...a: unknown[]) => { calls.signed = a; return 'signed'; },
-    revert: async (...a: unknown[]) => { calls.reverted = a; },
-    finalizeRecipe: async (r: unknown) => ({ finalized: r }),
-    ...over,
-  };
-  const signDataAsync = async () => 'sig';
-  return { wallet: { facade, keystore: { signDataAsync } } as unknown as OpenWallet, calls, signDataAsync };
-}
-
-test('payFor balances with ttl and types, signs and returns the finalized result', async () => {
-  const { wallet, calls, signDataAsync } = payFacade();
-  const ttl = new Date('2026-01-01T00:00:00Z');
-  const tx = new Uint8Array([1, 2]);
-  const out = await payFor(wallet, tx, ['dust', 'shielded'], ttl);
-  assert.deepEqual(out, { finalized: 'signed' });
-  assert.deepEqual(calls.adopted, [tx, 'Unbound']);
-  assert.deepEqual(calls.balance, ['handle', { ttl, tokenKindsToBalance: ['dust', 'shielded'] }]);
-  assert.deepEqual(calls.signed, ['recipe', signDataAsync]);
-  assert.equal(calls.reverted, undefined);
-});
-
-test('payFor translates the SDK insufficient funds error to INSUFFICIENT_FUNDS', async () => {
-  for (const [tag, asset] of [['Wallet.InsufficientDustForFee', 'dust'], ['Wallet.InsufficientFunds', 'token']] as const) {
-    const { wallet } = payFacade({ balanceUnboundTransaction: async () => { throw { _tag: tag, tokenType: 'ab'.repeat(32) }; } });
-    const e = await appError(payFor(wallet, new Uint8Array(), [], new Date()));
-    assert.equal(e.code, codes.INSUFFICIENT_FUNDS, tag);
-    assert.deepEqual(e.data, { asset }, tag);
-  }
-});
-
-test('payFor propagates any other balancing error as is', async () => {
-  const boom = new Error('boom');
-  const { wallet } = payFacade({ balanceUnboundTransaction: async () => { throw boom; } });
-  await assert.rejects(payFor(wallet, new Uint8Array(), [], new Date()), (e) => e === boom);
-});
-
-test('payFor: if signing fails it returns the coins (revert) and propagates the error', async () => {
-  const boom = new Error('firma');
-  const { wallet, calls } = payFacade({ signRecipe: async () => { throw boom; } });
-  await assert.rejects(payFor(wallet, new Uint8Array(), [], new Date()), (e) => e === boom);
-  assert.deepEqual(calls.reverted, ['recipe', 'not signed']);
-});
-
-test('payFor: if revert also fails, it still gives the signing error', async () => {
-  const boom = new Error('firma');
-  const { wallet } = payFacade({ signRecipe: async () => { throw boom; }, revert: async () => { throw new Error('revert'); } });
-  await assert.rejects(payFor(wallet, new Uint8Array(), [], new Date()), (e) => e === boom);
-});
-
-// --- submit --------------------------------------------------------------------------------------
-
-function submitWallet(over: { submitTransaction?: () => Promise<string>; save?: () => Promise<void> } = {}) {
-  const tracker = { saves: 0 };
-  const wallet = {
-    signal: new AbortController().signal,
-    facade: { submitTransaction: over.submitTransaction ?? (async () => 'tx-1') },
-    save: async () => { tracker.saves++; await over.save?.(); },
-  } as unknown as OpenWallet;
-  return { wallet, tracker };
-}
-const FINALIZED = {} as never;
-
-async function quietly<T>(fn: () => Promise<T>): Promise<{ result: T; errors: unknown[][] }> {
-  const original = console.error;
-  const errors: unknown[][] = [];
-  console.error = (...a: unknown[]) => { errors.push(a); };
-  try {
-    return { result: await fn(), errors };
-  } finally {
-    console.error = original;
-  }
-}
-
-test('submit gives the id and saves the state', async () => {
-  const { wallet, tracker } = submitWallet();
-  assert.equal(await submit(wallet, FINALIZED), 'tx-1');
-  assert.equal(tracker.saves, 1);
-});
-
-test('submit propagates a generic error and saves anyway', async () => {
-  const boom = new Error('red');
-  const { wallet, tracker } = submitWallet({ submitTransaction: async () => { throw boom; } });
-  await assert.rejects(submit(wallet, FINALIZED), (e) => e === boom);
-  assert.equal(tracker.saves, 1);
-});
-
-test('submit: if saving fails, the id is not lost', async () => {
-  const { wallet } = submitWallet({ save: async () => { throw new Error('disco'); } });
-  const { result, errors } = await quietly(() => submit(wallet, FINALIZED));
-  assert.equal(result, 'tx-1');
-  assert.equal(errors.length, 1);
-});
-
-test('submit that does not finish in time gives SubmitPending and saves anyway', async () => {
-  const { wallet, tracker } = submitWallet({ submitTransaction: () => new Promise(() => {}) });
-  await assert.rejects(submit(wallet, FINALIZED, wallet.signal, 20), (e) => e instanceof SubmitPending);
-  assert.equal(tracker.saves, 1);
-});
-
-test('submit cancelled gives CANCELLED and saves anyway', async () => {
-  const abort = new AbortController();
-  const { wallet, tracker } = submitWallet({ submitTransaction: () => new Promise(() => {}) });
-  const p = submit(wallet, FINALIZED, abort.signal, 10_000);
-  setTimeout(() => abort.abort(), 0);
-  assert.equal((await appError(p)).code, codes.CANCELLED);
-  assert.equal(tracker.saves, 1);
-});
-
-test('submit uses wallet.signal by default', async () => {
-  const abort = new AbortController();
-  const { wallet } = submitWallet({ submitTransaction: () => new Promise(() => {}) });
-  (wallet as unknown as { signal: AbortSignal }).signal = abort.signal;
-  const p = submit(wallet, FINALIZED);
-  abort.abort();
-  assert.equal((await appError(p)).code, codes.CANCELLED);
-});
-
-test('submit: the late rejection of the abandoned promise is not an unhandled rejection', async () => {
-  let fail!: (e: Error) => void;
-  const { wallet } = submitWallet({ submitTransaction: () => new Promise((_, reject) => { fail = reject; }) });
-  const unhandled: unknown[] = [];
-  const onUnhandled = (e: unknown) => { unhandled.push(e); };
-  process.on('unhandledRejection', onUnhandled);
-  try {
-    await assert.rejects(submit(wallet, FINALIZED, wallet.signal, 10), (e) => e instanceof SubmitPending);
-    fail(new Error('tarde'));
-    await tick();
-    await tick();
-    assert.deepEqual(unhandled, []);
-  } finally {
-    process.off('unhandledRejection', onUnhandled);
-  }
-});
-
-// --- deriveKeystore ------------------------------------------------------------------------------
-
-test('deriveKeystore gives a network address, deterministic and different per seed', () => {
-  const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
-  const a = deriveKeystore(seed, 'undeployed');
-  assert.ok(a.address.startsWith('mn_addr_undeployed1'), a.address);
-  assert.equal(deriveKeystore(seed, 'undeployed').address, a.address);
-  const other = deriveKeystore(Uint8Array.from({ length: 32 }, (_, i) => 200 - i), 'undeployed');
-  assert.notEqual(other.address, a.address);
-});
-
-test('deriveKeystore addresses carry the network of the profile, the same seed gives another address on each', () => {
-  const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
-  const local = deriveKeystore(seed, 'undeployed').address;
-  const preprod = deriveKeystore(seed, 'preprod').address;
-  assert.ok(preprod.startsWith('mn_addr_preprod1'), preprod);
-  assert.ok(!preprod.includes('undeployed'), preprod);
-  assert.notEqual(preprod, local);
-  assert.equal(deriveKeystore(seed, 'preprod').address, preprod);
-});
-
 // --- configuration -------------------------------------------------------------------------------
 
-test('configuration translates the endpoints of initialize', () => {
+test('configuration: the indexer only (no node, no proof server) and the fork schedule', () => {
   const init = json('rpc/initialize.json');
   const c = configuration(init);
   assert.equal(c.networkId, init.network);
-  assert.equal(c.relayURL.href, new URL(init.endpoints.node).href);
-  assert.equal(c.provingServerUrl.href, new URL(init.endpoints.proofServer).href);
   assert.deepEqual(c.indexerClientConnection, { indexerHttpUrl: init.endpoints.indexer, indexerWsUrl: init.endpoints.indexerWs });
-  assert.deepEqual(c.costParameters, { feeBlocksMargin: 5 });
-  assert.ok(c.txHistoryStorage);
+  assert.ok(c.forks && c.txHistoryStorage);
+  assert.ok(!('relayURL' in c) && !('provingServerUrl' in c));
 });
 
 // --- syncedState ---------------------------------------------------------------------------------
 
 test('syncedState with a lagging wallet gives WALLET_UNAVAILABLE not-synced', async () => {
-  const { facade } = fakeFacade([{ isSynced: false }]);
-  const e = await appError(syncedState({ facade } as OpenWallet));
+  const { wallet } = fakeWallet([unsynced(1n, 5n)]);
+  const e = await appError(syncedState({ wallet } as OpenWallet));
   assert.equal(e.code, codes.WALLET_UNAVAILABLE);
   assert.deepEqual(e.data, { reason: 'not-synced' });
 });
 
 test('syncedState with a synced wallet gives the state', async () => {
-  const state = { isSynced: true };
-  const { facade } = fakeFacade([state]);
-  assert.equal((await syncedState({ facade } as OpenWallet)) as unknown, state);
-});
-
-// --- registerDust --------------------------------------------------------------------------------
-
-const coin = (type: string, registered: boolean, id: string) => ({ id, utxo: { type }, meta: { registeredForDustGeneration: registered } });
-
-function dustWallet(coins: unknown[]) {
-  const calls: Record<string, unknown[]> = {};
-  const { facade: base } = fakeFacade([{ isSynced: true, unshielded: { availableCoins: coins } }]);
-  const facade = Object.assign(base, {
-    estimateRegistration: async (...a: unknown[]) => { calls.estimate = a; return { fee: 99n }; },
-    waitForGeneratedDust: async (...a: unknown[]) => { calls.wait = a; },
-    registerNightUtxosForDustGeneration: async (...a: unknown[]) => { calls.register = a; return 'recipe'; },
-    finalizeRecipe: async (r: unknown) => { calls.finalize = [r]; return 'final'; },
-    submitTransaction: async (f: unknown) => { calls.submit = [f]; return 'tx'; },
-  });
-  const wallet = {
-    facade, signal: new AbortController().signal, exclusive: <T>(f: () => Promise<T>) => f(), save: async () => { calls.save = []; },
-    keystore: { getPublicKey: () => 'pk', signData: (p: unknown) => `signed:${String(p)}` },
-  } as unknown as OpenWallet;
-  return { wallet, calls };
-}
-
-test('registerDust without pending NIGHT gives false and estimates nothing', async () => {
-  const { wallet, calls } = dustWallet([coin(NIGHT, true, 'a'), coin('other', false, 'b')]);
-  const sent: Notification[] = [];
-  assert.equal(await registerDust(wallet, ctx(undefined, sent)), false);
-  assert.equal(calls.estimate, undefined);
-  assert.deepEqual(sent, []);
-});
-
-test('registerDust registers only the pending NIGHT, waits for the DUST and reports progress', async () => {
-  const pending = coin(NIGHT, false, 'p');
-  const { wallet, calls } = dustWallet([coin(NIGHT, true, 'a'), pending, coin('other', false, 'b')]);
-  const sent: Notification[] = [];
-  assert.equal(await registerDust(wallet, ctx(undefined, sent)), true);
-  assert.deepEqual(calls.estimate, [[pending]]);
-  assert.deepEqual(calls.wait, [[pending], 99n, { timeoutMs: 30 * 60_000 }]);
-  const [utxos, pk, sign] = calls.register as [unknown[], string, (p: unknown) => Promise<string>];
-  assert.deepEqual([utxos, pk], [[pending], 'pk']);
-  assert.equal(await sign('x'), 'signed:x');
-  assert.deepEqual(calls.finalize, ['recipe']);
-  assert.deepEqual(calls.submit, ['final']);
-  assert.deepEqual(sent.map((n) => n.params), [
-    { requestId: 7, stage: 'waiting-dust', percent: null },
-    { requestId: 7, stage: 'submitting', percent: null },
-  ]);
-});
-
-test('registerDust cancelled after waiting for the DUST does not send', async () => {
-  const { wallet, calls } = dustWallet([coin(NIGHT, false, 'p')]);
-  const abort = new AbortController();
-  (wallet.facade as unknown as Record<string, unknown>).waitForGeneratedDust = async () => { abort.abort(); };
-  await assert.rejects(registerDust(wallet, ctx(abort.signal)));
-  assert.equal(calls.submit, undefined);
-});
-
-test('registerDust cancelled during the wait (which never ends) gives CANCELLED without sending', async () => {
-  const { wallet, calls } = dustWallet([coin(NIGHT, false, 'p')]);
-  const abort = new AbortController();
-  (wallet.facade as unknown as Record<string, unknown>).waitForGeneratedDust = () => new Promise(() => {});
-  const p = registerDust(wallet, ctx(abort.signal));
-  setTimeout(() => abort.abort(), 0);
-  assert.equal((await appError(p)).code, codes.CANCELLED);
-  assert.equal(calls.submit, undefined);
-});
-
-test('registerDust with the wallet closing (wallet.signal) gives CANCELLED without sending', async () => {
-  const { wallet, calls } = dustWallet([coin(NIGHT, false, 'p')]);
-  const closing = new AbortController();
-  (wallet as unknown as { signal: AbortSignal }).signal = closing.signal;
-  (wallet.facade as unknown as Record<string, unknown>).waitForGeneratedDust = () => new Promise(() => {});
-  const p = registerDust(wallet, ctx());
-  setTimeout(() => closing.abort(), 0);
-  assert.equal((await appError(p)).code, codes.CANCELLED);
-  assert.equal(calls.submit, undefined);
-});
-
-test('registerDust: if another call registered them while waiting, gives false without sending', async () => {
-  const pending = coin(NIGHT, false, 'p');
-  const { wallet, calls } = dustWallet([pending]);
-  (wallet.facade as unknown as Record<string, unknown>).waitForGeneratedDust = async () => { pending.meta.registeredForDustGeneration = true; };
-  const sent: Notification[] = [];
-  assert.equal(await registerDust(wallet, ctx(undefined, sent)), false);
-  assert.equal(calls.register, undefined);
-  assert.equal(calls.submit, undefined);
-  assert.deepEqual(sent.map((n) => (n.params as { stage: string }).stage), ['waiting-dust']);
+  const state = synced();
+  const { wallet } = fakeWallet([state]);
+  assert.equal((await syncedState({ wallet } as OpenWallet)) as unknown, state);
 });

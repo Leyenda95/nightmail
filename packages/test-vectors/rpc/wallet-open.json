@@ -6,7 +6,6 @@
     "stateDir": "/home/ejemplo/.local/share/nightmail/wallet"
   },
   "result": {
-    "unshieldedAddress": "mn_addr_undeployed1example",
     "shieldedAddress": "mn_shield-addr_undeployed1example",
     "restored": true,
     "stateDiscarded": false

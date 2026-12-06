@@ -2,10 +2,7 @@
 import type { TokenBalance } from "./TokenBalance.ts";
 
 /**
- * Result of `wallet.sync` and `wallet.balance`. Amounts as decimal strings.
+ * Result of `wallet.sync` and `wallet.balance`: the shielded tokens held (coins booked by a purchase in flight are
+ * not counted).
  */
-export type WalletBalance = { synced: boolean, night: string, 
-/**
- * The part of `night` not generating DUST yet (unregistered; 1.5).
- */
-unregisteredNight: string, dust: string, dustCoins: number, tokens: Array<TokenBalance>, };
+export type WalletBalance = { synced: boolean, tokens: Array<TokenBalance>, };

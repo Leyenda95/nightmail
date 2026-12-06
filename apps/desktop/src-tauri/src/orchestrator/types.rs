@@ -107,12 +107,11 @@ impl From<StoreError> for OrchError {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../desktop/src/bindings/")]
 pub enum BusyKind {
-    /// Only syncing the wallet to show it (`wallet_snapshot`). Closing is harmless: the sidecar saves the wallet state
+    /// Only syncing the wallet to show it (`wallet_balance`). Closing is harmless: the sidecar saves the wallet state
     /// when it closes (and every minute), and the next sync goes on from there.
     WalletSync,
-    /// A payment, a plan being obtained, pending purchases being checked, or a `buyBono` that may still be in flight.
-    /// Closing does not lose it (the journal entry and the requested leaf are resumed at the next unlock) but leaves it
-    /// half done until then.
+    /// A payment, a plan being obtained, or pending purchases being checked. Closing does not lose it (the journal
+    /// entry and the requested leaf are resumed at the next unlock) but leaves it half done until then.
     Payment,
 }
 
@@ -129,11 +128,10 @@ pub enum Progress {
     BonoReady {
         n: u32,
     },
-    /// Syncing the wallet: how far it is (0-100, that of the part furthest behind), once the sidecar knows.
+    /// Syncing the wallet: how far it is (0-100), once the sidecar knows.
     WalletSyncing {
         percent: Option<u8>,
     },
-    RegisteringDust,
     Paying,
     Proving,
     Relaying,
@@ -141,13 +139,9 @@ pub enum Progress {
     Retrying,
     /// The NightMail server does not answer: retrying after a pause.
     ServerUnreachable,
-    /// The wallet has no DUST for the fee yet: waiting for its NIGHT to generate it.
-    WaitingDust,
     /// The saved wallet state could not be used; syncing from scratch (this will take a while).
     WalletStateDiscarded,
     AddressReady,
-    /// Asking the NightMail server for test NIGHT (local devnet only).
-    RequestingNight,
     Recovering {
         n: u32,
     },

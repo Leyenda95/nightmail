@@ -12,64 +12,8 @@ const isUnits = (text: string): boolean => /^\d+$/.test(text);
 export function cannotPay(price: string, wallet: WalletView): string | null {
   const words = t().status.payment;
   if (!isUnits(price) || !isUnits(wallet.token)) return words.unreadable;
-  if (BigInt(wallet.token) < BigInt(price)) return words.insufficient(wallet.token, price);
-  if (!wallet.dustReady && wallet.night === '0') return words.noNight;
+  if (BigInt(wallet.token) < BigInt(price)) return words.insufficient(wallet.token, price, wallet.faucet);
   return null;
-}
-
-/** The faucet needs DUST for its fee: with neither DUST nor NIGHT to generate it, asking makes no sense. */
-export function faucetBlocked(wallet: WalletView): boolean {
-  return !wallet.dustReady && wallet.night === '0';
-}
-
-/**
- * A request for test NIGHT from the server (local test network only): `sending` while the wallet is re-read waiting
- * for it, `late` once those reads ran out without it arriving.
- */
-export interface NightRequest {
-  readonly state: 'idle' | 'sending' | 'late';
-  readonly reads: number;
-}
-
-export const NO_NIGHT_REQUEST: NightRequest = { state: 'idle', reads: 0 };
-/** While test NIGHT is on its way, the wallet is re-read every this many milliseconds… */
-export const NIGHT_READ_EVERY_MS = 10_000;
-/** …at most this many times (about five minutes): a transfer normally lands in well under one. */
-export const NIGHT_READS = 30;
-
-/**
- * The test NIGHT button: offered under the "You need NIGHT" notice, on a test network whose server gives out test NIGHT
- * (the local one, the same check the core makes), unless a request is on its way (once late it is offered again: if
- * the server could not send it, the same address may ask again).
- */
-export function offerTestNight(wallet: WalletView, request: NightRequest): boolean {
-  return wallet.faucet && wallet.nightFaucet && faucetBlocked(wallet) && request.state !== 'sending';
-}
-
-/** One more read is due while sending: the next state, `late` when the reads are used up. */
-export function nextNightRead(request: NightRequest): NightRequest {
-  if (request.state !== 'sending') return request;
-  return request.reads >= NIGHT_READS ? { state: 'late', reads: request.reads } : { state: 'sending', reads: request.reads + 1 };
-}
-
-/** The NIGHT arrived (or the wallet holds some): the request is over. */
-export function nightArrived(request: NightRequest, wallet: WalletView | null): boolean {
-  return request.state !== 'idle' && wallet !== null && wallet.night !== '0';
-}
-
-/**
- * The line next to DUST about the NIGHT registration the app does by itself in the background, or `null` if there is
- * nothing to say. After a failure the core does not repeat it with the same NIGHT: it waits for more to arrive or for the next session.
- */
-export function dustSetupLine(setup: WalletView['dustSetup']): { icon: 'espera' | 'pause'; text: string } | null {
-  switch (setup) {
-    case 'idle':
-      return null;
-    case 'activating':
-      return { icon: 'espera', text: t().status.payment.dustActivating };
-    case 'failed':
-      return { icon: 'pause', text: t().status.payment.dustFailed };
-  }
 }
 
 // Presentation of the "Plan y cartera" page. Labels only: it does not decide what can be paid.
@@ -90,6 +34,14 @@ export function shownBonos<B extends Pick<BonoView, 'n' | 'k' | 'paid' | 'includ
   const confirmedPaid = bonos.filter((b) => b.paid && b.included);
   const latest = confirmedPaid.reduce((a, b) => (b.n > a.n || (b.n === a.n && b.k > a.k) ? b : a));
   return bonos.filter((b) => b === latest || !b.included);
+}
+
+/** The wallet card's read button: "Actualizar" once a balance is shown; "Ver cartera" only when there is none and the
+ *  background sync is not bringing one (it failed, or Midnight was not there when the profile opened); none while that
+ *  sync runs (its progress is shown and its end fills in the balance). */
+export function walletLoadButton(shown: boolean, syncing: boolean): 'refresh' | 'view' | null {
+  if (shown) return 'refresh';
+  return syncing ? null : 'view';
 }
 
 /** Title of the purchase card; `null` with the paid plan: buying another bono is folded away. */

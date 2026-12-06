@@ -333,8 +333,6 @@
 .nm-datos { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.375rem 1rem; align-items: baseline; }
 .nm-datos dt { color: var(--text-weak); }
 .nm-datos dd { min-inline-size: 0; overflow-wrap: anywhere; }
-/* The NIGHT-to-DUST registration the app does by itself (wallet), under the DUST balance. */
-.nm-dust-setup { display: flex; gap: 0.375rem; align-items: center; margin-block-start: 0.25rem; }
 .nm-copiable {
   display: block;
   padding: 0.5rem 0.75rem;

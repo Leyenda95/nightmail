@@ -344,12 +344,6 @@ pub async fn faucet(state: State<'_>, op: u64) -> Reply<()> {
     state.profile().await.app()?.session().await?.faucet(op).await
 }
 
-/// Test NIGHT for this profile's wallet (local devnet only). Returns once the server accepted it, not when it arrives.
-#[tauri::command]
-pub async fn request_night(state: State<'_>, op: u64) -> Reply<()> {
-    state.profile().await.app()?.session().await?.request_night(op).await
-}
-
 // ---------- Addresses ----------
 
 #[tauri::command]
@@ -897,7 +891,6 @@ pub const COMMANDS: &[&str] = &[
     "pay_shielded",
     "wallet_info",
     "faucet",
-    "request_night",
     "list_addresses",
     "check_name",
     "create_mailbox",

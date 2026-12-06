@@ -3,7 +3,6 @@
 //!
 //! - Issuer (`apps/server/src/issuer/issuer-api.ts`): `POST /v1/bono/free {id, captchaToken}`,
 //!   `POST /v1/bono/fiat {id, cardToken}`, `POST /v1/bono/status {id}`. The `id` never goes in the URL.
-//!   On the local devnet also `POST /v1/faucet/night {address}` → 202 (test NIGHT on its way) | 409 already sent.
 //! - Relayer (`apps/server/src/relayer/relayer-api.ts`): `POST /v1/relay {tx}` → 202 `{ticket}` | 503 busy |
 //!   422 `{reason}`; `POST /v1/relay/status {ticket}`.
 
@@ -83,25 +82,6 @@ impl HttpIssuer {
                 NoReply::BadUrl => IssuerError::BadConfig,
             })?;
         issuer_reply(&response)
-    }
-
-    /// Test NIGHT for `address` (an unshielded address of the local devnet): `POST /v1/faucet/night {address}`. The
-    /// server sends it in the background, so `Ok` means accepted or already on its way, not arrived. `IdConflict`:
-    /// this address already got it. `NotFound`: this server has no faucet (not a local devnet, or an older backend).
-    pub async fn request_night(&self, address: &str) -> Result<(), IssuerError> {
-        let response = post(&self.transport, &self.base, "/v1/faucet/night", &json!({ "address": address }))
-            .await
-            .map_err(|e| match e {
-                NoReply::Unanswered => IssuerError::Unreachable,
-                NoReply::Partial => IssuerError::Unavailable,
-                NoReply::BadUrl => IssuerError::BadConfig,
-            })?;
-        match response.status {
-            202 => Ok(()),
-            // Same codes as the bono routes (409, 429 with its wait, 503, 404...). Any other success is not ours.
-            status if status >= 400 => issuer_reply(&response).and(Err(IssuerError::BadResponse)),
-            _ => Err(IssuerError::BadResponse),
-        }
     }
 }
 
@@ -236,6 +216,7 @@ fn submit_reply(response: &HttpResponse) -> Result<Submitted, RelayError> {
         503 => Ok(Submitted::Busy { retry_after_s: retry_after(response) }),
         422 if body["reason"] == "bad-ttl" => Ok(Submitted::BadTtl),
         400 | 409 | 413 | 422 => Err(RelayError::NotRelayable),
+        429 if body["limit"] == "mint" => Err(RelayError::MintLimited { retry_after_s: retry_after(response) }),
         429 => Err(RelayError::RateLimited { retry_after_s: retry_after(response) }),
         500..=599 => Err(RelayError::Unavailable),
         _ => Err(RelayError::BadResponse),
@@ -423,6 +404,10 @@ mod tests {
         assert_eq!(submit_reply(&response(422, r#"{"reason":"bad-ttl"}"#)), Ok(Submitted::BadTtl));
         assert_eq!(submit_reply(&response(422, r#"{"reason":"wrong-circuit"}"#)), Err(RelayError::NotRelayable));
         assert_eq!(submit_reply(&response(429, "{}")), Err(RelayError::RateLimited { retry_after_s: 60 }));
+        let mints = r#"{"error":"rate-limited","retryAfterS":1800,"limit":"mint"}"#;
+        assert_eq!(submit_reply(&response(429, mints)), Err(RelayError::MintLimited { retry_after_s: 1800 }));
+        let other = r#"{"error":"rate-limited","retryAfterS":1800,"limit":"other"}"#;
+        assert_eq!(submit_reply(&response(429, other)), Err(RelayError::RateLimited { retry_after_s: 1800 }));
         assert_eq!(submit_reply(&response(500, "")), Err(RelayError::Unavailable));
         assert_eq!(submit_reply(&response(301, "")), Err(RelayError::BadResponse));
 
@@ -481,39 +466,6 @@ mod tests {
         assert!(relayer.reachable().await);
         let probe = server.requests().pop().unwrap();
         assert_eq!((probe.method.as_str(), probe.target.as_str(), probe.body.len()), ("GET", "/v1/relay", 0));
-    }
-
-    #[tokio::test]
-    async fn test_night_request_and_its_answers() {
-        let server = TestServer::start(|r| {
-            let address = serde_json::from_slice::<Value>(&r.body).unwrap()["address"].as_str().unwrap().to_owned();
-            match address.as_str() {
-                "new" => Reply::new(202).body(r#"{"state":"sending"}"#),
-                "sent" => Reply::new(409).body(r#"{"error":"already_requested"}"#),
-                "busy" => Reply::new(429).body(r#"{"error":"rate_limited","retryAfterS":120}"#),
-                "down" => Reply::new(503).body(r#"{"error":"unavailable","retryAfterS":60}"#),
-                "none" => Reply::new(404).body(r#"{"error":"not_found"}"#),
-                "bad" => Reply::new(400).body(r#"{"error":"bad_request"}"#),
-                _ => Reply::new(200).body("{}"),
-            }
-        })
-        .await;
-        let issuer = HttpIssuer::new(transport(), server.base.clone());
-        let cases = [
-            ("new", Ok(())),
-            ("sent", Err(IssuerError::IdConflict)),
-            ("busy", Err(IssuerError::RateLimited { retry_after_s: 120 })),
-            ("down", Err(IssuerError::Busy { retry_after_s: 60 })),
-            ("none", Err(IssuerError::NotFound)),
-            ("bad", Err(IssuerError::BadResponse)),
-            ("other", Err(IssuerError::BadResponse)),
-        ];
-        for (address, expected) in cases {
-            assert_eq!(issuer.request_night(address).await, expected, "{address}");
-        }
-        let request = server.requests().into_iter().next().unwrap();
-        assert_eq!((request.method.as_str(), request.target.as_str()), ("POST", "/v1/faucet/night"));
-        assert_eq!(request.header("content-type"), Some("application/json"));
     }
 
     #[test]

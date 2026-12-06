@@ -8,6 +8,7 @@ import type { OrchError } from './bindings/OrchError.ts';
 import type { Progress } from './bindings/Progress.ts';
 import type { RecoveryReport } from './bindings/RecoveryReport.ts';
 import type { ResumeReport } from './bindings/ResumeReport.ts';
+import type { WalletView } from './bindings/WalletView.ts';
 import { afterSync } from './newMail.ts';
 import { IDLE_PASS, nextPass, withoutResume, type PassStep, type ResumePass } from './pending.ts';
 
@@ -18,10 +19,11 @@ export interface CoreState {
   syncTick: number;
   /** Rises with each `pendingChanged` (a half-done slot starts or stops running): re-reads "En proceso". */
   pendingTick: number;
-  /** Rises with each `walletChanged` (the background DUST registration finished): the wallet shown is re-read. */
-  walletTick: number;
   /** The wallet sync the core starts by itself when the session opens, while it runs (`null`: none running). */
   walletSync: WalletSync | null;
+  /** The balance that sync read when it finished well (`null`: none yet in this session): the wallet card shows it by
+   *  itself, without a button. */
+  walletRead: WalletView | null;
   resume: ResumeReport | null;
   resumeError: OrchError | null;
   /** Whether a `resume` pass is running (requested or in the background): the notice and the rows say the same. */
@@ -55,8 +57,8 @@ export const INITIAL: CoreState = {
   progress: {},
   syncTick: 0,
   pendingTick: 0,
-  walletTick: 0,
   walletSync: null,
+  walletRead: null,
   resume: null,
   resumeError: null,
   resumePass: IDLE_PASS,
@@ -89,21 +91,21 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
       return { ...state, exitDeferred: true, exitAsk: ev.busy };
     case 'pendingChanged':
       return { ...state, pendingTick: state.pendingTick + 1 };
-    case 'walletChanged':
-      return { ...state, walletTick: state.walletTick + 1 };
     case 'walletBackgroundSync':
       return { ...state, walletSync: { percent: ev.percent } };
     case 'walletBackgroundSyncEnded':
       return { ...state, walletSync: null };
+    case 'walletBackgroundSynced':
+      return { ...state, walletRead: ev.wallet };
     case 'addressesChanged':
       // They re-read the inbox and the plan, as with a sync round.
       return { ...state, syncTick: state.syncTick + 1 };
   }
 }
 
-/** What locking forgets (`clearSession`): the `resume` notice and the background wallet sync. */
+/** What locking forgets (`clearSession`): the `resume` notice and the background wallet sync (and the balance it read). */
 export function withoutSession(state: CoreState): CoreState {
-  return { ...withoutResume(state), walletSync: null };
+  return { ...withoutResume(state), walletSync: null, walletRead: null };
 }
 
 /** The events, and `clearSession` to forget on locking what belonged to that session: the `resume` notice and the

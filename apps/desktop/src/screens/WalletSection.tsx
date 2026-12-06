@@ -1,4 +1,5 @@
 // Payment wallet: the embedded wallet used to pay the plan in the shielded token (and its faucet on test networks).
+// It holds only that token: the fees are paid by our sponsor, so there is no NIGHT or DUST to show or receive.
 // It only changes how things look: while the plan uses it, its buttons stay disabled.
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { api, nextOp } from '../api.ts';
@@ -6,113 +7,63 @@ import type { Progress } from '../bindings/Progress.ts';
 import type { WalletView } from '../bindings/WalletView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Cifra } from '../components/Cifra.tsx';
-import { Copiable } from '../components/Copiable.tsx';
 import { Icon } from '../components/Icon.tsx';
-import { InfoTip } from '../components/InfoTip.tsx';
 import { Progreso } from '../components/Progreso.tsx';
-import { formatDust, formatNight } from '../format.ts';
+import { refusedPaymentText } from '../errors.ts';
 import { useMidnightGate, type Needs } from '../health.ts';
-import {
-  dustSetupLine, faucetBlocked, NIGHT_READ_EVERY_MS, nextNightRead, NO_NIGHT_REQUEST, nightArrived, offerTestNight,
-  type NightRequest,
-} from '../payment.ts';
+import { walletLoadButton } from '../payment.ts';
 import { progressParts } from '../progress.ts';
 import { t } from '../i18n/index.ts';
 import type { CoreEvents } from '../useCoreEvents.ts';
 import { BackgroundWalletSync, ErrorAviso, MidnightWaiting } from './common.tsx';
-import { useAction } from './useAction.ts';
+import { useAction, type Explain } from './useAction.ts';
 
 const MEDIUM = 'button button-medium button-outline-weak nm-btn';
 
 /** `hidden`: the page is not in view, so a new balance is shown at once instead of counting (`Cifra`). */
 function WalletDetails({ wallet, hidden }: { wallet: WalletView; hidden: boolean }) {
-  const setup = dustSetupLine(wallet.dustSetup);
   return (
-    <>
-      <dl className="nm-datos">
-        <dt>NIGHT</dt>
-        <dd className="text-monospace">
-          <Cifra value={wallet.night} format={formatNight} still={hidden} />
-        </dd>
-        <dt>
-          DUST <InfoTip label={t().screensPlan.wallet.dustInfoLabel} text={t().screensPlan.wallet.dustInfo} />
-        </dt>
-        <dd>
-          <span className="text-monospace">
-            <Cifra value={wallet.dust} format={formatDust} still={hidden} />
-          </span>
-          {/* The registration the app does by itself: when it finishes `walletChanged` arrives and the wallet is re-read. */}
-          {setup && (
-            <span className="nm-pista nm-dust-setup">
-              <Icon name={setup.icon} className="nm-ic" />
-              {setup.text}
-            </span>
-          )}
-        </dd>
-        <dt>{t().screensPlan.wallet.tokenName}</dt>
-        <dd className="text-monospace">{wallet.token}</dd>
-      </dl>
-      <div className="nm-pila nm-pila--s">
-        <span className="nm-suave">{t().screensPlan.wallet.receiveNight}</span>
-        {wallet.unshieldedAddress ? (
-          <Copiable text={wallet.unshieldedAddress} label={t().screensMail.inbox.copyAddress} />
-        ) : (
-          <p className="nm-pista">{t().screensPlan.wallet.addressUnavailable}</p>
-        )}
-      </div>
-    </>
+    <dl className="nm-datos">
+      <dt>{t().screensPlan.wallet.tokenName}</dt>
+      <dd className="text-monospace">
+        <Cifra value={wallet.token} format={(units) => t().screensPlan.plan.amount(units)} still={hidden} />
+      </dd>
+    </dl>
   );
 }
 
 interface ButtonsProps {
   wallet: WalletView | null;
   disabled: boolean;
-  night: NightRequest;
+  /** The background sync is running: its end shows the balance by itself. */
+  syncing: boolean;
   onLoad: () => void;
   onFaucet: () => void;
-  onRequestNight: () => void;
 }
 
-/**
- * "Ver cartera" / "Actualizar" and, on test networks, the faucet (disabled without DUST or NIGHT, and it says so). Under
- * that notice, the button that asks the server for test NIGHT, and then whether it is on its way.
- */
-function WalletButtons({ wallet, disabled, night, onLoad, onFaucet, onRequestNight }: ButtonsProps) {
-  const faucet = wallet?.faucet ? { blocked: faucetBlocked(wallet) } : null;
-  const words = t().screensPlan.wallet;
+/** "Actualizar" and, on test networks, the faucet. "Ver cartera" only when there is no balance and the background sync
+ *  is not bringing one (it failed, or Midnight was not there when the profile opened). */
+function WalletButtons({ wallet, disabled, syncing, onLoad, onFaucet }: ButtonsProps) {
+  const faucet = wallet?.faucet ?? false;
+  const load = walletLoadButton(wallet !== null, syncing);
+  if (!load && !faucet) return null;
   return (
     <>
       <div className="nm-fila">
-        <button type="button" className={MEDIUM} disabled={disabled} onClick={onLoad}>
-          <Icon name={wallet ? 'arrows-rotate' : 'wallet'} className="nm-ic" />
-          {wallet ? t().screensPlan.wallet.refresh : t().screensPlan.wallet.view}
-        </button>
+        {load && (
+          <button type="button" className={MEDIUM} disabled={disabled} onClick={onLoad}>
+            <Icon name={load === 'refresh' ? 'arrows-rotate' : 'wallet'} className="nm-ic" />
+            {load === 'refresh' ? t().screensPlan.wallet.refresh : t().screensPlan.wallet.view}
+          </button>
+        )}
         {faucet && (
-          <button type="button" className={MEDIUM} disabled={disabled || faucet.blocked} onClick={onFaucet}>
+          <button type="button" className={MEDIUM} disabled={disabled} onClick={onFaucet}>
             {t().screensPlan.wallet.requestToken}
           </button>
         )}
       </div>
       {faucet && (
         <p className="nm-pista">{t().screensPlan.wallet.tokenNote}</p>
-      )}
-      {faucet?.blocked && (
-        <Aviso tone="info">
-          <p>{t().screensPlan.wallet.faucetBlocked}</p>
-        </Aviso>
-      )}
-      {wallet && offerTestNight(wallet, night) && (
-        <div className="nm-fila">
-          <button type="button" className={MEDIUM} disabled={disabled} onClick={onRequestNight}>
-            {words.requestNight}
-          </button>
-        </div>
-      )}
-      {night.state !== 'idle' && (
-        <p className="nm-pista">
-          <Icon name="espera" className="nm-ic" />
-          {night.state === 'sending' ? words.nightSending : words.nightLate}
-        </p>
       )}
     </>
   );
@@ -148,11 +99,6 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
   useEffect(() => {
     otherBusyNow.current = otherBusy;
   }, [otherBusy]);
-  // The same for a background read of test NIGHT: if meanwhile something else took the wallet or the page left view, it is skipped.
-  const pollBlockedNow = useRef(disabled || hidden);
-  useEffect(() => {
-    pollBlockedNow.current = disabled || hidden;
-  }, [disabled, hidden]);
 
   async function canStart(needs: Needs): Promise<boolean> {
     if (disabled || midnight.checking) return false;
@@ -170,10 +116,21 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
     if (wallet) setStale(true);
   }
 
-  async function tracked<T>(action: (op: number) => Promise<T>): Promise<T | undefined> {
+  // The balance the background sync read when it finished: shown by itself, with no button. If the wallet is in use
+  // right now that balance may already be old, so it is re-read (as with "Actualizar") once it is released.
+  const [adopted, setAdopted] = useState<WalletView | null>(null);
+  if (events.walletRead !== adopted) {
+    setAdopted(events.walletRead);
+    if (events.walletRead) {
+      if (disabled) setStale(true);
+      else setWallet(events.walletRead);
+    }
+  }
+
+  async function tracked<T>(action: (op: number) => Promise<T>, explain?: Explain): Promise<T | undefined> {
     const myOp = nextOp();
     setOp(myOp);
-    return run(() => action(myOp));
+    return run(() => action(myOp), explain);
   }
 
   async function readWallet() {
@@ -204,41 +161,12 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
     if (await canStart('red')) await readWallet();
   }
 
-  // Test NIGHT: the server accepts the request and sends it in the background, so the wallet is re-read (as with
-  // "Actualizar") every few seconds until it arrives, or until the reads run out.
-  const [night, setNight] = useState<NightRequest>(NO_NIGHT_REQUEST);
-  if (nightArrived(night, wallet)) setNight(NO_NIGHT_REQUEST);
-
-  async function requestNight() {
-    if (disabled) return;
-    const accepted = await tracked(async (o) => {
-      await api.requestNight(o);
-      return true;
-    });
-    if (accepted) setNight({ state: 'sending', reads: 0 });
-  }
-
-  // As Load and Refresh, Midnight is checked before each read. If it does not answer, that read is skipped without a
-  // notice and without holding the buttons: the next one tries again.
-  const readForNight = useEffectEvent(async () => {
-    const next = nextNightRead(night);
-    setNight(next);
-    if (next.state !== 'sending') return;
-    if (!(await midnight.quietGate('red')) || pollBlockedNow.current || otherBusyNow.current) return;
-    await readWallet();
-  });
-  useEffect(() => {
-    if (night.state !== 'sending' || disabled || hidden) return;
-    const timer = setTimeout(() => void readForNight(), NIGHT_READ_EVERY_MS);
-    return () => clearTimeout(timer);
-  }, [night, disabled, hidden]);
-
   async function faucet() {
     if (!(await canStart('pruebas'))) return;
     const ok = await tracked(async (o) => {
       await api.faucet(o);
       return true;
-    });
+    }, refusedPaymentText('tokens'));
     if (ok) {
       await readWallet();
       setFaucetDone(true);
@@ -259,14 +187,7 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
         !otherBusy && <BackgroundWalletSync sync={events.walletSync} />
       )}
       <MidnightWaiting show={busy && midnight.waiting} />
-      <WalletButtons
-        wallet={wallet}
-        disabled={disabled}
-        night={night}
-        onLoad={load}
-        onFaucet={faucet}
-        onRequestNight={requestNight}
-      />
+      <WalletButtons wallet={wallet} disabled={disabled} syncing={events.walletSync !== null} onLoad={load} onFaucet={faucet} />
       {faucetDone && (
         <Aviso tone="info">
           <p>{t().screensPlan.wallet.faucetDone}</p>

@@ -28,14 +28,9 @@ export default {
       waitingIssuer: stage('Esperando a que se emita el bono', null),
       waitingInclusion: stage('Esperando a que el bono entre en la cadena', 'Cuando entre, el bono quedará confirmado.'),
       walletSyncing: stage('Sincronizando la cartera', 'La primera vez puede tardar.'),
-      registeringDust: stage(
-        'Registrando el NIGHT para generar DUST',
-        'El DUST paga las comisiones. Lo genera el NIGHT de la cartera y puede tardar en aparecer.',
-      ),
       paying: stage(
         'Pagando',
-        'Midnight tiene que confirmar el pago y la confirmación puede tardar. Mientras tanto, puedes seguir leyendo tu ' +
-          'correo.',
+        'El pago se prepara en este dispositivo y puede tardar. Mientras tanto, puedes seguir leyendo tu correo.',
       ),
       proving: stage(
         'Generando la prueba',
@@ -44,16 +39,11 @@ export default {
       relaying: stage('Enviando a Midnight', 'Esperando a que Midnight confirme la operación.'),
       retrying: stage('Reintentando', 'Un servicio no ha podido atender la petición. Se vuelve a probar tras una pausa.'),
       serverUnreachable: stage('No se puede contactar con el servidor de NightMail', 'Se vuelve a probar tras una pausa.'),
-      waitingDust: stage(
-        'Esperando a que la cartera genere DUST para la comisión',
-        'El DUST se genera solo a partir del NIGHT de la cartera.',
-      ),
       walletStateDiscarded: stage(
         'Recuperando los datos de la cartera',
         'Parte de los datos guardados de la cartera no se ha podido usar. Puede tardar más que otras veces.',
       ),
       addressReady: stage('Dirección lista', null),
-      requestingNight: stage('Pidiendo el NIGHT de prueba', null),
       checkingRecipient: stage('Comprobando destinatario', null),
       recovering: stage('Buscando tus bonos en Midnight', 'Tu frase semilla ya está guardada y cifrada en este dispositivo.'),
     },
@@ -112,11 +102,10 @@ export default {
   // payment.ts
   payment: {
     unreadable: 'No se pudo leer el precio o el saldo.',
-    insufficient: (token: string, price: string): string =>
-      `Saldo insuficiente: tienes ${tokenAmount(token)} y el plan cuesta ${price}.`,
-    noNight: 'La cartera no tiene NIGHT para generar el DUST de la comisión: envía NIGHT a su dirección.',
-    dustActivating: 'Activando la generación de DUST',
-    dustFailed: 'No se ha podido activar la generación de DUST. Se volverá a intentar cuando vuelvas a abrir la aplicación.',
+    /** `canRequest`: this network has the test token's faucet, so the sentence says where to get more. */
+    insufficient: (token: string, price: string, canRequest: boolean): string =>
+      `Saldo insuficiente: tienes ${tokenAmount(token)} y el plan cuesta ${tokenAmount(price)}.` +
+      (canRequest ? ` Pide ${TOKEN_NAME_PLURAL} en la cartera de pago y vuelve a intentarlo.` : ''),
     offerNone: 'Elige un plan',
     offerFree: `Pasar a ${PAID_PLAN}`,
     bonoTitle: (paid: boolean): string => `Bono ${paid ? PAID_PLAN : 'gratis'}`,

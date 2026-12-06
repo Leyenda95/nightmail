@@ -5,7 +5,7 @@ import { useCountTo } from '../countTo.ts';
 interface Props {
   /** The amount in base units (a decimal string). */
   value: string;
-  /** How it is written ("5.000,5 NIGHT"); also each frame of the count. */
+  /** How it is written ("100 NightMail tokens"); also each frame of the count. */
   format: (units: string) => string;
   /** The view is hidden: no count, the new value at once. */
   still?: boolean;

@@ -324,8 +324,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
   const [flagsTick, setFlagsTick] = useState(0);
   const [planTick, setPlanTick] = useState(0);
   // Only rises when the plan is paid: the wallet is re-read after a payment, not on creating or naming an address (each
-  // read syncs the wallet with the bono lock taken). It is also re-read when the background DUST registration finishes
-  // (`events.walletTick`).
+  // read syncs the wallet with the bono lock taken).
   const [walletTick, setWalletTick] = useState(0);
   // The sidebar's addresses: AddressesSection (always mounted) loads them and reports with `onLoaded`, also after creating.
   // `null` until the first load: the inbox does not show "first use" before knowing whether there are any.
@@ -566,7 +565,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
                 <PlanSection events={events} onChanged={onPaid} reloadKey={planTick + events.syncTick} otherBusy={walletBusy} onBusy={setPlanBusy} />
               </div>
               <div className="nm-col">
-                <WalletSection events={events} reloadKey={walletTick + events.walletTick} hidden={view !== 'plan'} otherBusy={planBusy} onBusy={setWalletBusy} />
+                <WalletSection events={events} reloadKey={walletTick} hidden={view !== 'plan'} otherBusy={planBusy} onBusy={setWalletBusy} />
               </div>
             </div>
           </Page>

@@ -175,6 +175,29 @@ export function readRegistryAddress(config: Pick<ServerConfig, 'network' | 'data
 }
 
 /**
+ * Networks where the test token exists and its `mint` is sponsored. A network missing from this list (a
+ * future mainnet) never gets a mint paid for, whatever its contracts.json says.
+ */
+export const TEST_NETWORKS: readonly NetworkName[] = ['undeployed', 'preprod'];
+
+/**
+ * The test token deployed on that network (address and color, hex, from `contracts.json`), or null when there is none
+ * or the network is not a test network. A present but malformed entry throws.
+ */
+export function readTokenContract(config: Pick<ServerConfig, 'network' | 'dataDir'>): { address: string; color: string } | null {
+  if (!TEST_NETWORKS.includes(config.network)) return null;
+  const file = path.join(config.dataDir, 'contracts.json');
+  if (!existsSync(file)) return null;
+  const contracts = JSON.parse(readFileSync(file, 'utf8')) as { network?: unknown; token?: { address?: unknown; color?: unknown } };
+  if (contracts.network !== config.network || contracts.token === undefined) return null;
+  const { address, color } = contracts.token;
+  if (typeof address !== 'string' || !/^[0-9a-f]{64}$/.test(address) || typeof color !== 'string' || !/^[0-9a-f]{64}$/.test(color)) {
+    throw new Error(`contracts.json has a malformed test token entry for ${config.network}`);
+  }
+  return { address, color };
+}
+
+/**
  * Mail server configuration. Optional environment variables: NIGHTMAIL_MAIL_DOMAIN,
  * NIGHTMAIL_SMTP_PORT, NIGHTMAIL_API_PORT, NIGHTMAIL_API_URL (public API URL when it is not
  * `http://127.0.0.1:<port>`), NIGHTMAIL_API_TRUSTED_PROXY (1 or 0), NIGHTMAIL_LISTEN_HOST (127.0.0.1 or

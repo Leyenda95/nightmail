@@ -1,5 +1,6 @@
 // The sidecar as a process, as the core launches it: a minimal JSON-RPC client over stdio for the devnet tests
-// (prove.devnet.ts) and the server's end-to-end test (apps/server/test-e2e/flow.e2e.ts).
+// (prove.devnet.ts, wallet.devnet.ts, buy-bono.devnet.ts) and the server's end-to-end test
+// (apps/server/test-e2e/flow.e2e.ts).
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -162,4 +163,23 @@ export async function proveCall(sidecar: Sidecar, params: object, onRetry: (ms: 
     await sleep(3000);
     return proveCall(sidecar, params, onRetry, attempts - 1);
   }
+}
+
+/** The server's relayer (`npm run mail-server -w apps/server` starts it on 8789). */
+export const RELAYER = `http://127.0.0.1:${process.env['NIGHTMAIL_RELAYER_PORT'] ?? 8789}`;
+
+/**
+ * Sends a sealed transaction (the wallet's purchase or mint) to the relayer, as the core does, and waits for its
+ * ticket: the relayer's payer adds the DUST fee (the user wallet holds none). Returns the outcome.
+ */
+export async function relay(tx: string): Promise<{ outcome: string; [k: string]: unknown }> {
+  const post = async (route: string, body: object) => {
+    const res = await fetch(`${RELAYER}${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as any };
+  };
+  const sent = await post('/v1/relay', { tx });
+  assert.equal(sent.status, 202, `relay: ${sent.status} ${JSON.stringify(sent.body)}`);
+  const done = await eventually('the relay ticket', () => post('/v1/relay/status', { ticket: sent.body.ticket }),
+    (r) => r.status === 200 && r.body.state === 'done', 150, 2000);
+  return done.body;
 }

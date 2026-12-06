@@ -88,19 +88,6 @@ fn by_slot(mut list: Vec<AddressView>) -> Vec<(u32, AddressKind, u32, String, Op
     list.into_iter().map(|a| (a.slot.n, a.slot.kind, a.slot.j, a.display, a.name)).collect()
 }
 
-/// Sends 5,000 NIGHT to the payment wallet with `npm run fund-night` (it uses the operator wallet, so the payer must
-/// be stopped).
-fn fund_night(address: &str) {
-    let out = std::process::Command::new("npm")
-        .current_dir(repo())
-        .env("NIGHTMAIL_NETWORK", "undeployed")
-        .args(["run", "--silent", "fund-night", "-w", "apps/server", "--", address])
-        .output()
-        .expect("npm");
-    eprintln!("{}", String::from_utf8_lossy(&out.stdout));
-    assert!(out.status.success(), "fund-night: {}", String::from_utf8_lossy(&out.stderr));
-}
-
 /// Repeats `wallet` until `ready` (the balance takes a few seconds to show after a transaction).
 async fn wallet_until(session: &Session, ready: impl Fn(&WalletView) -> bool) -> WalletView {
     let start = Instant::now();
@@ -114,12 +101,13 @@ async fn wallet_until(session: &Session, ready: impl Fn(&WalletView) -> bool) ->
     }
 }
 
-/// The whole shielded payment through the UI commands: view the wallet → receive NIGHT → faucet → price → pay → paid
-/// plan (5 + 20). Needs the devnet and the payer stopped (`fund-night` uses the operator wallet); neither the Issuer
-/// nor the relayer is involved. Run: `cargo test app::e2e::shielded -- --ignored --nocapture`.
+/// The whole shielded payment through the UI commands: view the wallet → faucet → price → pay → paid plan (5 + 20).
+/// The wallet holds no NIGHT or DUST: the mint and the purchase are sealed by it and relayed, and the relayer's payer
+/// pays their fees. Needs the devnet, the payer and the server (the relayer). Run:
+/// `cargo test app::e2e::shielded -- --ignored --nocapture`.
 /// Like the rest of this module, it needs `NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:…` in the environment.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the devnet with the payer stopped (see the comment)"]
+#[ignore = "needs the devnet, the payer and the server (see the comment)"]
 async fn shielded_payment_on_devnet() {
     let started = Instant::now();
     let profile = private_tempdir();
@@ -129,17 +117,11 @@ async fn shielded_payment_on_devnet() {
 
     let wallet = session.wallet(1).await.expect("wallet");
     assert!(wallet.faucet, "the devnet contracts.json includes the TestToken");
-    assert_eq!((wallet.night.as_str(), wallet.token.as_str(), wallet.dust_ready), ("0", "0", false));
-    let address = wallet.unshielded_address.expect("address");
-    assert!(address.starts_with("mn_addr_undeployed1"), "{address}");
-    fund_night(&address);
-    wallet_until(&session, |w| w.night != "0").await;
-    eprintln!("NIGHT received ({:?})", started.elapsed());
+    assert_eq!(wallet.token.as_str(), "0");
 
     let price = session.price().await.expect("price");
     session.faucet(2).await.expect("faucet");
     let wallet = wallet_until(&session, |w| w.token == price).await;
-    assert!(wallet.dust_ready);
     eprintln!("TestToken {} from the faucet ({:?})", wallet.token, started.elapsed());
 
     let bono = session.pay_shielded(price, 3).await.expect("shielded payment");

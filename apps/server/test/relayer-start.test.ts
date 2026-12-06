@@ -5,13 +5,16 @@ import { capturingLogger } from './smtp-helpers.ts';
 
 const REGISTRY = 'ab'.repeat(32);
 const goodTx = () => ({
-  intents: new Map([[1, { actions: [{ address: REGISTRY, entryPoint: 'createAlias', fallibleTranscript: undefined }], ttl: new Date(Date.now() + 30 * 60_000) }]]),
-  identifiers: () => ['id-1'],
+  tx: {
+    intents: new Map([[1, { actions: [{ address: REGISTRY, entryPoint: 'createAlias', fallibleTranscript: undefined }], ttl: new Date(Date.now() + 30 * 60_000) }]]),
+    identifiers: () => ['id-1'],
+  },
+  stage: 'Unbound' as const,
 });
-const LIMITS = { perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100 };
+const LIMITS = { perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100, mintsPerIpPerHour: 3 };
 const CONFIG: RelayerConfig = { port: 0, trustedProxy: false, ...LIMITS, maxInFlight: 8 };
 
-test('loadRelayerConfig: defaults (20 per hour and client, 300 global, 60 attempts, 3 strikes, 100 rejections, 8 in flight)', () => {
+test('loadRelayerConfig: defaults (20 per hour and client, 300 global, 60 attempts, 3 strikes, 100 rejections, 3 mints, 8 in flight)', () => {
   assert.deepEqual(loadRelayerConfig({}), { ...CONFIG, port: 8789 });
 });
 
@@ -20,16 +23,16 @@ test('loadRelayerConfig: everything can be changed through the environment', () 
     NIGHTMAIL_RELAYER_PORT: '9001', NIGHTMAIL_RELAYER_TRUSTED_PROXY: '1', NIGHTMAIL_RELAYER_PER_IP_PER_HOUR: '5',
     NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR: '50', NIGHTMAIL_RELAYER_ATTEMPTS_PER_IP_PER_HOUR: '7',
     NIGHTMAIL_RELAYER_FAULTS_PER_IP_PER_HOUR: '2', NIGHTMAIL_RELAYER_REJECTED_PER_HOUR: '9',
-    NIGHTMAIL_RELAYER_MAX_IN_FLIGHT: '2',
+    NIGHTMAIL_RELAYER_MAX_IN_FLIGHT: '2', NIGHTMAIL_RELAYER_MINTS_PER_IP_PER_HOUR: '4',
   };
   assert.deepEqual(loadRelayerConfig(env), {
     port: 9001, trustedProxy: true, perIpPerHour: 5, globalPerHour: 50, attemptsPerIpPerHour: 7, faultsPerIpPerHour: 2,
-    rejectedPerHour: 9, maxInFlight: 2,
+    rejectedPerHour: 9, mintsPerIpPerHour: 4, maxInFlight: 2,
   });
 });
 
 test('loadRelayerConfig: invalid values throw with the variable name', () => {
-  for (const name of ['PORT', 'PER_IP_PER_HOUR', 'GLOBAL_PER_HOUR', 'ATTEMPTS_PER_IP_PER_HOUR', 'FAULTS_PER_IP_PER_HOUR', 'REJECTED_PER_HOUR', 'MAX_IN_FLIGHT']) {
+  for (const name of ['PORT', 'PER_IP_PER_HOUR', 'GLOBAL_PER_HOUR', 'ATTEMPTS_PER_IP_PER_HOUR', 'FAULTS_PER_IP_PER_HOUR', 'REJECTED_PER_HOUR', 'MINTS_PER_IP_PER_HOUR', 'MAX_IN_FLIGHT']) {
     for (const value of ['0', '-1', '1.5', 'x', '']) assert.throws(() => loadRelayerConfig({ [`NIGHTMAIL_RELAYER_${name}`]: value }), new RegExp(name), `${name}=${value}`);
   }
   assert.throws(() => loadRelayerConfig({ NIGHTMAIL_RELAYER_PORT: '65536' }), /PORT/);

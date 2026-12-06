@@ -32,8 +32,8 @@ pub struct RetryHint {
     /// Before this (seconds from the report) another turn is pointless: what the relayer asked for (429) or the time
     /// until a bono becomes usable.
     pub not_before_s: u64,
-    /// The oldest journal purchase is closed (and `wallet_in_flight` cleared) by the turn that comes after this many
-    /// seconds: the retry must not sleep longer than this.
+    /// The oldest journal purchase is closed by the turn that comes after this many seconds: the retry must not sleep
+    /// longer than this.
     pub due_in_s: Option<u64>,
     /// Parts of our server that were not serving. While they stay silent no turn runs (nothing is proved), and as
     /// soon as they answer, one turn right away.
@@ -375,7 +375,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
 
     /// Requested leaves: those already in the tree are marked included (closing their journal entry). Journal
     /// purchases without a leaf 35 min after their last call are closed since they can no longer land; this also
-    /// happens if the leaf lookup fails (Midnight down) so `wallet_in_flight` still clears: the closing rule is purely
+    /// happens if the leaf lookup fails (Midnight down): the closing rule is purely
     /// time based, as in `forget_pending_bono`. With a payment running, nothing.
     async fn resume_bonos(&self) -> Result<u32> {
         let _guard = self.bono_lock(BusyKind::Payment)?;
@@ -410,7 +410,6 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         for entry in self.db(|s| s.list_journal()).await? {
             if entry.kind == BUY_JOURNAL_KIND && now - entry.started_at > BUY_CLEANUP_S {
                 self.db(move |s| s.remove_journal(&entry.id)).await?;
-                self.wallet_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
         Ok(())

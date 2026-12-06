@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { loadMailServerConfig, readRegistryAddress } from '../src/config.ts';
+import { loadMailServerConfig, readRegistryAddress, readTokenContract, TEST_NETWORKS } from '../src/config.ts';
 import { createLogger, silentLogger } from '../src/log.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'nightmail-config-'));
@@ -87,6 +87,20 @@ test('the contract comes from contracts.json of that network, if missing or from
     assert.throws(() => readRegistryAddress(operatorDir('undeployed', contracts)), /does not describe a registry/, JSON.stringify(contracts));
   }
   assert.throws(() => readRegistryAddress(operatorDir('undeployed', '{roto')), SyntaxError);
+});
+
+test('readTokenContract: the test token of a test network (its mint is sponsored); none elsewhere or when absent', () => {
+  const token = { address: '0b'.repeat(32), color: '0c'.repeat(32) };
+  assert.deepEqual([...TEST_NETWORKS], ['undeployed', 'preprod']);
+  assert.deepEqual(readTokenContract(operatorDir('undeployed', { network: 'undeployed', token, registry: { address: REGISTRY } })), token);
+  assert.equal(readTokenContract(operatorDir('undeployed')), null, 'nothing deployed');
+  assert.equal(readTokenContract(operatorDir('undeployed', { network: 'undeployed', registry: { address: REGISTRY } })), null, 'no token');
+  assert.equal(readTokenContract(operatorDir('undeployed', { network: 'preprod', token })), null, 'another network');
+  const mainnet = { ...operatorDir('mainnet', { network: 'mainnet', token }), network: 'mainnet' as never };
+  assert.equal(readTokenContract(mainnet), null, 'not a test network: never a mint, whatever contracts.json says');
+  for (const bad of [{ ...token, address: token.address.toUpperCase() }, { ...token, color: undefined }, { address: 7, color: token.color }]) {
+    assert.throws(() => readTokenContract(operatorDir('undeployed', { network: 'undeployed', token: bad })), /malformed test token/, JSON.stringify(bad));
+  }
 });
 
 test('createLogger: info and warnings always, debug only when asked', () => {

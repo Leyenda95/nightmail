@@ -31,7 +31,10 @@ use crate::blockfrost::ProjectKey;
 /// 1.6: `chain.head` (the node's latest block time) and `blockTime` in `contract.proveCall`.
 /// 2.0: one-step `registerMailbox` replaces `reserveMailbox`/`revealMailbox`; no `blockTime`, `commit` hash or
 /// `pendingNames`.
-pub const PROTOCOL_VERSION: &str = "2.0";
+/// 3.0: the wallet is shielded only and the sponsor pays the fees: `wallet.buyBono` and `wallet.faucet` return the
+/// sealed transaction for the relayer instead of submitting it, `wallet.releasePurchase` is new, `wallet.registerDust`,
+/// NIGHT and DUST (in `WalletBalance`, `WalletOpenResult` and `FundsAsset`) and `TX_REJECTED` are gone.
+pub const PROTOCOL_VERSION: &str = "3.0";
 
 /// Major part of a `major.minor` string.
 pub fn major(version: &str) -> &str {
@@ -98,12 +101,9 @@ pub mod codes {
     /// (`WalletUnavailableData`): `not-open`, `already-open`, `in-use` (another process holds the lock on that
     /// directory) or `not-synced` (spending before it is synced).
     pub const WALLET_UNAVAILABLE: i64 = -32013;
-    /// `wallet.buyBono`, `wallet.faucet` or `wallet.registerDust`: insufficient balance (`Insufficient funds`).
-    /// `data.asset` (`InsufficientFundsData`) says of what: `token` or `dust` (the fee).
+    /// `wallet.buyBono`: not enough token to pay (`Insufficient funds`). `data.asset` (`InsufficientFundsData`) is
+    /// `token` (the fee is the sponsor's).
     pub const INSUFFICIENT_FUNDS: i64 = -32014;
-    /// The node rejected the transaction on submission (`Transaction rejected`): it definitely did not land.
-    /// Retryable with another call (fresh proof).
-    pub const TX_REJECTED: i64 = -32015;
 }
 
 #[derive(Serialize, Deserialize, TS, Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,9 +191,8 @@ pub struct PingResult {
 
 /// Progress notification sidecar → core (`{"method":"progress","params":...}`, no `id`).
 /// `contract.proveCall` stages, in order: `reading-state`, `building` and `proving` (no percentage).
-/// `wallet.sync`: `syncing` (with percentage). `wallet.registerDust`: `waiting-dust`, `submitting`. `wallet.faucet`:
-/// the proveCall stages plus `paying`. `wallet.buyBono`: the proveCall stages, `paying` and `waiting-inclusion`
-/// (with `expiresAt`).
+/// `wallet.sync`: `syncing` (with percentage). `wallet.faucet`: the proveCall stages. `wallet.buyBono`: the proveCall
+/// stages and `paying`, or `waiting-inclusion` (with `expiresAt`) while an earlier purchase of the same `id` may land.
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -203,7 +202,7 @@ pub struct ProgressParams {
     pub stage: String,
     /// 0-100, if known.
     pub percent: Option<u8>,
-    /// `waiting-inclusion`: until when (Unix ms, block time) the submitted transaction can still land.
+    /// `waiting-inclusion`: until when (Unix ms, block time) the purchase handed out earlier can still land.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub expires_at: Option<u64>,
@@ -636,12 +635,13 @@ pub struct StaleStateData {
     pub leaf_count: Option<u32>,
 }
 
-// --- Wallet (`wallet.*`, protocol 1.4) ---------------------------------------------------------
-// `wallet.close`, `wallet.sync`, `wallet.balance` and `wallet.registerDust` take no params (`{}`) and
-// `wallet.close` returns `{}`, so they have no type of their own.
+// --- Wallet (`wallet.*`; shielded only since 3.0) -----------------------------------------------
+// `wallet.close`, `wallet.sync` and `wallet.balance` take no params (`{}`) and `wallet.close` returns `{}`, so they
+// have no type of their own. The wallet never submits: what it seals goes to the relayer through the core, and the
+// relayer's payer adds the DUST fee (the sponsor).
 
 /// `wallet.open`: the core derives the wallet seed and the state key (both 32-byte hex) from the master. While the
-/// wallet is open they live in sidecar memory (the SDK needs them to sync and sign) until `wallet.close` or process
+/// wallet is open they live in sidecar memory (the SDK needs them to sync and spend) until `wallet.close` or process
 /// exit. Hidden from `Debug`.
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -659,7 +659,6 @@ pub struct WalletOpenParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WalletOpenResult {
-    pub unshielded_address: String,
     pub shielded_address: String,
     /// A saved state was restored (no sync from scratch).
     pub restored: bool,
@@ -668,7 +667,7 @@ pub struct WalletOpenResult {
     pub state_discarded: bool,
 }
 
-/// Balance of a non-NIGHT token. `color` in hex, `amount` in decimal.
+/// Balance of a shielded token. `color` in hex, `amount` in decimal.
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -677,26 +676,14 @@ pub struct TokenBalance {
     pub amount: String,
 }
 
-/// Result of `wallet.sync` and `wallet.balance`. Amounts as decimal strings.
+/// Result of `wallet.sync` and `wallet.balance`: the shielded tokens held (coins booked by a purchase in flight are
+/// not counted).
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WalletBalance {
     pub synced: bool,
-    pub night: String,
-    /// The part of `night` not generating DUST yet (unregistered; 1.5).
-    pub unregistered_night: String,
-    pub dust: String,
-    pub dust_coins: u32,
     pub tokens: Vec<TokenBalance>,
-}
-
-/// `false` if there was no unregistered NIGHT.
-#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct WalletRegisterDustResult {
-    pub registered: bool,
 }
 
 /// `wallet.faucet`: TestToken on test networks only (`mint(amount, random nonce)` to our own shielded key).
@@ -709,11 +696,12 @@ pub struct WalletFaucetParams {
     pub amount: String,
 }
 
+/// The sealed mint (hex) for the relayer. Each call is a new mint (not idempotent).
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WalletFaucetResult {
-    pub tx_id: String,
+    pub tx: String,
 }
 
 /// `wallet.buyBono`, idempotent per `id`. `amount` is the price the user accepted (decimal); the sidecar never pays
@@ -728,14 +716,41 @@ pub struct WalletBuyBonoParams {
     pub amount: String,
 }
 
+/// What `wallet.buyBono` ended with.
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[ts(export)]
+pub enum WalletBuyBonoResult {
+    /// The leaf is in the tree (seen in the state of block `block_height`): nothing to pay.
+    Included { block_height: u32 },
+    /// A purchase, paid with the wallet's coins and sealed (hex): the core sends it to the relayer, whose payer only
+    /// adds the DUST fee. It is in the sidecar's journal: until `expires_at` (Unix ms, the TTL of the intent built)
+    /// no other purchase of this `id` is sealed. The final hash is not known (the sponsor's fee changes it).
+    Sealed {
+        tx: String,
+        #[ts(type = "number")]
+        expires_at: u64,
+    },
+}
+
+/// `wallet.releasePurchase`: the sealed purchase of `id` handed out with `expires_at` was definitely refused (the
+/// relayer or the node turned it down: it can never land). The sidecar forgets it and gives its coins back.
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct WalletBuyBonoResult {
-    /// Block of the state where the leaf was seen.
-    pub block_height: u32,
-    /// The leaf was already in the tree: nothing was paid in this call.
-    pub already_included: bool,
+pub struct WalletReleasePurchaseParams {
+    pub contract_address: String,
+    pub id: String,
+    #[ts(type = "number")]
+    pub expires_at: u64,
+}
+
+/// `false`: no such purchase in the journal (already released or expired).
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WalletReleasePurchaseResult {
+    pub released: bool,
 }
 
 /// Why the wallet cannot proceed (`WALLET_UNAVAILABLE`).
@@ -761,15 +776,13 @@ pub struct WalletUnavailableData {
     pub reason: WalletProblem,
 }
 
-/// What the balance is short of (`INSUFFICIENT_FUNDS`).
+/// What the balance is short of (`INSUFFICIENT_FUNDS`). Only the payment token: the fee is the sponsor's.
 #[derive(Serialize, Deserialize, TS, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
 pub enum FundsAsset {
     /// The payment token.
     Token,
-    /// DUST for the fee.
-    Dust,
 }
 
 /// `data` of the `INSUFFICIENT_FUNDS` error.
@@ -814,7 +827,6 @@ mod tests {
             ("CONTRACT_MISMATCH", codes::CONTRACT_MISMATCH),
             ("WALLET_UNAVAILABLE", codes::WALLET_UNAVAILABLE),
             ("INSUFFICIENT_FUNDS", codes::INSUFFICIENT_FUNDS),
-            ("TX_REJECTED", codes::TX_REJECTED),
         ];
         assert_eq!(v.as_object().unwrap().len(), expected.len(), "the vectors have extra or missing codes");
         for (name, code) in expected {
@@ -1006,20 +1018,28 @@ mod tests {
     }
 
     #[test]
-    fn sample_wallet_buy_bono() {
+    fn sample_wallet_buy_bono_and_release() {
         let (params, result): (WalletBuyBonoParams, WalletBuyBonoResult) = round_trip("wallet-buy-bono.json");
         assert_eq!(params.amount, "1000000");
-        assert!(!result.already_included);
+        let WalletBuyBonoResult::Sealed { expires_at, .. } = result else { panic!("sealed") };
+        let raw = std::fs::read_to_string(vectors_dir().join("wallet-buy-bono.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let included: WalletBuyBonoResult = serde_json::from_value(v["included"].clone()).expect("included");
+        assert_eq!(included, WalletBuyBonoResult::Included { block_height: 1234 });
+        assert_eq!(serde_json::to_value(&included).unwrap(), v["included"]);
+        let release: WalletReleasePurchaseParams = serde_json::from_value(v["release"]["params"].clone()).expect("release");
+        assert_eq!((release.id.as_str(), release.expires_at), (params.id.as_str(), expires_at));
+        assert_eq!(serde_json::to_value(&release).unwrap(), v["release"]["params"]);
+        let released: WalletReleasePurchaseResult = serde_json::from_value(v["release"]["result"].clone()).expect("result");
+        assert!(released.released);
     }
 
     #[test]
-    fn sample_wallet_balance_faucet_and_dust() {
+    fn sample_wallet_balance_and_faucet() {
         let (_, balance): (serde_json::Value, WalletBalance) = round_trip("wallet-balance.json");
-        assert_eq!((balance.tokens.len(), balance.unregistered_night.as_str()), (1, "500000"));
-        let (faucet, tx): (WalletFaucetParams, WalletFaucetResult) = round_trip("wallet-faucet.json");
-        assert_eq!((faucet.amount.as_str(), tx.tx_id.len()), ("5000000", 64));
-        let (_, reg): (serde_json::Value, WalletRegisterDustResult) = round_trip("wallet-register-dust.json");
-        assert!(reg.registered);
+        assert_eq!(balance.tokens.len(), 1);
+        let (faucet, sealed): (WalletFaucetParams, WalletFaucetResult) = round_trip("wallet-faucet.json");
+        assert_eq!((faucet.amount.as_str(), sealed.tx.as_str()), ("5000000", "0badc0de"));
     }
 
     #[test]
@@ -1029,7 +1049,6 @@ mod tests {
         let cases = [
             ("walletUnavailable", codes::WALLET_UNAVAILABLE, "Wallet unavailable"),
             ("insufficientFunds", codes::INSUFFICIENT_FUNDS, "Insufficient funds"),
-            ("txRejected", codes::TX_REJECTED, "Transaction rejected"),
         ];
         for (key, code, message) in cases {
             assert_eq!(v[key]["code"].as_i64(), Some(code), "{key}");
@@ -1038,13 +1057,12 @@ mod tests {
         let wallet: WalletUnavailableData = serde_json::from_value(v["walletUnavailable"]["data"].clone()).expect("data");
         assert_eq!(wallet.reason, WalletProblem::NotSynced);
         let funds: InsufficientFundsData = serde_json::from_value(v["insufficientFunds"]["data"].clone()).expect("data");
-        assert_eq!(funds.asset, FundsAsset::Dust);
-        assert!(v["txRejected"].get("data").is_none());
+        assert_eq!(funds.asset, FundsAsset::Token);
         let reasons: Vec<WalletProblem> = serde_json::from_value(v["walletReasons"].clone()).expect("reasons");
         assert_eq!(reasons, [WalletProblem::NotOpen, WalletProblem::AlreadyOpen, WalletProblem::InUse, WalletProblem::NotSynced]);
         assert_eq!(serde_json::to_value(&reasons).unwrap(), v["walletReasons"]);
         let assets: Vec<FundsAsset> = serde_json::from_value(v["assets"].clone()).expect("assets");
-        assert_eq!(assets, [FundsAsset::Token, FundsAsset::Dust]);
+        assert_eq!(assets, [FundsAsset::Token]);
         // An unknown reason (another minor version) does not deserialise: the core uses `.ok()`.
         assert!(serde_json::from_value::<WalletUnavailableData>(serde_json::json!({"reason": "nuevo"})).is_err());
     }
