@@ -13,7 +13,7 @@ import {
   type OpenWallet,
 } from '../src/wallet.ts';
 import { WalletFiles } from '../src/walletFiles.ts';
-import { amountOf } from '../src/walletHandlers.ts';
+import { amountOf, walletHandlers } from '../src/walletHandlers.ts';
 import { createHandlers } from '../src/handlers.ts';
 import { appError, ctx, json, type Notification } from './helpers.ts';
 
@@ -328,6 +328,150 @@ test('wallet.open rejects invalid params', async () => {
   for (const params of bad) {
     assert.equal((await appError(h['wallet.open'](params, ctx()))).code, codes.INVALID_PARAMS, JSON.stringify(params));
   }
+});
+
+// --- wallet.open / wallet.close while the wallet is still opening ---------------------------------
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+/** A fake open wallet that counts its closes; `closeGate` holds its close until resolved. */
+function fakeOpenWallet(name: string, closeGate?: Promise<void>) {
+  const state = { closed: 0 };
+  const wallet = {
+    unshieldedAddress: `u-${name}`, shieldedAddress: `s-${name}`, restored: false, files: { discarded: false },
+    close: async () => { await closeGate; state.closed++; },
+  } as unknown as OpenWallet;
+  return { wallet, state };
+}
+
+/** `wallet.*` handlers whose opens are the given promises, one per open, in order. */
+function slowOpens(...opens: Promise<OpenWallet>[]) {
+  const started = { count: 0 };
+  const { handlers } = walletHandlers(() => ({}) as never, () => {
+    const next = opens[started.count++];
+    if (!next) throw new Error('unexpected open');
+    return next;
+  });
+  return { h: handlers, started };
+}
+
+test('wallet.close while the wallet is still opening waits for the open and closes it: no wallet stays open', async () => {
+  const first = deferred<OpenWallet>();
+  const { h, started } = slowOpens(first.promise);
+  const opening = h['wallet.open'](GOOD_OPEN, ctx());
+  await tick();
+  assert.equal(started.count, 1);
+  let closed = false;
+  const closing = h['wallet.close'](null, ctx()).then((r) => { closed = true; return r; });
+  await tick();
+  assert.equal(closed, false, 'the close waits for the open');
+  const fake = fakeOpenWallet('a');
+  first.resolve(fake.wallet);
+  assert.deepEqual(await opening, { unshieldedAddress: 'u-a', shieldedAddress: 's-a', restored: false, stateDiscarded: false });
+  assert.deepEqual(await closing, {});
+  assert.equal(fake.state.closed, 1, 'the wallet that finished opening was closed');
+  assert.deepEqual((await appError(h['wallet.balance'](null, ctx()))).data, { reason: 'not-open' });
+});
+
+test('wallet.close during an open that fails closes nothing and a later open starts afresh', async () => {
+  const first = deferred<OpenWallet>();
+  const fake = fakeOpenWallet('b');
+  const { h, started } = slowOpens(first.promise, Promise.resolve(fake.wallet));
+  const opening = h['wallet.open'](GOOD_OPEN, ctx());
+  await tick();
+  const closing = h['wallet.close'](null, ctx());
+  first.reject(walletUnavailable('in-use'));
+  assert.deepEqual((await appError(opening)).data, { reason: 'in-use' });
+  assert.deepEqual(await closing, {});
+  assert.equal((await h['wallet.open'](GOOD_OPEN, ctx()) as { unshieldedAddress: string }).unshieldedAddress, 'u-b');
+  assert.equal(started.count, 2);
+});
+
+test('a wallet.open asked again while the first is still opening gets the same wallet, not already-open', async () => {
+  const first = deferred<OpenWallet>();
+  const { h, started } = slowOpens(first.promise);
+  const opening = h['wallet.open'](GOOD_OPEN, ctx());
+  await tick();
+  const retried = h['wallet.open'](GOOD_OPEN, ctx());
+  await tick();
+  assert.equal(started.count, 1, 'one open only');
+  first.resolve(fakeOpenWallet('c').wallet);
+  const [a, b] = await Promise.all([opening, retried]);
+  assert.deepEqual(a, b);
+  assert.equal((a as { unshieldedAddress: string }).unshieldedAddress, 'u-c');
+  // Once open, another open is `already-open` as before.
+  assert.deepEqual((await appError(h['wallet.open'](GOOD_OPEN, ctx()))).data, { reason: 'already-open' });
+});
+
+test('a wallet.open while the wallet is closing waits for the close and opens again', async () => {
+  const closeGate = deferred<void>();
+  const old = fakeOpenWallet('d', closeGate.promise);
+  const fresh = fakeOpenWallet('e');
+  const { h, started } = slowOpens(Promise.resolve(old.wallet), Promise.resolve(fresh.wallet));
+  await h['wallet.open'](GOOD_OPEN, ctx());
+  const closing = h['wallet.close'](null, ctx());
+  const reopening = h['wallet.open'](GOOD_OPEN, ctx());
+  await tick();
+  assert.equal(started.count, 1, 'the new open waits for the close (the folder lock)');
+  closeGate.resolve();
+  await closing;
+  assert.equal((await reopening as { unshieldedAddress: string }).unshieldedAddress, 'u-e');
+  assert.equal(started.count, 2);
+  assert.equal(old.state.closed, 1);
+});
+
+test('a wallet.open waiting for a close does not open if another close is asked meanwhile (the last word was close)', async () => {
+  const closeGate = deferred<void>();
+  const old = fakeOpenWallet('f', closeGate.promise);
+  const { h, started } = slowOpens(Promise.resolve(old.wallet), Promise.resolve(fakeOpenWallet('g').wallet));
+  await h['wallet.open'](GOOD_OPEN, ctx());
+  const firstClose = h['wallet.close'](null, ctx());
+  const reopening = h['wallet.open'](GOOD_OPEN, ctx());
+  const secondClose = h['wallet.close'](null, ctx());
+  closeGate.resolve();
+  assert.deepEqual(await firstClose, {});
+  assert.deepEqual(await secondClose, {});
+  assert.deepEqual((await appError(reopening)).data, { reason: 'not-open' });
+  assert.equal(started.count, 1, 'no new open after the last close');
+  assert.deepEqual((await appError(h['wallet.balance'](null, ctx()))).data, { reason: 'not-open' });
+});
+
+test('a joined wallet.open with a close asked meanwhile answers not-open, and the wallet is closed', async () => {
+  const first = deferred<OpenWallet>();
+  const { h } = slowOpens(first.promise);
+  const opening = h['wallet.open'](GOOD_OPEN, ctx());
+  await tick();
+  const retried = h['wallet.open'](GOOD_OPEN, ctx());
+  await tick();
+  const closing = h['wallet.close'](null, ctx());
+  const fake = fakeOpenWallet('h');
+  first.resolve(fake.wallet);
+  await opening;
+  assert.deepEqual((await appError(retried)).data, { reason: 'not-open' });
+  await closing;
+  assert.equal(fake.state.closed, 1);
+});
+
+test('an open that never ends fails after the cap, later opens do not join it, and if it ends after all it is closed', async () => {
+  const hung = deferred<OpenWallet>();
+  const fresh = fakeOpenWallet('j');
+  const opens = [hung.promise, Promise.resolve(fresh.wallet)];
+  let count = 0;
+  const { handlers: h } = walletHandlers(() => ({}) as never, () => opens[count++]!, 20);
+  const e = await appError(h['wallet.open'](GOOD_OPEN, ctx()));
+  assert.equal(e.code, codes.UPSTREAM_UNAVAILABLE);
+  assert.equal((await h['wallet.open'](GOOD_OPEN, ctx()) as { unshieldedAddress: string }).unshieldedAddress, 'u-j');
+  assert.equal(count, 2, 'a new open, not the hung one');
+  const late = fakeOpenWallet('late');
+  hung.resolve(late.wallet);
+  await tick();
+  assert.equal(late.state.closed, 1, 'the late wallet has no owner: closed');
+  assert.equal(fresh.state.closed, 0, 'the open wallet is untouched');
 });
 
 // --- restorer ------------------------------------------------------------------------------------

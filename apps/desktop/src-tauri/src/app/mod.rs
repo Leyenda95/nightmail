@@ -36,8 +36,8 @@ use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
 use crate::orchestrator::ports::{IssuerError, SystemEnv};
 use crate::orchestrator::sidecar::SidecarChain;
 use crate::orchestrator::{
-    AddressView, BonoInfo, BusyKind, Deps, NameCheck, OrchError, OrchEvent, Orchestrator, OrchestratorConfig, PendingSlot,
-    Progress, ResumeReport, RetryHint, RetryPolicy, ServerParts, SlotId, logged, sync_target,
+    AddressView, BACKGROUND_OP, BonoInfo, BusyKind, Deps, NameCheck, OrchError, OrchEvent, Orchestrator, OrchestratorConfig, PendingSlot,
+    Progress, ProgressEvent, ResumeReport, RetryHint, RetryPolicy, ServerParts, SlotId, logged, sync_target,
 };
 use crate::recovery::RecoveryReport;
 use crate::store::{BonoStatus, LocalStore, SlotStatus, StoreScope};
@@ -95,6 +95,15 @@ const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 /// `meta` mark: the seed was restored and `recover` has not yet completed successfully.
 const RECOVERY_PENDING: &str = "app.recovery-pending";
+
+/// How a session opens ([`App::open`]): unlocking resumes unfinished work (or a pending restore); a restore marks the
+/// restore as pending first. All three start the background wallet sync ([`wallet_at_open`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Unlock,
+    Create,
+    Restore,
+}
 /// Caps on input coming from the UI.
 const MAX_NAME_BYTES: usize = 256;
 const MAX_AMOUNT_CHARS: usize = 40;
@@ -350,7 +359,7 @@ impl App {
         let keys = blocking(move || with_pinned_network(&dir, network, |dir| keys::create(dir, &chosen, &password.0)))
             .await?;
         self.forget_draft();
-        match self.open(keys, false).await {
+        match self.open(keys, Opening::Create).await {
             Ok(session) => self.put(&mut slot, session),
             Err(e) => log::warn!("[app] seed created, but the session did not open: {e:?}"),
         }
@@ -382,7 +391,7 @@ impl App {
         let mut slot = self.unlocked_slot().await?;
         let dir = self.config.seed_dir().to_path_buf();
         let keys = blocking(move || Ok(keys::unlock(&dir, &password.0)?)).await?;
-        let session = self.open(keys, true).await?;
+        let session = self.open(keys, Opening::Unlock).await?;
         self.forget_draft();
         self.put(&mut slot, session);
         Ok(())
@@ -402,8 +411,7 @@ impl App {
         let (dir, network) = (self.config.seed_dir().to_path_buf(), self.config.network);
         let keys = blocking(move || with_pinned_network(&dir, network, |dir| keys::restore(dir, &phrase.0, &password.0)))
             .await?;
-        let session = self.open(keys, false).await?;
-        session.store.with(|s| s.set_meta(RECOVERY_PENDING, b"1")).await?;
+        let session = self.open(keys, Opening::Restore).await?;
         self.forget_draft();
         self.put(&mut slot, session);
         Ok(())
@@ -551,7 +559,10 @@ impl App {
         if slot.is_some() { Err(AppError::Core(CoreError::AlreadyUnlocked)) } else { Ok(slot) }
     }
 
-    async fn open(&self, keys: KeyManager, resume: bool) -> Result<Arc<Session>> {
+    /// Opens the database and starts the session's background tasks. A restore writes its "restore pending" mark
+    /// before any task starts: if that write fails nothing has started (no session is left without an owner opening
+    /// the wallet).
+    async fn open(&self, keys: KeyManager, how: Opening) -> Result<Arc<Session>> {
         let config = Arc::clone(&self.config);
         let db_key = keys.db_key();
         let store = blocking(move || {
@@ -562,6 +573,9 @@ impl App {
         })
         .await?;
         let store = Arc::new(store);
+        if how == Opening::Restore {
+            store.with(|s| s.set_meta(RECOVERY_PENDING, b"1")).await?;
+        }
         let client = MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), ClientConfig::default());
         let (events, mut received) = mpsc::unbounded_channel();
         let session = Arc::new(Session {
@@ -591,17 +605,16 @@ impl App {
         let sink = Arc::clone(&self.sink);
         session.spawn(async move {
             while let Some(event) = received.recv().await {
-                sink(match event {
-                    OrchEvent::Progress(event) => AppEvent::Progress { event },
-                    OrchEvent::PendingChanged => AppEvent::PendingChanged,
-                });
+                if let Some(event) = app_event(event) {
+                    sink(event);
+                }
             }
         });
         session.spawn(sync_loop(Arc::clone(&session), Arc::clone(&self.sink)));
-        if resume {
+        if how == Opening::Unlock {
             session.spawn(resume_in_background(Arc::clone(&session)));
-            session.spawn(dust_at_unlock(Arc::clone(&session)));
         }
+        session.spawn(wallet_at_open(Arc::clone(&session)));
         Ok(session)
     }
 }
@@ -659,13 +672,51 @@ async fn resume_in_background(session: Arc<Session>) {
     }
 }
 
-/// On unlock, a single wallet read: if it holds unregistered NIGHT, register it for DUST right away even if the
-/// wallet page is never opened, so the first payment does not wait the ~15-30 min for fee DUST. Once per session:
-/// without Midnight or with nothing to register, it is not repeated until the next unlock or a wallet view.
-async fn dust_at_unlock(session: Arc<Session>) {
+/// What the UI is told of an orchestrator event (`None`: nothing). The wallet sync at session open ([`wallet_at_open`],
+/// under the reserved operation id `BACKGROUND_OP`, which the UI never uses) has its own events,
+/// apart from the operations the UI starts: its percentage, then its end. Its other stages (a retry) are only logged.
+fn app_event(event: OrchEvent) -> Option<AppEvent> {
+    Some(match event {
+        OrchEvent::Progress(ProgressEvent { op: BACKGROUND_OP, progress }) => match progress {
+            Progress::WalletSyncing { percent } => AppEvent::WalletBackgroundSync { percent },
+            _ => return None,
+        },
+        OrchEvent::Progress(event) => AppEvent::Progress { event },
+        OrchEvent::PendingChanged => AppEvent::PendingChanged,
+        OrchEvent::Ended(BACKGROUND_OP) => AppEvent::WalletBackgroundSyncEnded,
+        OrchEvent::Ended(_) => return None,
+    })
+}
+
+/// When a session opens (unlock, a new profile or a restored one), the wallet syncs in the background, so it is ready
+/// by the time the user pays (from cold it can take most of an hour); the UI shows its percentage. Once synced, if it
+/// holds unregistered NIGHT it is registered for DUST right away even if the wallet page is never opened, so the first
+/// payment does not wait the ~15-30 min for fee DUST. The wallet is closed afterwards (or once the registration ends).
+/// Once per session: without Midnight (no contract or issuer key yet, or no sidecar) it does nothing and says nothing,
+/// and it is not repeated until the next session or a wallet view.
+async fn wallet_at_open(session: Arc<Session>) {
     let Ok(orch) = session.orchestrator().await else { return };
-    if let Ok(Some(claim)) = orch.check_dust().await {
+    // Shown from the start: opening the wallet is part of the wait.
+    let syncing = Progress::WalletSyncing { percent: None };
+    let _ = session.events.send(OrchEvent::Progress(ProgressEvent { op: BACKGROUND_OP, progress: syncing }));
+    let ended = BackgroundSyncEnd(Arc::clone(&session));
+    let checked = logged("wallet_at_open", BACKGROUND_OP, orch.check_dust()).await;
+    drop(ended);
+    if let Ok(Some(claim)) = checked {
         session.setup_dust(&orch, claim);
+    }
+}
+
+/// Tells the UI that the background wallet sync ended (`Ended(BACKGROUND_OP)`) when dropped: at its normal end, and
+/// also if it panics, so its percentage does not stay on screen. Not when the session is closing (the task is
+/// aborted then, and the UI forgets the sync on lock).
+struct BackgroundSyncEnd(Arc<Session>);
+
+impl Drop for BackgroundSyncEnd {
+    fn drop(&mut self) {
+        if !*self.0.stop.borrow() {
+            let _ = self.0.events.send(OrchEvent::Ended(BACKGROUND_OP));
+        }
     }
 }
 

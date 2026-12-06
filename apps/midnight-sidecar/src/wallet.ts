@@ -20,12 +20,14 @@
 //   sees the IP next to the buyBono transaction (and the leaf position).
 import * as ledger from '@midnightntwrk/ledger-v9';
 import {
-  DustWallet, type FacadeState, HDWallet, InMemoryTransactionHistoryStorage, MidnightBech32m, PublicKey as UnshieldedPublicKey,
-  Roles, ShieldedWallet, type UnshieldedKeystore, UnshieldedWallet, WalletEntrySchema, WalletFacade, WalletSeeds, createKeystore,
+  DustWallet, type FacadeState, HDWallet, InMemoryTransactionHistoryStorage, MidnightBech32m, ProtocolVersion,
+  PublicKey as UnshieldedPublicKey, Roles, ShieldedWallet, type UnshieldedKeystore, UnshieldedWallet, WalletEntrySchema, WalletFacade,
+  WalletSeeds, createKeystore,
 } from '@midnightntwrk/wallet-sdk';
 import { classifySubmissionFailure } from '@midnightntwrk/wallet-sdk-capabilities/submission';
 import { acquireLock, WalletInUseError } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
+import { discardedAtFork, dustWalletAt, findForkStart, skippingLedgerV8Dust } from './dustStart.ts';
 import type { HandlerContext } from './rpc.ts';
 import type { FundsAsset } from './protocol/FundsAsset.ts';
 import type { InitializeParams } from './protocol/InitializeParams.ts';
@@ -129,6 +131,9 @@ export function configuration(init: InitializeParams) {
   const ep = init.endpoints;
   return {
     networkId: init.network,
+    // Where the chain hands over to ledger-v9 (the SDK's preset for the 2.x node line, written out because the DUST
+    // start at the fork, dustStart.ts, depends on it).
+    forks: ProtocolVersion.V9NativeForkSchedule,
     costParameters: { feeBlocksMargin: 5 },
     relayURL: new URL(ep.node),
     provingServerUrl: new URL(ep.proofServer),
@@ -195,7 +200,17 @@ export async function openWallet(init: InitializeParams, { seed, stateKey, state
       shielded: async (cfg) => restoreOr((s) => ShieldedWallet(cfg).restore(s.shielded), () => ShieldedWallet(cfg).startWithSeed(seedsOf.shielded)),
       unshielded: async (cfg) => restoreOr((s) => UnshieldedWallet(cfg).restore(s.unshielded),
         () => UnshieldedWallet(cfg).startWithPublicKey(UnshieldedPublicKey.fromKeyStore(keys.keystore))),
-      dust: async (cfg) => restoreOr((s) => DustWallet(cfg).restore(s.dust), () => DustWallet(cfg).startWithSeed(seedsOf.dust)),
+      dust: async (cfg) => {
+        const dustCfg = skippingLedgerV8Dust(cfg as Parameters<typeof DustWallet>[0]);
+        // A saved DUST state the fork hand-over throws away anyway (dustStart.ts) is not resumed: DUST starts at the
+        // fork. Only once the fork is found: otherwise resuming keeps the progress made so far.
+        const start = saved && discardedAtFork(saved.dust, dustCfg.forks) ? await findForkStart(dustCfg) : null;
+        if (start) {
+          console.error('[sidecar] wallet: the saved DUST state predates the ledger-v9 fork; DUST starts at the fork');
+          return dustWalletAt(dustCfg, start).startWithSeed(seedsOf.dust);
+        }
+        return restoreOr((s) => DustWallet(dustCfg).restore(s.dust), () => DustWallet(dustCfg).startWithSeed(seedsOf.dust));
+      },
     });
     await facade.start(derived);
     wipeSeeds(derived);

@@ -2,9 +2,12 @@
 import { useState } from 'react';
 import { api } from '../api.ts';
 import { Aviso } from '../components/Aviso.tsx';
+import { Progreso } from '../components/Progreso.tsx';
 import { describeError } from '../errors.ts';
 import { midnightWaitingText } from '../health.ts';
 import { t } from '../i18n/index.ts';
+import { backgroundSyncParts } from '../progress.ts';
+import type { WalletSync } from '../useCoreEvents.ts';
 
 /** For a lasting `staleState`: syncs with the chain again (`retry_stale`) so the action can be repeated. `onDone`, on
  *  success (in the `resume` notice: resume what is pending again). When `resetOn` changes (a new report, which may
@@ -74,6 +77,15 @@ export function ErrorAviso({
       <p>{message}</p>
     </Aviso>
   );
+}
+
+/** The wallet sync the core starts by itself when the profile opens, while it runs, with the same piece as an
+ *  operation's progress. Once per page: in the wallet card, which sits beside the plan on the same page (`Main`).
+ *  Only while neither card runs an operation of its own, which shows its own sync (one percentage at a time). */
+export function BackgroundWalletSync({ sync }: { sync: WalletSync | null }) {
+  if (!sync) return null;
+  const { stage, note } = backgroundSyncParts(sync.percent);
+  return <Progreso stage={stage} note={note ?? undefined} />;
 }
 
 /** Under the progress of a running operation, if Midnight stops answering. It does not cancel it: it only says so. */

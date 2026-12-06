@@ -19,7 +19,7 @@ import {
 import { progressParts } from '../progress.ts';
 import { t } from '../i18n/index.ts';
 import type { CoreEvents } from '../useCoreEvents.ts';
-import { ErrorAviso, MidnightWaiting } from './common.tsx';
+import { BackgroundWalletSync, ErrorAviso, MidnightWaiting } from './common.tsx';
 import { useAction } from './useAction.ts';
 
 const MEDIUM = 'button button-medium button-outline-weak nm-btn';
@@ -252,7 +252,12 @@ export function WalletSection({ events, reloadKey, hidden, otherBusy, onBusy }: 
       <p className="nm-suave">{t().screensPlan.wallet.intro}</p>
       {wallet && <WalletDetails wallet={wallet} hidden={hidden} />}
       {otherBusy && !busy && <p className="nm-pista">{t().screensPlan.wallet.waitForPlan}</p>}
-      {busy && <Progreso stage={shown.stage} note={shown.note ?? undefined} />}
+      {/* The background sync only while neither card runs an operation (the plan's would show its own sync). */}
+      {busy ? (
+        <Progreso stage={shown.stage} note={shown.note ?? undefined} />
+      ) : (
+        !otherBusy && <BackgroundWalletSync sync={events.walletSync} />
+      )}
       <MidnightWaiting show={busy && midnight.waiting} />
       <WalletButtons
         wallet={wallet}

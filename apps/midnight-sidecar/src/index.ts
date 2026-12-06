@@ -6,6 +6,9 @@ import { protocolOut } from './stdio.ts';
 import { createHandlers, type SidecarState } from './handlers.ts';
 import { requestSummary } from './net.ts';
 import { serve } from './rpc.ts';
+import { installSocketErrorLog } from './socketLog.ts';
+
+installSocketErrorLog();
 
 const state: SidecarState = { initialized: null };
 

@@ -53,7 +53,7 @@ pub(crate) use bonos::NO_EXPIRY;
 #[allow(unused_imports)]
 pub use resume::{PendingSlot, ResumeReport, RetryHint, ServerParts, SlotFailure};
 #[allow(unused_imports)]
-pub use types::{AddressView, BusyKind, OrchError, OrchEvent, Progress, ProgressEvent, SlotId, logged, tracked};
+pub use types::{AddressView, BACKGROUND_OP, BusyKind, OrchError, OrchEvent, Progress, ProgressEvent, SlotId, logged, tracked};
 pub use wallet::WalletSnapshot;
 
 /// Sidecar methods the orchestrator needs.

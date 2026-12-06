@@ -108,7 +108,7 @@ Add-Result 'Docker en marcha' $true "versión $($info.Out.Trim())"
 $kit = Invoke-DockerCapture @('ps', '-a', '--filter', 'name=^nightmail-proof-server$', '--format', '{{.Names}}')
 if ($kit.Code -ne 0) { Stop-Update "No se ha podido consultar la lista de contenedores. $($kit.Err.Trim())" }
 if (($kit.Out -split "`r?`n") -contains 'nightmail-proof-server') {
-  Stop-Update ("Existe un contenedor llamado nightmail-proof-server (el probador de la aplicación). Ocupa el mismo puerto que el probador del servidor. " +
+  Stop-Update ("Existe un contenedor llamado nightmail-proof-server (el generador de pruebas de la aplicación). Ocupa el mismo puerto que el generador de pruebas del servidor. " +
     "Cierre la aplicación NightMail de este ordenador, bórrelo con  docker rm -f nightmail-proof-server  y vuelva a ejecutar este programa.")
 }
 
@@ -173,16 +173,17 @@ if ((Invoke-DockerVisible @('load', '-i', (Join-Path $Target 'images.tar'))) -ne
 Add-Result 'Imágenes cargadas' $true
 
 # 6. Proof server, payer (after the precheck) and caddy.
-Write-Step 'Arrancando el probador, el pagador y caddy'
-# Only this run's precheck lines: the container keeps the lines of earlier runs.
-$upStart = (Get-Date).ToUniversalTime().AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+Write-Step 'Arrancando el generador de pruebas, el pagador y caddy'
+# The payer only starts once the precheck has finished well (depends_on: service_completed_successfully), so the exit
+# code of `up` is the verdict. Its last log lines are shown for information only: filtering them by time would depend
+# on the Docker VM clock, which can lag behind the host's (after sleep).
 $upCode = Invoke-DockerVisible @('compose', 'up', '-d', 'proof-server', 'payer', 'caddy')
-$pre = Invoke-DockerCapture @('compose', 'logs', '--no-color', '--since', $upStart, 'precheck')
-Write-Host 'Resultado de la comprobación previa (precheck):'
+$pre = Invoke-DockerCapture @('compose', 'logs', '--no-color', '--tail', '20', 'precheck')
+Write-Host 'Últimas líneas de la comprobación previa (precheck):'
 Write-Host ($pre.Out + $pre.Err).Trim()
-$precheckOk = ($upCode -eq 0) -and (($pre.Out + $pre.Err) -match 'contracts in this image match the deployment')
+$precheckOk = $upCode -eq 0
 Add-Result 'Comprobación previa (precheck)' $precheckOk
-if (-not $precheckOk) { Stop-Update 'La comprobación previa no ha terminado bien. El mensaje de arriba dice qué ocurre. El pagador no se ha arrancado.' }
+if (-not $precheckOk) { Stop-Update 'No se han podido arrancar el generador de pruebas, el pagador y caddy. Los mensajes de arriba dicen qué ocurre. Si ha fallado la comprobación previa, el pagador no se ha arrancado.' }
 
 # 7. Wait for the payer to be healthy.
 Write-Step "Esperando a que el pagador esté listo (como mucho $PayerTimeoutMin minutos)"
@@ -249,7 +250,7 @@ function Test-Url([string]$Name, [string]$Url, [string]$Expect) {
   }
 }
 Test-Url 'Buzones por HTTPS' $MailboxUrl '^\d+'
-Test-Url 'Probador (proof server)' $ProofServerUrl '\S'
+Test-Url 'Generador de pruebas (proof server)' $ProofServerUrl '\S'
 
 # 10. Watch back on.
 if ($CreatedPause) {

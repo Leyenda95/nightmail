@@ -189,15 +189,15 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
     void refresh();
   }, [refresh]);
 
-  // On locking, the `resume` notice belonged to that session. In the taskbar, the padlock instead of the number
-  // (`badge.ts`). "Bloquear" and "Cerrar sesión" both go next to the account list.
-  const { clearResume } = events;
+  // On locking, the `resume` notice and the background wallet sync belonged to that session. In the taskbar, the
+  // padlock instead of the number (`badge.ts`). "Bloquear" and "Cerrar sesión" both go next to the account list.
+  const { clearSession } = events;
   const locked = useCallback(() => {
-    clearResume();
+    clearSession();
     badgeLocked();
     // The open mailbox stays in view while the list is read (`showChooser`), then the front screen comes.
     void showChooser(true).then(refresh);
-  }, [clearResume, refresh, showChooser]);
+  }, [clearSession, refresh, showChooser]);
 
   const s = t().onboarding.startup;
   // The way out of a startup screen that only concerns the open profile: another profile opens without a core

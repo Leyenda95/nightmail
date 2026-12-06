@@ -511,6 +511,16 @@ async fn wallet_snapshot_opens_syncs_and_closes() {
 }
 
 #[tokio::test]
+async fn wallet_snapshot_shows_the_sync_percentage_the_sidecar_reports() {
+    let mut h = harness().await;
+    set(&h, |w| w.sync_percents = vec![None, Some(40), Some(100)]);
+    h.orch.wallet_snapshot().await.unwrap();
+    let syncing: Vec<_> = h.progress().into_iter().filter(|p| matches!(p, Progress::WalletSyncing { .. })).collect();
+    let expected = [None, None, Some(40), Some(100)].map(|percent| Progress::WalletSyncing { percent });
+    assert_eq!(syncing, expected, "first without a figure, then each one the sidecar sends");
+}
+
+#[tokio::test]
 async fn wallet_snapshot_with_the_wallet_left_open() {
     let h = harness().await;
     // A buyBono may still be in flight: the wallet stays open and is not closed by a read.
@@ -675,9 +685,9 @@ async fn a_background_setup_behind_the_chain_resyncs_and_retries_once() {
     assert_eq!(h.orch.wallet_snapshot().await.unwrap().0.dust_setup, DustSetup::Failed);
 }
 
-/// At unlock: a read without the bono lock (does not clash with `resume` or hold up a payment).
+/// At session open: a read without the bono lock (does not clash with `resume` or hold up a payment).
 #[tokio::test]
-async fn the_unlock_check_claims_without_the_bono_lock_and_closes_when_there_is_nothing() {
+async fn the_background_check_at_open_claims_without_the_bono_lock_and_closes_when_there_is_nothing() {
     let h = harness().await;
     night(&h, 10, 0);
     assert!(h.orch.check_dust().await.unwrap().is_none());
@@ -688,6 +698,145 @@ async fn the_unlock_check_claims_without_the_bono_lock_and_closes_when_there_is_
     assert!(h.world.lock().unwrap().wallet_open, "stays open for the registration");
     assert!(h.orch.setup_dust(claim).await);
     assert!(!h.world.lock().unwrap().wallet_open);
+}
+
+/// The background sync at session open gives up at its first timeout (the next open tries again) and closes the
+/// wallet; a foreground sync keeps the usual retries.
+#[tokio::test]
+async fn the_background_sync_gives_up_at_the_first_timeout_and_the_foreground_retries() {
+    let h = harness().await;
+    set(&h, |w| w.script_sync_errors.push_back(RpcError::Timeout));
+    assert!(matches!(h.orch.check_dust().await, Err(OrchError::MidnightUnavailable)));
+    assert_eq!(h.calls("wallet.sync"), 1, "no retry in the background");
+    assert_eq!(h.calls("wallet.close"), 1);
+    set(&h, |w| w.script_sync_errors.extend([RpcError::Timeout, RpcError::Timeout]));
+    assert!(h.orch.wallet_snapshot().await.is_ok());
+    assert_eq!(h.calls("wallet.sync"), 4, "the foreground retried twice and synced");
+}
+
+/// Locking right after unlocking, while the background check is still opening the wallet: its task is dropped
+/// mid-open and the orderly shutdown still sends `wallet.close`. (What the sidecar does with that close while an open
+/// is in progress is tested in the sidecar, `wallet.test.ts`.)
+#[tokio::test]
+async fn closing_while_the_wallet_opens_still_asks_the_sidecar_to_close_it() {
+    let h = harness().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    set(&h, |w| w.open_gate = Some(gate.clone()));
+    let opening = async {
+        while h.calls("wallet.open") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = h.orch.check_dust() => panic!("the open is held"),
+        () = opening => {}
+    }
+    assert_eq!(h.calls("wallet.close"), 0);
+    tokio::time::timeout(std::time::Duration::from_secs(10), h.orch.shutdown()).await.unwrap();
+    assert_eq!(h.calls("wallet.close"), 1);
+}
+
+/// Only the background sync at session open running: nothing is busy, so "Lock" and exit do not ask (it is harmless
+/// to cut off and the next open tries again).
+#[tokio::test]
+async fn only_the_background_sync_running_keeps_nothing_busy() {
+    let h = harness().await;
+    let (seen, checked) = busy_kind_while_syncing(&h, h.orch.check_dust()).await;
+    assert_eq!(seen, None, "a background-only sync is not a payment nor a wallet view");
+    assert!(checked.unwrap().is_none());
+    assert_eq!((h.orch.busy_kind(), h.orch.wallet_busy()), (None, false));
+    assert_eq!(h.calls("wallet.close"), 1);
+}
+
+/// Runs `first` with its `wallet.sync` held; meanwhile runs `second` to its end and records what it found and the
+/// wallet as it left it (`wallet.close` calls, open in the sidecar), then lets `first` go on.
+async fn overlap<A, B>(
+    h: &Harness,
+    first: impl std::future::Future<Output = A>,
+    second: impl std::future::Future<Output = B>,
+) -> (A, B, (usize, bool)) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    set(h, |w| w.sync_gate = Some(gate.clone()));
+    let control = async {
+        while h.calls("wallet.sync") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let done = second.await;
+        let left = (h.calls("wallet.close"), h.world.lock().unwrap().wallet_open);
+        gate.add_permits(1);
+        (done, left)
+    };
+    let both = async { tokio::join!(first, control) };
+    let (a, (b, left)) = tokio::time::timeout(std::time::Duration::from_secs(10), both).await.unwrap();
+    (a, b, left)
+}
+
+/// The background check ending during a payment (each holds its own use of the shared wallet) does not close the
+/// wallet under the payment: the payment buys with it, and the last of the two closes it, once.
+#[tokio::test]
+async fn the_background_check_ending_mid_payment_leaves_the_wallet_open_for_it() {
+    let h = harness().await;
+    let (paid, checked, left) = overlap(&h, h.orch.pay_shielded(PRICE), h.orch.check_dust()).await;
+    assert!(checked.unwrap().is_none());
+    assert_eq!(left, (0, true), "the check left without closing the wallet the payment is using");
+    assert!(paid.is_ok(), "{paid:?}");
+    assert_eq!((h.calls("wallet.buyBono"), h.calls("wallet.close")), (1, 1), "closed once, by the payment");
+    assert!(!h.world.lock().unwrap().wallet_open);
+}
+
+/// The other way round: a payment ending while the background check is still syncing leaves the wallet open for
+/// it, and the check closes it when it ends.
+#[tokio::test]
+async fn a_payment_ending_mid_background_check_leaves_the_wallet_open_for_it() {
+    let h = harness().await;
+    let (checked, paid, left) = overlap(&h, h.orch.check_dust(), h.orch.pay_shielded(PRICE)).await;
+    assert!(paid.is_ok(), "{paid:?}");
+    assert_eq!(left, (0, true), "the payment left without closing the wallet the check is using");
+    assert!(checked.unwrap().is_none());
+    assert_eq!(h.calls("wallet.close"), 1, "closed once, by the check");
+    assert!(!h.world.lock().unwrap().wallet_open);
+    assert_eq!((h.orch.busy_kind(), h.orch.wallet_busy()), (None, false));
+}
+
+/// Lock or exit while the background check syncs: its task is aborted (the future dropped), which gives its use back
+/// without closing; the orderly shutdown right after closes the wallet. The use is really given back: a later check
+/// opens and closes the wallet by itself.
+#[tokio::test]
+async fn lock_or_exit_mid_background_sync_closes_the_wallet_and_gives_its_use_back() {
+    let h = harness().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    set(&h, |w| w.sync_gate = Some(gate.clone()));
+    let syncing = async {
+        while h.calls("wallet.sync") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = h.orch.check_dust() => panic!("the sync is held"),
+        () = syncing => {}
+    }
+    assert_eq!((h.calls("wallet.close"), h.world.lock().unwrap().wallet_open), (0, true));
+    assert_eq!(h.orch.busy_kind(), None, "nothing makes the lock or the exit wait");
+    tokio::time::timeout(std::time::Duration::from_secs(10), h.orch.shutdown()).await.unwrap();
+    assert_eq!(h.calls("wallet.close"), 1);
+    assert!(!h.world.lock().unwrap().wallet_open, "closed by the shutdown");
+    // The aborted check holds no use any more: the next one is the only user, and closes the wallet itself.
+    assert!(h.orch.check_dust().await.unwrap().is_none());
+    assert_eq!((h.calls("wallet.open"), h.calls("wallet.close")), (2, 2));
+    assert!(!h.world.lock().unwrap().wallet_open);
+    drop(gate);
+}
+
+/// A `wallet.open` past its deadline is asked again, and when the retry answers with the opened wallet the operation
+/// goes on with it and its address. (That the sidecar answers such a retry with the open in progress is tested in the
+/// sidecar, `wallet.test.ts`.)
+#[tokio::test]
+async fn an_open_past_its_deadline_is_asked_again_and_the_wallet_is_used() {
+    let h = harness().await;
+    set(&h, |w| w.script_open.push_back(RpcError::Timeout));
+    let (snapshot, _) = h.orch.wallet_snapshot().await.unwrap();
+    assert_eq!(snapshot.unshielded_address.as_deref(), Some("u"));
+    assert_eq!((h.calls("wallet.open"), h.calls("wallet.sync"), h.calls("wallet.close")), (2, 1, 1));
 }
 
 /// A payment during a background registration: it does not wait for the bono lock or register concurrently. Its

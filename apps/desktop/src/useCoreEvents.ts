@@ -11,7 +11,7 @@ import type { ResumeReport } from './bindings/ResumeReport.ts';
 import { afterSync } from './newMail.ts';
 import { IDLE_PASS, nextPass, withoutResume, type PassStep, type ResumePass } from './pending.ts';
 
-interface CoreState {
+export interface CoreState {
   /** Latest progress stage per operation. */
   progress: Record<number, Progress>;
   /** Rises with each `synced` and `addressesChanged`: used to refresh the inbox, the archive and the plan. */
@@ -20,6 +20,8 @@ interface CoreState {
   pendingTick: number;
   /** Rises with each `walletChanged` (the background DUST registration finished): the wallet shown is re-read. */
   walletTick: number;
+  /** The wallet sync the core starts by itself when the session opens, while it runs (`null`: none running). */
+  walletSync: WalletSync | null;
   resume: ResumeReport | null;
   resumeError: OrchError | null;
   /** Whether a `resume` pass is running (requested or in the background): the notice and the rows say the same. */
@@ -44,11 +46,17 @@ export interface CoreEvents extends CoreState {
   dismissExitAsk: () => void;
 }
 
-const INITIAL: CoreState = {
+/** The background wallet sync: its percentage once the core knows it. */
+export interface WalletSync {
+  readonly percent: number | null;
+}
+
+export const INITIAL: CoreState = {
   progress: {},
   syncTick: 0,
   pendingTick: 0,
   walletTick: 0,
+  walletSync: null,
   resume: null,
   resumeError: null,
   resumePass: IDLE_PASS,
@@ -61,7 +69,7 @@ const INITIAL: CoreState = {
 
 const step = (state: CoreState, s: PassStep): CoreState => ({ ...state, resumePass: nextPass(state.resumePass, s) });
 
-function reduce(state: CoreState, ev: AppEvent): CoreState {
+export function reduce(state: CoreState, ev: AppEvent): CoreState {
   switch (ev.kind) {
     case 'progress':
       return { ...state, progress: { ...state.progress, [ev.event.op]: ev.event.progress } };
@@ -83,16 +91,26 @@ function reduce(state: CoreState, ev: AppEvent): CoreState {
       return { ...state, pendingTick: state.pendingTick + 1 };
     case 'walletChanged':
       return { ...state, walletTick: state.walletTick + 1 };
+    case 'walletBackgroundSync':
+      return { ...state, walletSync: { percent: ev.percent } };
+    case 'walletBackgroundSyncEnded':
+      return { ...state, walletSync: null };
     case 'addressesChanged':
       // They re-read the inbox and the plan, as with a sync round.
       return { ...state, syncTick: state.syncTick + 1 };
   }
 }
 
-/** The events, and `clearResume` to forget the `resume` notice on locking. */
-export function useCoreEvents(): CoreEvents & { clearResume: () => void } {
+/** What locking forgets (`clearSession`): the `resume` notice and the background wallet sync. */
+export function withoutSession(state: CoreState): CoreState {
+  return { ...withoutResume(state), walletSync: null };
+}
+
+/** The events, and `clearSession` to forget on locking what belonged to that session: the `resume` notice and the
+ *  background wallet sync (its task stops with the session, so its end never arrives). */
+export function useCoreEvents(): CoreEvents & { clearSession: () => void } {
   const [state, setState] = useState<CoreState>(INITIAL);
-  const clearResume = useCallback(() => setState(withoutResume), []);
+  const clearSession = useCallback(() => setState(withoutSession), []);
   const dismissExitAsk = useCallback(() => setState((s) => ({ ...s, exitAsk: null })), []);
   const retryResume = useCallback(async () => {
     setState((s) => step(s, 'asked'));
@@ -110,5 +128,5 @@ export function useCoreEvents(): CoreEvents & { clearResume: () => void } {
       void unlisten.then((f) => f());
     };
   }, []);
-  return { ...state, retryResume, dismissExitAsk, clearResume };
+  return { ...state, retryResume, dismissExitAsk, clearSession };
 }

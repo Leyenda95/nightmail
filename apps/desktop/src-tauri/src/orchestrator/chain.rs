@@ -33,13 +33,22 @@ pub(crate) struct Tries {
     /// Of `transient`, the sidecar call timeouts (`RetryPolicy::max_timeouts`).
     timeouts: u32,
     behind: u32,
+    /// Overrides `RetryPolicy::max_timeouts` for this call (`None`: the policy's).
+    max_timeouts: Option<u32>,
+}
+
+impl Tries {
+    /// A call that gives up at its first timeout (the background wallet sync: it is tried again at the next open).
+    pub(crate) fn no_timeout_retries() -> Self {
+        Self { max_timeouts: Some(0), ..Self::default() }
+    }
 }
 
 /// Log line for a transient failure: the operation, the cause (a fixed word), the attempt against the maximum and the
 /// wait before the retry, or `giving up` past the maximum.
 fn transient_line(op: u64, cause: &str, attempt: u32, max: u32, wait: Option<std::time::Duration>) -> String {
     let next = wait.map_or_else(|| "giving up".to_owned(), |w| format!("retrying in {} s", w.as_secs()));
-    format!("[op {op}] chain: transient failure ({cause}), attempt {attempt}/{max}, {next}")
+    format!("[op {}] chain: transient failure ({cause}), attempt {attempt}/{max}, {next}", types::OpLabel(op))
 }
 
 /// Typed `data` of a remote error; unintelligible `data` is ignored (`.ok()`, see protocol.rs).
@@ -124,12 +133,20 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Calls the sidecar with the shared policy. With `ratchet`, `call` receives the stored `minLeafCount` and, with
     /// the `behind` streak at its cap, no call is made (`StaleState` until the user acts, see `ratchet`). A success does not reset
     /// the streak, so a `findBonos` succeeding between polls cannot bypass it.
-    pub(crate) async fn call_sidecar<T, F, Fut>(&self, ratchet: bool, mut call: F) -> Result<T>
+    pub(crate) async fn call_sidecar<T, F, Fut>(&self, ratchet: bool, call: F) -> Result<T>
     where
         F: FnMut(Option<u32>) -> Fut,
         Fut: Future<Output = std::result::Result<T, RpcError>>,
     {
-        let mut tries = Tries::default();
+        self.call_sidecar_with(ratchet, Tries::default(), call).await
+    }
+
+    /// [`Orchestrator::call_sidecar`] starting from `tries` (e.g. [`Tries::no_timeout_retries`]).
+    pub(crate) async fn call_sidecar_with<T, F, Fut>(&self, ratchet: bool, mut tries: Tries, mut call: F) -> Result<T>
+    where
+        F: FnMut(Option<u32>) -> Fut,
+        Fut: Future<Output = std::result::Result<T, RpcError>>,
+    {
         loop {
             let min = if ratchet { Some(self.ratchet().await?) } else { None };
             match call(min).await {
@@ -144,7 +161,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         match error {
             RpcError::Timeout => {
                 tries.timeouts += 1;
-                if tries.timeouts > self.d.config.retry.max_timeouts {
+                if tries.timeouts > tries.max_timeouts.unwrap_or(self.d.config.retry.max_timeouts) {
                     return Err(OrchError::MidnightUnavailable);
                 }
                 self.transient(tries, "timeout").await

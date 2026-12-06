@@ -97,7 +97,8 @@ if (Test-ProverUp) {
     $serverProver = (& docker.exe ps -a --filter "name=^$ServerProverName$" --format '{{.Names}}' 2>$null | Out-String).Trim()
     if ($serverProver) {
         Stop-With ('Este equipo aloja el servidor de NightMail, y NightMail usa aquí el generador de pruebas de ese servidor, que ahora ' +
-            'no está en marcha. Inícielo primero con los pasos habituales del servidor y vuelva a abrir NightMail.')
+            'no está en marcha. Basta con iniciar solo ese componente. En la carpeta del servidor (normalmente C:\nightmail-preprod) ejecute ' +
+            '  docker compose up -d proof-server  y vuelva a abrir NightMail.')
     }
 
     # 4. The proof server, only on 127.0.0.1. A container of ours with another image or address is made again (its

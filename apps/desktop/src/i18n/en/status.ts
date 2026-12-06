@@ -64,6 +64,11 @@ export default {
       recovering: stage('Looking for your vouchers on Midnight', 'Your recovery phrase is already saved and encrypted on this device.'),
     },
     bonoReady: stage('Voucher confirmed', null),
+    /** `walletSyncing` with its percentage, already written (`formatPercent`): "Syncing the wallet (42%)". */
+    walletSyncingAt: (percent: string): string => `Syncing the wallet (${percent})`,
+    /** The note of the wallet sync started on its own when the profile opens (not by a button). */
+    backgroundSyncNote:
+      'It syncs in the background from the moment the profile opens, so the wallet is ready when you pay. The first time can take a while.',
     unknown: stage('Under way', null),
   },
 

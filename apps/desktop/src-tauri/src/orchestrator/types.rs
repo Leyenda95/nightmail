@@ -129,7 +129,10 @@ pub enum Progress {
     BonoReady {
         n: u32,
     },
-    WalletSyncing,
+    /// Syncing the wallet: how far it is (0-100, that of the part furthest behind), once the sidecar knows.
+    WalletSyncing {
+        percent: Option<u8>,
+    },
     RegisteringDust,
     Paying,
     Proving,
@@ -169,6 +172,9 @@ pub struct ProgressEvent {
 pub enum OrchEvent {
     Progress(ProgressEvent),
     PendingChanged,
+    /// The operation with this id ended. Sent by the app (not the orchestrator) for its background operations, whose
+    /// end the UI does not see otherwise; on the same channel as their progress, so it arrives after all of it.
+    Ended(u64),
 }
 
 /// The current operation: its id and when it started (for the elapsed time in the log).
@@ -200,6 +206,19 @@ pub async fn logged<T, E: std::fmt::Debug>(
     result
 }
 
+/// Operation id of the app's background wallet sync at session open. The UI numbers its own operations from 1
+/// upwards and never reaches this one.
+pub const BACKGROUND_OP: u64 = u64::MAX;
+
+/// An operation id as the log writes it: [`BACKGROUND_OP`] as `background`, any other as its number.
+pub(crate) struct OpLabel(pub u64);
+
+impl std::fmt::Display for OpLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == BACKGROUND_OP { f.write_str("background") } else { write!(f, "{}", self.0) }
+    }
+}
+
 /// Id of the current operation (0 outside [`tracked`]).
 pub(crate) fn current_op() -> u64 {
     OP.try_with(|op| op.id).unwrap_or(0)
@@ -213,7 +232,7 @@ pub(crate) fn op_elapsed() -> Option<Duration> {
 /// Log line for a progress step: the stage (and, for some, a count), never personal data.
 pub(crate) fn progress_line(op: u64, progress: Progress, elapsed: Option<Duration>) -> String {
     match elapsed {
-        Some(elapsed) => format!("[op {op}] {progress:?} at {} ms", elapsed.as_millis()),
+        Some(elapsed) => format!("[op {}] {progress:?} at {} ms", OpLabel(op), elapsed.as_millis()),
         None => format!("[op -] {progress:?}"),
     }
 }
@@ -221,7 +240,7 @@ pub(crate) fn progress_line(op: u64, progress: Progress, elapsed: Option<Duratio
 /// Log line for the end of an operation.
 fn end_line<E: std::fmt::Debug>(kind: &str, op: u64, error: Option<&E>, elapsed: Duration) -> String {
     let outcome = error.map_or_else(|| "ok".to_owned(), |e| format!("{e:?}"));
-    format!("[op {op}] {kind} {outcome} in {} ms", elapsed.as_millis())
+    format!("[op {}] {kind} {outcome} in {} ms", OpLabel(op), elapsed.as_millis())
 }
 
 /// A slot, for the UI.
@@ -320,6 +339,13 @@ mod tests {
         assert_eq!(progress_line(3, Progress::Relaying, Some(Duration::from_millis(4200))), "[op 3] Relaying at 4200 ms");
         assert_eq!(progress_line(3, Progress::BonoReady { n: 2 }, Some(Duration::ZERO)), "[op 3] BonoReady { n: 2 } at 0 ms");
         assert_eq!(progress_line(0, Progress::Retrying, None), "[op -] Retrying");
+        // The app's background operation is named, not printed as its reserved number.
+        let syncing = Progress::WalletSyncing { percent: Some(7) };
+        let line = progress_line(BACKGROUND_OP, syncing, Some(Duration::ZERO));
+        assert_eq!(line, "[op background] WalletSyncing { percent: Some(7) } at 0 ms");
+        let ok: Option<&OrchError> = None;
+        let end = end_line("wallet_at_open", BACKGROUND_OP, ok, Duration::from_millis(5));
+        assert_eq!(end, "[op background] wallet_at_open ok in 5 ms");
         let ok: Option<&OrchError> = None;
         assert_eq!(end_line("free_plan", 5, ok, Duration::from_millis(31_250)), "[op 5] free_plan ok in 31250 ms");
         let failed = OrchError::RateLimited { retry_after_s: 60 };

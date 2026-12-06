@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use serde::{Deserialize, Serialize};
 
 use super::bonos::{BUY_JOURNAL_KIND, BonoInfo, METHOD_SHIELDED, journal_id};
-use super::chain::{call_problem, data_of, remote_error};
+use super::chain::{Tries, call_problem, data_of, remote_error};
 use super::ports::{Chain, Issuer, Relayer};
 use super::{BusyKind, DustClaim, DustSetup, OrchError, Orchestrator, Progress, Result};
 use crate::protocol::{
@@ -156,6 +156,8 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
                 *self.wallet_address.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened.unshielded_address);
                 Ok(())
             }
+            // The sidecar says so only once the wallet is really open (an open still in progress is waited for and
+            // answered with its result, and a close waits for it), so it is usable.
             Err(OrchError::Wallet { reason: WalletProblem::AlreadyOpen }) => Ok(()),
             Err(e) => Err(e),
         }
@@ -191,9 +193,21 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     }
 
     pub(super) async fn sync_wallet(&self) -> Result<WalletBalance> {
-        self.emit(Progress::WalletSyncing);
+        self.sync_wallet_from(Tries::default()).await
+    }
+
+    /// The background sync at session open ([`Orchestrator::check_dust`]): gives up at the first timeout, without
+    /// retrying (a cold sync can take up to `WALLET_SYNC` per call); the next unlock tries again. A foreground sync
+    /// keeps the usual retries.
+    pub(super) async fn sync_wallet_in_background(&self) -> Result<WalletBalance> {
+        self.sync_wallet_from(Tries::no_timeout_retries()).await
+    }
+
+    async fn sync_wallet_from(&self, tries: Tries) -> Result<WalletBalance> {
+        self.emit(Progress::WalletSyncing { percent: None });
         let chain = &self.d.chain;
-        self.call_sidecar(false, |_| chain.wallet_sync()).await
+        let on_progress = |percent| self.emit(Progress::WalletSyncing { percent });
+        self.call_sidecar_with(false, tries, |_| chain.wallet_sync(&on_progress)).await
     }
 
     /// Syncs (with the wallet already open) and registers NIGHT for DUST if there are no DUST coins (if the background

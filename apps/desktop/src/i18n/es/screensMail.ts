@@ -28,7 +28,7 @@ export default {
         'Si prefieres esperar, la app se cerrará sola al terminar.',
       ],
       payment: [
-        'Hay un pago o un plan en curso. Si cierras ahora, quedará sin terminar hasta que vuelvas a abrir NightMail, que lo retomará.',
+        'Hay un pago o un plan en curso. Si cierras ahora, quedará sin terminar. Al volver a abrir NightMail se comprobará si llegó a completarse, y si no, tendrás que repetirlo.',
         'Es más seguro esperar. La app se cerrará sola al terminar.',
       ],
       stay: 'Seguir esperando',

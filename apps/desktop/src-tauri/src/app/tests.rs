@@ -554,7 +554,7 @@ async fn wait_until(done: impl Fn() -> bool) {
 }
 
 /// Like [`wait_until`], up to 10 s: for nominal waits of hundreds of ms on a loaded machine. It only extends the
-/// deadline; the tests' timing bounds are unchanged.
+/// deadline; the tests' timing bounds are unchanged. Past 10 s it fails the test, saying so.
 async fn wait_long(done: impl Fn() -> bool) {
     for _ in 0..500 {
         if done() {
@@ -562,6 +562,7 @@ async fn wait_long(done: impl Fn() -> bool) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    panic!("wait_long: the condition did not hold within 10 s");
 }
 
 /// A half-done alias in the store (as if the app had closed midway).
@@ -578,8 +579,10 @@ async fn half_done_alias(session: &Session) {
     session.store.with(move |s| s.insert_slot(&slot)).await.unwrap();
 }
 
+/// With nothing half-done, the `resume` turn at unlock does not call Midnight and reports no failure. (The wallet
+/// check at session open is apart: see `create_and_restore_start_the_wallet_check_and_say_nothing_without_midnight`.)
 #[tokio::test(flavor = "multi_thread")]
-async fn without_pending_work_unlock_does_not_start_midnight() {
+async fn without_pending_work_the_resume_turn_does_not_call_midnight() {
     let dir = private_tempdir();
     let (app, events) = make_app(dir.path());
     app.create_seed_now(secret("clave")).await.unwrap();
@@ -597,6 +600,189 @@ async fn without_pending_work_unlock_does_not_start_midnight() {
     session.resume_now();
     wait_until(|| events.lock().unwrap().iter().filter(|e| **e == empty).count() == 2).await;
     assert_eq!(events.lock().unwrap().iter().filter(|e| **e == empty).count(), 2, "'Retry now' with nothing to do");
+    app.shutdown().await;
+}
+
+fn background_sync_events(events: &StdMutex<Vec<AppEvent>>) -> Vec<AppEvent> {
+    let ours = |e: &&AppEvent| matches!(e, AppEvent::WalletBackgroundSync { .. } | AppEvent::WalletBackgroundSyncEnded);
+    events.lock().unwrap().iter().filter(ours).cloned().collect()
+}
+
+/// The wallet sync at session open has its own events for the UI, apart from the operations the UI starts: its
+/// percentage and its end. Its other stages are not shown; the other operations go through as before.
+#[test]
+fn the_wallet_sync_at_open_has_its_own_events() {
+    let ours = |progress| OrchEvent::Progress(ProgressEvent { op: BACKGROUND_OP, progress });
+    let syncing = |percent| Progress::WalletSyncing { percent };
+    assert_eq!(app_event(ours(syncing(None))), Some(AppEvent::WalletBackgroundSync { percent: None }));
+    assert_eq!(app_event(ours(syncing(Some(42)))), Some(AppEvent::WalletBackgroundSync { percent: Some(42) }));
+    assert_eq!(app_event(ours(Progress::Retrying)), None, "only logged");
+    assert_eq!(app_event(OrchEvent::Ended(BACKGROUND_OP)), Some(AppEvent::WalletBackgroundSyncEnded));
+    assert_eq!(app_event(OrchEvent::Ended(7)), None);
+    let user = ProgressEvent { op: 7, progress: syncing(Some(42)) };
+    assert_eq!(app_event(OrchEvent::Progress(user)), Some(AppEvent::Progress { event: user }));
+    assert_eq!(app_event(OrchEvent::PendingChanged), Some(AppEvent::PendingChanged));
+}
+
+/// A new or restored profile also starts the background wallet check (not only an unlock): here Midnight is asked
+/// for (a sidecar that cannot start), and without it nothing is said to the UI.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_and_restore_start_the_wallet_check_and_say_nothing_without_midnight() {
+    use crate::supervisor::{SidecarConfig, SidecarStatus};
+
+    let missing = SidecarConfig {
+        program: "/nonexistent/nightmail-no-node".into(),
+        args: vec![],
+        working_dir: std::env::temp_dir(),
+    };
+    let created = private_tempdir();
+    let (app, sidecar, events) = app_on_sidecar(created.path(), missing.clone());
+    let phrase = app.create_seed_now(secret("uno")).await.unwrap();
+    wait_until_async(|| async { sidecar.status().await != SidecarStatus::NotStarted }).await;
+    assert_eq!(sidecar.status().await, SidecarStatus::Down { failures: 1 }, "create asks for Midnight");
+    assert!(background_sync_events(&events).is_empty(), "without Midnight, silent");
+    app.shutdown().await;
+
+    let restored = private_tempdir();
+    let (app, sidecar, events) = app_on_sidecar(restored.path(), missing);
+    app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap();
+    wait_until_async(|| async { sidecar.status().await != SidecarStatus::NotStarted }).await;
+    assert_eq!(sidecar.status().await, SidecarStatus::Down { failures: 1 }, "restore asks for Midnight");
+    assert!(background_sync_events(&events).is_empty(), "without Midnight, silent");
+    app.shutdown().await;
+}
+
+/// With Midnight available (the real sidecar), creating and restoring a profile start the background wallet sync and
+/// tell the UI. Every Midnight address is a closed local port: nothing leaves the machine and the wallet never syncs,
+/// so only the start is checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_and_restore_start_the_background_wallet_sync_with_midnight() {
+    use crate::supervisor::SidecarConfig;
+
+    let started = AppEvent::WalletBackgroundSync { percent: None };
+    let created = private_tempdir();
+    let (app, _, events) = app_on_sidecar(created.path(), SidecarConfig::dev());
+    let phrase = app.create_seed_now(secret("uno")).await.unwrap();
+    wait_for_sidecar(|| events.lock().unwrap().contains(&started)).await;
+    assert_eq!(background_sync_events(&events).first(), Some(&started), "a new profile");
+    app.shutdown().await;
+
+    let restored = private_tempdir();
+    let (app, _, events) = app_on_sidecar(restored.path(), SidecarConfig::dev());
+    app.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap();
+    wait_for_sidecar(|| events.lock().unwrap().contains(&started)).await;
+    assert_eq!(background_sync_events(&events).first(), Some(&started), "a restored profile");
+    app.shutdown().await;
+}
+
+/// Like [`wait_long`], up to 60 s: the start of the real sidecar (Node loading the Midnight SDK) is what the tests
+/// with Midnight wait for, and on a loaded machine it can take longer than 10 s. Only the deadline is longer; past it
+/// the test fails, saying so.
+async fn wait_for_sidecar(done: impl Fn() -> bool) {
+    for _ in 0..3000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("wait_for_sidecar: the condition did not hold within 60 s");
+}
+
+/// Locking while the background wallet sync runs (the real sidecar, whose Midnight never answers, so the sync is
+/// still running): nothing is busy, so the lock is not refused and does not ask, and the UI is told no end of the sync
+/// (it forgets the sync itself on lock, `clearSession` in `useCoreEvents.ts`).
+#[tokio::test(flavor = "multi_thread")]
+async fn locking_mid_background_sync_is_not_refused_and_sends_no_end() {
+    use crate::supervisor::SidecarConfig;
+
+    let dir = private_tempdir();
+    let (app, _, events) = app_on_sidecar(dir.path(), SidecarConfig::dev());
+    app.create_seed_now(secret("uno")).await.unwrap();
+    let started = AppEvent::WalletBackgroundSync { percent: None };
+    wait_for_sidecar(|| events.lock().unwrap().contains(&started)).await;
+    assert_eq!(background_sync_events(&events), vec![started], "still running");
+    assert_eq!((app.busy_kind(), app.session_busy()), (None, false), "the exit does not ask either");
+    tokio::time::timeout(std::time::Duration::from_secs(30), app.lock()).await.expect("not stuck").unwrap();
+    assert!(!app.status().await.unlocked);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!events.lock().unwrap().contains(&AppEvent::WalletBackgroundSyncEnded), "no end on lock");
+    app.shutdown().await;
+}
+
+/// App on the local network (with contract and issuer key, so the orchestrator can start) on this sidecar, whose
+/// Midnight addresses are all a closed local port.
+fn app_on_sidecar(
+    dir: &std::path::Path,
+    launch: crate::supervisor::SidecarConfig,
+) -> (App, Arc<SidecarSupervisor>, Arc<StdMutex<Vec<AppEvent>>>) {
+    let env = |name: &str| match name {
+        "NIGHTMAIL_REGISTRY_ADDRESS" => Some(R.to_string()),
+        "NIGHTMAIL_ISSUER_RECEIPT_KEY" => Some(KEY.to_string()),
+        "NIGHTMAIL_API_URL" | "NIGHTMAIL_RELAYER_URL" | "NIGHTMAIL_ISSUER_URL" => Some(CLOSED.to_string()),
+        _ => None,
+    };
+    let config = AppConfig::new(Network::Undeployed, dir.to_path_buf(), env, None).unwrap();
+    let mut init = InitializeParams::new(config.network, false);
+    init.endpoints.proof_server = CLOSED.into();
+    init.endpoints.indexer = CLOSED.into();
+    init.endpoints.indexer_ws = CLOSED.replace("http:", "ws:");
+    init.endpoints.node = CLOSED.replace("http:", "ws:");
+    let sidecar = Arc::new(SidecarSupervisor::new(Ok(launch), init));
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let app = App::new(config, Arc::clone(&sidecar), transport, Arc::new(move |e| seen.lock().unwrap().push(e)));
+    (app, sidecar, events)
+}
+
+/// Like [`wait_long`], with an async condition.
+async fn wait_until_async<F: std::future::Future<Output = bool>>(done: impl Fn() -> F) {
+    for _ in 0..500 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("wait_until_async: the condition did not hold within 10 s");
+}
+
+/// The end of the background wallet sync reaches the UI even if the check panics, so its percentage does not stay
+/// on screen until the next lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_background_sync_says_it_ended_even_if_it_panics() {
+    let dir = private_tempdir();
+    let (app, events) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let panicked = tokio::spawn(async move {
+        let _ended = BackgroundSyncEnd(session);
+        panic!("a check that panics");
+    })
+    .await;
+    assert!(panicked.is_err_and(|e| e.is_panic()));
+    wait_long(|| events.lock().unwrap().contains(&AppEvent::WalletBackgroundSyncEnded)).await;
+    app.shutdown().await;
+}
+
+/// While the session is closing the end of the background sync is not sent (its task is aborted then, and the UI
+/// forgets the sync on lock); otherwise it is. Events reach the UI in order, so a single end means the first was not
+/// sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_background_sync_end_is_not_sent_while_the_session_closes() {
+    let dir = private_tempdir();
+    let (app, events) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let ended = |events: &StdMutex<Vec<AppEvent>>| {
+        events.lock().unwrap().iter().filter(|e| **e == AppEvent::WalletBackgroundSyncEnded).count()
+    };
+    session.stop.send_replace(true);
+    drop(BackgroundSyncEnd(Arc::clone(&session)));
+    session.stop.send_replace(false);
+    drop(BackgroundSyncEnd(Arc::clone(&session)));
+    wait_long(|| ended(&events) > 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(ended(&events), 1, "only the one dropped outside a close");
     app.shutdown().await;
 }
 
@@ -949,10 +1135,15 @@ async fn closing_anyway_still_closes_the_session() {
     let (app, _) = make_app(dir.path());
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
-    assert_eq!(app.busy_kind(), None);
-    app.shutdown_with(WalletClose::BySidecar).await;
+    let in_flight = session.enter().unwrap(); // an operation still running when the user closes anyway
+    assert_eq!(app.lock().await.unwrap_err(), AppError::Core(CoreError::SessionBusy), "locking would refuse");
+    tokio::time::timeout(std::time::Duration::from_secs(10), app.shutdown_with(WalletClose::BySidecar))
+        .await
+        .expect("closing does not wait for the operation");
     assert!(!app.status().await.unlocked);
     assert_eq!(session.plan().await.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
+    drop(in_flight);
+    assert_eq!(session.free_plan(1).await.unwrap_err(), AppError::Core(CoreError::NotUnlocked), "still closed");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -62,7 +62,11 @@ pub trait Chain: Send + Sync {
     fn head(&self) -> impl Future<Output = Result<ChainHead, RpcError>> + Send;
     fn wallet_open(&self, p: &WalletOpenParams) -> impl Future<Output = Result<WalletOpenResult, RpcError>> + Send;
     fn wallet_close(&self) -> impl Future<Output = Result<(), RpcError>> + Send;
-    fn wallet_sync(&self) -> impl Future<Output = Result<WalletBalance, RpcError>> + Send;
+    /// `wallet.sync`: `on_progress` gets each sync percentage the sidecar reports (`None`: not known yet).
+    fn wallet_sync(
+        &self,
+        on_progress: &(dyn Fn(Option<u8>) + Send + Sync),
+    ) -> impl Future<Output = Result<WalletBalance, RpcError>> + Send;
     fn wallet_register_dust(&self) -> impl Future<Output = Result<WalletRegisterDustResult, RpcError>> + Send;
     fn wallet_faucet(
         &self,

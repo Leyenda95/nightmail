@@ -22,7 +22,7 @@ test('exitAskTexts: a payment warns more and its button is the danger one', () =
   assert.deepEqual(exitAskTexts('payment'), {
     title: '¿Cerrar NightMail?',
     body: [
-      'Hay un pago o un plan en curso. Si cierras ahora, quedará sin terminar hasta que vuelvas a abrir NightMail, que lo retomará.',
+      'Hay un pago o un plan en curso. Si cierras ahora, quedará sin terminar. Al volver a abrir NightMail se comprobará si llegó a completarse, y si no, tendrás que repetirlo.',
       'Es más seguro esperar. La app se cerrará sola al terminar.',
     ],
     stay: 'Seguir esperando',

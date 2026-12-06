@@ -675,6 +675,11 @@ pub enum AppEvent {
     AddressesChanged,
     /// The background NIGHT-for-DUST registration finished: the wallet on screen is stale.
     WalletChanged,
+    /// The wallet sync started in the background when the session opened is running: `percent` (0-100) once the
+    /// sidecar knows it. Apart from the operations the UI starts (`Progress`).
+    WalletBackgroundSync { percent: Option<u8> },
+    /// That background sync ended (synced or failed): nothing of it is shown any more.
+    WalletBackgroundSyncEnded,
 }
 
 #[cfg(test)]

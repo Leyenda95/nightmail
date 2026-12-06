@@ -21,7 +21,7 @@ import {
   offerTestNight, type NightRequest,
 } from '../src/payment.ts';
 import { buildSrcDoc, cidImage, isAllowedImageSrc, isCidSrc, isRiskyCss, READER_CSP } from '../src/srcdoc.ts';
-import { progressParts } from '../src/progress.ts';
+import { backgroundSyncParts, progressParts } from '../src/progress.ts';
 import { prefs } from '../src/prefs.ts';
 
 test('errorParts: what happened, what is still safe and what you can do, in that order', () => {
@@ -583,7 +583,7 @@ const STAGES: Progress[] = [
   { stage: 'waitingIssuer' },
   { stage: 'waitingInclusion' },
   { stage: 'bonoReady', n: 2 },
-  { stage: 'walletSyncing' },
+  { stage: 'walletSyncing', percent: null },
   { stage: 'registeringDust' },
   { stage: 'paying' },
   { stage: 'proving' },
@@ -627,6 +627,28 @@ test('progress: texts of the stages with data and of the slow ones', () => {
   assert.equal(progressParts({ stage: 'recovering', n: 64 }).stage, 'Buscando tus bonos en Midnight');
   assert.match(progressParts({ stage: 'recovering', n: 64 }).note!, /frase semilla/);
   assert.equal(progressParts({ stage: 'addressReady' }).note, null);
+  // The wallet sync shows the sidecar's percentage once it is known, with the same note.
+  assert.deepEqual(progressParts({ stage: 'walletSyncing', percent: null }), {
+    stage: 'Sincronizando la cartera',
+    note: 'La primera vez puede tardar.',
+  });
+  assert.deepEqual(progressParts({ stage: 'walletSyncing', percent: 42 }), {
+    stage: 'Sincronizando la cartera (42 %)',
+    note: 'La primera vez puede tardar.',
+  });
+  assert.equal(progressParts({ stage: 'walletSyncing', percent: 0 }).stage, 'Sincronizando la cartera (0 %)');
+});
+
+test('progress: the background wallet sync has the same headline and says it runs on its own', () => {
+  assert.equal(backgroundSyncParts(null).stage, 'Sincronizando la cartera');
+  assert.equal(backgroundSyncParts(42).stage, 'Sincronizando la cartera (42 %)');
+  const { note } = backgroundSyncParts(42);
+  assert.equal(
+    note,
+    'Se sincroniza en segundo plano desde que se abre el perfil, para que la cartera esté lista al pagar. La primera vez puede tardar.',
+  );
+  assert.match(note!, /^[A-ZÁÉÍÓÚÑ].*\.$/, 'full sentences');
+  assert.doesNotMatch(note!, /;|\/\/|—/, 'no «;», «//» or «—» in app texts');
 });
 
 test('progress: the notes explain the wait without promising what the core does not guarantee', () => {

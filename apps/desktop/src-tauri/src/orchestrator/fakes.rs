@@ -182,6 +182,12 @@ pub struct World {
     pub register_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The next `wallet.sync` call waits for a permit from this semaphore (later ones do not wait).
     pub sync_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// The next `wallet.open` call waits for a permit from this semaphore (later ones do not wait).
+    pub open_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Errors for the next `wallet.sync` calls (after their progress and gate).
+    pub script_sync_errors: VecDeque<RpcError>,
+    /// Sync percentages every `wallet.sync` call reports before answering.
+    pub sync_percents: Vec<Option<u8>>,
     /// What each successful `registerDust` returned (`registered`).
     pub register_results: Vec<bool>,
     /// NIGHT and DUST coins the next `wallet.sync` calls show instead of `night` and `dust_coins`, as the SDK's
@@ -498,7 +504,11 @@ impl Chain for FakeChain {
     }
 
     async fn wallet_open(&self, _p: &WalletOpenParams) -> Result<WalletOpenResult, RpcError> {
-        let mut w = self.log("wallet.open");
+        let gate = self.log("wallet.open").open_gate.take();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let mut w = self.0.lock().unwrap();
         if let Some(e) = w.script_open.pop_front() {
             return Err(e);
         }
@@ -520,12 +530,21 @@ impl Chain for FakeChain {
         Ok(())
     }
 
-    async fn wallet_sync(&self) -> Result<WalletBalance, RpcError> {
-        let gate = self.log("wallet.sync").sync_gate.take();
+    async fn wallet_sync(&self, on_progress: &(dyn Fn(Option<u8>) + Send + Sync)) -> Result<WalletBalance, RpcError> {
+        let (gate, percents) = {
+            let mut w = self.log("wallet.sync");
+            (w.sync_gate.take(), w.sync_percents.clone())
+        };
+        for percent in percents {
+            on_progress(percent);
+        }
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
         }
         let mut w = self.0.lock().unwrap();
+        if let Some(e) = w.script_sync_errors.pop_front() {
+            return Err(e);
+        }
         let (night, unregistered, dust_coins) = match w.script_sync.pop_front() {
             Some((night, dust_coins)) => (night, w.unregistered_night.min(night), dust_coins),
             None => (w.night, w.unregistered_night, w.dust_coins),
@@ -761,12 +780,12 @@ impl Harness {
         self.progress_events().into_iter().map(|e| e.progress).collect()
     }
 
-    /// Progress events received (excluding `PendingChanged`).
+    /// Progress events received (excluding `PendingChanged` and `Ended`).
     pub fn progress_events(&mut self) -> Vec<super::ProgressEvent> {
         std::iter::from_fn(|| self.events.try_recv().ok())
             .filter_map(|e| match e {
                 super::OrchEvent::Progress(p) => Some(p),
-                super::OrchEvent::PendingChanged => None,
+                super::OrchEvent::PendingChanged | super::OrchEvent::Ended(_) => None,
             })
             .collect()
     }

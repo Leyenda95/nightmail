@@ -1,6 +1,6 @@
 //! Background registration of NIGHT for DUST, and the shared sidecar wallet.
 //!
-//! - As soon as a wallet read ([`Orchestrator::wallet_snapshot`], or [`Orchestrator::check_dust`] once at unlock)
+//! - As soon as a wallet read ([`Orchestrator::wallet_snapshot`], or [`Orchestrator::check_dust`] once per session)
 //!   sees unregistered NIGHT, the registration is claimed ([`DustClaim`]) and the app runs it in a task
 //!   ([`Orchestrator::setup_dust`]), so the first payment does not wait the ~15-30 min it takes to generate the DUST
 //!   for the registration fee.
@@ -200,10 +200,11 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok(self.call_sidecar(false, |_| chain.wallet_register_dust()).await?.registered)
     }
 
-    /// Background read (once at unlock): opens and syncs the wallet and claims the registration if due. Without
-    /// `bono_lock`: it does not hold up a payment or clash with `resume` (it shares the wallet like any use).
+    /// Background read (once per session, when it opens): opens and syncs the wallet and claims the registration if
+    /// due. Without `bono_lock`: it does not hold up a payment or clash with `resume` (it shares the wallet like any
+    /// use). Its sync gives up at the first timeout (`sync_wallet_in_background`).
     pub async fn check_dust(&self) -> Result<Option<DustClaim>> {
-        self.with_wallet(async { Ok(self.claim_dust_setup(&self.sync_wallet().await?)) }).await
+        self.with_wallet(async { Ok(self.claim_dust_setup(&self.sync_wallet_in_background().await?)) }).await
     }
 
     /// The claimed background registration: no retries (a failure waits for more NIGHT or an app restart), except once

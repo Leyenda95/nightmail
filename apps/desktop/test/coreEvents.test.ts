@@ -1,0 +1,58 @@
+// UI state of the background wallet sync and of locking: `node --test test/*.test.ts`.
+import './idioma-es.ts';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import type { AppEvent } from '../src/bindings/AppEvent.ts';
+import { IDLE_PASS } from '../src/pending.ts';
+import { INITIAL, reduce, withoutSession, type CoreState } from '../src/useCoreEvents.ts';
+
+const run = (events: AppEvent[], from: CoreState = INITIAL) => events.reduce(reduce, from);
+const sync = (percent: number | null): AppEvent => ({ kind: 'walletBackgroundSync', percent });
+const ended: AppEvent = { kind: 'walletBackgroundSyncEnded' };
+
+test('the background wallet sync: shown from its start, its percentage follows, its end clears it', () => {
+  assert.equal(INITIAL.walletSync, null);
+  const started = run([sync(null)]);
+  assert.deepEqual(started.walletSync, { percent: null }, 'shown from the start, before any percentage');
+  assert.deepEqual(run([sync(null), sync(12), sync(57)]).walletSync, { percent: 57 }, 'the latest percentage');
+  assert.equal(run([sync(null), sync(40), ended]).walletSync, null, 'its end clears it');
+  assert.equal(run([ended]).walletSync, null, 'an end without a start changes nothing');
+  assert.deepEqual(run([sync(null), ended, sync(3)]).walletSync, { percent: 3 }, 'a later one (next session) shows again');
+});
+
+test('the background wallet sync is not an operation: it never reaches the per-operation progress', () => {
+  const state = run([sync(null), sync(80), ended]);
+  assert.deepEqual(state.progress, {}, 'no operation card shows it as its own progress');
+  // The other state is untouched too.
+  assert.deepEqual({ ...state, walletSync: null }, INITIAL);
+  // An operation's own sync still goes through `progress`, apart from the background one.
+  const op: AppEvent = { kind: 'progress', event: { op: 7, progress: { stage: 'walletSyncing', percent: 20 } } };
+  const both = run([sync(50), op]);
+  assert.deepEqual(both.progress, { 7: { stage: 'walletSyncing', percent: 20 } });
+  assert.deepEqual(both.walletSync, { percent: 50 });
+});
+
+test('only the wallet card shows the background sync', () => {
+  const dir = new URL('../src/screens/', import.meta.url);
+  const users = readdirSync(dir)
+    .filter((f) => f.endsWith('.tsx'))
+    .filter((f) => /<BackgroundWalletSync\b/.test(readFileSync(new URL(f, dir), 'utf8')));
+  assert.deepEqual(users, ['WalletSection.tsx']);
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(!/<BackgroundWalletSync\b|walletSync/.test(app), 'App.tsx does not show it');
+});
+
+test('locking forgets the background sync (its end never arrives) and the resume notice, nothing else', () => {
+  const failed: AppEvent = { kind: 'resumeFailed', error: { code: 'internal' } };
+  const before = run([sync(null), sync(33), { kind: 'resumeStarted' }, failed, { kind: 'walletChanged' }]);
+  assert.notEqual(before.walletSync, null);
+  assert.notEqual(before.resumeError, null);
+  const after = withoutSession(before);
+  assert.equal(after.walletSync, null, 'cleared on lock');
+  assert.deepEqual([after.resume, after.resumeError, after.resumePass], [null, null, IDLE_PASS]);
+  assert.equal(after.walletTick, before.walletTick, 'the rest stays');
+  assert.equal(withoutSession(INITIAL).walletSync, null, 'nothing running: still nothing');
+  // After the lock, the next session starts its own sync.
+  assert.deepEqual(reduce(after, sync(null)).walletSync, { percent: null });
+});

@@ -29,7 +29,7 @@ export default {
         "If you'd rather wait, the app will close on its own when it finishes.",
       ],
       payment: [
-        'A payment or a plan is under way. If you close now, it stays unfinished until you open NightMail again, and then it carries on.',
+        'A payment or a plan is under way. If you close now, it stays unfinished. When you open NightMail again it checks whether it went through, and if not, you will have to repeat it.',
         "It's safer to wait. The app will close on its own when it finishes.",
       ],
       stay: 'Keep waiting',

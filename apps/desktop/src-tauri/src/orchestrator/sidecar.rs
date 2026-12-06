@@ -10,7 +10,7 @@ use serde_json::json;
 use super::ports::Chain;
 use crate::protocol::{
     ChainHead, ContractFindBonosParams, ContractFindBonosResult, ContractHashesParams, ContractHashesResult,
-    ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult,
+    ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult, ProgressParams,
     WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams, WalletFaucetResult, WalletOpenParams,
     WalletOpenResult, WalletRegisterDustResult,
 };
@@ -26,6 +26,16 @@ const HEAD: Duration = Duration::from_secs(10);
 const FIND: Duration = Duration::from_secs(180);
 const PROVE: Duration = Duration::from_secs(600);
 const WALLET_LONG: Duration = Duration::from_secs(45 * 60);
+/// `wallet.open` on preprod searches for the ledger-v9 fork (up to 30 s), reads the chain and the saved state (up to
+/// 10 s more), all on a slow link at times: well past `SHORT`. A retry after a deadline is harmless (the sidecar answers
+/// it with the open in progress), but it should be rare.
+const WALLET_OPEN: Duration = Duration::from_secs(3 * 60);
+/// `wallet.close` first waits for an open still in progress (`WALLET_OPEN`), then for running work (up to 30 s) and the
+/// final save.
+const WALLET_CLOSE: Duration = Duration::from_secs(4 * 60);
+/// `wallet.sync` from cold (a new or restored profile, or state left far behind) catches up the whole chain: on
+/// preprod about 40 min for DUST plus about 8 for the shielded part. Room above that, so it does not hit the deadline.
+const WALLET_SYNC: Duration = Duration::from_secs(120 * 60);
 
 /// Where the JSON-RPC client comes from: the supervisor (the app) or an already connected client (tests, tools).
 enum Source {
@@ -101,15 +111,22 @@ impl Chain for SidecarChain {
     }
 
     async fn wallet_open(&self, p: &WalletOpenParams) -> Result<WalletOpenResult, RpcError> {
-        self.call("wallet.open", p, SHORT).await
+        self.call("wallet.open", p, WALLET_OPEN).await
     }
 
     async fn wallet_close(&self) -> Result<(), RpcError> {
-        self.call::<_, serde_json::Value>("wallet.close", &json!({}), SHORT).await.map(drop)
+        self.call::<_, serde_json::Value>("wallet.close", &json!({}), WALLET_CLOSE).await.map(drop)
     }
 
-    async fn wallet_sync(&self) -> Result<WalletBalance, RpcError> {
-        self.call("wallet.sync", &json!({}), WALLET_LONG).await
+    async fn wallet_sync(&self, on_progress: &(dyn Fn(Option<u8>) + Send + Sync)) -> Result<WalletBalance, RpcError> {
+        let forward = |params: &serde_json::Value| {
+            if let Ok(p) = serde_json::from_value::<ProgressParams>(params.clone())
+                && p.stage == "syncing"
+            {
+                on_progress(p.percent.map(|percent| percent.min(100)));
+            }
+        };
+        self.client().await?.call_observing("wallet.sync", &json!({}), WALLET_SYNC, &forward).await
     }
 
     async fn wallet_register_dust(&self) -> Result<WalletRegisterDustResult, RpcError> {
@@ -207,7 +224,7 @@ mod tests {
         let open =
             WalletOpenParams { seed: SecretHex::new("01"), state_key: SecretHex::new("02"), state_dir: "/x".into() };
         assert!(!chain.wallet_open(&open).await.unwrap().state_discarded);
-        assert_eq!(chain.wallet_sync().await.unwrap().dust_coins, 1);
+        assert_eq!(chain.wallet_sync(&|_| {}).await.unwrap().dust_coins, 1);
         assert!(chain.wallet_register_dust().await.unwrap().registered);
         let faucet = WalletFaucetParams { token_address: "t".into(), amount: "1".into() };
         assert_eq!(chain.wallet_faucet(&faucet).await.unwrap().tx_id, "00");

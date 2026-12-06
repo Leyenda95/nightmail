@@ -58,6 +58,11 @@ export default {
       recovering: stage('Buscando tus bonos en Midnight', 'Tu frase semilla ya está guardada y cifrada en este dispositivo.'),
     },
     bonoReady: stage('Bono confirmado', null),
+    /** `walletSyncing` with its percentage, already written (`formatPercent`): «Sincronizando la cartera (42 %)». */
+    walletSyncingAt: (percent: string): string => `Sincronizando la cartera (${percent})`,
+    /** The note of the wallet sync started on its own when the profile opens (not by a button). */
+    backgroundSyncNote:
+      'Se sincroniza en segundo plano desde que se abre el perfil, para que la cartera esté lista al pagar. La primera vez puede tardar.',
     unknown: stage('En marcha', null),
   },
 

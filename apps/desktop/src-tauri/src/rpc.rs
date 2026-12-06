@@ -103,8 +103,6 @@ pub struct RpcClient {
     tx: Mutex<Option<mpsc::Sender<Line>>>,
     pending: Pending,
     next_id: AtomicU32,
-    // Only used by tests for now.
-    #[allow(dead_code)]
     notifications: broadcast::Sender<Notification>,
 }
 
@@ -181,7 +179,7 @@ impl RpcClient {
     }
 
     /// Subscription to sidecar notifications (progress, etc.).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn subscribe(&self) -> broadcast::Receiver<Notification> {
         self.notifications.subscribe()
     }
@@ -206,12 +204,44 @@ impl RpcClient {
         serde_json::from_value(value).map_err(|e| RpcError::BadResponse(e.to_string()))
     }
 
+    /// Typed call that also hands `on_progress` the params of each `progress` notification of this request (the
+    /// sidecar tags them with `requestId`), while it waits for the reply.
+    pub async fn call_observing<P, R>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+        on_progress: &(dyn Fn(&Value) + Send + Sync),
+    ) -> Result<R, RpcError>
+    where
+        P: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        let value = self.call_inner(method, params, timeout, Some(on_progress)).await?;
+        serde_json::from_value(value).map_err(|e| RpcError::BadResponse(e.to_string()))
+    }
+
     pub async fn call_value<P>(&self, method: &str, params: &P, timeout: Duration) -> Result<Value, RpcError>
+    where
+        P: Serialize + ?Sized,
+    {
+        self.call_inner(method, params, timeout, None).await
+    }
+
+    async fn call_inner<P>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+        on_progress: Option<&(dyn Fn(&Value) + Send + Sync)>,
+    ) -> Result<Value, RpcError>
     where
         P: Serialize + ?Sized,
     {
         let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // Subscribed before sending, so no notification of this request is missed.
+        let notes = on_progress.map(|f| (f, self.notifications.subscribe()));
         let (reply_tx, reply_rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().unwrap();
@@ -230,7 +260,26 @@ impl RpcClient {
         // Sent: if dropped without a response (deadline or dropped future), ask the sidecar to abandon it.
         let cancel = CancelGuard { tx: Some(tx), id };
 
-        match tokio::time::timeout_at(deadline, reply_rx).await {
+        let wait = tokio::time::timeout_at(deadline, reply_rx);
+        let outcome = match notes {
+            None => wait.await,
+            Some((on_progress, mut notes)) => {
+                tokio::pin!(wait);
+                let mut listening = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        outcome = &mut wait => break outcome,
+                        note = notes.recv(), if listening => match note {
+                            Ok(note) if is_progress_of(&note, id) => on_progress(&note.params),
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => listening = false,
+                        },
+                    }
+                }
+            }
+        };
+        match outcome {
             Ok(Ok(reply)) => {
                 cancel.answered();
                 reply
@@ -242,6 +291,11 @@ impl RpcClient {
             Err(_) => Err(RpcError::Timeout),
         }
     }
+}
+
+/// A `progress` notification about request `id`.
+fn is_progress_of(note: &Notification, id: u32) -> bool {
+    note.method == "progress" && note.params.get("requestId").and_then(Value::as_u64) == Some(u64::from(id))
 }
 
 fn encode_line(msg: &Value) -> Result<Line, RpcError> {
@@ -529,6 +583,33 @@ mod tests {
         let n = tokio::time::timeout(T, sub.recv()).await.unwrap().unwrap();
         assert_eq!(n.method, "progress");
         assert_eq!(n.params["percent"], json!(50));
+    }
+
+    #[tokio::test]
+    async fn call_observing_hands_over_only_the_progress_of_its_own_request() {
+        let (client, mut peer_in, mut peer_out) = pair(RpcOptions::default(), 64 * 1024);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_progress = |params: &Value| seen.lock().unwrap().push(params["percent"].clone());
+        let params = json!({});
+        let call = client.call_observing::<_, Value>("wallet.sync", &params, T, &on_progress);
+        let responder = async {
+            let req = read_request(&mut peer_in).await;
+            let id = req["id"].as_u64().unwrap();
+            for note in [
+                json!({"jsonrpc":"2.0","method":"progress","params":{"requestId":id,"stage":"syncing","percent":null}}),
+                json!({"jsonrpc":"2.0","method":"progress","params":{"requestId":id + 1,"stage":"syncing","percent":99}}),
+                json!({"jsonrpc":"2.0","method":"other","params":{"requestId":id,"percent":98}}),
+                json!({"jsonrpc":"2.0","method":"progress","params":{"requestId":id,"stage":"syncing","percent":42}}),
+            ] {
+                reply(&mut peer_out, note).await;
+            }
+            // Let the notifications through before the reply (the reader handles lines in order).
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            reply(&mut peer_out, json!({"jsonrpc":"2.0","id":id,"result":{"synced":true}})).await;
+        };
+        let (res, _) = tokio::join!(call, responder);
+        assert_eq!(res.unwrap(), json!({"synced":true}));
+        assert_eq!(*seen.lock().unwrap(), vec![Value::Null, json!(42)]);
     }
 
     #[tokio::test]

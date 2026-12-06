@@ -9,4 +9,4 @@ import type { SyncView } from "./SyncView.ts";
 /**
  * Core-to-UI event (a single Tauri event channel, `nightmail`).
  */
-export type AppEvent = { "kind": "progress", event: ProgressEvent, } | { "kind": "synced", report: SyncView, } | { "kind": "resumeStarted" } | { "kind": "resumed", report: ResumeReport, } | { "kind": "resumeFailed", error: OrchError, } | { "kind": "recovered", report: RecoveryReport, } | { "kind": "recoverFailed", error: OrchError, } | { "kind": "exitDeferred", busy: BusyKind, } | { "kind": "pendingChanged" } | { "kind": "addressesChanged" } | { "kind": "walletChanged" };
+export type AppEvent = { "kind": "progress", event: ProgressEvent, } | { "kind": "synced", report: SyncView, } | { "kind": "resumeStarted" } | { "kind": "resumed", report: ResumeReport, } | { "kind": "resumeFailed", error: OrchError, } | { "kind": "recovered", report: RecoveryReport, } | { "kind": "recoverFailed", error: OrchError, } | { "kind": "exitDeferred", busy: BusyKind, } | { "kind": "pendingChanged" } | { "kind": "addressesChanged" } | { "kind": "walletChanged" } | { "kind": "walletBackgroundSync", percent: number | null, } | { "kind": "walletBackgroundSyncEnded" };
