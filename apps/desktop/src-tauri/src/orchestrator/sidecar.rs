@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -120,11 +122,22 @@ impl Chain for SidecarChain {
     }
 
     async fn wallet_sync(&self, on_progress: &(dyn Fn(Option<u8>) + Send + Sync)) -> Result<WalletBalance, RpcError> {
+        let diagnostic = SyncLog::new(Instant::now());
+        let forwarded = std::sync::Mutex::new(None);
         let forward = |params: &serde_json::Value| {
             if let Ok(p) = serde_json::from_value::<ProgressParams>(params.clone())
                 && p.stage == "syncing"
             {
-                on_progress(p.percent.map(|percent| percent.min(100)));
+                if let Some(line) = diagnostic.line(Instant::now(), &p) {
+                    log::info!("{line}");
+                }
+                // The sidecar repeats an unchanged percentage every 30 s (for the line above): not passed on again.
+                let percent = p.percent.map(|percent| percent.min(100));
+                let mut last = forwarded.lock().unwrap_or_else(|e| e.into_inner());
+                if *last != Some(percent) {
+                    *last = Some(percent);
+                    on_progress(percent);
+                }
             }
         };
         self.client().await?.call_observing("wallet.sync", &json!({}), WALLET_SYNC, &forward).await
@@ -143,6 +156,48 @@ impl Chain for SidecarChain {
         p: &WalletReleasePurchaseParams,
     ) -> Result<WalletReleasePurchaseResult, RpcError> {
         self.call("wallet.releasePurchase", p, SHORT).await
+    }
+}
+
+/// How often [`SyncLog`] logs a wallet sync that has not reached another 10 % step.
+const SYNC_LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// Diagnostic log of a wallet sync (`[wallet sync]` lines): the sidecar's event indices, the percentage and the time
+/// since the call started, at each 10 % step and every 30 s in between (the sidecar repeats its progress that often).
+/// Chain event indices only: no keys, addresses or balances.
+struct SyncLog {
+    started: Instant,
+    /// When the last line was logged and its 10 % step.
+    last: std::sync::Mutex<Option<(Instant, u8)>>,
+}
+
+impl SyncLog {
+    fn new(started: Instant) -> Self {
+        Self { started, last: std::sync::Mutex::new(None) }
+    }
+
+    /// The line to log for this progress at `now`, if one is due. Nothing while the percentage is not known yet.
+    fn line(&self, now: Instant, p: &ProgressParams) -> Option<String> {
+        let percent = p.percent?.min(100);
+        let step = percent / 10;
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        // A heartbeat may arrive a little before 30 s since the last line: a second of slack.
+        let due = match *last {
+            None => true,
+            Some((at, last_step)) => {
+                step != last_step || now.duration_since(at) + Duration::from_secs(1) >= SYNC_LOG_EVERY
+            }
+        };
+        if !due {
+            return None;
+        }
+        *last = Some((now, step));
+        let elapsed = now.duration_since(self.started).as_secs();
+        let indices = match (p.applied, p.highest) {
+            (Some(applied), Some(highest)) => format!(", applied {applied} of {highest}"),
+            _ => String::new(),
+        };
+        Some(format!("[wallet sync] {percent} %{indices}, {elapsed} s since it started"))
     }
 }
 
@@ -250,6 +305,38 @@ mod tests {
             "wallet.close",
         ];
         assert_eq!(methods, expected);
+    }
+
+    fn syncing(percent: Option<u8>, indices: Option<(u64, u64)>) -> ProgressParams {
+        ProgressParams {
+            request_id: 1,
+            stage: "syncing".into(),
+            percent,
+            expires_at: None,
+            applied: indices.map(|i| i.0),
+            highest: indices.map(|i| i.1),
+        }
+    }
+
+    /// The sync log: nothing before the percentage is known, then a line at each 10 % step and every 30 s.
+    #[test]
+    fn the_sync_log_writes_each_ten_percent_and_every_thirty_seconds() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let log = SyncLog::new(start);
+        assert_eq!(log.line(at(1), &syncing(None, None)), None);
+        let first = log.line(at(2), &syncing(Some(3), Some((30, 1000))));
+        assert_eq!(first.as_deref(), Some("[wallet sync] 3 %, applied 30 of 1000, 2 s since it started"));
+        assert_eq!(log.line(at(5), &syncing(Some(9), Some((90, 1000)))), None, "same 10 % step, too soon");
+        let step = log.line(at(6), &syncing(Some(10), Some((100, 1000))));
+        assert_eq!(step.as_deref(), Some("[wallet sync] 10 %, applied 100 of 1000, 6 s since it started"));
+        let crossed = log.line(at(20), &syncing(Some(55), Some((550, 1000))));
+        assert!(crossed.is_some_and(|l| l.contains("55 %")));
+        assert_eq!(log.line(at(40), &syncing(Some(55), Some((551, 1000)))), None);
+        let heartbeat = log.line(at(49), &syncing(Some(55), Some((560, 1000))));
+        assert_eq!(heartbeat.as_deref(), Some("[wallet sync] 55 %, applied 560 of 1000, 49 s since it started"));
+        let no_indices = log.line(at(90), &syncing(Some(99), None));
+        assert_eq!(no_indices.as_deref(), Some("[wallet sync] 99 %, 90 s since it started"));
     }
 
     #[test]

@@ -43,6 +43,28 @@ pub(super) fn raise(conn: &Connection, value: u32) -> Result<u32> {
     first(conn, sql, [value], |r| r.get(0))?.ok_or(StoreError::NotFound)
 }
 
+/// `meta` key: when this profile was restored here with its 24 words, in Unix seconds UTC (decimal text), rounded
+/// down to the minute. Written when the restored session opens, before anything is synced, and never on a created
+/// profile. The time is the mail server's (`GET /v1/time`, the same clock that stamps `received_at`), or the local
+/// clock if the server does not answer in time. Rounded down to the minute because the server rounds `received_at`
+/// down to the minute: mail arriving in the restore minute is stamped with that minute and must stay unread.
+/// Received mail stamped before it was already there before the restore, so it is stored as read
+/// ([`read_before_restore`]). Mail arriving later stays unread. It also tells the UI that the profile was restored
+/// (sent mail only lives on the device that sent it).
+pub const RESTORED_AT: &str = "app.restored-at";
+
+/// The restore moment ([`RESTORED_AT`]), if this profile was restored. A malformed value counts as none.
+pub(super) fn restored_at(conn: &Connection) -> Result<Option<i64>> {
+    let value: Option<Vec<u8>> = first(conn, "SELECT value FROM meta WHERE key = ?1", [RESTORED_AT], |r| r.get(0))?;
+    Ok(value.and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok()))
+}
+
+/// Whether a received mail that arrived at `received_at` is stored already read: only in a restored profile, and
+/// only if it arrived before the restore.
+pub(super) fn read_before_restore(conn: &Connection, received_at: i64) -> Result<bool> {
+    Ok(restored_at(conn)?.is_some_and(|at| received_at < at))
+}
+
 /// Closes a journal entry. `false` if it did not exist.
 pub(super) fn remove_journal_row(conn: &Connection, id: &str) -> Result<bool> {
     Ok(conn.execute("DELETE FROM journal WHERE id = ?1", [id])? == 1)
@@ -62,6 +84,18 @@ impl LocalStore {
 
     pub fn get_meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.query_opt("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+    }
+
+    /// Records that this profile was restored at `at` (Unix seconds UTC), stored rounded down to the minute:
+    /// [`RESTORED_AT`].
+    pub fn mark_restored(&self, at: i64) -> Result<()> {
+        let minute = at - at.rem_euclid(60);
+        self.set_meta(RESTORED_AT, minute.to_string().as_bytes())
+    }
+
+    /// When this profile was restored here, or `None` if it was created here.
+    pub fn restored_at(&self) -> Result<Option<i64>> {
+        restored_at(&self.conn())
     }
 
     /// Advances the sync cursor monotonically: if both values are numeric (server sequence numbers) and the new one

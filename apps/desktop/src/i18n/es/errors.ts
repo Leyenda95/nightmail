@@ -91,10 +91,12 @@ export default {
     storage: STORAGE,
     notFound: parts('No se ha encontrado ese mensaje.', null, 'Vuelve a la bandeja.'),
     invalidInput: parts('Ese dato no es válido o es demasiado largo.', null, 'Corrígelo y vuelve a intentarlo.'),
+    // Locking is never refused. Only opening another profile (the open one is still unlocked) or deleting a profile
+    // with an operation still in flight (the open one, or one finishing it in the background).
     sessionBusy: parts(
-      'Ahora no se puede bloquear: hay una operación en marcha.',
+      'Ahora no se puede hacer esto porque el perfil sigue abierto o tiene una operación en marcha.',
       null,
-      'Espera a que termine y vuelve a bloquear.',
+      'Inténtalo de nuevo en unos segundos.',
     ),
     profileChanged: parts(
       'Mientras tanto se ha abierto otro perfil.',

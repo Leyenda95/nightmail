@@ -54,7 +54,8 @@ pub enum CoreError {
     NotFound,
     /// Invalid argument (too long or malformed).
     InvalidInput,
-    /// Lock requested with an operation or payment in flight: wait for it to finish.
+    /// Opening another profile while this one is still unlocked or paying, or deleting the open profile while an
+    /// operation or payment is in flight. Locking is never refused.
     SessionBusy,
     /// Another profile was opened in this window while the open one was being deleted: nothing was deleted.
     ProfileChanged,

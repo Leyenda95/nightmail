@@ -466,9 +466,14 @@ impl MailSync {
     /// Stops the current round as soon as possible and returns once it has released the store (stored data is kept).
     /// With no round running it returns at once and does not affect the next one.
     pub async fn stop(&self) {
+        self.interrupt();
+        drop(self.round.lock().await);
+    }
+
+    /// Like [`MailSync::stop`] without waiting: the current round stops at its next safe point on its own.
+    pub fn interrupt(&self) {
         self.stop_generation.fetch_add(1, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
-        drop(self.round.lock().await);
     }
 
     /// Tests: takes the round, like one stuck on a blocking thread (which cannot be interrupted).

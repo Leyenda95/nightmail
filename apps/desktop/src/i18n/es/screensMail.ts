@@ -193,6 +193,11 @@ export default {
     count: (n: number): string => plural(n, { one: '1 mensaje', other: `${n} mensajes` }, 'es'),
     capped: (n: number): string => `Se ven los ${n} más recientes.`,
     empty: 'Aún no has enviado ningún mensaje.',
+    // When the profile was restored with its 24 words: this heading and then `emptyRestored`, instead of `empty`.
+    emptyRestoredTitle: 'No hay mensajes enviados en este dispositivo.',
+    emptyRestored:
+      'Los mensajes enviados solo se guardan en el dispositivo desde el que se enviaron. Al restaurar el perfil con ' +
+      'las 24 palabras no se recuperan.',
     refresh: 'Actualizar la lista',
     toSr: 'Para ',
     noSubject: '(sin asunto)',

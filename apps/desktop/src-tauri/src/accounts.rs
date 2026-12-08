@@ -194,6 +194,12 @@ impl Accounts {
         &self.current
     }
 
+    /// The account `current-account` names now (account 1 if it cannot be read), as [`Accounts::at_startup`] reads it:
+    /// after [`Accounts::choose`] or a deletion, the one about to open.
+    pub fn chosen(&self) -> AccountId {
+        read_current(&self.root)
+    }
+
     /// The folder of an account (never taken from the UI: ids are validated by [`AccountId::parse`]).
     pub fn dir(&self, id: &AccountId) -> PathBuf {
         match id {

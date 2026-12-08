@@ -3,8 +3,9 @@
 /**
  * Progress notification sidecar → core (`{"method":"progress","params":...}`, no `id`).
  * `contract.proveCall` stages, in order: `reading-state`, `building` and `proving` (no percentage).
- * `wallet.sync`: `syncing` (with percentage). `wallet.faucet`: the proveCall stages. `wallet.buyBono`: the proveCall
- * stages and `paying`, or `waiting-inclusion` (with `expiresAt`) while an earlier purchase of the same `id` may land.
+ * `wallet.sync`: `syncing` (with percentage, repeated every 30 s while it does not move). `wallet.faucet`: the
+ * proveCall stages. `wallet.buyBono`: the proveCall stages and `paying`, or `waiting-inclusion` (with `expiresAt`)
+ * while an earlier purchase of the same `id` may land.
  */
 export type ProgressParams = { 
 /**
@@ -18,4 +19,12 @@ percent: number | null,
 /**
  * `waiting-inclusion`: until when (Unix ms, block time) the purchase handed out earlier can still land.
  */
-expiresAt?: number, };
+expiresAt?: number, 
+/**
+ * `syncing`, once the percentage is known: the wallet's applied event index (only logged, as a diagnostic).
+ */
+applied?: number, 
+/**
+ * `syncing`, with `applied`: the highest event index relevant to the wallet (the percentage's 100).
+ */
+highest?: number, };

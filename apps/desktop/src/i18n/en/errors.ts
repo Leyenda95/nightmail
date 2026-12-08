@@ -81,9 +81,9 @@ export default {
     notFound: parts("That message couldn't be found.", null, 'Go back to the inbox.'),
     invalidInput: parts("That value isn't valid or is too long.", null, 'Fix it and try again.'),
     sessionBusy: parts(
-      "NightMail can't be locked right now: an operation is under way.",
+      "This can't be done right now because the profile is still open or has an operation under way.",
       null,
-      'Wait for it to finish, then try locking again.',
+      'Try again in a few seconds.',
     ),
     profileChanged: parts('Another profile was opened in the meantime.', null, 'Try again from the profile list.'),
     recoveryPending: parts(

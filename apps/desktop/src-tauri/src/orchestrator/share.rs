@@ -5,7 +5,9 @@
 //!   it). Each use holds a [`WalletLease`]: the first opens the wallet and the last closes it. Opening and closing
 //!   happen under `gate`, so a close never pulls the wallet from under a use that just started.
 //! - A use dropped without going through `Orchestrator::leave_wallet` (task aborted on lock or exit) only decrements
-//!   the count without closing: closing the session then calls `Orchestrator::shutdown`, which closes the wallet.
+//!   the count without closing: closing the session then calls `Orchestrator::shutdown`, which closes the wallet. If
+//!   the user unlocks again before the session closes (it comes back as it was), the background sync at open runs
+//!   again and, as the last user, closes the wallet itself when it ends.
 //!   That task's sidecar call does not continue: dropping the call sends `$/cancel` (`rpc.rs`).
 
 use std::sync::Arc;

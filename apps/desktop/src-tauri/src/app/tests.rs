@@ -13,12 +13,12 @@ use crate::transport::TransportConfig;
 const R: &str = "0a739f66e79db0e112edf84dd6569ad674f2c60f6f116d72d2de37f14bf41587";
 const KEY: &str = "sha256:2fbf047edf2f486015d47830036fdf78399dee92327208228329e63403590892";
 
-fn secret(text: &str) -> Secret {
+pub(crate) fn secret(text: &str) -> Secret {
     Secret(Zeroizing::new(text.into()))
 }
 
 /// App on a temp directory, with the sidecar unavailable and events recorded.
-fn make_app(dir: &std::path::Path) -> (App, Arc<StdMutex<Vec<AppEvent>>>) {
+pub(crate) fn make_app(dir: &std::path::Path) -> (App, Arc<StdMutex<Vec<AppEvent>>>) {
     let events = Arc::new(StdMutex::new(Vec::new()));
     let seen = Arc::clone(&events);
     (build_app(dir, Arc::new(move |e| seen.lock().unwrap().push(e))), events)
@@ -188,7 +188,7 @@ async fn an_unpublished_preprod_profile_starts_the_real_sidecar_and_shows_no_ser
 
 
 /// Private (0700) temp directory, like the profile's.
-pub(super) fn private_tempdir() -> tempfile::TempDir {
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fsutil::ensure_private_dir(dir.path()).unwrap();
     dir
@@ -266,8 +266,8 @@ async fn change_password_needs_the_session_and_the_current_password() {
     app.shutdown().await;
 }
 
-/// Midway through a password change, locking answers `sessionBusy` and app exit waits for it: when `shutdown`
-/// returns the file is already the new one and no temp file is left.
+/// Midway through a password change, locking is instant and the session waits for the change before closing, and app
+/// exit waits for it: when `shutdown` returns the file is already the new one and no temp file is left.
 #[tokio::test(flavor = "multi_thread")]
 async fn lock_and_shutdown_respect_a_password_change_in_progress() {
     let dir = private_tempdir();
@@ -283,10 +283,12 @@ async fn lock_and_shutdown_respect_a_password_change_in_progress() {
         let app = Arc::clone(&app);
         async move { app.change_password(secret("contraseña"), secret("nueva")).await }
     });
-    while lock_usage(&session.usage).active == 0 {
+    while lock_usage(&session.usage).active.is_empty() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert_eq!(app.lock().await.unwrap_err(), AppError::Core(CoreError::SessionBusy));
+    app.lock().await.unwrap();
+    assert!(!app.status().await.unlocked);
+    assert!(app.closing_session().is_some(), "the session waits for the change before closing");
     drop(session);
     // Margin for the change to be queued (there is no await between counting the operation and asking for the turn).
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -499,13 +501,23 @@ async fn restore_leaves_recovery_pending_until_recover_succeeds() {
     let dir = private_tempdir();
     let (app, _) = make_app(dir.path());
     let phrase = app.create_seed_now(secret("uno")).await.unwrap();
+    // A created profile is not marked as restored.
+    assert!(!app.session().await.unwrap().restored().await.unwrap());
     app.shutdown().await;
 
     let clean = private_tempdir();
     let (restored, events) = make_app(clean.path());
+    let before = crate::orchestrator::ports::Env::now(&crate::orchestrator::ports::SystemEnv);
     restored.restore_seed(secret(&phrase.phrase), secret("dos")).await.unwrap();
     assert_eq!(restored.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: true });
     let session = restored.session().await.unwrap();
+    // Restored: marked with the restore moment, before any mail is synced (sent mail and the read marks of older mail
+    // depend on it).
+    assert!(session.restored().await.unwrap());
+    let at = session.store.with(|s| s.restored_at()).await.unwrap().unwrap();
+    // No mail server here: the local clock, rounded down to the minute.
+    assert_eq!(at % 60, 0);
+    assert!(at >= before - 60 && at <= before + 60, "{at} vs {before}");
     // Not restored: no plan or addresses (slots already used on chain must not be spent).
     let pending = AppError::Core(CoreError::RecoveryPending);
     assert_eq!(session.free_plan(1).await.unwrap_err(), pending);
@@ -515,6 +527,8 @@ async fn restore_leaves_recovery_pending_until_recover_succeeds() {
     // Unlocking again retries the restore (not `resume`).
     restored.lock().await.unwrap();
     restored.unlock(secret("dos")).await.unwrap();
+    // The mark is kept: unlocking does not change it.
+    assert_eq!(restored.session().await.unwrap().store.with(|s| s.restored_at()).await.unwrap(), Some(at));
     let seen = wait_event(&events, |e| matches!(e, AppEvent::RecoverFailed { .. })).await;
     assert!(seen.contains(&AppEvent::RecoverFailed { error: OrchError::MidnightUnavailable }), "{seen:?}");
     assert!(!seen.iter().any(|e| matches!(e, AppEvent::ResumeFailed { .. })));
@@ -712,7 +726,7 @@ async fn locking_mid_background_sync_is_not_refused_and_sends_no_end() {
 
 /// App on the local network (with contract and issuer key, so the orchestrator can start) on this sidecar, whose
 /// Midnight addresses are all a closed local port.
-fn app_on_sidecar(
+pub(crate) fn app_on_sidecar(
     dir: &std::path::Path,
     launch: crate::supervisor::SidecarConfig,
 ) -> (App, Arc<SidecarSupervisor>, Arc<StdMutex<Vec<AppEvent>>>) {
@@ -1108,23 +1122,331 @@ async fn a_request_found_at_the_start_of_a_turn_counts_as_asked() {
     app.shutdown().await;
 }
 
+/// Locking is instant even with operations in flight (the reads a sync round sets off): the app is locked at once, no
+/// operation gets in any more, and the session closes once those in flight end, its keys gone with it.
 #[tokio::test(flavor = "multi_thread")]
-async fn lock_refuses_with_an_operation_in_flight_and_a_closed_session_is_not_reused() {
+async fn lock_is_instant_with_operations_in_flight_and_a_locked_session_is_not_reused() {
     let dir = private_tempdir();
     let (app, _) = make_app(dir.path());
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
-    {
-        let _op = session.enter().unwrap();
-        assert_eq!(app.lock().await.unwrap_err(), AppError::Core(CoreError::SessionBusy));
-        assert!(app.status().await.unlocked);
-    }
-    assert!(!app.wallet_busy());
+    let keys = Arc::downgrade(&session.keys);
+    let reads = [session.enter("messages").unwrap(), session.enter("plan").unwrap()];
+    let started = Instant::now();
     app.lock().await.unwrap();
-    // A command that took the session before the lock no longer uses it.
+    assert!(started.elapsed() < Duration::from_millis(500), "not refused, not waited for: {:?}", started.elapsed());
+    assert!(!app.status().await.unlocked);
+    // A command that took the session before the lock no longer gets in.
     assert_eq!(session.plan().await.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
     assert_eq!(session.free_plan(1).await.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!lock_usage(&session.usage).closed, "still letting the operations in flight finish");
+    drop(reads);
+    tokio::time::timeout(Duration::from_secs(5), app.wait_closed()).await.expect("closes once they end");
+    assert!(lock_usage(&session.usage).closed);
+    drop(session);
+    assert!(eventually(|| keys.upgrade().is_none()).await, "the keys are gone");
     app.lock().await.unwrap(); // no session: nothing to do
+    app.shutdown().await;
+}
+
+/// An operation held in flight on `session` (for tests outside this module).
+pub(crate) fn in_flight<'a>(session: &'a Session, name: &'static str) -> OpGuard<'a> {
+    session.enter(name).unwrap()
+}
+
+/// A payment in flight in `app`'s open session, held as `pay_shielded` holds it (the operation and the wallet's payment
+/// lock, which needs a real sidecar), until the returned sender is used or dropped. Also returns whether that session's
+/// keys are gone (for tests outside this module).
+pub(crate) async fn payment_in_flight(
+    app: &App,
+) -> (tokio::sync::oneshot::Sender<()>, impl Fn() -> bool + Send + Sync + 'static) {
+    let session = app.session().await.unwrap();
+    let keys = Arc::downgrade(&session.keys);
+    let orch = session.orchestrator().await.expect("the dev sidecar answers its handshake");
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let (held, holding) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let paying = session.enter("pay_shielded").unwrap();
+        let payment = orch.bono_lock(BusyKind::Payment).unwrap();
+        let _ = held.send(());
+        let _ = ended.await;
+        drop((payment, paying));
+    });
+    holding.await.unwrap();
+    (end, move || keys.upgrade().is_none())
+}
+
+/// Sets a flag when dropped: shows that a task was aborted.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Once locked, nothing more reaches the UI from that session, through the real event forwarder (kept alive) or the
+/// sink, and the background work is stopped at once: a task spawned to be aborted on lock is dropped, and a read
+/// still running is dropped too. An unlock brings the session back and its events flow again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_session_says_nothing_and_drops_its_background_work() {
+    let dir = private_tempdir();
+    let (app, events) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let changed = || events.lock().unwrap().iter().filter(|e| matches!(e, AppEvent::PendingChanged)).count();
+    session.events.send(OrchEvent::PendingChanged).unwrap();
+    wait_until(|| changed() == 1).await;
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = DropFlag(Arc::clone(&aborted));
+    session.spawn(async move {
+        let _flag = flag;
+        std::future::pending::<()>().await;
+    });
+    let op = in_flight(&session, "send_mail");
+    let read = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.unless_locked(std::future::pending::<Result<()>>()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    app.lock().await.unwrap();
+    let dropped = tokio::time::timeout(Duration::from_secs(2), read).await.expect("dropped at once").unwrap();
+    assert_eq!(dropped.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
+    assert!(eventually(|| aborted.load(std::sync::atomic::Ordering::SeqCst)).await, "background task aborted");
+    // An operation finishing behind the lock screen tells the orchestrator's channel, and the forwarder is alive.
+    session.events.send(OrchEvent::PendingChanged).expect("the forwarder is kept");
+    (session.sink)(AppEvent::Synced { report: Default::default() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(changed(), 1, "nothing after the lock");
+    assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AppEvent::Synced { .. })));
+    // Back: the same session, and the same forwarder tells the UI again.
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(Arc::ptr_eq(&app.session().await.unwrap(), &session));
+    session.events.send(OrchEvent::PendingChanged).unwrap();
+    wait_until(|| changed() == 2).await;
+    drop(op);
+    app.shutdown().await;
+}
+
+/// Unlocking the same profile while its session is still finishing an operation does not wait: with the right
+/// password the same session comes back at once, the operation goes on, and it never closes behind the user's back.
+/// A wrong password changes nothing: the session keeps closing.
+#[tokio::test(flavor = "multi_thread")]
+async fn unlocking_while_the_session_closes_brings_it_back_at_once() {
+    let dir = private_tempdir();
+    let app = Arc::new(make_app(dir.path()).0);
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let op = in_flight(&session, "send_mail");
+    app.lock().await.unwrap();
+    assert_eq!(app.unlock(secret("mala")).await.unwrap_err(), AppError::Core(CoreError::WrongPassword));
+    assert!(app.previous_closing(), "still closing after a wrong password");
+    let started = Instant::now();
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(app.status().await.unlocked);
+    assert!(Arc::ptr_eq(&app.session().await.unwrap(), &session), "the same session, not a new one");
+    assert!(!app.previous_closing());
+    session.plan().await.unwrap();
+    drop(op);
+    tokio::time::sleep(WIND_DOWN_POLL * 5).await;
+    assert!(!lock_usage(&session.usage).closed, "the wind-down of the lock ended without closing");
+    assert!(!*session.done.borrow());
+    // A later lock closes it as usual.
+    app.lock().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), app.wait_closed()).await.unwrap();
+    assert!(lock_usage(&session.usage).closed);
+    app.shutdown().await;
+}
+
+/// An unlock and the wind-down deciding at the same moment: whichever takes the usage lock first wins and the other
+/// backs off, so the session either comes back or closes, never both. Both orders, deterministically.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wind_down_and_a_revive_never_both_win() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+
+    // The revive first (the operation still in flight): the wind-down then finds it back and closes nothing.
+    let session = app.session().await.unwrap();
+    let op = in_flight(&session, "send_mail");
+    app.lock().await.unwrap();
+    assert!(session.try_revive());
+    drop(op);
+    tokio::time::sleep(WIND_DOWN_POLL * 5).await;
+    assert!(!lock_usage(&session.usage).closed && !*session.done.borrow(), "revived: nothing closed");
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(Arc::ptr_eq(&app.session().await.unwrap(), &session), "the unlock brings the same one back");
+
+    // The wind-down first (nothing in flight, the close begins): no revive any more, the unlock opens a new session.
+    app.lock().await.unwrap();
+    assert!(eventually(|| lock_usage(&session.usage).closed).await);
+    assert!(!session.try_revive(), "a session closing for good does not come back");
+    app.unlock(secret("clave")).await.unwrap();
+    let new = app.session().await.unwrap();
+    assert!(!Arc::ptr_eq(&new, &session));
+    assert!(*session.done.borrow(), "the new one opened after the old one closed");
+    app.shutdown().await;
+}
+
+/// The `resume` loop survives a lock and a revive that both happen during one of its turns (the turn is held at the
+/// orchestrator's start): it does not end at its next wait, and its automatic retries go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_resume_loop_survives_a_lock_and_a_revive_during_its_turn() {
+    let dir = private_tempdir();
+    let (app, events) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    wait_until(|| !session.resume_state().running).await;
+    half_done_alias(&session).await;
+    // Something the user started keeps the locked session from closing before the unlock.
+    let op = in_flight(&session, "send_mail");
+    let held = session.starting.lock().await;
+    session.resume_now();
+    wait_until(|| events.lock().unwrap().contains(&AppEvent::ResumeStarted)).await;
+    app.lock().await.unwrap();
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(Arc::ptr_eq(&app.session().await.unwrap(), &session));
+    drop(held);
+    // The held turn and the one asked by the unlock fail (no Midnight); then the ladder's turns keep coming.
+    wait_long(|| resume_failures(&events) >= 4).await;
+    assert!(session.resume_state().running, "the loop is still alive");
+    drop(op);
+    app.shutdown().await;
+}
+
+/// If the session has already begun closing for good (here its stuck mail round holds the close), an unlock waits
+/// for it and opens a new one. Exit meanwhile wins: the waiting unlock opens nothing and no session outlives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlock_after_the_close_began_waits_and_exit_meanwhile_wins() {
+    let dir = private_tempdir();
+    let app = Arc::new(make_app(dir.path()).0);
+    app.create_seed_now(secret("clave")).await.unwrap();
+
+    let old = app.session().await.unwrap();
+    let round = old.sync.hold_round().await;
+    app.lock().await.unwrap();
+    assert!(eventually(|| lock_usage(&old.usage).closed).await, "nothing in flight: the close begins");
+    app.unlock(secret("clave")).await.unwrap();
+    let new = app.session().await.unwrap();
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(*old.done.borrow(), "opened only after the old session closed");
+    drop(round);
+    drop((old, new));
+
+    let old = app.session().await.unwrap();
+    let round = old.sync.hold_round().await;
+    app.lock().await.unwrap();
+    assert!(eventually(|| lock_usage(&old.usage).closed).await);
+    let unlocking = tokio::spawn({
+        let app = Arc::clone(&app);
+        async move { app.unlock(secret("clave")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    app.shutdown().await;
+    let answer = tokio::time::timeout(Duration::from_secs(10), unlocking).await.unwrap().unwrap();
+    assert_eq!(answer.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
+    assert!(!app.status().await.unlocked, "no session opened during the exit");
+    assert!(app.session.lock().await.is_none());
+    drop(round);
+    // A profile being created is refused the same way once the app is exiting.
+    assert_eq!(app.draft_seed().await.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
+}
+
+/// While a locked session finishes an operation, deleting the open profile is refused (`sessionBusy`, checked with
+/// `session_busy`) and the profile list can tell that opening another profile waits (`previous_closing`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_session_still_counts_as_busy_for_deleting_the_profile() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let op = in_flight(&session, "send_mail");
+    app.lock().await.unwrap();
+    assert!(app.session_busy() && app.previous_closing());
+    drop(op);
+    tokio::time::timeout(Duration::from_secs(5), app.wait_closed()).await.unwrap();
+    assert!(!app.session_busy() && !app.previous_closing());
+    app.shutdown().await;
+}
+
+/// Exit while a locked session is still finishing an operation closes it now (as exit does with an open session).
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_while_a_locked_session_closes_does_not_wait_for_it() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let in_flight = session.enter("send_mail").unwrap();
+    app.lock().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), app.shutdown()).await.expect("exit does not wait for the operation");
+    assert!(lock_usage(&session.usage).closed);
+    drop(in_flight);
+}
+
+/// Locking during a payment (the real sidecar, so the orchestrator starts; the payment holds the payment lock as
+/// `pay_shielded` does) returns at once. The payment goes on behind the lock screen, exit still asks about it, and
+/// once it ends the session closes and its keys are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn locking_during_a_payment_returns_at_once_and_closes_after_it() {
+    use crate::supervisor::SidecarConfig;
+
+    let dir = private_tempdir();
+    let (app, _, _) = app_on_sidecar(dir.path(), SidecarConfig::dev());
+    app.create_seed_now(secret("uno")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let keys = Arc::downgrade(&session.keys);
+    let orch = session.orchestrator().await.expect("the dev sidecar answers its handshake");
+    let paying = session.enter("pay_shielded").unwrap();
+    let payment = orch.bono_lock(BusyKind::Payment).unwrap();
+    let started = Instant::now();
+    app.lock().await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    assert!(!app.status().await.unlocked);
+    assert_eq!(app.busy_kind(), Some(BusyKind::Payment), "the exit still asks while the payment finishes");
+    assert!(app.session_busy());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!lock_usage(&session.usage).closed, "the payment is not cut off");
+    drop((payment, paying));
+    tokio::time::timeout(Duration::from_secs(30), app.wait_closed()).await.expect("closes once the payment ends");
+    assert!(lock_usage(&session.usage).closed);
+    assert_eq!(app.busy_kind(), None);
+    drop((orch, session));
+    assert!(eventually(|| keys.upgrade().is_none()).await, "the keys are gone");
+    app.shutdown().await;
+}
+
+/// Unlocking the same profile during a payment behind the lock screen (real sidecar, the payment lock held as
+/// `pay_shielded` does): the same session comes back at once with the payment still in progress, its events reach the
+/// UI again, and when the payment ends the session stays open and usable (no close behind the user's back).
+#[tokio::test(flavor = "multi_thread")]
+async fn unlocking_during_a_payment_brings_the_session_back_with_it() {
+    use crate::supervisor::SidecarConfig;
+
+    let dir = private_tempdir();
+    let (app, _, events) = app_on_sidecar(dir.path(), SidecarConfig::dev());
+    app.create_seed_now(secret("uno")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let orch = session.orchestrator().await.expect("the dev sidecar answers its handshake");
+    let paying = session.enter("pay_shielded").unwrap();
+    let payment = orch.bono_lock(BusyKind::Payment).unwrap();
+    app.lock().await.unwrap();
+    let started = Instant::now();
+    app.unlock(secret("uno")).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(Arc::ptr_eq(&app.session().await.unwrap(), &session), "the same session");
+    assert_eq!(app.busy_kind(), Some(BusyKind::Payment), "the payment is still in progress");
+    let changed = || events.lock().unwrap().iter().filter(|e| matches!(e, AppEvent::PendingChanged)).count();
+    session.events.send(OrchEvent::PendingChanged).unwrap();
+    wait_until(|| changed() == 1).await;
+    drop((payment, paying));
+    tokio::time::sleep(WIND_DOWN_POLL * 5).await;
+    assert!(!lock_usage(&session.usage).closed, "not closed once the payment ended");
+    assert_eq!(app.busy_kind(), None);
+    assert!(app.status().await.unlocked);
+    session.plan().await.unwrap();
+    drop(orch);
     app.shutdown().await;
 }
 
@@ -1136,8 +1458,8 @@ async fn closing_anyway_still_closes_the_session() {
     let (app, _) = make_app(dir.path());
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
-    let in_flight = session.enter().unwrap(); // an operation still running when the user closes anyway
-    assert_eq!(app.lock().await.unwrap_err(), AppError::Core(CoreError::SessionBusy), "locking would refuse");
+    let in_flight = session.enter("pay_shielded").unwrap(); // an operation still running when the user closes anyway
+    app.lock().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), app.shutdown_with(WalletClose::BySidecar))
         .await
         .expect("closing does not wait for the operation");
@@ -1303,7 +1625,9 @@ async fn shutdown_wipes_the_draft() {
     let (app, _) = make_app(dir.path());
     let draft = app.draft_seed().await.unwrap();
     app.shutdown().await;
-    assert_eq!(app.create_seed(draft.id, secret("clave")).await.unwrap_err(), AppError::Core(CoreError::NotFound));
+    assert!(app.draft().is_none(), "the words are wiped");
+    // And nothing can be saved any more: the app is exiting.
+    assert_eq!(app.create_seed(draft.id, secret("clave")).await.unwrap_err(), AppError::Core(CoreError::NotUnlocked));
     assert!(!dir.path().join(keys::SEED_FILE_NAME).exists());
 }
 
@@ -1342,7 +1666,7 @@ async fn inputs_are_bounded() {
 }
 
 /// A round that never releases the store (a long parse on a blocking thread cannot be interrupted) does not leave
-/// locking waiting forever: after `SYNC_STOP_WAIT` closing goes on.
+/// the session closing forever: after `SYNC_STOP_WAIT` closing goes on. The lock itself does not wait for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn lock_does_not_wait_forever_for_a_stuck_sync_round() {
     let dir = private_tempdir();
@@ -1352,9 +1676,11 @@ async fn lock_does_not_wait_forever_for_a_stuck_sync_round() {
     let round = session.sync.hold_round().await;
     let started = std::time::Instant::now();
     app.lock().await.unwrap();
+    assert!(started.elapsed() < SYNC_STOP_WAIT, "{:?}", started.elapsed());
+    assert!(!app.status().await.unlocked);
+    app.wait_closed().await;
     let waited = started.elapsed();
     assert!(waited >= SYNC_STOP_WAIT && waited < SYNC_STOP_WAIT + std::time::Duration::from_secs(5), "{waited:?}");
-    assert!(!app.status().await.unlocked);
     drop(round);
     app.shutdown().await;
 }

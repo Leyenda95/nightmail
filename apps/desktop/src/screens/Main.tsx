@@ -409,8 +409,8 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
 
   // "Bloquear" has no `disabled` (the button would lose focus): the guard is here, in a ref and not in `locking`,
   // which in a stale closure (two presses before repainting) would still be false.
-  // "Bloquear" and "Cerrar sesión" are the same lock and then show the account list. With a payment in flight the core
-  // refuses (`sessionBusy`) and its notice goes in the strip.
+  // "Bloquear" and "Cerrar sesión" are the same lock and then show the account list. The core never refuses it: what is
+  // still running (a payment, a send) finishes behind the lock screen, without notices.
   const lockingNow = useRef(false);
   async function lock() {
     if (lockingNow.current) return;

@@ -180,19 +180,22 @@ fn build_app(
 
 /// Shutdown waits while a wallet operation is in flight (`busy` says which kind): the UI is notified, asks whether to
 /// close now anyway (`commands::confirm_exit`), and otherwise the app exits once it finishes.
-fn exit_when_idle(handle: &AppHandle, core: Arc<App>, busy: BusyKind, finish: impl FnOnce() + Send + 'static) {
+fn exit_when_idle(handle: &AppHandle, busy: BusyKind, finish: impl FnOnce() + Send + 'static) {
     let _ = handle.emit(EVENT, AppEvent::ExitDeferred { busy });
+    let handle = handle.clone();
     tauri::async_runtime::spawn(async move {
-        while core.wallet_busy() {
+        // Any profile: the open one or one finishing in the background. Whatever the user chose meanwhile, as before:
+        // "close anyway" (`commands::confirm_exit`) exits by itself, and this keeps waiting for the wallet meanwhile.
+        while handle.state::<AppState>().wallet_busy().is_some() {
             tokio::time::sleep(EXIT_POLL).await;
         }
         finish();
     });
 }
 
-/// The core and what keeps it busy, unless the user already chose to close anyway (`AppState::busy_core`).
-fn busy_core(handle: &AppHandle) -> Option<(Arc<App>, BusyKind)> {
-    handle.state::<AppState>().busy_core()
+/// What keeps a wallet busy in any profile, unless the user already chose to close anyway (`AppState::busy_kind`).
+fn busy_kind(handle: &AppHandle) -> Option<BusyKind> {
+    handle.state::<AppState>().busy_kind()
 }
 
 /// The network the open account works on, as saved with it (`accounts::read_network`: missing, the local network for
@@ -276,7 +279,8 @@ fn sidecar_for(network: Option<Network>) -> SidecarSupervisor {
 /// Opens the account that `current-account` names under `root` (release builds have no profile folder yet): the
 /// accounts as they are now, a Midnight of its own (started lazily, warmed up in the background) and the app on that
 /// account, on the network saved with it ([`opening_network`]), with its folder locked. At startup and each time
-/// another account opens in the same window (`commands::reopen`). Also returns whether the profile list goes first (`accounts::take_show_accounts`).
+/// another account opens in the same window (`commands::open_chosen`). Also returns whether the profile list goes
+/// first (`accounts::take_show_accounts`).
 pub(crate) fn open_profile(handle: &AppHandle, root: Option<PathBuf>, lock_wait: Duration) -> (Profile, bool) {
     let accounts = root.map(Accounts::at_startup);
     let network = opening_network(accounts.as_ref(), available_networks);
@@ -339,11 +343,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event
-                && let Some((core, busy)) = busy_core(window.app_handle())
+                && let Some(busy) = busy_kind(window.app_handle())
             {
                 api.prevent_close();
                 let (handle, window) = (window.app_handle().clone(), window.clone());
-                exit_when_idle(&handle, core, busy, move || {
+                exit_when_idle(&handle, busy, move || {
                     let _ = window.close();
                 });
             }
@@ -385,6 +389,7 @@ pub fn run() {
             commands::get_sent,
             commands::delete_sent,
             commands::count_sent,
+            commands::profile_restored,
             commands::sync_now,
             commands::retry_stale,
             commands::resume_paused_slot,
@@ -414,10 +419,10 @@ pub fn run() {
 
     app.run(|handle, event| match event {
         RunEvent::ExitRequested { api, code, .. } => {
-            if let Some((core, busy)) = busy_core(handle) {
+            if let Some(busy) = busy_kind(handle) {
                 api.prevent_exit();
                 let exit = handle.clone();
-                exit_when_idle(handle, core, busy, move || exit.exit(code.unwrap_or(0)));
+                exit_when_idle(handle, busy, move || exit.exit(code.unwrap_or(0)));
             }
         }
         RunEvent::Exit => {

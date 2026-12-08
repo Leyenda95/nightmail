@@ -130,6 +130,9 @@ export default {
     nameLabel: (what: string): string => `Nombre del ${what}`,
     later: 'También puedes poner el nombre más tarde, en «Direcciones».',
     doneTitle: 'Restauración terminada',
+    sentNote:
+      'Los mensajes enviados no se recuperan con las 24 palabras. Solo se guardan en el dispositivo desde el que se ' +
+      'enviaron.',
     continue: 'Continuar',
     retry: 'Reintentar restauración',
     retrying: RETRYING,

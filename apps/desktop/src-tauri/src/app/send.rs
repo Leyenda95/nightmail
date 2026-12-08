@@ -221,7 +221,7 @@ impl Session {
         if body.0.len() > MAX_MAIL_LENGTH {
             return Err(SendError::MessageTooLarge.into());
         }
-        let _op = self.enter()?;
+        let _op = self.enter("send_mail")?;
         let id = tracked(op, self.outbox.send(self, &from, &to_text, &subject, body.0)).await?;
         self.sent_view(id).await
     }
@@ -229,14 +229,14 @@ impl Session {
     /// Delivers a message that is not `sent` again (same Message-ID and date) and returns its new state. Already
     /// sent, or the server asked to wait (`retryAt`): nothing goes out.
     pub async fn retry_sent(&self, id: i64) -> Result<SentView> {
-        let _op = self.enter()?;
+        let _op = self.enter("retry_sent")?;
         self.outbox.retry(self, id).await?;
         self.sent_view(id).await
     }
 
     pub async fn list_sent(&self, query: SentQuery) -> Result<Vec<SentView>> {
         let filter = query.filter()?;
-        let _op = self.enter()?;
+        let _op = self.enter("list_sent")?;
         let list = self.store.with(move |s| s.list_sent(&filter)).await?;
         Ok(list.iter().map(|summary| SentView::new(summary, self.outbox.retry_at(summary.id))).collect())
     }
@@ -244,12 +244,12 @@ impl Session {
     /// How many are listed for that address (`addrKey` in hex), or for all.
     pub async fn count_sent(&self, addr_key_hex: Option<String>) -> Result<u64> {
         let key = addr_key_hex.as_deref().map(addr_key).transpose()?;
-        let _op = self.enter()?;
+        let _op = self.enter("count_sent")?;
         Ok(self.store.with(move |s| s.count_sent(key.as_ref())).await?)
     }
 
     pub async fn get_sent(&self, id: i64) -> Result<SentDetail> {
-        let _op = self.enter()?;
+        let _op = self.enter("get_sent")?;
         let message = self.store.with(move |s| s.get_sent(id)).await?.ok_or(CoreError::NotFound)?;
         let summary = SentView::new(&message.summary, self.outbox.retry_at(id));
         Ok(SentDetail { summary, body: message.body.as_str().to_owned() })
@@ -257,7 +257,7 @@ impl Session {
 
     /// Deletes a sent message from this device for good.
     pub async fn delete_sent(&self, id: i64) -> Result<()> {
-        let _op = self.enter()?;
+        let _op = self.enter("delete_sent")?;
         Ok(self.outbox.delete(id).await?)
     }
 

@@ -54,10 +54,24 @@ try {
 
   $script = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'backup-copy.cjs') -Raw -Encoding UTF8
   $docker = Get-DockerExe
+  # Right after boot (a catch-up run of the task) the Docker engine may not be ready yet: wait for it, 30 tries 10 s apart (about 5 min or more).
+  $dockerReady = $false
+  $info = $null
+  for ($try = 0; $try -lt 30; $try++) {
+    $info = Invoke-Native -Exe $docker -Arguments @('info') -TimeoutSec 30
+    if ($info.Code -eq 0) { $dockerReady = $true; break }
+    if ($try -lt 29) { Start-Sleep -Seconds 10 }
+  }
+  if (-not $dockerReady) {
+    $why = ($info.Err.Trim() -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 3) -join ' | '
+    throw "Docker is not ready after 30 tries (~5 min or more): docker info exit $($info.Code): $why"
+  }
   # `docker run -v name:...` would create a missing volume empty: check they exist first.
   foreach ($volume in $ServerVolume, $OperatorVolume) {
-    if ((Invoke-Native -Exe $docker -Arguments @('volume', 'inspect', $volume) -TimeoutSec 60).Code -ne 0) {
-      throw "volume $volume not found (or Docker Desktop is not running)"
+    $v = Invoke-Native -Exe $docker -Arguments @('volume', 'inspect', $volume) -TimeoutSec 60
+    if ($v.Code -ne 0) {
+      $why = ($v.Err.Trim() -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 3) -join ' | '
+      throw "volume ${volume}: docker volume inspect exit $($v.Code): $why"
     }
   }
   # --network none: the container reaches nothing. :ro: it cannot change the volumes. --rm: it leaves nothing behind.

@@ -150,7 +150,8 @@ fn remove_unverified_copies(tx: &Transaction<'_>, key: &DedupKey, keep: Option<i
 
 impl LocalStore {
     /// Stores a received e2e mail (`m.raw` is its synthesised MIME) following the deduplication rules of this module,
-    /// in one transaction that also forgets its pending copy and its failed attempts. The address must exist.
+    /// in one transaction that also forgets its pending copy and its failed attempts. The address must exist. In a
+    /// restored profile, mail that arrived before the restore is stored as read ([`super::RESTORED_AT`]).
     pub fn insert_e2e_message(&self, m: &NewMessage, e2e: &E2eMeta) -> Result<E2eInsert> {
         self.insert_e2e(m, e2e, None)
     }
@@ -185,10 +186,12 @@ impl LocalStore {
                 return Ok(E2eInsert::Duplicate);
             }
             let replaced = if e2e.sender_verified() { remove_unverified_copies(tx, &key, None)? } else { 0 };
+            let is_read = super::cursors::read_before_restore(tx, m.received_at)?;
             tx.execute(
                 "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, from_addr, subject, sent_at,
-                   preview, e2e, sender_verified, sender_addr_key, sender_message_id, sender_date, sender_problem)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14)",
+                   preview, e2e, sender_verified, sender_addr_key, sender_message_id, sender_date, sender_problem,
+                   is_read)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     m.addr_key,
                     m.server_id,
@@ -203,7 +206,8 @@ impl LocalStore {
                     e2e.sender_addr_key,
                     e2e.sender_message_id,
                     sender_date,
-                    e2e.sender_problem.map(SenderProblem::code)
+                    e2e.sender_problem.map(SenderProblem::code),
+                    is_read
                 ],
             )?;
             let message_id = tx.last_insert_rowid();

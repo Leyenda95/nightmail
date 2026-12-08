@@ -98,6 +98,7 @@ fn main() {
         "get_sent",
         "delete_sent",
         "count_sent",
+        "profile_restored",
         "sync_now",
         "retry_stale",
         "resume_paused_slot",

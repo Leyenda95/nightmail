@@ -141,7 +141,8 @@ function fakeWallet(states: unknown[]) {
   const tracker = { unsubscribed: 0 };
   const wallet = {
     state: {
-      subscribe: (next: (s: unknown) => void) => {
+      subscribe: (observer: ((s: unknown) => void) | { next: (s: unknown) => void }) => {
+        const next = typeof observer === 'function' ? observer : observer.next;
         let stopped = false;
         (async () => {
           for (const s of states) {
@@ -182,12 +183,45 @@ test('waitForSync reports progress only when it changes and returns the synced s
   assert.equal(state as unknown, done);
   assert.deepEqual(sent.map((n) => n.params), [
     { requestId: 7, stage: 'syncing', percent: null },
-    { requestId: 7, stage: 'syncing', percent: 10 },
-    { requestId: 7, stage: 'syncing', percent: 50 },
+    { requestId: 7, stage: 'syncing', percent: 10, applied: 10, highest: 100 },
+    { requestId: 7, stage: 'syncing', percent: 50, applied: 50, highest: 100 },
   ]);
   assert.ok(sent.every((n) => n.method === 'progress'));
   await tick();
   assert.equal(tracker.unsubscribed, 1);
+});
+
+test('waitForSync repeats its last progress while the percentage does not move, and stops when synced', async () => {
+  let push: (s: unknown) => void = () => {};
+  const subscribe = (o: { next: (s: unknown) => void }) => ((push = o.next), { unsubscribe: () => {} });
+  const wallet = { state: { subscribe } };
+  const sent: Notification[] = [];
+  const waiting = waitForSync(wallet as unknown as Shielded, ctx(undefined, sent), 5);
+  push(unsynced(550n, 1000n));
+  await new Promise((r) => setTimeout(r, 30));
+  const repeats = sent.length;
+  assert.ok(repeats >= 3, `the heartbeat repeated the progress (${repeats})`);
+  assert.ok(sent.every((n) => JSON.stringify(n.params) === JSON.stringify(sent[0].params)));
+  assert.deepEqual(sent[0].params, { requestId: 7, stage: 'syncing', percent: 55, applied: 550, highest: 1000 });
+  push(synced());
+  await waiting;
+  const after = sent.length;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sent.length, after, 'no repeats once synced');
+});
+
+test('waitForSync rejects with the error of the state stream and stops repeating its progress', async () => {
+  let observer: { next: (s: unknown) => void; error: (e: unknown) => void } | undefined;
+  const wallet = { state: { subscribe: (o: typeof observer) => ((observer = o), { unsubscribe: () => {} }) } };
+  const sent: Notification[] = [];
+  const waiting = waitForSync(wallet as unknown as Shielded, ctx(undefined, sent), 5);
+  observer?.next(unsynced(1n, 10n));
+  const broken = new Error('stream');
+  observer?.error(broken);
+  await assert.rejects(waiting, (e) => e === broken);
+  const after = sent.length;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sent.length, after, 'no repeats after the error');
 });
 
 test('waitForSync cancelled gives CANCELLED and unsubscribes', async () => {

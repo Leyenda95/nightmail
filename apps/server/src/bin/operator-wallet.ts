@@ -25,6 +25,7 @@ import {
   balancesLine, hasSpendableDust, openOperatorWallet, registerNightForDust, waitForSync, walletConnected,
   type OperatorWallet,
 } from '../wallet/operatorWallet.ts';
+import { installWalletSyncLog } from '../wallet/syncLog.ts';
 import type { FacadeState } from '@midnightntwrk/wallet-sdk';
 
 const CHECK_EVERY_MS = 5 * 60_000;
@@ -60,6 +61,8 @@ try {
 }
 // Before anything else: no secret may reach stdout/stderr.
 installOutputRedaction(config.secrets);
+// The wallet SDK prints each failed sync pass (before retrying it) as a long stack: one [payer] WARN line instead.
+installWalletSyncLog(log.warn);
 
 /**
  * What to close on shutdown, in closing order: each resource is prepended when opened, so the API closes

@@ -35,6 +35,9 @@ interface SentList {
   messages: SentView[] | null;
   /** How many there are in all (the list brings the newest, up to the core's page). */
   total: number | null;
+  /** The profile was restored with its 24 words: an empty list says why (sent mail stays on the device that sent
+   * it). */
+  restored: boolean;
   error: string | null;
 }
 
@@ -42,14 +45,16 @@ interface SentList {
 function useSentList(reloadKey: number): SentList {
   const [messages, setMessages] = useState<SentView[] | null>(null);
   const [total, setTotal] = useState<number | null>(null);
+  const [restored, setRestored] = useState(false);
   const [failure, setFailure] = useState<{ error: unknown } | null>(null);
   useEffect(() => {
     let cancelled = false;
-    Promise.all([api.listSent({ offset: 0 }), api.countSent(null)])
-      .then(([list, count]) => {
+    Promise.all([api.listSent({ offset: 0 }), api.countSent(null), api.profileRestored()])
+      .then(([list, count, wasRestored]) => {
         if (cancelled) return;
         setMessages(list);
         setTotal(count);
+        setRestored(wasRestored);
         setFailure(null);
       })
       .catch((e: unknown) => {
@@ -59,7 +64,7 @@ function useSentList(reloadKey: number): SentList {
       cancelled = true;
     };
   }, [reloadKey]);
-  return { messages, total, error: failure === null ? null : describeError(failure.error) };
+  return { messages, total, restored, error: failure === null ? null : describeError(failure.error) };
 }
 
 /** The state with its icon and word (never the colour alone). */
@@ -146,7 +151,13 @@ function List({ list, openId, hidden, resizable, onOpen, onRefresh }: ListProps)
         </div>
       )}
       {capped && <p className="nm-lista__vacia">{words.capped(messages.length)}</p>}
-      {list.messages?.length === 0 && <p className="nm-lista__vacia">{words.empty}</p>}
+      {list.messages?.length === 0 && !list.restored && <p className="nm-lista__vacia">{words.empty}</p>}
+      {list.messages?.length === 0 && list.restored && (
+        <>
+          <p className="nm-lista__vacia">{words.emptyRestoredTitle}</p>
+          <p className="nm-lista__vacia">{words.emptyRestored}</p>
+        </>
+      )}
       <ul className="nm-msgs" tabIndex={messages.length > 0 ? 0 : undefined} data-nm-flechas="" onKeyDown={(e) => onRowKey(e, ids)}>
         {messages.map((m) => (
           <Row key={m.id} m={m} current={m.id === openId} onOpen={onOpen} />

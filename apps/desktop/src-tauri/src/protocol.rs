@@ -191,8 +191,9 @@ pub struct PingResult {
 
 /// Progress notification sidecar → core (`{"method":"progress","params":...}`, no `id`).
 /// `contract.proveCall` stages, in order: `reading-state`, `building` and `proving` (no percentage).
-/// `wallet.sync`: `syncing` (with percentage). `wallet.faucet`: the proveCall stages. `wallet.buyBono`: the proveCall
-/// stages and `paying`, or `waiting-inclusion` (with `expiresAt`) while an earlier purchase of the same `id` may land.
+/// `wallet.sync`: `syncing` (with percentage, repeated every 30 s while it does not move). `wallet.faucet`: the
+/// proveCall stages. `wallet.buyBono`: the proveCall stages and `paying`, or `waiting-inclusion` (with `expiresAt`)
+/// while an earlier purchase of the same `id` may land.
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -206,6 +207,14 @@ pub struct ProgressParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub expires_at: Option<u64>,
+    /// `syncing`, once the percentage is known: the wallet's applied event index (only logged, as a diagnostic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub applied: Option<u64>,
+    /// `syncing`, with `applied`: the highest event index relevant to the wallet (the percentage's 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub highest: Option<u64>,
 }
 
 /// Core → sidecar notification to abandon a request (`$/cancel`).

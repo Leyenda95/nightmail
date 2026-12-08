@@ -35,6 +35,7 @@ function RecoveryBody({ report, where, children }: BodyProps) {
           </Fragment>
         ))}
       </dl>
+      <p className="nm-suave">{s.sentNote}</p>
       {pending.map((slot, i) => (
         <section key={`${slot.n}/${slot.kind}/${slot.j}`} className="nm-tarjeta nm-tarjeta--hundida">
           <CardHeading className="nm-tarjeta__titulo">{s.missingName(slotKindName(slot))}</CardHeading>

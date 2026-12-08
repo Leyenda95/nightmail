@@ -4,6 +4,7 @@
 //! are never forwarded. Long operations take an `op` chosen by the UI, which their progress events carry (Tauri
 //! event `nightmail`, type `AppEvent`).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -26,7 +27,7 @@ use crate::rpc::RpcError;
 use crate::supervisor::{SidecarError, SidecarStatus, SidecarSupervisor};
 
 /// What belongs to the open profile. Replaced whole when another one opens in this same window (see
-/// [`AppState::profile`] and `reopen`).
+/// [`AppState::profile`] and `open_chosen`).
 pub struct Profile {
     /// Midnight for this profile: a sidecar of its own, so nothing of the previous profile (an open wallet, its keys)
     /// can reach the next one.
@@ -54,29 +55,148 @@ impl Profile {
         self.accounts.as_ref().ok_or(AppError::Core(CoreError::BadConfig))
     }
 
-    /// Accounts are only switched with the session locked, so never with a payment in flight. Without a core (account
-    /// in use by another window, incomplete settings) there is no session either.
+    /// Accounts are only switched with the session locked. A session locked a moment ago that is still finishing a
+    /// payment or a send does not hold the switch up: that profile is left to finish in the background ([`Parked`]).
+    /// Without a core (account in use by another window, incomplete settings) there is no session either. Once the app
+    /// is exiting, no other profile is chosen or opened.
     async fn ensure_locked(&self) -> Reply<()> {
-        if let Ok(core) = &self.app
-            && (core.wallet_busy() || core.status().await.unlocked)
-        {
-            return Err(AppError::Core(CoreError::SessionBusy));
+        if let Ok(core) = &self.app {
+            if core.is_ending() {
+                return Err(AppError::Core(CoreError::NotUnlocked));
+            }
+            if core.status().await.unlocked {
+                return Err(AppError::Core(CoreError::SessionBusy));
+            }
         }
         Ok(())
     }
 }
 
+/// How long exit waits for a parked profile that is being closed right then to release its files.
+const PARKED_EXIT_WAIT: Duration = Duration::from_secs(15);
+
+/// Profiles left in the background when the user moved to another one while their locked session was still finishing
+/// what the user started (a purchase, a send, a new address, a password change): each keeps its own core, Midnight
+/// and profile lock until that session has closed, and is then closed as any profile ([`close_profile`]). Nothing of
+/// it reaches the UI (a locked session is silent, and no command reaches it). Chosen again before that, it is taken
+/// back as it is, and unlocking it brings its session back. Several can wait at once.
+#[derive(Clone, Default)]
+pub struct Parked(Arc<std::sync::Mutex<ParkedState>>);
+
+#[derive(Default)]
+struct ParkedState {
+    /// Waiting for their session to close, with the task that closes them then.
+    waiting: Vec<(AccountId, Profile, tokio::task::JoinHandle<()>)>,
+    /// Being closed right now: their profile lock is released when the receiver says `true`.
+    closing: Vec<(AccountId, tokio::sync::watch::Receiver<bool>)>,
+}
+
+impl Parked {
+    fn state(&self) -> std::sync::MutexGuard<'_, ParkedState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Leaves `profile` (account `id`) in the background until its locked session has closed, then closes it.
+    fn park(&self, id: AccountId, profile: Profile) {
+        let core = profile.app.as_ref().ok().map(Arc::clone);
+        let (parked, key) = (self.clone(), id.clone());
+        let mut state = self.state();
+        let closer = tokio::spawn(async move {
+            if let Some(core) = core {
+                core.wait_closed().await;
+            }
+            parked.close(&key).await;
+        });
+        state.waiting.push((id, profile, closer));
+    }
+
+    /// Closes parked account `id` for good, unless it was taken back meanwhile.
+    async fn close(&self, id: &AccountId) {
+        let (released, receiver) = tokio::sync::watch::channel(false);
+        let profile = {
+            let mut state = self.state();
+            let Some(i) = state.waiting.iter().position(|(k, ..)| k == id) else { return };
+            let (_, profile, _closer) = state.waiting.swap_remove(i);
+            state.closing.push((id.clone(), receiver));
+            profile
+        };
+        close_profile(&profile).await;
+        drop(profile);
+        self.state().closing.retain(|(k, _)| k != id);
+        released.send_replace(true);
+        log::info!("[accounts] a profile left in the background has closed");
+    }
+
+    /// Takes parked account `id` back, as it is, to be the open profile. One being closed right then is waited for
+    /// (until its profile lock is released) and `None` is answered, as for any other: it opens anew.
+    async fn take(&self, id: &AccountId) -> Option<Profile> {
+        let pending = {
+            let mut state = self.state();
+            if let Some(i) = state.waiting.iter().position(|(k, ..)| k == id) {
+                let (_, profile, closer) = state.waiting.swap_remove(i);
+                closer.abort();
+                return Some(profile);
+            }
+            state.closing.iter().find(|(k, _)| k == id).map(|(_, receiver)| receiver.clone())
+        };
+        if let Some(mut released) = pending {
+            let _ = released.wait_for(|done| *done).await;
+        }
+        None
+    }
+
+    /// Is account `id` still finishing in the background (or being closed)?
+    fn holds(&self, id: &AccountId) -> bool {
+        let state = self.state();
+        state.waiting.iter().any(|(k, ..)| k == id) || state.closing.iter().any(|(k, _)| k == id)
+    }
+
+    /// What keeps a parked profile's wallet busy (a payment finishing in the background), if anything.
+    fn busy_kind(&self) -> Option<BusyKind> {
+        self.state().waiting.iter().find_map(|(_, profile, _)| profile.app.as_ref().ok().and_then(|c| c.busy_kind()))
+    }
+
+    /// On exit: every parked profile closes now, all at once (each closes its session as exit does, capped, then its
+    /// Midnight), and those being closed right then are waited for (capped).
+    async fn shutdown_all(&self, wallet: WalletClose) {
+        let (waiting, closing) = {
+            let mut state = self.state();
+            let closing: Vec<_> = state.closing.iter().map(|(_, receiver)| receiver.clone()).collect();
+            (std::mem::take(&mut state.waiting), closing)
+        };
+        let mut tasks = Vec::new();
+        for (_, profile, closer) in waiting {
+            closer.abort();
+            tasks.push(tokio::spawn(async move {
+                match &profile.app {
+                    Ok(core) => core.shutdown_with(wallet).await,
+                    Err(_) => profile.sidecar.shutdown().await,
+                }
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        for mut released in closing {
+            let _ = tokio::time::timeout(PARKED_EXIT_WAIT, released.wait_for(|done| *done)).await;
+        }
+    }
+}
+
 pub struct AppState {
-    /// The open profile. Every command holds it for reading while it runs, and opening another profile holds it for
-    /// writing: a switch waits for the commands in flight, and no command can reach the old profile once it starts.
-    /// Only a few slow checks that change nothing let go of it early (`sidecar_ping`, `server_ping`, the taskbar
-    /// badge).
+    /// The open profile. Short commands hold it for reading while they run, and opening another profile holds it for
+    /// writing: a switch waits for them, and none of them reaches the old profile once it starts. What the user starts
+    /// that may run for long only reads it to get the core ([`core`]): a switch does not wait for it, and if the
+    /// session is locked meanwhile it finishes on the old profile, in the background ([`Parked`]). A few slow checks
+    /// that change nothing let go of it early too (`sidecar_ping`, `server_ping`, the taskbar badge).
     profile: tokio::sync::RwLock<Profile>,
     /// The profile list goes first, once: on a cold start with a profile to choose, or after the open account was
     /// deleted (`take_show_accounts`).
     show_accounts: std::sync::atomic::AtomicBool,
     /// The user chose to close during a wallet operation (`confirm_exit`): exit no longer waits for it.
     exit_confirmed: std::sync::atomic::AtomicBool,
+    /// Profiles left finishing in the background ([`Parked`]).
+    parked: Parked,
 }
 
 impl AppState {
@@ -85,6 +205,7 @@ impl AppState {
             profile: tokio::sync::RwLock::new(profile),
             show_accounts: show_accounts.into(),
             exit_confirmed: false.into(),
+            parked: Parked::default(),
         }
     }
 
@@ -92,39 +213,57 @@ impl AppState {
         self.profile.read().await
     }
 
-    /// The core, and what keeps its wallet busy, while a wallet operation is in flight and the user has not chosen to
-    /// close anyway: exit then waits for it and the UI asks. Non-blocking: while another profile is being opened there
-    /// is no session, so no payment.
-    pub fn busy_core(&self) -> Option<(Arc<App>, BusyKind)> {
+    /// What keeps a wallet busy, in the open profile or in one finishing in the background ([`Parked`]), while the
+    /// user has not chosen to close anyway: exit then waits for it and the UI asks.
+    pub fn busy_kind(&self) -> Option<BusyKind> {
         if self.exit_confirmed.load(Ordering::SeqCst) {
             return None;
         }
-        let profile = self.profile.try_read().ok()?;
-        let core = profile.app.as_ref().ok()?;
-        core.busy_kind().map(|busy| (Arc::clone(core), busy))
+        self.wallet_busy()
     }
 
-    /// The user chose to close now, whatever is running ([`AppState::busy_core`] answers `None` from here on).
+    /// What keeps a wallet busy in any profile, whatever the user chose (an exit put off waits for this). Non-blocking:
+    /// while another profile is being opened, only the background ones are looked at, and the one being left is
+    /// already among them ([`move_to_chosen`]).
+    pub fn wallet_busy(&self) -> Option<BusyKind> {
+        let open = self.profile.try_read().ok().and_then(|p| p.app.as_ref().ok().and_then(|core| core.busy_kind()));
+        open.or_else(|| self.parked.busy_kind())
+    }
+
+    /// The user chose to close now, whatever is running ([`AppState::busy_kind`] answers `None` from here on).
     pub fn confirm_exit(&self) {
         self.exit_confirmed.store(true, Ordering::SeqCst);
     }
 
-    /// On exit: the open profile's core (session, then Midnight), or only Midnight without a core. Waits for a profile
-    /// being opened. If the user chose to close during a wallet operation, nothing waits for it
+    /// On exit: the open profile's core (session, then Midnight), or only Midnight without a core, and at the same
+    /// time every profile finishing in the background. A profile being opened is waited for first, so a profile that a
+    /// switch leaves in the background meanwhile is closed too (one is only left there while the profile is held for
+    /// writing). If the user chose to close during a wallet operation, nothing waits for it
     /// ([`WalletClose::BySidecar`]).
     pub async fn shutdown(&self) {
         let wallet =
             if self.exit_confirmed.load(Ordering::SeqCst) { WalletClose::BySidecar } else { WalletClose::Orderly };
         let profile = self.profile.read().await;
-        match &profile.app {
-            Ok(core) => core.shutdown_with(wallet).await,
-            Err(_) => profile.sidecar.shutdown().await,
-        }
+        let open = async {
+            match &profile.app {
+                Ok(core) => core.shutdown_with(wallet).await,
+                Err(_) => profile.sidecar.shutdown().await,
+            }
+        };
+        tokio::join!(open, self.parked.shutdown_all(wallet));
     }
 }
 
 type State<'a> = tauri::State<'a, AppState>;
 type Reply<T> = Result<T, AppError>;
+
+/// The open profile's core, without holding the profile: for what the user starts that may run for long (a payment, a
+/// send, a new address, a password change). Opening another profile does not wait for it: if the session is locked
+/// meanwhile, it finishes in the background on its own profile ([`Parked`]), and its answer only reaches the screen
+/// that asked, which is gone by then.
+async fn core(state: &AppState) -> Reply<Arc<App>> {
+    Ok(Arc::clone(state.profile().await.app()?))
+}
 
 #[derive(Serialize, TS, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "code")]
@@ -282,7 +421,7 @@ async fn mark_entered(profile: &Profile) {
 
 #[tauri::command]
 pub async fn recover(state: State<'_>, op: u64) -> Reply<RecoveryReport> {
-    state.profile().await.app()?.recover(op).await
+    core(&state).await?.recover(op).await
 }
 
 #[tauri::command]
@@ -292,7 +431,7 @@ pub async fn reveal_seed(state: State<'_>, password: Secret) -> Reply<SeedPhrase
 
 #[tauri::command]
 pub async fn change_password(state: State<'_>, current: Secret, new: Secret) -> Reply<()> {
-    state.profile().await.app()?.change_password(current, new).await
+    core(&state).await?.change_password(current, new).await
 }
 
 // ---------- Plan ----------
@@ -309,8 +448,7 @@ pub async fn get_price(state: State<'_>) -> Reply<String> {
 
 #[tauri::command]
 pub async fn get_free_plan(state: State<'_>, op: u64) -> Reply<BonoInfo> {
-    let profile = state.profile().await;
-    let session = profile.app()?.session().await?;
+    let session = core(&state).await?.session().await?;
     let result = session.free_plan(op).await;
     session.retry_later_if_payment_pending(&result).await;
     result
@@ -318,8 +456,7 @@ pub async fn get_free_plan(state: State<'_>, op: u64) -> Reply<BonoInfo> {
 
 #[tauri::command]
 pub async fn pay_fiat(state: State<'_>, op: u64) -> Reply<BonoInfo> {
-    let profile = state.profile().await;
-    let session = profile.app()?.session().await?;
+    let session = core(&state).await?.session().await?;
     let result = session.pay_fiat(op).await;
     session.retry_later_if_payment_pending(&result).await;
     result
@@ -327,8 +464,7 @@ pub async fn pay_fiat(state: State<'_>, op: u64) -> Reply<BonoInfo> {
 
 #[tauri::command]
 pub async fn pay_shielded(state: State<'_>, amount: String, op: u64) -> Reply<BonoInfo> {
-    let profile = state.profile().await;
-    let session = profile.app()?.session().await?;
+    let session = core(&state).await?.session().await?;
     let result = session.pay_shielded(amount, op).await;
     session.retry_later_if_payment_pending(&result).await;
     result
@@ -336,12 +472,12 @@ pub async fn pay_shielded(state: State<'_>, amount: String, op: u64) -> Reply<Bo
 
 #[tauri::command]
 pub async fn wallet_info(state: State<'_>, op: u64) -> Reply<WalletView> {
-    state.profile().await.app()?.session().await?.wallet(op).await
+    core(&state).await?.session().await?.wallet(op).await
 }
 
 #[tauri::command]
 pub async fn faucet(state: State<'_>, op: u64) -> Reply<()> {
-    state.profile().await.app()?.session().await?.faucet(op).await
+    core(&state).await?.session().await?.faucet(op).await
 }
 
 // ---------- Addresses ----------
@@ -358,8 +494,7 @@ pub async fn check_name(state: State<'_>, name: String) -> Reply<NameCheck> {
 
 #[tauri::command]
 pub async fn create_mailbox(state: State<'_>, name: String, op: u64) -> Reply<AddressView> {
-    let profile = state.profile().await;
-    let session = profile.app()?.session().await?;
+    let session = core(&state).await?.session().await?;
     let result = session.create_mailbox(name, op).await;
     session.retry_later_if_needed(&result);
     result
@@ -367,8 +502,7 @@ pub async fn create_mailbox(state: State<'_>, name: String, op: u64) -> Reply<Ad
 
 #[tauri::command]
 pub async fn create_alias(state: State<'_>, op: u64) -> Reply<AddressView> {
-    let profile = state.profile().await;
-    let session = profile.app()?.session().await?;
+    let session = core(&state).await?.session().await?;
     let result = session.create_alias(op).await;
     session.retry_later_if_needed(&result);
     result
@@ -376,8 +510,7 @@ pub async fn create_alias(state: State<'_>, op: u64) -> Reply<AddressView> {
 
 #[tauri::command]
 pub async fn provide_name(state: State<'_>, slot: SlotId, name: String, op: u64) -> Reply<AddressView> {
-    let profile = state.profile().await;
-    let session = profile.app()?.session().await?;
+    let session = core(&state).await?.session().await?;
     let result = session.provide_name(slot, name, op).await;
     session.retry_later_if_needed(&result);
     result
@@ -426,13 +559,13 @@ pub async fn send_mail(
     body: Secret,
     op: u64,
 ) -> Reply<SentView> {
-    state.profile().await.app()?.session().await?.send_mail(from_addr_key, to_text, subject, body, op).await
+    core(&state).await?.session().await?.send_mail(from_addr_key, to_text, subject, body, op).await
 }
 
 /// Delivers a sent message that is not `sent` again: the same mail (Message-ID and date), so the recipient keeps one.
 #[tauri::command]
 pub async fn retry_sent(state: State<'_>, id: i64) -> Reply<SentView> {
-    state.profile().await.app()?.session().await?.retry_sent(id).await
+    core(&state).await?.session().await?.retry_sent(id).await
 }
 
 #[tauri::command]
@@ -457,6 +590,12 @@ pub async fn count_sent(state: State<'_>, addr_key: Option<String>) -> Reply<u64
     state.profile().await.app()?.session().await?.count_sent(addr_key).await
 }
 
+/// Whether the open profile was restored here with its 24 words (its sent mail from other devices is not here).
+#[tauri::command]
+pub async fn profile_restored(state: State<'_>) -> Reply<bool> {
+    state.profile().await.app()?.session().await?.restored().await
+}
+
 #[tauri::command]
 pub async fn sync_now(state: State<'_>) -> Reply<()> {
     state.profile().await.app()?.session().await?.sync_now();
@@ -470,8 +609,7 @@ pub async fn retry_stale(state: State<'_>) -> Reply<()> {
 
 #[tauri::command]
 pub async fn resume_paused_slot(state: State<'_>, slot: SlotId, op: u64) -> Reply<AddressView> {
-    let profile = state.profile().await;
-    let session = profile.app()?.session().await?;
+    let session = core(&state).await?.session().await?;
     let result = session.resume_paused_slot(slot, op).await;
     session.retry_later_if_needed(&result);
     result
@@ -613,8 +751,8 @@ pub fn cancel_clipboard_wipe() {
 // folder's account list, never an account's files.
 //
 // Another account opens in this same window, without restarting the app: the open profile is closed for good
-// ([`close_profile`]) and the chosen one opened in its place ([`reopen`]). The UI then starts again from its front
-// screen.
+// ([`close_profile`]), or left finishing in the background ([`Parked`]), and the chosen one opened in its place
+// ([`open_chosen`]). The UI then starts again from its front screen.
 
 /// What switching did: the chosen account is open now in place of the previous one, or that account is already the
 /// open one (nothing changes). Either way the UI returns to its front screen.
@@ -636,9 +774,8 @@ fn account_error(e: std::io::Error) -> AppError {
     })
 }
 
-/// The profile held for opening another account, with the session locked. Checked first while other commands go on (a
-/// payment holds the profile for as long as it runs, and waiting for it would hold up every other command), then again
-/// once held, when nothing can unlock meanwhile.
+/// The profile held for opening another account, with the session locked. Checked first while other commands go on,
+/// then again once held, when nothing can unlock meanwhile.
 async fn hold_locked(state: &AppState) -> Reply<tokio::sync::RwLockWriteGuard<'_, Profile>> {
     state.profile().await.ensure_locked().await?;
     let profile = state.profile.write().await;
@@ -667,18 +804,83 @@ async fn close_profile(profile: &Profile) -> bool {
     released
 }
 
-/// After [`close_profile`], opens in its place the account that `current-account` names now: the closed account's lock
-/// is released first (an empty account left behind is then tidied away, as at startup), then the new one is taken and
-/// its core built, with a Midnight of its own. The window is not touched.
-fn reopen(handle: &tauri::AppHandle, state: &AppState, profile: &mut Profile) {
-    let started = std::time::Instant::now();
+/// Opens the account that `current-account` names under a profile folder, and says whether the profile list goes first:
+/// [`opener`] in the app, the tests open their own.
+type Opener<'a> = &'a (dyn Fn(Option<PathBuf>) -> (Profile, bool) + Sync);
+
+/// How the app opens an account in this window ([`crate::open_profile`]). No previous process is finishing with it: in
+/// use means in use by another window.
+fn opener(handle: &tauri::AppHandle) -> impl Fn(Option<PathBuf>) -> (Profile, bool) + Sync + '_ {
+    move |root| crate::open_profile(handle, root, Duration::ZERO)
+}
+
+/// After switching or "Nuevo perfil", puts in `profile`'s place the account that `current-account` names now. A leaving
+/// profile whose session, locked a moment ago, is still finishing what the user started (a payment, a send) is not
+/// waited for: it goes on in the background ([`Parked`]) with its own core, Midnight and profile lock, and the chosen
+/// account opens at once. Any other is closed for good first ([`close_profile`]).
+async fn move_to_chosen(state: &AppState, profile: &mut Profile, open: Opener<'_>) {
+    let finishing = profile.app.as_ref().is_ok_and(|core| core.previous_closing());
+    let ids = profile.accounts.as_ref().map(|a| (a.current().clone(), a.chosen()));
+    let Some((leaving, chosen)) = ids.filter(|(leaving, chosen)| finishing && leaving != chosen) else {
+        close_profile(profile).await;
+        return open_chosen(state, profile, open).await;
+    };
+    // Left in the background first, so an exit meanwhile still finds its payment (`AppState::busy_kind`, `shutdown`)
+    // while the chosen one is waited for or opened.
+    let accounts = profile.accounts.clone();
+    let leaving_profile = std::mem::replace(profile, between(accounts.clone()));
+    state.parked.park(leaving, leaving_profile);
+    log::info!("[accounts] the previous profile goes on finishing in the background");
+    *profile = match state.parked.take(&chosen).await {
+        Some(back) => take_back(state, back),
+        None => open_new(state, accounts.map(|a| a.root().to_path_buf()), open),
+    };
+}
+
+/// What stands in the open profile's place while a switch opens the next one (nothing reaches it: the profile is held
+/// for writing): no core, and a Midnight that never starts.
+fn between(accounts: Option<Accounts>) -> Profile {
+    let init = crate::protocol::InitializeParams::new(crate::network::LEGACY, false);
+    let sidecar = Arc::new(SidecarSupervisor::new(Err("no profile open".into()), init));
+    Profile { sidecar, app: Err(CoreError::NotUnlocked), accounts, network: None, profile_lock: None }
+}
+
+/// After [`close_profile`], puts in `profile`'s place the account that `current-account` names now: taken back as it
+/// is if it is still finishing in the background ([`Parked`], unlocking it brings its session back), opened anew
+/// otherwise. The closed account's lock is released first (an empty account left behind is then tidied away, as at
+/// startup). The window is not touched.
+async fn open_chosen(state: &AppState, profile: &mut Profile, open: Opener<'_>) {
+    let back = match profile.accounts.as_ref().map(Accounts::chosen) {
+        Some(chosen) => state.parked.take(&chosen).await,
+        None => None,
+    };
     let root = profile.accounts.as_ref().map(|a| a.root().to_path_buf());
     profile.profile_lock = None;
-    // No previous process is finishing with the new account: in use means in use by another window.
-    let (next, show_accounts) = crate::open_profile(handle, root, Duration::ZERO);
-    *profile = next;
-    state.show_accounts.store(show_accounts, std::sync::atomic::Ordering::Relaxed);
+    *profile = match back {
+        Some(back) => take_back(state, back),
+        None => open_new(state, root, open),
+    };
+}
+
+/// Opens the account that `current-account` names now: the new one is taken and its core built, with a Midnight of
+/// its own.
+fn open_new(state: &AppState, root: Option<PathBuf>, open: Opener<'_>) -> Profile {
+    let started = std::time::Instant::now();
+    let (next, show_accounts) = open(root);
+    state.show_accounts.store(show_accounts, Ordering::Relaxed);
     log::info!("[accounts] profile opened in {} ms", started.elapsed().as_millis());
+    next
+}
+
+/// A profile that was finishing in the background is the open one again: it reads its accounts again as opening one
+/// does (an empty account left behind is tidied away), and says whether the profile list goes first.
+fn take_back(state: &AppState, mut back: Profile) -> Profile {
+    if let Some(root) = back.accounts.as_ref().map(|a| a.root().to_path_buf()) {
+        state.show_accounts.store(crate::accounts::take_show_accounts(&root), Ordering::Relaxed);
+        back.accounts = Some(Accounts::at_startup(root));
+    }
+    log::info!("[accounts] a profile that was finishing in the background is open again");
+    back
 }
 
 /// The accounts saved on this device (with a seed), account 1 first.
@@ -701,8 +903,7 @@ pub async fn switch_account(handle: tauri::AppHandle, state: State<'_>, id: Stri
         return Ok(SwitchOutcome::AlreadyOpen);
     }
     accounts.choose(&id).map_err(account_error)?;
-    close_profile(&profile).await;
-    reopen(&handle, &state, &mut profile);
+    move_to_chosen(&state, &mut profile, &opener(&handle)).await;
     Ok(SwitchOutcome::Switched)
 }
 
@@ -721,8 +922,7 @@ pub async fn new_account(handle: tauri::AppHandle, state: State<'_>, network: Ne
     if accounts.prepare_new(network, profile.network).map_err(account_error)? == NewAccount::AlreadyOpen {
         return Ok(SwitchOutcome::AlreadyOpen);
     }
-    close_profile(&profile).await;
-    reopen(&handle, &state, &mut profile);
+    move_to_chosen(&state, &mut profile, &opener(&handle)).await;
     Ok(SwitchOutcome::Switched)
 }
 
@@ -781,6 +981,7 @@ async fn remove_account(accounts: &Accounts, deletion: Deletion) -> Reply<()> {
 /// "Eliminar perfil de este ordenador": deletes an account's files on this device (`crate::accounts`), nothing on the
 /// chain. `id` is one from `list_accounts`; anything else is refused. The account's password is checked as unlocking
 /// does (same failed-attempt counter and waits): wrong, nothing is deleted. Open in another window: `profileInUse`.
+/// Still finishing a payment or a send in the background after moving to another profile ([`Parked`]): `sessionBusy`.
 ///
 /// The open account (from Settings, or from the list on the front screen): its session is closed as "Cerrar sesión"
 /// does (`sessionBusy` with an operation or payment in flight, and then nothing is deleted, as with `profileChanged` if
@@ -796,9 +997,19 @@ pub async fn delete_account(
     id: String,
     password: Secret,
 ) -> Reply<DeleteOutcome> {
-    let id = AccountId::parse(&id).ok_or(AppError::Core(CoreError::InvalidInput))?;
+    delete_with(&state, &id, password, &opener(&handle)).await
+}
+
+/// [`delete_account`], opening the next account with `open`.
+async fn delete_with(state: &AppState, id: &str, password: Secret, open: Opener<'_>) -> Reply<DeleteOutcome> {
+    let id = AccountId::parse(id).ok_or(AppError::Core(CoreError::InvalidInput))?;
     {
         let profile = state.profile().await;
+        // One still finishing in the background (a payment it was letting finish) holds its files: not now. Asked with
+        // the profile held, so one left there by a switch just before is answered so too, not as in use.
+        if state.parked.holds(&id) {
+            return Err(AppError::Core(CoreError::SessionBusy));
+        }
         let accounts = profile.accounts()?;
         if &id != accounts.current() {
             // Another account than the open one, which goes on as it is.
@@ -809,23 +1020,29 @@ pub async fn delete_account(
         }
         // The open account: the password, while other commands go on. This process holds the account's lock only if
         // its core started; otherwise it is taken like any other (and released at the end of this block). An operation
-        // or payment in flight is answered here, without waiting for it (it holds the profile for as long as it runs).
+        // or payment in flight is answered here, without waiting for it.
         let deletion = accounts.prepare_delete(&id, profile.profile_lock.is_some()).map_err(delete_error)?;
         check_delete_password(&deletion, password).await?;
         if profile.app.as_ref().is_ok_and(|core| core.session_busy()) {
             return Err(AppError::Core(CoreError::SessionBusy));
         }
     }
-    // Held from here on: nothing else runs, so nothing changes between the checks and the deletion.
+    // Held from here on: no other short command runs, so nothing changes between the checks and the deletion.
     let mut profile = state.profile.write().await;
     let accounts = profile.accounts()?.clone();
     if &id != accounts.current() {
         return Err(AppError::Core(CoreError::ProfileChanged));
     }
     let deletion = accounts.prepare_delete(&id, profile.profile_lock.is_some()).map_err(delete_error)?;
-    // "Cerrar sesión". Refused: the session goes on as it was and nothing is deleted.
+    // "Cerrar sesión" (never refused). A long operation does not hold the profile ([`core`]): one started after the
+    // check above is answered as there, checked once locked, when nothing new can start (the session it runs in, still
+    // closing, counts). Background work may still take the payment lock afterwards: `close_profile` below closes the
+    // session now, and its orderly shutdown waits for that lock (capped, `SHUTDOWN_WAIT`).
     if let Ok(core) = &profile.app {
         core.lock().await?;
+        if core.session_busy() {
+            return Err(AppError::Core(CoreError::SessionBusy));
+        }
     }
     // Nothing may write the account's files while they are removed: not even a database still held after the wait.
     let error = if close_profile(&profile).await {
@@ -840,8 +1057,9 @@ pub async fn delete_account(
         log::warn!("[accounts] could not choose the next account: {e}");
     }
     // With an error the same account opens again, so Midnight works again and the deletion can be repeated. Either way
-    // the session the UI had is gone: it starts again from its front screen.
-    reopen(&handle, &state, &mut profile);
+    // the session the UI had is gone: it starts again from its front screen. The account that opens next may be one
+    // still finishing in the background: it is taken back as it is.
+    open_chosen(state, &mut profile, open).await;
     Ok(DeleteOutcome::Switched { error })
 }
 
@@ -907,6 +1125,7 @@ pub const COMMANDS: &[&str] = &[
     "get_sent",
     "delete_sent",
     "count_sent",
+    "profile_restored",
     "sync_now",
     "retry_stale",
     "resume_paused_slot",
@@ -966,5 +1185,262 @@ mod tests {
     fn rpc_codes_out_of_range_do_not_wrap() {
         let e = CommandError::from(RpcError::Remote { code: i64::MAX, message: String::new(), data: None });
         assert_eq!(e, CommandError::MidnightError { rpc_code: i32::MIN });
+    }
+
+    /// The profiles of a test, opened as the app opens them ([`Opener`]): account folders under one root, each with its
+    /// own core on a dev sidecar and its folder locked. What each core sends to the UI is kept, per folder.
+    struct Bench {
+        root: tempfile::TempDir,
+        heard: std::sync::Mutex<Vec<(PathBuf, Heard)>>,
+    }
+
+    /// What a core sent to the UI.
+    type Heard = Arc<std::sync::Mutex<Vec<crate::app::AppEvent>>>;
+
+    const PASSWORD: &str = "uno";
+
+    impl Bench {
+        fn new() -> Self {
+            Self { root: crate::app::tests::private_tempdir(), heard: Default::default() }
+        }
+
+        fn open(&self, root: Option<PathBuf>) -> (Profile, bool) {
+            let accounts = Accounts::at_startup(root.expect("a profile folder"));
+            let dir = accounts.current_dir();
+            let profile_lock = ProfileLock::acquire(&dir).unwrap();
+            let (app, sidecar, heard) =
+                crate::app::tests::app_on_sidecar(&dir, crate::supervisor::SidecarConfig::dev());
+            self.heard.lock().unwrap().push((dir, heard));
+            let app = Ok(Arc::new(app));
+            (Profile { sidecar, app, accounts: Some(accounts), network: None, profile_lock: Some(profile_lock) }, false)
+        }
+
+        fn opener(&self) -> impl Fn(Option<PathBuf>) -> (Profile, bool) + Sync + '_ {
+            move |root| self.open(root)
+        }
+
+        fn dir(&self, id: &AccountId) -> PathBuf {
+            Accounts::at_startup(self.root.path().to_path_buf()).dir(id)
+        }
+
+        /// Account 1 with a seed, open and unlocked.
+        async fn first(&self) -> AppState {
+            let (profile, _) = self.open(Some(self.root.path().to_path_buf()));
+            profile.app().unwrap().create_seed_now(crate::app::tests::secret(PASSWORD)).await.unwrap();
+            AppState::new(profile, false)
+        }
+
+        /// Another account with a seed (written by a core closed again), not open.
+        async fn another(&self) -> AccountId {
+            let id = Accounts::at_startup(self.root.path().to_path_buf()).create(Network::Undeployed).unwrap();
+            let (app, _) = crate::app::tests::make_app(&self.dir(&id));
+            app.create_seed_now(crate::app::tests::secret(PASSWORD)).await.unwrap();
+            app.shutdown().await;
+            id
+        }
+
+        /// How many events the cores opened on account `id`'s folder have sent to the UI.
+        fn heard(&self, id: &AccountId) -> usize {
+            let dir = self.dir(id);
+            self.heard.lock().unwrap().iter().filter(|(d, _)| *d == dir).map(|(_, e)| e.lock().unwrap().len()).sum()
+        }
+
+        /// "Cambiar de perfil" to account `id`, as `switch_account` does.
+        async fn switch(&self, state: &AppState, id: &AccountId) {
+            let mut profile = hold_locked(state).await.unwrap();
+            profile.accounts().unwrap().choose(id).unwrap();
+            move_to_chosen(state, &mut profile, &self.opener()).await;
+        }
+    }
+
+    async fn open_core(state: &AppState) -> Arc<App> {
+        core(state).await.unwrap()
+    }
+
+    async fn open_account(state: &AppState) -> AccountId {
+        state.profile().await.accounts().unwrap().current().clone()
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("in time");
+    }
+
+    /// Switching profiles while the locked one is still paying (real sidecar) opens the other one at once, without
+    /// waiting: the first one finishes its payment in the background with its own core, says nothing to the UI, cannot
+    /// be deleted meanwhile, keeps the exit asking, and then closes as always (keys gone, folder released).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_during_a_payment_opens_the_other_profile_at_once_and_the_first_closes_after_it() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        let other = bench.another().await;
+        let first = AccountId::Main;
+        let core_a = open_core(&state).await;
+        let (end, keys_gone) = crate::app::tests::payment_in_flight(&core_a).await;
+        core_a.lock().await.unwrap();
+        let heard = bench.heard(&first);
+        let started = std::time::Instant::now();
+        bench.switch(&state, &other).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(open_account(&state).await, other);
+        assert!(state.parked.holds(&first));
+        assert_eq!(state.busy_kind(), Some(BusyKind::Payment), "the exit still asks");
+        // The other profile works meanwhile.
+        open_core(&state).await.unlock(crate::app::tests::secret(PASSWORD)).await.unwrap();
+        assert!(open_core(&state).await.status().await.unlocked);
+        let deleting = delete_with(&state, first.as_str(), crate::app::tests::secret(PASSWORD), &bench.opener()).await;
+        assert_eq!(deleting.unwrap_err(), AppError::Core(CoreError::SessionBusy));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(state.parked.holds(&first), "the payment is not cut off");
+        drop((end, core_a));
+        until(|| !state.parked.holds(&first)).await;
+        assert!(keys_gone(), "the first profile's keys are gone");
+        assert!(ProfileLock::acquire(&bench.dir(&first)).is_ok(), "its folder is released");
+        assert_eq!(bench.heard(&first), heard, "nothing of it reached the UI after the lock");
+        assert_eq!(state.busy_kind(), None);
+        state.shutdown().await;
+    }
+
+    /// Going back to a profile still finishing its payment in the background takes it back as it is, and unlocking it
+    /// brings back the same session with the payment still running, which then stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn going_back_to_a_profile_still_finishing_takes_it_back_and_unlocking_revives_it() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        let other = bench.another().await;
+        let first = AccountId::Main;
+        let core_a = open_core(&state).await;
+        let session = core_a.session().await.unwrap();
+        let (end, _) = crate::app::tests::payment_in_flight(&core_a).await;
+        core_a.lock().await.unwrap();
+        bench.switch(&state, &other).await;
+        bench.switch(&state, &first).await;
+        assert_eq!(open_account(&state).await, first);
+        assert!(Arc::ptr_eq(&open_core(&state).await, &core_a), "the same core, taken back");
+        assert!(!state.parked.holds(&first));
+        assert!(!state.parked.holds(&other), "the other one had nothing running: closed");
+        assert!(ProfileLock::acquire(&bench.dir(&other)).is_ok());
+        core_a.unlock(crate::app::tests::secret(PASSWORD)).await.unwrap();
+        assert!(Arc::ptr_eq(&core_a.session().await.unwrap(), &session), "the same session comes back");
+        assert_eq!(state.busy_kind(), Some(BusyKind::Payment));
+        drop(end);
+        until(|| state.busy_kind().is_none()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(core_a.status().await.unlocked, "it stays open");
+        drop(session);
+        state.shutdown().await;
+    }
+
+    /// Exit while a profile finishes in the background asks (`busy_kind`), and closing anyway closes it too, without
+    /// waiting for its payment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exit_asks_while_a_profile_finishes_in_the_background_and_closing_anyway_closes_it() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        let other = bench.another().await;
+        let core_a = open_core(&state).await;
+        let (end, keys_gone) = crate::app::tests::payment_in_flight(&core_a).await;
+        core_a.lock().await.unwrap();
+        bench.switch(&state, &other).await;
+        drop(core_a);
+        assert_eq!(state.busy_kind(), Some(BusyKind::Payment));
+        state.confirm_exit();
+        assert_eq!(state.busy_kind(), None);
+        let exit = tokio::time::timeout(Duration::from_secs(30), state.shutdown()).await;
+        exit.expect("exit does not wait for the payment");
+        assert!(!state.parked.holds(&AccountId::Main));
+        assert!(ProfileLock::acquire(&bench.dir(&AccountId::Main)).is_ok(), "its folder is released");
+        drop(end);
+        until(&keys_gone).await;
+    }
+
+    /// While a switch opens the next profile, the one it leaves is already in the background: an exit then still finds
+    /// its payment and asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exit_still_finds_the_payment_while_a_switch_opens_the_next_profile() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        let other = bench.another().await;
+        let core_a = open_core(&state).await;
+        let (end, _) = crate::app::tests::payment_in_flight(&core_a).await;
+        core_a.lock().await.unwrap();
+        drop(core_a);
+        let seen = std::sync::Mutex::new(None);
+        let open = |root| {
+            *seen.lock().unwrap() = Some(state.busy_kind());
+            bench.open(root)
+        };
+        let mut profile = hold_locked(&state).await.unwrap();
+        profile.accounts().unwrap().choose(&other).unwrap();
+        move_to_chosen(&state, &mut profile, &open).await;
+        drop(profile);
+        assert_eq!(*seen.lock().unwrap(), Some(Some(BusyKind::Payment)), "asked while the next one opens");
+        drop(end);
+        until(|| !state.parked.holds(&AccountId::Main)).await;
+        state.shutdown().await;
+    }
+
+    /// An exit that starts while a switch is opening the next profile waits for it, and then also closes the profile
+    /// that switch left in the background (its folder released, without waiting for its payment).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_exit_during_a_switch_also_closes_the_profile_it_leaves_in_the_background() {
+        let bench = Bench::new();
+        let state = Arc::new(bench.first().await);
+        let other = bench.another().await;
+        let core_a = open_core(&state).await;
+        let (end, keys_gone) = crate::app::tests::payment_in_flight(&core_a).await;
+        core_a.lock().await.unwrap();
+        drop(core_a);
+        // Held as a switch holds it.
+        let mut profile = state.profile.write().await;
+        profile.accounts().unwrap().choose(&other).unwrap();
+        state.confirm_exit();
+        let exiting = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!exiting.is_finished(), "the exit waits for the profile being opened");
+        move_to_chosen(&state, &mut profile, &bench.opener()).await;
+        drop(profile);
+        tokio::time::timeout(Duration::from_secs(30), exiting).await.expect("in time").unwrap();
+        assert!(!state.parked.holds(&AccountId::Main), "closed by the exit");
+        assert!(ProfileLock::acquire(&bench.dir(&AccountId::Main)).is_ok(), "its folder is released");
+        drop(end);
+        until(&keys_gone).await;
+    }
+
+    /// Two profiles can finish in the background at once, each closing when its own payment ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_profiles_can_finish_in_the_background_at_once() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        let (second, third) = (bench.another().await, bench.another().await);
+        let first = AccountId::Main;
+        let core_a = open_core(&state).await;
+        let (end_a, _) = crate::app::tests::payment_in_flight(&core_a).await;
+        core_a.lock().await.unwrap();
+        bench.switch(&state, &second).await;
+        let core_b = open_core(&state).await;
+        core_b.unlock(crate::app::tests::secret(PASSWORD)).await.unwrap();
+        let (end_b, _) = crate::app::tests::payment_in_flight(&core_b).await;
+        core_b.lock().await.unwrap();
+        bench.switch(&state, &third).await;
+        drop((core_a, core_b));
+        assert_eq!(open_account(&state).await, third);
+        assert!(state.parked.holds(&first) && state.parked.holds(&second));
+        drop(end_a);
+        until(|| !state.parked.holds(&first)).await;
+        assert!(state.parked.holds(&second), "the other one goes on");
+        assert_eq!(state.busy_kind(), Some(BusyKind::Payment));
+        drop(end_b);
+        until(|| !state.parked.holds(&second)).await;
+        assert_eq!(state.busy_kind(), None);
+        state.shutdown().await;
     }
 }

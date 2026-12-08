@@ -249,7 +249,7 @@ function Test-Url([string]$Name, [string]$Url, [string]$Expect) {
     Add-Result $Name $false "$Url no responde. $($_.Exception.Message)"
   }
 }
-Test-Url 'Buzones por HTTPS' $MailboxUrl '^\d+'
+Test-Url 'Buzones por HTTPS' $MailboxUrl '^\{"time":\d+\}$'
 Test-Url 'Generador de pruebas (proof server)' $ProofServerUrl '\S'
 
 # 10. Watch back on.

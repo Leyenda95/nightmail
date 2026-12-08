@@ -165,12 +165,15 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
 
 impl LocalStore {
     /// Inserts a message. Idempotent on `(addr_key, server_id)`: returns the new id, or `None` if already present.
-    /// The address must exist (foreign key).
+    /// The address must exist (foreign key). In a restored profile, mail that arrived before the restore is stored
+    /// as read ([`super::RESTORED_AT`]).
     pub fn insert_message(&self, m: &NewMessage) -> Result<Option<i64>> {
         let conn = self.conn();
+        let is_read = super::cursors::read_before_restore(&conn, m.received_at)?;
         let rows = conn.execute(
-            "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, from_addr, subject, sent_at, preview)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(addr_key, server_id) DO NOTHING",
+            "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, from_addr, subject, sent_at,
+               preview, is_read)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(addr_key, server_id) DO NOTHING",
             params![
                 m.addr_key,
                 m.server_id,
@@ -180,7 +183,8 @@ impl LocalStore {
                 m.parsed.from_addr,
                 m.parsed.subject,
                 m.parsed.sent_at,
-                m.parsed.preview
+                m.parsed.preview,
+                is_read
             ],
         )?;
         Ok((rows == 1).then(|| conn.last_insert_rowid()))

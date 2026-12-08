@@ -4,8 +4,10 @@
 //! - Seed: create, unlock, restore and reveal (Argon2id on a blocking thread).
 //! - Session (after unlock): encrypted store, the MailSync loop and the orchestrator, which is started the first time
 //!   it is needed (mail works without Midnight) and resumed in the background on unlock (`resume`).
-//! - Every command using the session enters through a guard ([`Session::enter`]): locking while an operation or a
-//!   wallet payment is in flight answers `sessionBusy`, and a closed session is never reused.
+//! - Every command using the session enters through a guard ([`Session::enter`]). Locking is instant and never refused
+//!   ([`App::lock`]): no operation gets in any more and nothing reaches the UI, background work stops, and what the
+//!   user started (a payment, a send) finishes behind the lock screen before the session closes. A closed session is
+//!   never reused.
 //! - Restore only saves the seed and opens the session; `recover` rebuilds from the chain. Until it finishes, plan and
 //!   address commands answer `recoveryPending`, so slots already used on chain are not spent again.
 //! - Events reach the UI through a single sink ([`AppEvent`]).
@@ -65,9 +67,11 @@ pub enum WalletClose {
 }
 
 /// Maximum wait for the orchestrator's orderly shutdown when the session closes. With a payment in flight this is
-/// never reached: exit is postponed ([`App::wallet_busy`]) unless the user chose to close anyway (then the wait is
-/// skipped, [`WalletClose::BySidecar`]), and locking answers `sessionBusy`.
+/// never reached: exit is postponed ([`App::busy_kind`]) unless the user chose to close anyway (then the wait is
+/// skipped, [`WalletClose::BySidecar`]), and after a lock the session only closes once the payment has finished.
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often a locked session looks whether what was still running has finished ([`Session::wind_down`]).
+const WIND_DOWN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// How often [`App::shutdown_released`] looks whether the database was released.
 const RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 /// Maximum wait for sync to release the store when the session closes. It only runs out if the round is inside a
@@ -79,6 +83,8 @@ const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Short in tests so the deadline test does not wait 10 real seconds.
 #[cfg(test)]
 const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// Deadline for asking the mail server's time when a profile is restored ([`App::restore_time`]).
+const RESTORE_TIME_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// `meta` mark: the seed was restored and `recover` has not yet completed successfully.
 const RECOVERY_PENDING: &str = "app.recovery-pending";
 
@@ -124,24 +130,54 @@ pub struct App {
     draft_ids: std::sync::atomic::AtomicU32,
     /// The database of the last session opened, to know when nothing holds it any more ([`App::shutdown_released`]).
     last_store: std::sync::Mutex<std::sync::Weak<LocalStore>>,
+    /// The session locked a moment ago that is still winding down ([`App::lock`]), until it has closed.
+    closing: std::sync::Mutex<Option<Closing>>,
+    /// The app is exiting or this profile is being closed for good ([`App::close_for_good`]): no session opens or
+    /// comes back any more.
+    ending: std::sync::atomic::AtomicBool,
 }
 
-/// Session usage: closed, or with `active` operations in flight.
+/// A locked session still winding down. Only a weak reference: once closed, nothing here keeps its keys in memory.
+struct Closing {
+    session: std::sync::Weak<Session>,
+    done: watch::Receiver<bool>,
+}
+
+/// Session usage: locked (`closing`: no operation gets in and the orchestrator is not started; an unlock may still
+/// clear it, [`Session::revive`]), closing for good (`closed`: it never comes back), and the operations in flight, by
+/// name. [`Session::wind_down`] and [`Session::try_revive`] decide under this lock, so only one of them wins.
 #[derive(Debug, Default)]
 struct Usage {
+    closing: bool,
     closed: bool,
-    active: usize,
+    active: Vec<&'static str>,
 }
 
 /// An operation in flight on the session (counted until dropped).
 pub struct OpGuard<'a> {
     usage: &'a std::sync::Mutex<Usage>,
+    name: &'static str,
 }
 
 impl Drop for OpGuard<'_> {
     fn drop(&mut self) {
-        lock_usage(self.usage).active -= 1;
+        let mut usage = lock_usage(self.usage);
+        if let Some(i) = usage.active.iter().position(|name| *name == self.name) {
+            usage.active.swap_remove(i);
+        }
     }
+}
+
+/// What a session task does when the user locks ([`Session::start_closing`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnLock {
+    /// Aborted at once (repeatable work and reads: it starts again at the next unlock).
+    Abort,
+    /// Left running until the session closes: the event forwarder (its events go nowhere while `stop` is set, and it
+    /// carries the orchestrator's channel, which an unlock that revives the session needs again), the mail loop (told
+    /// to stop: the round ends at its next safe point) and the `resume` loop (it ends at its next check of `stop`; a
+    /// bono check it is running holds the payment lock, so the session waits for that part).
+    Keep,
 }
 
 fn lock_usage(usage: &std::sync::Mutex<Usage>) -> std::sync::MutexGuard<'_, Usage> {
@@ -163,10 +199,19 @@ pub struct Session {
     orch: OnceLock<Arc<RealOrchestrator>>,
     starting: Mutex<()>,
     usage: std::sync::Mutex<Usage>,
+    /// Set on lock (and on any close): background loops end, and nothing more reaches the UI (`sink`).
     stop: watch::Sender<bool>,
     wake: Notify,
-    tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    tasks: std::sync::Mutex<Vec<(JoinHandle<()>, OnLock)>>,
+    /// The UI's events. Silent once `stop` is set: a locked app shows nothing (results are saved and seen on unlock).
     sink: EventSink,
+    /// Exit or a profile switch while locked: close now instead of waiting for what is running, closing the wallet
+    /// this way ([`Session::wind_down`]).
+    hurry: watch::Sender<Option<WalletClose>>,
+    /// The session has closed after a lock ([`Session::wind_down`]).
+    done: watch::Sender<bool>,
+    /// How many times the session came back after a lock ([`Session::revive`]): a mail loop from before ends.
+    opened: std::sync::atomic::AtomicU64,
     /// The `resume` loop (automatic retry) and its wake-up signal.
     resuming: std::sync::Mutex<ResumeLoop>,
     resume_wake: Notify,
@@ -286,6 +331,8 @@ impl App {
             seed_draft: std::sync::Mutex::new(None),
             draft_ids: Default::default(),
             last_store: Default::default(),
+            closing: Default::default(),
+            ending: Default::default(),
         }
     }
 
@@ -373,10 +420,35 @@ impl App {
     }
 
     /// Opens the seed with the password and resumes unfinished work (or the restore) in the background.
+    ///
+    /// Right after a lock, while the session is still finishing what the user started (a purchase, a send), it does not
+    /// wait: the password is checked exactly as always and, if right, that same session comes back
+    /// ([`Session::revive`]) with what it is still doing, which the UI then shows as in progress. If the session had
+    /// already begun closing for good, the unlock waits for that and opens a new one.
     pub async fn unlock(&self, password: Secret) -> Result<()> {
-        let mut slot = self.unlocked_slot().await?;
+        let mut slot = self.empty_slot().await?;
         let dir = self.config.seed_dir().to_path_buf();
         let keys = blocking(move || Ok(keys::unlock(&dir, &password.0)?)).await?;
+        if self.is_ending() {
+            return Err(AppError::Core(CoreError::NotUnlocked));
+        }
+        if let Some(session) = self.closing_session()
+            && session.try_revive()
+        {
+            // The keys just read are the same as the session's: they are dropped (wiped) here.
+            drop(keys);
+            session.revive();
+            log::info!("[app] unlocked while still closing: the same session goes on");
+            self.forget_draft();
+            self.put(&mut slot, session);
+            // Only once it is back in the slot: `busy_kind` sees a payment in flight all along.
+            *self.closing_slot() = None;
+            return Ok(());
+        }
+        if self.closing_session().is_some() {
+            drop(slot);
+            slot = self.unlocked_slot().await?;
+        }
         let session = self.open(keys, Opening::Unlock).await?;
         self.forget_draft();
         self.put(&mut slot, session);
@@ -418,48 +490,93 @@ impl App {
     /// Changes the password while the session is open. The current one is checked by opening the seed file (not
     /// against memory); only that file is rewritten ([`keys::change_password`]): the database and the wallet use keys
     /// derived from the phrase, so the session stays open as is. While it runs it counts as an operation in flight
-    /// ([`Session::enter`]): locking answers `sessionBusy` and the session cannot close midway (so create, restore and
-    /// unlock, which require a closed session, cannot interleave). Concurrent changes are queued (`password_change`).
-    /// The session lock is not held during Argon2id: [`App::wallet_busy`] reads it with `try_lock` and would report
+    /// ([`Session::enter`]): a lock lets it finish before the session closes (so create, restore and unlock, which
+    /// wait for the session to have closed, cannot interleave). Concurrent changes are queued (`password_change`).
+    /// The session lock is not held during Argon2id: [`App::busy_kind`] reads it with `try_lock` and would report
     /// "no payment" while one is running.
     pub async fn change_password(&self, current: Secret, new: Secret) -> Result<()> {
         let session = self.session().await?;
-        let _op = session.enter()?;
+        let _op = session.enter("change_password")?;
         let _one_at_a_time = self.password_change.lock().await;
         let dir = self.config.seed_dir().to_path_buf();
         blocking(move || Ok(keys::change_password(&dir, &current.0, &new.0)?)).await
     }
 
-    /// Closes the session: stops sync and the orchestrator and drops the keys. With an operation or payment in
-    /// flight, `sessionBusy` (nothing is cut off).
+    /// Locks at once, never refused: the app is locked when this returns. The session stops taking operations and
+    /// stops telling the UI anything, its background work stops, and what the user started (a payment, a send, a new
+    /// address, a password change) finishes behind the lock screen, its outcome saved as always. Then the session
+    /// closes as it always did (sync and orchestrator stopped, wallet closed, keys dropped): [`Session::wind_down`].
+    /// Unlocking meanwhile brings the same session back ([`App::unlock`]); anything else that opens a session waits
+    /// for the close ([`App::wait_closed`]).
     pub async fn lock(&self) -> Result<()> {
         let mut slot = self.session.lock().await;
-        if let Some(session) = slot.as_ref() {
-            session.try_close()?;
+        let Some(session) = slot.as_ref().map(Arc::clone) else { return Ok(()) };
+        // Recorded as closing before it leaves the slot: `busy_kind` (the exit check) never misses a payment.
+        *self.closing_slot() = Some(Closing { session: Arc::downgrade(&session), done: session.done.subscribe() });
+        *slot = None;
+        let started = std::time::Instant::now();
+        let running = session.start_closing();
+        if running.is_empty() {
+            log::info!("[app] locked, nothing was running");
+        } else {
+            let (count, names) = (running.len(), running.join(", "));
+            log::info!("[app] locked, {count} still running ({names}): the session closes when they end");
         }
-        if let Some(session) = slot.take() {
-            session.close(WalletClose::Orderly).await;
-        }
+        let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(session.wind_down(started, opened));
         Ok(())
     }
 
-    /// Would [`App::lock`] answer `sessionBusy` now (an operation or payment in flight)? Non-blocking: during an unlock
-    /// in progress, `false`.
+    fn closing_slot(&self) -> std::sync::MutexGuard<'_, Option<Closing>> {
+        self.closing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The locked session still winding down, if any (and while something else still holds it).
+    fn closing_session(&self) -> Option<Arc<Session>> {
+        self.closing_slot().as_ref().filter(|c| !*c.done.borrow()).and_then(|c| c.session.upgrade())
+    }
+
+    /// Is a session locked a moment ago still finishing what it was doing? Opening another profile then leaves this one
+    /// finishing in the background (`commands::Parked`) instead of closing it.
+    pub fn previous_closing(&self) -> bool {
+        self.closing_session().is_some()
+    }
+
+    /// Is the app exiting, or this profile closing for good? Then nothing opens any more.
+    pub fn is_ending(&self) -> bool {
+        self.ending.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits until a session locked a moment ago has closed (nothing to wait for if none is closing).
+    pub async fn wait_closed(&self) {
+        let pending = {
+            let mut closing = self.closing_slot();
+            if closing.as_ref().is_some_and(|c| *c.done.borrow()) {
+                *closing = None;
+            }
+            closing.as_ref().map(|c| c.done.clone())
+        };
+        // A wind-down that ends without saying so (its task dropped) drops the sender: that ends the wait too.
+        if let Some(mut done) = pending {
+            let _ = done.wait_for(|done| *done).await;
+        }
+    }
+
+    /// An operation or payment in flight, in the open session or in one still closing after a lock? Then deleting the
+    /// open profile answers `sessionBusy`. Non-blocking: during an unlock in progress, only the closing one counts.
     pub fn session_busy(&self) -> bool {
-        self.session.try_lock().is_ok_and(|slot| {
-            slot.as_ref().is_some_and(|s| lock_usage(&s.usage).active > 0 || s.wallet_busy())
-        })
+        let busy = |s: &Session| !lock_usage(&s.usage).active.is_empty() || s.wallet_busy();
+        let open = self.session.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(|s| busy(s)));
+        open || self.closing_session().is_some_and(|s| busy(&s))
     }
 
-    /// Is a wallet payment or sync in flight? If so the app does not exit without asking. Non-blocking: if the session
-    /// lock is held (unlock in progress) there cannot be a payment.
-    pub fn wallet_busy(&self) -> bool {
-        self.busy_kind().is_some()
-    }
-
-    /// What keeps the wallet busy ([`App::wallet_busy`]), if anything.
+    /// What keeps the wallet busy (a payment or a sync), if anything: in the open session, or in one still closing
+    /// after a lock (a payment finishing behind the lock screen). If so the app does not exit without asking.
+    /// Non-blocking: if the session lock is held (unlock in progress) there cannot be a payment, except in a session
+    /// still closing.
     pub fn busy_kind(&self) -> Option<BusyKind> {
-        self.session.try_lock().ok().and_then(|slot| slot.as_ref().and_then(|s| s.busy_kind()))
+        let open = self.session.try_lock().ok().and_then(|slot| slot.as_ref().and_then(|s| s.busy_kind()));
+        open.or_else(|| self.closing_session().and_then(|s| s.busy_kind()))
     }
 
     /// [`App::shutdown_with`] the usual way (the tests).
@@ -483,13 +600,27 @@ impl App {
         self.sidecar.shutdown().await;
     }
 
-    /// What [`App::shutdown`] does before stopping the sidecar.
+    /// What [`App::shutdown`] does before stopping the sidecar. A session still closing after a lock is closed now,
+    /// without waiting any longer for what it was letting finish (as exit does with an open session), and waited for.
+    /// From here on no session opens or comes back (`ending`), so an unlock that was waiting for the closing session
+    /// does not open a new one while the app exits.
     async fn close_for_good(&self, wallet: WalletClose) {
+        self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
         self.forget_draft();
         let _change = tokio::time::timeout(SHUTDOWN_WAIT, self.password_change.lock()).await;
         let session = self.session.lock().await.take();
         if let Some(session) = session {
-            lock_usage(&session.usage).closed = true;
+            session.close(wallet).await;
+        }
+        if let Some(session) = self.closing_session() {
+            session.hurry.send_replace(Some(wallet));
+            drop(session);
+            let _ = tokio::time::timeout(SYNC_STOP_WAIT + SHUTDOWN_WAIT, self.wait_closed()).await;
+        }
+        // Nothing can have opened meanwhile (`ending`); checked anyway, so no session outlives the exit.
+        let late = self.session.lock().await.take();
+        if let Some(session) = late {
+            log::warn!("[app] a session opened while closing for good: closed too");
             session.close(wallet).await;
         }
     }
@@ -540,9 +671,41 @@ impl App {
         f(now)
     }
 
+    /// The empty session slot, to open a session in it. A session locked a moment ago and still closing is waited for
+    /// first (without holding the slot, so the exit check can still read it), and checked again once held.
     async fn unlocked_slot(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Arc<Session>>>> {
+        loop {
+            let slot = self.empty_slot().await?;
+            if self.closing_session().is_none() {
+                return Ok(slot);
+            }
+            drop(slot);
+            self.wait_closed().await;
+        }
+    }
+
+    /// The empty session slot, held, without waiting for a closing session: `AlreadyUnlocked` if a session is open,
+    /// `NotUnlocked` once the app is exiting or the profile closing for good ([`App::close_for_good`]).
+    async fn empty_slot(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Arc<Session>>>> {
         let slot = self.session.lock().await;
-        if slot.is_some() { Err(AppError::Core(CoreError::AlreadyUnlocked)) } else { Ok(slot) }
+        if slot.is_some() {
+            return Err(AppError::Core(CoreError::AlreadyUnlocked));
+        }
+        if self.is_ending() {
+            return Err(AppError::Core(CoreError::NotUnlocked));
+        }
+        Ok(slot)
+    }
+
+    /// The restore moment ([`crate::store::RESTORED_AT`]): the mail server's time, which stamps received mail, or the
+    /// local clock if the server does not answer within `RESTORE_TIME_WAIT`. Never fails or holds up the restore.
+    async fn restore_time(&self) -> i64 {
+        let (transport, base) = (Arc::clone(&self.transport), self.config.mail_api.clone());
+        let client = MailboxClient::new(transport, base, ClientConfig::default());
+        match tokio::time::timeout(RESTORE_TIME_WAIT, client.server_time()).await {
+            Ok(Ok(time)) => i64::try_from(time).unwrap_or_else(|_| crate::orchestrator::ports::Env::now(&SystemEnv)),
+            _ => crate::orchestrator::ports::Env::now(&SystemEnv),
+        }
     }
 
     /// Opens the database and starts the session's background tasks. A restore writes its "restore pending" mark
@@ -560,10 +723,18 @@ impl App {
         .await?;
         let store = Arc::new(store);
         if how == Opening::Restore {
-            store.with(|s| s.set_meta(RECOVERY_PENDING, b"1")).await?;
+            let now = self.restore_time().await;
+            store.with(move |s| s.set_meta(RECOVERY_PENDING, b"1").and_then(|()| s.mark_restored(now))).await?;
         }
         let client = MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), ClientConfig::default());
         let (events, mut received) = mpsc::unbounded_channel();
+        let (stop, stopped) = watch::channel(false);
+        let ui = Arc::clone(&self.sink);
+        let sink: EventSink = Arc::new(move |event| {
+            if !*stopped.borrow() {
+                ui(event);
+            }
+        });
         let session = Arc::new(Session {
             keys: Arc::new(keys),
             sync: Arc::new(MailSync::new(client, Arc::clone(&store), self.config.sync, &self.config.mail_domain)),
@@ -579,28 +750,27 @@ impl App {
             orch: OnceLock::new(),
             starting: Mutex::new(()),
             usage: Default::default(),
-            stop: watch::channel(false).0,
+            stop,
             wake: Notify::new(),
             tasks: Default::default(),
-            sink: Arc::clone(&self.sink),
+            sink,
+            hurry: watch::channel(None).0,
+            done: watch::channel(false).0,
+            opened: Default::default(),
             resuming: Default::default(),
             resume_wake: Notify::new(),
             server_wake: Notify::new(),
             confirming: Default::default(),
         });
-        let sink = Arc::clone(&self.sink);
-        session.spawn(async move {
+        let sink = Arc::clone(&session.sink);
+        session.spawn_kept(async move {
             while let Some(event) = received.recv().await {
                 if let Some(event) = app_event(event) {
                     sink(event);
                 }
             }
         });
-        session.spawn(sync_loop(Arc::clone(&session), Arc::clone(&self.sink)));
-        if how == Opening::Unlock {
-            session.spawn(resume_in_background(Arc::clone(&session)));
-        }
-        session.spawn(wallet_at_open(Arc::clone(&session)));
+        session.start_background(how == Opening::Unlock);
         Ok(session)
     }
 }
@@ -619,14 +789,21 @@ impl SenderDirectory for SessionSenders<'_> {
 }
 
 /// MailSync loop: one round, then wait for the interval, a wake-up (`sync_now`, new address) or shutdown.
-async fn sync_loop(session: Arc<Session>, sink: EventSink) {
+async fn sync_loop(session: Arc<Session>) {
     let mut stop = session.stop.subscribe();
-    while !*stop.borrow() {
+    // A loop left over from before a lock ends once the session comes back with a loop of its own.
+    let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
+    let live = |stop: &watch::Receiver<bool>| {
+        !*stop.borrow() && session.opened.load(std::sync::atomic::Ordering::SeqCst) == opened
+    };
+    while live(&stop) {
         if let Ok(targets) = session.targets().await
             && !targets.is_empty()
+            // Checked again right before the round: a lock during `targets` must not start one.
+            && live(&stop)
             && let Some(report) = session.sync.sync_all(&targets, &SessionSenders(&session)).await
         {
-            sink(AppEvent::Synced { report: report.into() });
+            (session.sink)(AppEvent::Synced { report: report.into() });
         }
         tokio::select! {
             _ = tokio::time::sleep(session.config.sync_interval) => {}
@@ -811,7 +988,14 @@ async fn resume_loop(mut running: ResumeRunning, wait_first: bool, first: RetryH
             () = &mut wake => (attempt, asked, server_wait) = (0, true, false),
             // An operation found the server not serving: check again now (without a turn).
             () = &mut server_wake => skip = true,
-            _ = stop.changed() => return,
+            // Locked: end. Back after a lock (a revive cleared `stop`): the change is marked seen (otherwise the next
+            // wait would wake at once and end the loop) and a turn runs now, as on unlock.
+            _ = stop.changed() => {
+                if *stop.borrow_and_update() {
+                    return;
+                }
+                (attempt, asked, server_wait) = (0, true, false);
+            }
         }
     }
 }
@@ -824,23 +1008,39 @@ impl Session {
     /// Spawns a session task. If the session is already closing nothing is spawned: `close` sets `stop` before taking
     /// `tasks` to abort them, and `stop` is checked here while holding `tasks`, so no task escapes. Finished tasks are
     /// dropped.
+    /// Aborted at once on lock ([`OnLock::Abort`]).
     fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.spawn_as(future, OnLock::Abort);
+    }
+
+    /// Not aborted on lock, only when the session closes ([`OnLock::Keep`]).
+    fn spawn_kept(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.spawn_as(future, OnLock::Keep);
+    }
+
+    fn spawn_as(&self, future: impl std::future::Future<Output = ()> + Send + 'static, on_lock: OnLock) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if *self.stop.borrow() {
             return;
         }
-        tasks.retain(|t| !t.is_finished());
-        tasks.push(tokio::spawn(future));
+        tasks.retain(|(t, _)| !t.is_finished());
+        tasks.push((tokio::spawn(future), on_lock));
     }
 
-    /// Guard for an operation: `NotUnlocked` if the session has already closed.
-    fn enter(&self) -> Result<OpGuard<'_>> {
+    /// Guard for an operation named `name` (for the lock's log line): `NotUnlocked` once the session is locked.
+    fn enter(&self, name: &'static str) -> Result<OpGuard<'_>> {
         let mut usage = lock_usage(&self.usage);
-        if usage.closed {
+        if usage.closing || usage.closed {
             return Err(AppError::Core(CoreError::NotUnlocked));
         }
-        usage.active += 1;
-        Ok(OpGuard { usage: &self.usage })
+        usage.active.push(name);
+        Ok(OpGuard { usage: &self.usage, name })
+    }
+
+    /// Has the user locked (or the session closed)? Nothing new starts then.
+    fn locked(&self) -> bool {
+        let usage = lock_usage(&self.usage);
+        usage.closing || usage.closed
     }
 
     fn busy_kind(&self) -> Option<BusyKind> {
@@ -851,14 +1051,105 @@ impl Session {
         self.orch.get().is_some_and(|orch| orch.wallet_busy())
     }
 
-    /// Marks the session closed if no operation or payment is in flight.
-    fn try_close(&self) -> Result<()> {
-        let mut usage = lock_usage(&self.usage);
-        if usage.active > 0 || self.wallet_busy() {
-            return Err(AppError::Core(CoreError::SessionBusy));
+    /// Runs `work` (a read, or work that is repeated at the next unlock) unless the user locks first: then it is
+    /// dropped and answers `NotUnlocked`, so the session does not wait for it to close.
+    async fn unless_locked<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            result = work => result,
+            _ = stop.wait_for(|stopped| *stopped) => Err(AppError::Core(CoreError::NotUnlocked)),
         }
-        usage.closed = true;
-        Ok(())
+    }
+
+    /// The first step of a lock ([`App::lock`]), all at once: no operation gets in any more, nothing more reaches the
+    /// UI, the mail round is told to stop, and the background tasks are aborted except those kept until the close
+    /// ([`OnLock::Keep`]). Returns what is still running, for the log: the operations in flight and the wallet.
+    fn start_closing(&self) -> Vec<&'static str> {
+        let mut running = {
+            let mut usage = lock_usage(&self.usage);
+            usage.closing = true;
+            usage.active.clone()
+        };
+        self.stop.send_replace(true);
+        self.sync.interrupt();
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).retain(|(task, on_lock)| {
+            if *on_lock == OnLock::Abort {
+                task.abort();
+            }
+            *on_lock == OnLock::Keep && !task.is_finished()
+        });
+        match self.busy_kind() {
+            Some(BusyKind::Payment) => running.push("wallet payment"),
+            Some(BusyKind::WalletSync) => running.push("wallet sync"),
+            None => {}
+        }
+        running.sort_unstable();
+        running
+    }
+
+    /// The rest of a lock, in the background: once no operation is in flight and the wallet is not busy (what the user
+    /// started has finished; background work was stopped by [`Session::start_closing`]), or right away if exit or a
+    /// profile switch asks for it (`hurry`), the session closes as it always did ([`Session::close`]). If an unlock
+    /// brought the session back first ([`Session::try_revive`]), it stops here and closes nothing. Which one wins is
+    /// decided under the usage lock: the close begins (`closed`) only while the session is still locked.
+    /// `opened`: the session's count of comebacks when it was locked. Locked again after coming back, that lock has a
+    /// wind-down of its own, and this one ends.
+    async fn wind_down(self: Arc<Self>, started: std::time::Instant, opened: u64) {
+        let wallet = loop {
+            let hurried = tokio::select! {
+                () = tokio::time::sleep(WIND_DOWN_POLL) => None,
+                wallet = self.hurried() => Some(wallet),
+            };
+            let mut usage = lock_usage(&self.usage);
+            if !usage.closing || self.opened.load(std::sync::atomic::Ordering::SeqCst) != opened {
+                log::info!("[app] unlocked again {} ms after locking: nothing closed", started.elapsed().as_millis());
+                return;
+            }
+            if hurried.is_some() || (usage.active.is_empty() && !self.wallet_busy()) {
+                usage.closed = true;
+                break hurried.unwrap_or(WalletClose::Orderly);
+            }
+        };
+        self.close(wallet).await;
+        log::info!("[app] session closed {} ms after locking", started.elapsed().as_millis());
+        self.done.send_replace(true);
+    }
+
+    /// An unlock while the session winds down: brings it back unless its close has already begun. Atomic against
+    /// [`Session::wind_down`] (same lock), so the session either comes back or closes, never both.
+    fn try_revive(&self) -> bool {
+        let mut usage = lock_usage(&self.usage);
+        if usage.closed {
+            return false;
+        }
+        usage.closing = false;
+        true
+    }
+
+    /// After [`Session::try_revive`]: the session is open again, as after an unlock. What was still running goes on
+    /// untouched; the UI hears from it again (`stop` cleared) and what a lock stopped starts again: the mail loop, the
+    /// wallet sync of an opening, and unfinished work (or the pending restore).
+    fn revive(self: &Arc<Self>) {
+        self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.stop.send_replace(false);
+        self.start_background(true);
+    }
+
+    /// What an opening starts in the background (besides the event forwarder): the mail loop, the wallet sync and, on
+    /// an unlock (`resume`), unfinished work.
+    fn start_background(self: &Arc<Self>, resume: bool) {
+        self.spawn_kept(sync_loop(Arc::clone(self)));
+        if resume {
+            self.spawn(resume_in_background(Arc::clone(self)));
+        }
+        self.spawn(wallet_at_open(Arc::clone(self)));
+    }
+
+    /// Returns once exit or a profile switch asks to close now, with how to close the wallet.
+    async fn hurried(&self) -> WalletClose {
+        let mut hurry = self.hurry.subscribe();
+        let asked = hurry.wait_for(Option::is_some).await;
+        asked.map_or(WalletClose::Orderly, |wallet| (*wallet).unwrap_or(WalletClose::Orderly))
     }
 
     /// The orchestrator, started on first use (checks the sidecar). Without Midnight, `MidnightUnavailable`.
@@ -870,7 +1161,8 @@ impl Session {
         if let Some(orch) = self.orch.get() {
             return Ok(Arc::clone(orch));
         }
-        if lock_usage(&self.usage).closed {
+        // Not started for a locked session (a mail round or an operation still finishing): it closes soon.
+        if self.locked() {
             return Err(AppError::Core(CoreError::NotUnlocked));
         }
         let orch = Arc::new(Orchestrator::start(self.deps()?).await?);
@@ -913,6 +1205,13 @@ impl Session {
         Ok(addresses.iter().filter_map(|a| sync_target(&self.keys, a).ok()).collect())
     }
 
+    /// Whether this profile was restored here with its 24 words (not created here): its sent mail from other devices
+    /// is not here.
+    pub async fn restored(&self) -> Result<bool> {
+        let _op = self.enter("restored")?;
+        Ok(self.store.with(|s| s.restored_at()).await?.is_some())
+    }
+
     async fn recovery_pending(&self) -> Result<bool> {
         Ok(self.store.with(|s| s.get_meta(RECOVERY_PENDING)).await?.is_some_and(|v| !v.is_empty()))
     }
@@ -927,12 +1226,18 @@ impl Session {
         self.wake.notify_one();
     }
 
+    /// Closes the session for good: sync stopped (capped), every task aborted, and the orchestrator shut down (the
+    /// wallet closed) unless the sidecar closes it ([`WalletClose::BySidecar`]). The keys go with the last reference.
     async fn close(&self, wallet: WalletClose) {
+        {
+            let mut usage = lock_usage(&self.usage);
+            (usage.closing, usage.closed) = (true, true);
+        }
         self.stop.send_replace(true);
         let _ = tokio::time::timeout(SYNC_STOP_WAIT, self.sync.stop()).await;
         let tasks: Vec<_> = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
         // Anything unfinished was saved before each external call and resumes on unlock.
-        tasks.iter().for_each(JoinHandle::abort);
+        tasks.iter().for_each(|(task, _)| task.abort());
         if let Some(orch) = self.orch.get()
             && wallet == WalletClose::Orderly
         {
@@ -942,11 +1247,18 @@ impl Session {
 
     // ---------- Restore ----------
 
+    /// Rebuilds from the chain. A lock drops it (`NotUnlocked`): the "restore pending" mark stays until a scan
+    /// completes, so the next unlock starts it again.
     pub async fn recover(&self, op: u64) -> Result<RecoveryReport> {
-        let _op = self.enter()?;
-        let orch = self.orchestrator().await?;
-        let report = logged("recover", op, orch.recover()).await?;
-        self.store.with(|s| s.set_meta(RECOVERY_PENDING, b"")).await?;
+        let _op = self.enter("recover")?;
+        let report = self
+            .unless_locked(async {
+                let orch = self.orchestrator().await?;
+                let report = logged("recover", op, orch.recover()).await?;
+                self.store.with(|s| s.set_meta(RECOVERY_PENDING, b"")).await?;
+                Ok(report)
+            })
+            .await?;
         self.sync_now();
         Ok(report)
     }
@@ -954,26 +1266,26 @@ impl Session {
     // ---------- Plan and addresses ----------
 
     pub async fn plan(&self) -> Result<PlanView> {
-        let _op = self.enter()?;
+        let _op = self.enter("plan")?;
         let (bonos, addresses, abandoned) =
             self.store.with(|s| Ok((s.list_bonos()?, s.list_addresses()?, s.list_abandoned_addresses()?))).await?;
         Ok(PlanView::build(&bonos, &addresses, &abandoned))
     }
 
     pub async fn price(&self) -> Result<String> {
-        let _op = self.enter()?;
-        Ok(self.orchestrator().await?.current_price().await?)
+        let _op = self.enter("price")?;
+        self.unless_locked(async { Ok(self.orchestrator().await?.current_price().await?) }).await
     }
 
     pub async fn free_plan(&self, op: u64) -> Result<BonoInfo> {
-        let _op = self.enter()?;
+        let _op = self.enter("free_plan")?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         Ok(logged("free_plan", op, orch.request_free_plan()).await?)
     }
 
     pub async fn pay_fiat(&self, op: u64) -> Result<BonoInfo> {
-        let _op = self.enter()?;
+        let _op = self.enter("pay_fiat")?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         Ok(logged("pay_fiat", op, orch.pay_fiat()).await?)
@@ -981,24 +1293,26 @@ impl Session {
 
     pub async fn pay_shielded(&self, amount: String, op: u64) -> Result<BonoInfo> {
         check_len(&amount, MAX_AMOUNT_CHARS)?;
-        let _op = self.enter()?;
+        let _op = self.enter("pay_shielded")?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         Ok(logged("pay_shielded", op, orch.pay_shielded(&amount)).await?)
     }
 
-    /// The payment wallet (opens, syncs and closes; may be slow the first time): the shielded token it holds.
+    /// The payment wallet (opens, syncs and closes; may be slow the first time): the shielded token it holds. A
+    /// read: a lock drops it.
     pub async fn wallet(&self, op: u64) -> Result<WalletView> {
-        let _op = self.enter()?;
-        let orch = self.orchestrator().await?;
-        let balance = logged("wallet", op, orch.wallet_balance()).await?;
+        let _op = self.enter("wallet")?;
+        let balance = self
+            .unless_locked(async { Ok(logged("wallet", op, self.orchestrator().await?.wallet_balance()).await?) })
+            .await?;
         Ok(WalletView::build(&balance, self.config.test_token.as_ref()))
     }
 
     /// TestToken faucet (test networks only): mints the current price, just enough for a paid plan. The mint is sealed
     /// by the wallet and its fee paid by the relayer's payer, like the purchase.
     pub async fn faucet(&self, op: u64) -> Result<()> {
-        let _op = self.enter()?;
+        let _op = self.enter("faucet")?;
         let token = self.config.test_token.clone().ok_or(AppError::Core(CoreError::NoTestToken))?;
         let orch = self.orchestrator().await?;
         let price = orch.current_price().await?;
@@ -1006,7 +1320,7 @@ impl Session {
     }
 
     pub async fn addresses(&self) -> Result<Vec<AddressView>> {
-        let _op = self.enter()?;
+        let _op = self.enter("addresses")?;
         let addresses = self.store.with(|s| s.list_addresses()).await?;
         Ok(addresses.iter().map(AddressView::from).collect())
     }
@@ -1016,7 +1330,7 @@ impl Session {
     /// of ours: `NotFound`. Notifies the UI only if something changed.
     pub async fn abandon_address(&self, addr_key: String) -> Result<()> {
         check_len(&addr_key, 2 * 32)?;
-        let _op = self.enter()?;
+        let _op = self.enter("abandon_address")?;
         let mut key = [0u8; 32];
         hex::decode_to_slice(&addr_key, &mut key).map_err(|_| CoreError::InvalidInput)?;
         let now = crate::orchestrator::ports::Env::now(&SystemEnv);
@@ -1032,13 +1346,13 @@ impl Session {
 
     pub async fn check_name(&self, name: String) -> Result<NameCheck> {
         check_len(&name, MAX_NAME_BYTES)?;
-        let _op = self.enter()?;
-        Ok(self.orchestrator().await?.check_name(&name).await?)
+        let _op = self.enter("check_name")?;
+        self.unless_locked(async { Ok(self.orchestrator().await?.check_name(&name).await?) }).await
     }
 
     pub async fn create_mailbox(&self, name: String, op: u64) -> Result<AddressView> {
         check_len(&name, MAX_NAME_BYTES)?;
-        let _op = self.enter()?;
+        let _op = self.enter("create_mailbox")?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         let view = logged("create_mailbox", op, orch.create_mailbox(&name)).await?;
@@ -1047,7 +1361,7 @@ impl Session {
     }
 
     pub async fn create_alias(&self, op: u64) -> Result<AddressView> {
-        let _op = self.enter()?;
+        let _op = self.enter("create_alias")?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         let view = logged("create_alias", op, orch.create_alias()).await?;
@@ -1059,7 +1373,7 @@ impl Session {
     /// app no longer tracks it).
     pub async fn provide_name(&self, slot: SlotId, name: String, op: u64) -> Result<AddressView> {
         check_len(&name, MAX_NAME_BYTES)?;
-        let _op = self.enter()?;
+        let _op = self.enter("provide_name")?;
         let key = crate::store::SlotKey::from(slot);
         // If the slot's address is marked abandoned in the store, answer `NotFound` without reaching the
         // orchestrator: nothing is requested from the network, nothing is written, and the given name is dropped. A
@@ -1191,9 +1505,9 @@ impl Session {
     }
 
     /// Starts the loop if it is not alive; if it is, `if_running` updates its state (under the lock, so the loop
-    /// cannot end in between without seeing it). With the session closed, nothing.
+    /// cannot end in between without seeing it). With the session locked, nothing.
     fn start_resume_loop(self: &Arc<Self>, wait_first: bool, first: RetryHint, if_running: impl FnOnce(&mut ResumeLoop)) {
-        if lock_usage(&self.usage).closed {
+        if self.locked() {
             return;
         }
         let mut state = self.resume_state();
@@ -1202,8 +1516,11 @@ impl Session {
         }
         state.running = true;
         drop(state);
-        // If `spawn` does not start it (session closing), the guard is dropped here and clears the mark.
-        self.spawn(resume_loop(ResumeRunning { session: Arc::clone(self), armed: true, in_turn: false }, wait_first, first));
+        // If `spawn` does not start it (session closing), the guard is dropped here and clears the mark. A lock does
+        // not abort it: it ends at its next check of `stop`. Only a bono check it is running (it holds the payment
+        // lock) is waited for. The rest of a turn (driving addresses) is aborted when the session closes.
+        let running = ResumeRunning { session: Arc::clone(self), armed: true, in_turn: false };
+        self.spawn_kept(resume_loop(running, wait_first, first));
     }
 
     /// After a user address operation: if it ended with a failure that may resolve itself and may leave the slot
@@ -1252,19 +1569,19 @@ impl Session {
 
     /// Unfinished mailboxes and aliases, to resume or abandon them.
     pub async fn pending_slots(&self) -> Result<Vec<PendingSlot>> {
-        let _op = self.enter()?;
-        Ok(self.orchestrator().await?.pending_slots().await?)
+        let _op = self.enter("pending_slots")?;
+        self.unless_locked(async { Ok(self.orchestrator().await?.pending_slots().await?) }).await
     }
 
     /// After a persistent `staleState`.
     pub async fn retry_stale(&self) -> Result<()> {
-        let _op = self.enter()?;
+        let _op = self.enter("retry_stale")?;
         Ok(self.orchestrator().await?.retry_stale().await?)
     }
 
     /// After `attemptsExhausted`: resumes the paused slot.
     pub async fn resume_paused_slot(&self, slot: SlotId, op: u64) -> Result<AddressView> {
-        let _op = self.enter()?;
+        let _op = self.enter("resume_paused_slot")?;
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         let view = logged("resume_paused_slot", op, orch.resume_paused_slot(slot)).await?;
@@ -1274,13 +1591,13 @@ impl Session {
 
     /// Abandons a half-reserved mailbox or alias (e.g. to pick another name).
     pub async fn abandon_slot(&self, slot: SlotId) -> Result<()> {
-        let _op = self.enter()?;
+        let _op = self.enter("abandon_slot")?;
         Ok(self.orchestrator().await?.abandon_slot(slot).await?)
     }
 
     /// Abandons a requested leaf that was never issued (to pay another way).
     pub async fn forget_pending_bono(&self, n: u32, k: u32) -> Result<()> {
-        let _op = self.enter()?;
+        let _op = self.enter("forget_pending_bono")?;
         Ok(self.orchestrator().await?.forget_pending_bono(n, k).await?)
     }
 
@@ -1288,7 +1605,7 @@ impl Session {
 
     pub async fn messages(&self, query: MessageQuery) -> Result<Vec<MessageView>> {
         let filter = query.filter()?;
-        let _op = self.enter()?;
+        let _op = self.enter("messages")?;
         let list = self.store.with(move |s| s.list_messages(&filter)).await?;
         Ok(list.iter().map(MessageView::from).collect())
     }
@@ -1296,7 +1613,7 @@ impl Session {
     /// Opens a message: parses it with the read circuit breaker and, if it had been stored without fields and now
     /// parses fine, saves them (see the `mail::parser` contract).
     pub async fn message(&self, id: i64) -> Result<MessageDetail> {
-        let _op = self.enter()?;
+        let _op = self.enter("message")?;
         let detail = self
             .store
             .with(move |s| {
@@ -1314,7 +1631,7 @@ impl Session {
     }
 
     pub async fn set_flags(&self, id: i64, flags: FlagsInput) -> Result<()> {
-        let _op = self.enter()?;
+        let _op = self.enter("set_flags")?;
         let exists = self.store.with(move |s| s.get_message(id).map(|m| m.is_some())).await?;
         if !exists {
             return Err(AppError::Core(CoreError::NotFound));
@@ -1325,7 +1642,7 @@ impl Session {
     /// Applies the same flags to several messages (Inbox or Archive selection), all or none. More than
     /// [`MAX_BULK_IDS`]: `InvalidInput`; any missing: `NotFound` (and nothing changes).
     pub async fn set_flags_many(&self, ids: Vec<i64>, flags: FlagsInput) -> Result<()> {
-        let _op = self.enter()?;
+        let _op = self.enter("set_flags_many")?;
         if ids.len() > MAX_BULK_IDS {
             return Err(AppError::Core(CoreError::InvalidInput));
         }
@@ -1337,4 +1654,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

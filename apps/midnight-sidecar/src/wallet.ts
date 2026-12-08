@@ -272,7 +272,9 @@ export function withPersistence({ owner, ...base }: Base, release: () => void): 
   };
 }
 
-type Observed = { state: { subscribe: (next: (s: ShieldedState) => void) => { unsubscribe: () => void } } };
+type Observer = { next: (s: ShieldedState) => void; error: (e: unknown) => void };
+type Subscribe = (observer: ((s: ShieldedState) => void) | Observer) => { unsubscribe: () => void };
+type Observed = { state: { subscribe: Subscribe } };
 
 /** The wallet's current state (synced or not). */
 export function currentState(wallet: Observed, timeoutMs = STATE_READ_MS): Promise<ShieldedState> {
@@ -301,11 +303,38 @@ export function syncPercent(s: { progress: unknown }): number | null {
   return Math.min(Number((p.appliedIndex * 100n) / p.highestRelevantWalletIndex), 100);
 }
 
-/** Waits for the wallet to be synced; reports progress when it changes; cancellable. */
-export function waitForSync(wallet: Observed, context: HandlerContext): Promise<ShieldedState> {
+/** How often a sync still running repeats its last progress, so the core can log how it goes even when the
+ * percentage stays put (the slow stretch of a cold sync). */
+export const SYNC_HEARTBEAT_MS = 30_000;
+
+/** The progress notification of a sync: the percentage and, once known, the indices it comes from. The core only
+ * writes them to its local log, to diagnose slow syncs. They are event indices: no keys, addresses or balances, though
+ * the highest relevant index roughly reflects the wallet's latest relevant activity on chain. */
+function syncProgress(requestId: HandlerContext['requestId'], s: { progress: unknown } | undefined) {
+  if (s === undefined) return { requestId, stage: 'syncing', percent: null };
+  const p = s.progress as Progress;
+  const percent = syncPercent(s);
+  if (percent === null) return { requestId, stage: 'syncing', percent };
+  const [applied, highest] = [Number(p.appliedIndex), Number(p.highestRelevantWalletIndex)];
+  return { requestId, stage: 'syncing', percent, applied, highest };
+}
+
+/** Waits for the wallet to be synced; reports progress when it changes, and repeats it every `heartbeatMs` while
+ * it does not; cancellable. */
+export function waitForSync(
+  wallet: Observed,
+  context: HandlerContext,
+  heartbeatMs = SYNC_HEARTBEAT_MS,
+): Promise<ShieldedState> {
   return new Promise((resolve, reject) => {
     let last: number | null | undefined;
+    let latest: { progress: unknown } | undefined;
+    const heartbeat = setInterval(() => {
+      if (last !== undefined) context.notify('progress', syncProgress(context.requestId, latest));
+    }, heartbeatMs);
+    heartbeat.unref();
     const done = () => {
+      clearInterval(heartbeat);
       context.signal.removeEventListener('abort', onAbort);
       queueMicrotask(() => sub.unsubscribe());
     };
@@ -314,15 +343,23 @@ export function waitForSync(wallet: Observed, context: HandlerContext): Promise<
       reject(new AppError(codes.CANCELLED, 'Cancelled'));
     };
     context.signal.addEventListener('abort', onAbort, { once: true });
-    const sub = wallet.state.subscribe((s) => {
-      if (isSynced(s)) {
+    const sub = wallet.state.subscribe({
+      next: (s) => {
+        if (isSynced(s)) {
+          done();
+          resolve(s);
+          return;
+        }
+        latest = s;
+        const percent = syncPercent(s);
+        if (percent !== last) context.notify('progress', syncProgress(context.requestId, s));
+        last = percent;
+      },
+      // The state stream failed: no more heartbeats, and the sync ends with that error.
+      error: (e) => {
         done();
-        resolve(s);
-        return;
-      }
-      const percent = syncPercent(s);
-      if (percent !== last) context.notify('progress', { requestId: context.requestId, stage: 'syncing', percent });
-      last = percent;
+        reject(e);
+      },
     });
     if (context.signal.aborted) onAbort();
   });

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{AppError, AppEvent, CoreError, LostAddressView, MAX_BULK_IDS, RESUME_SECOND, Result, Session, lock_usage};
+use super::{AppError, AppEvent, CoreError, LostAddressView, MAX_BULK_IDS, RESUME_SECOND, Result, Session};
 use crate::orchestrator::ConfirmReport;
 
 /// First look after an address is created: finality and the indexer take ~15-20 s.
@@ -33,7 +33,7 @@ impl Session {
     /// Starts the confirm loop if it is not running (it ends by itself once nothing waits). With the session closed,
     /// nothing.
     pub(super) fn confirm_later(self: &Arc<Self>) {
-        if lock_usage(&self.usage).closed || self.confirming.swap(true, Ordering::SeqCst) {
+        if self.locked() || self.confirming.swap(true, Ordering::SeqCst) {
             return;
         }
         // If `spawn` does not start it (session closing), the guard is dropped here and clears the mark.
@@ -75,7 +75,7 @@ impl Session {
 
     /// Addresses shown as created that never reached the chain, until the user closes the notice.
     pub async fn lost_addresses(&self) -> Result<Vec<LostAddressView>> {
-        let _op = self.enter()?;
+        let _op = self.enter("lost_addresses")?;
         let lost = self.store.with(|s| s.lost_addresses()).await?;
         Ok(lost.iter().map(LostAddressView::from).collect())
     }
@@ -86,7 +86,7 @@ impl Session {
         if ids.len() > MAX_BULK_IDS {
             return Err(AppError::Core(CoreError::InvalidInput));
         }
-        let _op = self.enter()?;
+        let _op = self.enter("dismiss_lost_addresses")?;
         Ok(self.store.with(move |s| s.dismiss_lost_addresses(&ids)).await?)
     }
 }
@@ -101,9 +101,18 @@ async fn confirm_loop(mut running: Confirming) {
     let mut stop = session.stop.subscribe();
     let (mut wait, mut retry) = (CONFIRM_FIRST_S, CONFIRM_RETRY_S.0);
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(seconds(wait)) => {}
-            _ = stop.changed() => return,
+        let sleep = tokio::time::sleep(seconds(wait));
+        tokio::pin!(sleep);
+        // A change back to open (a revive) is marked seen and the wait goes on; only a lock ends the loop.
+        loop {
+            tokio::select! {
+                () = &mut sleep => break,
+                _ = stop.changed() => {
+                    if *stop.borrow_and_update() {
+                        return;
+                    }
+                }
+            }
         }
         if *stop.borrow() {
             return;

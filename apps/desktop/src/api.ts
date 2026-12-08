@@ -76,6 +76,8 @@ export const api = {
   deleteSent: (id: number) => invoke<void>('delete_sent', { id }),
   // From one of our addresses (`addrKey` in hex) or, with `null`, from all.
   countSent: (addrKey: string | null) => invoke<number>('count_sent', { addrKey }),
+  // Whether the open profile was restored with its 24 words (its sent mail from other devices is not here).
+  profileRestored: () => invoke<boolean>('profile_restored'),
   // Actions after an error.
   retryStale: () => invoke<void>('retry_stale'),
   listPendingSlots: () => invoke<PendingSlot[]>('list_pending_slots'),

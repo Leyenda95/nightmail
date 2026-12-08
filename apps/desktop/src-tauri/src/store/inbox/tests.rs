@@ -6,7 +6,8 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::mail::e2e::SenderProblem;
 use crate::store::{
-    Address, MessageFilter, MessageFlags, NewSentMessage, ParsedFields, SkipReason, SlotKind, StoreScope, schema,
+    Address, MessageFilter, MessageFlags, NewSentMessage, ParsedFields, RESTORED_AT, SkipReason, SlotKind, StoreScope,
+    schema,
 };
 
 const KEY: [u8; 32] = [7; 32];
@@ -449,4 +450,67 @@ fn a_failed_v4_migration_leaves_the_v3_database_untouched() {
     let s = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
     assert_eq!(s.schema_version().unwrap(), schema::MIGRATIONS.len() as u32);
     assert_eq!(listed(&s).len(), 2);
+}
+
+// --- Restored profile: mail from before the restore arrives read (L1) ---
+
+fn is_read(s: &LocalStore, id: i64) -> bool {
+    s.get_message(id).unwrap().unwrap().summary.is_read
+}
+
+fn at(addr: u8, server_id: &str, received_at: i64) -> NewMessage {
+    NewMessage { received_at, ..message(addr, server_id, "hola") }
+}
+
+#[test]
+fn only_a_restored_profile_knows_its_restore_moment() {
+    let (_d, s) = fresh();
+    assert_eq!(s.restored_at().unwrap(), None, "a created profile");
+    s.mark_restored(1_800_000_030).unwrap();
+    assert_eq!(s.restored_at().unwrap(), Some(1_800_000_000));
+    s.set_meta(RESTORED_AT, b"garbage").unwrap();
+    assert_eq!(s.restored_at().unwrap(), None, "a malformed mark counts as none");
+}
+
+#[test]
+fn in_a_restored_profile_mail_from_before_the_restore_is_stored_read() {
+    let (_d, s) = fresh();
+    s.mark_restored(9_960).unwrap();
+    let old = s.insert_message(&at(1, "old", 9_900)).unwrap().unwrap();
+    let same = s.insert_message(&at(1, "same", 9_960)).unwrap().unwrap();
+    let new = s.insert_message(&at(1, "new", 10_020)).unwrap().unwrap();
+    assert_eq!((is_read(&s, old), is_read(&s, same), is_read(&s, new)), (true, false, false));
+    // End-to-end mail, verified or still being checked, follows the same rule.
+    let e2e_old = stored_id(s.insert_e2e_message(&at(1, "e-old", 5), &meta(9, 1, true)).unwrap());
+    let e2e_new = stored_id(s.insert_e2e_message(&at(1, "e-new", 20_000), &meta(9, 2, true)).unwrap());
+    let check = NewSenderCheck { plaintext: b"firmado", next_at: 0 };
+    let checking_old = stored_id(s.insert_e2e_checking(&at(2, "c-old", 5), &meta(8, 3, false), check).unwrap());
+    let checking_new = stored_id(s.insert_e2e_checking(&at(2, "c-new", 20_000), &meta(8, 4, false), check).unwrap());
+    assert!(is_read(&s, e2e_old) && is_read(&s, checking_old));
+    assert!(!is_read(&s, e2e_new) && !is_read(&s, checking_new));
+    // The read mark stays the user's to change.
+    s.set_flags(e2e_old, &MessageFlags { is_read: Some(false), ..MessageFlags::default() }).unwrap();
+    assert!(!is_read(&s, e2e_old));
+}
+
+/// The server stamps mail rounded down to the minute: mail of the restore minute stays unread.
+#[test]
+fn mail_stamped_in_the_restore_minute_stays_unread() {
+    let (_d, s) = fresh();
+    // 2027-01-15 10:00:00 UTC; restored at 10:00:30.
+    let ten = 1_800_007_200;
+    s.mark_restored(ten + 30).unwrap();
+    assert_eq!(s.restored_at().unwrap(), Some(ten), "stored rounded down to the minute");
+    let same_minute = s.insert_message(&at(1, "same", ten)).unwrap().unwrap();
+    let minute_before = s.insert_message(&at(1, "before", ten - 60)).unwrap().unwrap();
+    assert!(!is_read(&s, same_minute));
+    assert!(is_read(&s, minute_before));
+}
+
+#[test]
+fn a_profile_that_was_not_restored_stores_all_mail_unread() {
+    let (_d, s) = fresh();
+    let old = s.insert_message(&at(1, "old", 1)).unwrap().unwrap();
+    let e2e = stored_id(s.insert_e2e_message(&at(1, "e", 1), &meta(9, 1, true)).unwrap());
+    assert!(!is_read(&s, old) && !is_read(&s, e2e));
 }
