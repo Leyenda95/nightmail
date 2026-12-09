@@ -386,6 +386,7 @@ To remove both tasks: `Unregister-ScheduledTask -TaskName 'NightMail vigilancia'
 | La cola del pagador tiene N operaciones esperando | 16 or more of the 32 the payer accepts | Many users at once: watch it |
 | El servidor ha rechazado N peticiones por estar ocupado | log line `relayer: refused, busy` | Users saw "try later": watch it |
 | El pagador ha llegado a su límite de gasto por hora | log line `hourly DUST cap reached` | Heavy use or abuse |
+| El servidor ha llegado a un tope compartido por todos | log line `limits: global cap reached` (section "Limits") | Heavy use or abuse: everyone is refused for a while |
 | El pagador ha pagado N operaciones que no se aplicaron | the payer's lost-fee count went up, or log line `lost fee:` | Should never happen: keep the payer log |
 | El pagador dio por hechos N envíos que al final no se confirmaron | log line `ANSWERED AS INCLUDED BUT` or its count | Keep the payer log |
 | El servidor ha rechazado N operaciones ... (fallible-transcript) | log line `relayer: refused, not-relayable (fallible-transcript)`, every time | Note the time, to look at it |
@@ -497,14 +498,26 @@ by itself within a minute.
 
 ## Limits
 
-Docker Desktop may show every device of the local network to the containers with one same address. The per-address
-limits are then shared by all testers together:
+The servers never read the address a client connects from: through the .onion addresses every client arrives as
+127.0.0.1 (tor itself), and on the local network Docker Desktop may show every device with one same address. So the
+limits are caps shared by all testers together, plus limits per mailbox (which only its owner, or mail sent to it,
+can use up). When a shared cap is reached, everyone gets "too many requests" until its hour (or minute) ends, the
+server log gets a line `limits: global cap reached, <name>` and the watch shows an alert (W3).
 
-- Relayer: raised in `.env.example` for testing (100 operations per hour instead of 20, `NIGHTMAIL_RELAYER_*`).
-  Test-token requests stay at 3 per address per hour (`NIGHTMAIL_RELAYER_MINTS_PER_IP_PER_HOUR`).
-- Issuer: 3 free plans and 3 paid plans per address per hour (counted apart). These limits have no setting.
-- Mailbox API: its per-address limits have no setting. Known limitation: with many testers at once, some may get
-  "too many requests" for a while.
-- Through the .onion addresses every client arrives as the same address (127.0.0.1, tor itself), so every per-address
-  limit above is shared by all the testers who use Tor. Reviewed before the app uses the .onion
-  addresses by default.
+| What | Cap | Setting in `.env` |
+|---|---|---|
+| Issuer: plans | 100 an hour; of them at most 30 free and 30 paid | `NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR`, `NIGHTMAIL_ISSUER_FREE_PER_HOUR`, `NIGHTMAIL_ISSUER_PAID_PER_HOUR` |
+| Issuer: requests (real routes) | 3,000 a minute | none |
+| Relayer: operations accepted | 300 an hour | `NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR` |
+| Relayer: attempts (valid or not) | 600 an hour | `NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR` |
+| Relayer: refused by the network | 100 an hour, then "busy" for everyone | `NIGHTMAIL_RELAYER_REJECTED_PER_HOUR` |
+| Relayer: test-token requests | 20 an hour | `NIGHTMAIL_RELAYER_MINTS_PER_HOUR` |
+| Relayer: requests (real routes) | 3,000 a minute | none |
+| Mail: signed requests (mailbox downloads) | 6,000 a minute | none |
+| Mail sent from the app | 1,200 attempts an hour and 1 GiB stored an hour | none |
+| Mail sent from the app to an address that does not exist | 120 a minute | none |
+
+Per mailbox, unchanged: 120 signed requests a minute, 120 messages and 40 MiB received an hour, 300 MiB in all.
+Older `.env` files may still have `NIGHTMAIL_RELAYER_*_PER_IP_PER_HOUR` lines: they are no longer used (the server
+does not even receive them) and can be deleted. When every upload slot of a size is taken the app gets "busy" and the
+log gets `limits: global cap reached, deliver-slots` too.

@@ -30,7 +30,6 @@ test('defaults: nightmail.local, SMTP 2525 and API 8787 on 127.0.0.1, one databa
     smtpPort: 2525,
     apiPort: 8787,
     apiBaseUrl: 'http://127.0.0.1:8787',
-    trustedProxy: false,
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', 'undeployed', `${REGISTRY}.sqlite`),
     debug: false,
   });
@@ -76,12 +75,9 @@ test('readOnionHostname: one v3 onion address as tor writes it, anything else th
   }
 });
 
-test('NIGHTMAIL_API_TRUSTED_PROXY: 1 or 0, anything else does not start', () => {
-  assert.equal(loadMailServerConfig(deployed(), { NIGHTMAIL_API_TRUSTED_PROXY: '1' }).trustedProxy, true);
-  assert.equal(loadMailServerConfig(deployed(), { NIGHTMAIL_API_TRUSTED_PROXY: '0' }).trustedProxy, false);
-  for (const value of ['', 'true', 'yes', '2']) {
-    assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_API_TRUSTED_PROXY: value }), /NIGHTMAIL_API_TRUSTED_PROXY/, value);
-  }
+test('NIGHTMAIL_API_TRUSTED_PROXY is no longer read: the server never looks at client addresses', () => {
+  assert.equal('trustedProxy' in loadMailServerConfig(deployed(), { NIGHTMAIL_API_TRUSTED_PROXY: '1' }), false);
+  assert.doesNotThrow(() => loadMailServerConfig(deployed(), { NIGHTMAIL_API_TRUSTED_PROXY: 'whatever' }));
 });
 
 test('rejects malformed ports and domains', () => {

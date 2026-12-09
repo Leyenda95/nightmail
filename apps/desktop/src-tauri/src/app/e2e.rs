@@ -121,16 +121,17 @@ async fn shielded_payment_on_devnet() {
 
     let price = session.price().await.expect("price");
     session.faucet(2).await.expect("faucet");
-    let wallet = wallet_until(&session, |w| w.token == price).await;
+    let wallet = wallet_until(&session, |w| w.token == FAUCET_AMOUNT).await;
     eprintln!("TestToken {} from the faucet ({:?})", wallet.token, started.elapsed());
 
+    let left = FAUCET_AMOUNT.parse::<u128>().unwrap() - price.parse::<u128>().unwrap();
     let bono = session.pay_shielded(price, 3).await.expect("shielded payment");
     assert!(bono.plan == crate::protocol::Plan::Paid);
     let plan = session.plan().await.unwrap();
     assert_eq!((plan.mailboxes.limit, plan.aliases.limit), (5, 20), "{plan:?}");
     assert!(plan.bonos.iter().any(|b| b.paid && b.included));
     let wallet = session.wallet(4).await.unwrap();
-    assert_eq!(wallet.token, "0", "paid exactly the price");
+    assert_eq!(wallet.token, left.to_string(), "paid exactly the price");
     eprintln!("paid plan ({:?})", started.elapsed());
     app.shutdown().await;
 }

@@ -7,10 +7,9 @@ import { generateSecretKey } from '@nightmail/core-ts';
 import type { Logger } from '../log.ts';
 import { MEMORY, openDatabase, snapshotFile, type Database } from '../storage/db.ts';
 import { loadOrCreateSecret } from '../wallet/storage.ts';
-import { parseFlag, parseInteger } from '../env.ts';
-import { clientKey, isLoopback } from './client-ip.ts';
+import { parseInteger } from '../env.ts';
 import { listenOn } from './http.ts';
-import { createIssuerServer, type IssuerApiDeps } from './issuer-api.ts';
+import { createIssuerServer, DEFAULT_ISSUER_LIMITS, type IssuerApiDeps } from './issuer-api.ts';
 import { Issuer, type IssuerDeps } from './issuer.ts';
 import type { PayerClient } from './payer-client.ts';
 import { createReceiptSigner, receiptKeyFingerprint } from './receipt.ts';
@@ -21,10 +20,12 @@ export type IssuerConfig = {
   port: number;
   captchaToken: string;
   cardToken: string;
-  /** A trusted proxy sits in front: the client IP is the last X-Forwarded-For entry. */
-  trustedProxy: boolean;
   /** Sign-ups (free + paid) per hour in total. */
   globalPerHour: number;
+  /** Free-plan sign-ups per hour, from everyone. */
+  freePerHour: number;
+  /** Paid-plan sign-ups per hour, from everyone. */
+  paidPerHour: number;
   /** Pending count at which new sign-ups get 503 busy. */
   maxPending: number;
 };
@@ -46,8 +47,9 @@ export function loadIssuerConfig(env: Record<string, string | undefined>): Issue
     port: integer('PORT', 8788, 65_535),
     captchaToken: parseToken('NIGHTMAIL_ISSUER_CAPTCHA_TOKEN', env['NIGHTMAIL_ISSUER_CAPTCHA_TOKEN'], DEMO.captchaToken),
     cardToken: parseToken('NIGHTMAIL_ISSUER_CARD_TOKEN', env['NIGHTMAIL_ISSUER_CARD_TOKEN'], DEMO.cardToken),
-    trustedProxy: parseFlag('NIGHTMAIL_ISSUER_TRUSTED_PROXY', env['NIGHTMAIL_ISSUER_TRUSTED_PROXY']),
-    globalPerHour: integer('GLOBAL_PER_HOUR', 100),
+    globalPerHour: integer('GLOBAL_PER_HOUR', DEFAULT_ISSUER_LIMITS.global.limit),
+    freePerHour: integer('FREE_PER_HOUR', DEFAULT_ISSUER_LIMITS.free.limit),
+    paidPerHour: integer('PAID_PER_HOUR', DEFAULT_ISSUER_LIMITS.paid.limit),
     maxPending: integer('MAX_PENDING', 100),
   };
 }
@@ -72,17 +74,14 @@ export type StartIssuerOptions = {
   host?: string;
   /** Tests only: Issuer sleep, clock and close timeout. */
   issuerOptions?: Partial<Pick<IssuerDeps, 'sleep' | 'now' | 'closeTimeoutMs'>>;
-  apiOptions?: Partial<Pick<IssuerApiDeps, 'limits' | 'clientKey'>>;
+  apiOptions?: Partial<Pick<IssuerApiDeps, 'limits'>>;
 };
 
 export type RunningIssuer = { port: number; issuer: Issuer; close(): Promise<void> };
 
-function warnings({ config, log, host }: StartIssuerOptions): void {
+function warnings({ config, log }: StartIssuerOptions): void {
   if (config.captchaToken === DEMO.captchaToken || config.cardToken === DEMO.cardToken) {
     log.warn('issuer: using the demo CAPTCHA/card tokens (the checks are simulated in the MVP)');
-  }
-  if (!config.trustedProxy && isLoopback(host ?? '127.0.0.1')) {
-    log.warn("issuer: listening on loopback without NIGHTMAIL_ISSUER_TRUSTED_PROXY=1: behind a proxy, the per-IP limits see the proxy's address");
   }
 }
 
@@ -98,9 +97,12 @@ async function listen(server: Server, db: Database, port: number, host: string):
 
 function apiDeps(options: StartIssuerOptions): Partial<IssuerApiDeps> {
   const { config, apiOptions } = options;
+  const perHour = (limit: number) => ({ limit, windowMs: HOUR_MS });
   return {
-    clientKey: apiOptions?.clientKey ?? clientKey(config.trustedProxy),
-    limits: { global: { limit: config.globalPerHour, windowMs: HOUR_MS }, maxPending: config.maxPending, ...apiOptions?.limits },
+    limits: {
+      global: perHour(config.globalPerHour), free: perHour(config.freePerHour), paid: perHour(config.paidPerHour),
+      maxPending: config.maxPending, ...apiOptions?.limits,
+    },
   };
 }
 

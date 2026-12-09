@@ -10,8 +10,8 @@
 # Cloudflare token is read from a mounted file by the container's command and passed in CF_API_TOKEN.
 #
 # reverse_proxy keeps the Host header the client sent (Caddy's default, never overridden here): the mail server
-# checks signed requests against its own host. It also replaces X-Forwarded-For with the client address it sees
-# (incoming values are not trusted), and the servers take the last entry (NIGHTMAIL_*_TRUSTED_PROXY=1).
+# checks signed requests against its own host. The X-Forwarded-For header Caddy adds is not read by the servers:
+# their limits never look at client addresses (they are caps shared by everyone).
 
 {
 	# `email <address>` when ACME_EMAIL is set in .env (Let's Encrypt expiry warnings), nothing otherwise. Built by
@@ -60,8 +60,8 @@ direcciones.{$PREPROD_BASE_DOMAIN} {
 
 # Onion services. The tor container (tor/torrc) shares this container's network namespace and sends each onion
 # service to one of these listeners. Plain HTTP (Tor encrypts end to end), bound to the loopback, so only that tor
-# reaches them: no other container and nothing outside. The client address the servers see is then 127.0.0.1 (the
-# X-Forwarded-For a client sends is replaced, as on the HTTPS names), the same for every onion client.
+# reaches them: no other container and nothing outside. Every onion client arrives from 127.0.0.1 (tor itself), which
+# is why the servers' limits never look at client addresses.
 #   correo   mailbox API   -> server:8787
 #   emisor   issuer        -> server:8788
 #   direcciones relayer    -> server:8789

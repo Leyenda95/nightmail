@@ -7,7 +7,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { parseFlag } from './env.ts';
 
 export const NETWORKS = ['undeployed', 'preprod'] as const;
 export type NetworkName = (typeof NETWORKS)[number];
@@ -133,8 +132,6 @@ export type MailServerConfig = {
    * address are accepted too. Read by the server while it runs (onion-host.ts), never required. Absent when not set.
    */
   onionHostnameFile?: string;
-  /** A trusted proxy sits in front of the API: its per-IP limits use the last X-Forwarded-For entry. */
-  trustedProxy: boolean;
   /** Mail server database, one per contract (see registry/store.ts). */
   databaseFile: string;
   debug: boolean;
@@ -226,7 +223,7 @@ export function readOnionHostname(file: string): string {
  * Mail server configuration. Optional environment variables: NIGHTMAIL_MAIL_DOMAIN,
  * NIGHTMAIL_SMTP_PORT, NIGHTMAIL_API_PORT, NIGHTMAIL_API_URL (public API URL when it is not
  * `http://127.0.0.1:<port>`), NIGHTMAIL_API_ONION_HOSTNAME_FILE (tor's `hostname` file of the API's onion service:
- * requests signed for that address are accepted too), NIGHTMAIL_API_TRUSTED_PROXY (1 or 0), NIGHTMAIL_LISTEN_HOST
+ * requests signed for that address are accepted too), NIGHTMAIL_LISTEN_HOST
  * (127.0.0.1 or 0.0.0.0, the latter only inside a container) and NIGHTMAIL_DEBUG=1.
  */
 export function loadMailServerConfig(
@@ -247,7 +244,6 @@ export function loadMailServerConfig(
     apiPort,
     apiBaseUrl: env['NIGHTMAIL_API_URL'] ?? `http://127.0.0.1:${apiPort}`,
     ...(onionHostnameFile ? { onionHostnameFile } : {}),
-    trustedProxy: parseFlag('NIGHTMAIL_API_TRUSTED_PROXY', env['NIGHTMAIL_API_TRUSTED_PROXY']),
     // Next to the operator data but in its own folder: the mail server never touches the wallet.
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', config.network, `${registryAddress}.sqlite`),
     debug: env['NIGHTMAIL_DEBUG'] === '1',

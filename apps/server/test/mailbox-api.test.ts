@@ -261,17 +261,23 @@ test('an address the index never learns: 401 after the wait; with too many waiti
   assertUnauthorized(await call(busy, path, signed(stranger, path)), 'no place to wait');
   assert.ok(performance.now() - started < 1000, 'answered without waiting');
   assertUnauthorized(await first, 'the waiting one still ends in 401');
+  assert.deepEqual(busy.logs.filter((line) => line.startsWith('warn ')), ['warn limits: global cap reached, new-address-waiters (1 at once)'], 'the operator is told');
 
-  const perIp = await apiWith([], { limits: { newAddressWaitMs: 1000, newAddressPollMs: 5, newAddressWaitersPerIp: 1 } });
-  const holding = call(perIp, path, signed(stranger, path));
+  const perAddress = await apiWith([], { limits: { newAddressWaitMs: 1000, newAddressPollMs: 5, newAddressWaitersPerAddress: 1 } });
+  const other = mailbox('otro.no.registrado');
+  const otherPath = listPath(other);
+  const holding = call(perAddress, path, signed(stranger, path));
   await new Promise((resolve) => setTimeout(resolve, 50));
   started = performance.now();
-  assertUnauthorized(await call(perIp, path, signed(stranger, path)), 'this IP already holds its place');
-  assert.ok(performance.now() - started < 800, 'answered without waiting, though places are left for other IPs');
+  assertUnauthorized(await call(perAddress, path, signed(stranger, path)), 'this address already holds its place');
+  assert.ok(performance.now() - started < 800, 'answered without waiting, though places are left for other addresses');
+  const otherWaits = call(perAddress, otherPath, signed(other, otherPath));
+  await new Promise((resolve) => setTimeout(resolve, 50));
   assertUnauthorized(await holding, 'the holder still ends in 401');
   started = performance.now();
-  assertUnauthorized(await call(perIp, path, signed(stranger, path)), 'its place is back once the wait ended');
+  assertUnauthorized(await call(perAddress, path, signed(stranger, path)), 'its place is back once the wait ended');
   assert.ok(performance.now() - started >= 950, 'it waited again');
+  assertUnauthorized(await otherWaits, 'another address waited at the same time');
 
   const off = await apiWith([], { limits: { newAddressWaitMs: 0 } });
   started = performance.now();
@@ -429,19 +435,33 @@ test('per-address limit: counts only authenticated requests, so nobody else can 
   assert.equal((await call(api, path, signed(juan, path, { timestamp: T0 + 60 }))).status, 200, 'after the window, it gets in again');
 });
 
-test('per-IP limit: applied before authentication, also to /v1/time', async () => {
+test('global request cap: counts signed requests before the signature check, the same for every client; cheap requests are free; one alarm', async () => {
   const juan = mailbox('juan.perez');
-  const api = await apiWith([juan], { limits: { perIp: { limit: 4, windowMs: 30_000 } } });
+  const ana = mailbox('ana.garcia');
+  const api = await apiWith([juan, ana], { limits: { global: { limit: 3, windowMs: 30_000 } } });
   const path = listPath(juan);
-  assert.equal((await call(api, '/v1/time')).status, 200);
-  assert.equal((await call(api, path, signed(juan, path))).status, 200);
-  assertUnauthorized(await call(api, path), 'no signature');
-  assert.equal((await call(api, '/v1/nada')).status, 404);
-  for (const [target, headers] of [['/v1/time', {}], [path, signed(juan, path)], ['/v1/nada', {}]] as const) {
-    const answer = await call(api, target, headers);
-    assert.equal(answer.status, 429, target);
-    assert.equal(answer.headers['retry-after'], '30');
+  for (let i = 0; i < 20; i++) {
+    assert.equal((await call(api, '/v1/time')).status, 200, '/v1/time is not counted');
+    assert.equal((await call(api, '/v1/nada', { 'X-Forwarded-For': '203.0.113.9' })).status, 404, 'unknown paths are not counted');
+    assertUnauthorized(await call(api, path), 'no signature headers: not counted');
   }
+  assert.equal((await call(api, path, signed(juan, path))).status, 200);
+  assertUnauthorized(await call(api, path, signed(ana, path)), 'a signature that does not match still cost a check');
+  assert.equal((await call(api, listPath(ana), signed(ana, listPath(ana)))).status, 200);
+  const limited = await call(api, path, signed(juan, path));
+  assert.equal(limited.status, 429, 'fourth signed request of the window');
+  assert.equal(limited.headers['retry-after'], '30');
+  assert.equal((await call(api, '/v1/time')).status, 200, 'cheap requests still served');
+  assert.deepEqual(api.logs.filter((line) => line.startsWith('warn ')), ['warn limits: global cap reached, api-requests (3 per 30 s)'], 'one alarm per window');
+  api.clock.ms += 30_000;
+  assert.equal((await call(api, path, signed(juan, path, { timestamp: T0 + 30 }))).status, 200, 'the next window lets requests in again');
+});
+
+test('global request cap: 6000 a minute by default; one waiting place per address twice, 32 in all', () => {
+  assert.deepEqual(DEFAULT_API_LIMITS.global, { limit: 6000, windowMs: 60_000 });
+  assert.equal(DEFAULT_API_LIMITS.newAddressWaitersPerAddress, 2);
+  assert.equal(DEFAULT_API_LIMITS.newAddressWaiters, 32);
+  assert.equal('perIp' in DEFAULT_API_LIMITS, false);
 });
 
 test('an internal failure answers 500 with a fixed body, the detail does not leak', async () => {

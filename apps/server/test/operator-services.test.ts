@@ -44,10 +44,10 @@ async function post(port: number, path: string, body: object) {
 test('prepare reads the configurations from the environment (an invalid value throws before opening anything)', async () => {
   const setup = await prepareOperatorServices({
     dataDir: '/nonexistent', registry: REGISTRY, log: capturingLogger([]), payer: fakePayer(),
-    env: { NIGHTMAIL_ISSUER_PORT: '9001', NIGHTMAIL_RELAYER_PER_IP_PER_HOUR: '7' },
+    env: { NIGHTMAIL_ISSUER_PORT: '9001', NIGHTMAIL_RELAYER_MINTS_PER_HOUR: '7' },
   });
   assert.equal(setup.issuerConfig.port, 9001);
-  assert.equal(setup.relayerConfig.perIpPerHour, 7);
+  assert.equal(setup.relayerConfig.mintsPerHour, 7);
   await assert.rejects(prepareOperatorServices({ dataDir: '/x', registry: REGISTRY, log: capturingLogger([]), payer: fakePayer(), env: { NIGHTMAIL_RELAYER_PORT: 'abc' } }), /RELAYER_PORT/);
 });
 

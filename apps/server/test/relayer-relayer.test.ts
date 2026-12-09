@@ -86,27 +86,27 @@ const BAD_TTL = { error: 'not-relayable', reason: 'bad-ttl' };
 const BUSY = { error: 'busy', retryAfterS: 60 };
 
 test('relayer: default limits (provisional) and a 64 KiB maximum size (a purchase; 32 KiB for the rest)', () => {
-  assert.deepEqual(DEFAULT_RELAYER_LIMITS, { perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100, mintsPerIpPerHour: 3 });
+  assert.deepEqual(DEFAULT_RELAYER_LIMITS, { globalPerHour: 300, attemptsPerHour: 600, rejectedPerHour: 100, mintsPerHour: 20 });
   assert.equal(MAX_TX_BYTES, 64 * 1024);
 });
 
 test('relayer: malformed hex (uppercase, odd, not hex, empty, > 64 KiB) → bad-request, without deserializing', () => {
   const { relayer, parsed } = setup();
   for (const bad of ['AA01', 'aa0', 'zz', '', 'aa'.repeat(64 * 1024 + 1)]) {
-    assert.deepEqual(relayer.submit(bad, 'k'), { error: 'bad-request' }, bad.slice(0, 8));
+    assert.deepEqual(relayer.submit(bad), { error: 'bad-request' }, bad.slice(0, 8));
   }
   assert.deepEqual(parsed, []);
 });
 
 test('relayer: a plain call of exactly 32 KiB is accepted; one byte more is too-large (only a purchase may be bigger)', () => {
   const { relayer } = setup();
-  assert.ok('ticket' in relayer.submit('aa'.repeat(32 * 1024), 'k'));
-  assert.deepEqual(relayer.submit(`aa02${'00'.repeat(32 * 1024 - 1)}`, 'k'), { error: 'not-relayable', reason: 'too-large' });
+  assert.ok('ticket' in relayer.submit('aa'.repeat(32 * 1024)));
+  assert.deepEqual(relayer.submit(`aa02${'00'.repeat(32 * 1024 - 1)}`), { error: 'not-relayable', reason: 'too-large' });
 });
 
 test('relayer: the parsed stage and the token reach the checks (a sealed plain call is wrong-stage; a mint needs a token)', () => {
   const sealed = setup({ parse: (b: Uint8Array) => ({ ...fakeParse({ now: T0 }, [], [])(b), stage: 'Finalized' as const }) });
-  assert.deepEqual(sealed.relayer.submit(tx(1), 'k'), { error: 'not-relayable', reason: 'wrong-stage' });
+  assert.deepEqual(sealed.relayer.submit(tx(1)), { error: 'not-relayable', reason: 'wrong-stage' });
   const TOKEN = { address: 'cd'.repeat(32), color: 'ef'.repeat(32) };
   const mintTx = (b: Uint8Array) => ({
     tx: {
@@ -117,25 +117,24 @@ test('relayer: the parsed stage and the token reach the checks (a sealed plain c
     },
     stage: 'Finalized' as const,
   });
-  assert.deepEqual(setup({ parse: mintTx }).relayer.submit(tx(1), 'k'), { error: 'not-relayable', reason: 'wrong-contract' }, 'no token: mainnet');
-  assert.ok('ticket' in setup({ parse: mintTx, token: TOKEN }).relayer.submit(tx(1), 'k'), 'with the test token');
+  assert.deepEqual(setup({ parse: mintTx }).relayer.submit(tx(1)), { error: 'not-relayable', reason: 'wrong-contract' }, 'no token: mainnet');
+  assert.ok('ticket' in setup({ parse: mintTx, token: TOKEN }).relayer.submit(tx(1)), 'with the test token');
 });
 
 test('relayer: parse throws → invalid-tx, checkRelayable rejects → not-relayable with the reason (also bad-ttl)', () => {
   const { relayer } = setup();
-  assert.deepEqual(relayer.submit(tx(1, 0xee), 'k'), { error: 'invalid-tx' });
-  assert.deepEqual(relayer.submit(tx(1, 0xdd), 'k'), { error: 'not-relayable', reason: 'wrong-circuit' });
-  assert.deepEqual(relayer.submit(tx(1, 0xbb), 'k'), { error: 'not-relayable', reason: 'bad-ttl' });
+  assert.deepEqual(relayer.submit(tx(1, 0xee)), { error: 'invalid-tx' });
+  assert.deepEqual(relayer.submit(tx(1, 0xdd)), { error: 'not-relayable', reason: 'wrong-circuit' });
+  assert.deepEqual(relayer.submit(tx(1, 0xbb)), { error: 'not-relayable', reason: 'bad-ttl' });
 });
 
-test('relayer: every refusal is logged with its reason, never with the client key or a ticket', () => {
+test('relayer: every refusal is logged with its reason, never with a ticket', () => {
   const { relayer, logs } = setup();
-  const client = 'client-203.0.113.9';
-  relayer.submit('zz', client);
-  relayer.submit(tx(1, 0xee), client);
-  relayer.submit(tx(1, 0xdd), client);
-  relayer.submit(tx(1, 0xbb), client);
-  const accepted = ticketOf(relayer.submit(tx(2), client));
+  relayer.submit('zz');
+  relayer.submit(tx(1, 0xee));
+  relayer.submit(tx(1, 0xdd));
+  relayer.submit(tx(1, 0xbb));
+  const accepted = ticketOf(relayer.submit(tx(2)));
   assert.deepEqual(logs.filter((l) => l.includes('refused')), [
     'info relayer: refused, bad-request',
     'info relayer: refused, invalid-tx',
@@ -147,25 +146,25 @@ test('relayer: every refusal is logged with its reason, never with the client ke
 
 test('relayer: if the identifiers cannot be read, or there are none → invalid-tx', () => {
   const { relayer } = setup();
-  assert.deepEqual(relayer.submit(tx(1, 0xcc), 'k'), { error: 'invalid-tx' });
-  assert.deepEqual(relayer.submit(tx(1, 0xc0), 'k'), { error: 'invalid-tx' });
+  assert.deepEqual(relayer.submit(tx(1, 0xcc)), { error: 'invalid-tx' });
+  assert.deepEqual(relayer.submit(tx(1, 0xc0)), { error: 'invalid-tx' });
 });
 
 test('relayer: every deserialized transaction is freed (free), accepted or not', () => {
   const { relayer, freed } = setup({ hold: () => new Promise(() => {}) });
-  relayer.submit(tx(1), 'k');
-  relayer.submit(tx(2, 0xdd), 'k');
-  relayer.submit(tx(3, 0xbb), 'k');
-  relayer.submit(tx(4, 0xcc), 'k');
-  relayer.submit(tx(5, 0xee), 'k'); // never became a transaction: nothing to free
-  relayer.submit(tx(1, 0xaa, 0x99), 'k'); // duplicate
+  relayer.submit(tx(1));
+  relayer.submit(tx(2, 0xdd));
+  relayer.submit(tx(3, 0xbb));
+  relayer.submit(tx(4, 0xcc));
+  relayer.submit(tx(5, 0xee)); // never became a transaction: nothing to free
+  relayer.submit(tx(1, 0xaa, 0x99)); // duplicate
   assert.deepEqual(freed, [1, 2, 3, 4, 1]);
 });
 
 test('relayer: 16-byte hex ticket, queued while waiting and done when finished (included)', async () => {
   const hold = gate();
   const { relayer, sent } = setup({ hold: () => hold.promise });
-  const result = relayer.submit(tx(1), 'k');
+  const result = relayer.submit(tx(1));
   assert.match(ticketOf(result), /^[0-9a-f]{32}$/);
   assert.deepEqual(relayer.status(ticketOf(result)), { state: 'queued' });
   await flush();
@@ -199,7 +198,7 @@ const MAPPINGS: [string, Reply | Error, Record<string, unknown>][] = [
 for (const [name, reply, expected] of MAPPINGS) {
   test(`relayer: payer response "${name}" → ${JSON.stringify(expected)}`, async () => {
     const { relayer } = setup({}, reply);
-    const ticket = ticketOf(relayer.submit(tx(1), 'k'));
+    const ticket = ticketOf(relayer.submit(tx(1)));
     await flush();
     assert.deepEqual(relayer.status(ticket), { state: 'done', ...expected });
   });
@@ -207,10 +206,10 @@ for (const [name, reply, expected] of MAPPINGS) {
 
 test('relayer: same bytes queued or in flight → the same ticket, without spending limits or attempts', async () => {
   const hold = gate();
-  const { relayer, sent, parsed } = setup({ hold: () => hold.promise, limits: { perIpPerHour: 1, globalPerHour: 1, attemptsPerIpPerHour: 1 } });
-  const first = relayer.submit(tx(1), 'k');
-  assert.deepEqual(relayer.submit(tx(1), 'k'), first);
-  assert.deepEqual(relayer.submit(tx(1), 'otro'), first);
+  const { relayer, sent, parsed } = setup({ hold: () => hold.promise, limits: { globalPerHour: 1, attemptsPerHour: 1 } });
+  const first = relayer.submit(tx(1));
+  assert.deepEqual(relayer.submit(tx(1)), first);
+  assert.deepEqual(relayer.submit(tx(1)), first);
   assert.equal(parsed.length, 1, 'not deserialized again');
   hold.open();
   await flush();
@@ -220,12 +219,12 @@ test('relayer: same bytes queued or in flight → the same ticket, without spend
 // The same intent with different bytes (e.g. another proof) is the same transaction to the node.
 test('relayer: the same intent with other bytes while the first is still alive → duplicate, without a foreign ticket or quota', async () => {
   const hold = gate();
-  const { relayer, sent } = setup({ hold: () => hold.promise, limits: { perIpPerHour: 1, globalPerHour: 1 } });
-  ticketOf(relayer.submit(tx(1), 'a'));
-  assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99), 'b'), { error: 'duplicate' });
+  const { relayer, sent } = setup({ hold: () => hold.promise, limits: { globalPerHour: 1 } });
+  ticketOf(relayer.submit(tx(1)));
+  assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99)), { error: 'duplicate' });
   hold.open();
   await flush();
-  assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99), 'b'), { error: 'duplicate' }, 'included: still held');
+  assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99)), { error: 'duplicate' }, 'included: still held');
   assert.equal(sent.length, 1);
 });
 
@@ -239,27 +238,27 @@ for (const [name, reply] of [
 ] as [string, Reply][]) {
   test(`relayer: after finishing (${name}) the same bytes give the same ticket, without resending, for 1 h`, async () => {
     const { relayer, sent, clock } = setup({}, reply);
-    const first = ticketOf(relayer.submit(tx(1), 'a'));
+    const first = ticketOf(relayer.submit(tx(1)));
     await flush();
     clock.now += HOUR - 1;
-    assert.equal(ticketOf(relayer.submit(tx(1), 'b')), first);
+    assert.equal(ticketOf(relayer.submit(tx(1))), first);
     await flush();
     assert.equal(sent.length, 1, 'not resent');
     clock.now += 1;
-    assert.deepEqual(relayer.submit(tx(1), 'b'), BAD_TTL, 'once the ticket expires, they are no longer held');
+    assert.deepEqual(relayer.submit(tx(1)), BAD_TTL, 'once the ticket expires, they are no longer held');
   });
 }
 
 // A reveal rejected because the round had not advanced yet would be valid shortly after with the same bytes.
 test('relayer: after rejected the same bytes give the same ticket for only 2 min, then they can be sent again', async () => {
   const { relayer, sent, clock } = setup({}, REJECTED);
-  const first = ticketOf(relayer.submit(tx(1), 'a'));
+  const first = ticketOf(relayer.submit(tx(1)));
   await flush();
   clock.now += 2 * MIN - 1;
-  assert.equal(ticketOf(relayer.submit(tx(1), 'b')), first);
-  assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99), 'b'), { error: 'duplicate' });
+  assert.equal(ticketOf(relayer.submit(tx(1))), first);
+  assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99)), { error: 'duplicate' });
   clock.now += 1;
-  const second = ticketOf(relayer.submit(tx(1), 'b'));
+  const second = ticketOf(relayer.submit(tx(1)));
   assert.notEqual(second, first);
   assert.equal(relayer.status(first)?.state, 'done', 'the ticket of the first one still answers');
   await flush();
@@ -273,9 +272,9 @@ for (const [name, reply] of [
 ] as [string, Reply | Error][]) {
   test(`relayer: after ${name} the same bytes can be sent again (legitimate retry)`, async () => {
     const { relayer, sent } = setup({}, reply);
-    const first = ticketOf(relayer.submit(tx(1), 'a'));
+    const first = ticketOf(relayer.submit(tx(1)));
     await flush();
-    assert.notEqual(ticketOf(relayer.submit(tx(1), 'a')), first);
+    assert.notEqual(ticketOf(relayer.submit(tx(1))), first);
     await flush();
     assert.equal(sent.length, 2);
   });
@@ -283,13 +282,13 @@ for (const [name, reply] of [
 
 test('relayer: unknown keeps the bytes "in flight" until validUntil + 60 s', async () => {
   const { relayer, clock } = setup({}, { status: 200, body: { status: 'unknown', txHash: 'u', validUntil: T0 + 600_000 } });
-  const first = ticketOf(relayer.submit(tx(1), 'a'));
+  const first = ticketOf(relayer.submit(tx(1)));
   await flush();
-  assert.equal(ticketOf(relayer.submit(tx(1), 'b')), first);
+  assert.equal(ticketOf(relayer.submit(tx(1))), first);
   clock.now = T0 + 660_000 - 1;
-  assert.equal(ticketOf(relayer.submit(tx(1), 'b')), first);
+  assert.equal(ticketOf(relayer.submit(tx(1))), first);
   clock.now = T0 + 660_000;
-  assert.notEqual(ticketOf(relayer.submit(tx(1), 'b')), first);
+  assert.notEqual(ticketOf(relayer.submit(tx(1))), first);
 });
 
 // Only "could not connect" is certainly not sent. A dropped connection, a timeout or an odd reply may have
@@ -301,13 +300,13 @@ for (const [name, reply] of [
 ] as [string, Reply | Error][]) {
   test(`relayer: unknown without validUntil (${name}) holds the bytes until max(ttl, end+30 min) + 60 s`, async () => {
     const { relayer, clock, sent } = setup({}, reply);
-    const first = ticketOf(relayer.submit(tx(1), 'a')); // ttl = T0 + 30 min
+    const first = ticketOf(relayer.submit(tx(1))); // ttl = T0 + 30 min
     await flush();
     clock.now = T0 + 31 * MIN - 1;
-    assert.equal(ticketOf(relayer.submit(tx(1), 'b')), first);
-    assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99), 'b'), { error: 'duplicate' });
+    assert.equal(ticketOf(relayer.submit(tx(1))), first);
+    assert.deepEqual(relayer.submit(tx(1, 0xaa, 0x99)), { error: 'duplicate' });
     clock.now = T0 + 31 * MIN;
-    assert.deepEqual(relayer.submit(tx(1), 'b'), BAD_TTL, 'liberados');
+    assert.deepEqual(relayer.submit(tx(1)), BAD_TTL, 'liberados');
     await flush();
     assert.equal(sent.length, 1);
   });
@@ -315,18 +314,18 @@ for (const [name, reply] of [
 
 test('relayer: unknown without validUntil that finishes late → held until end + 30 min + 60 s (longer than the ttl)', async () => {
   const { relayer, clock } = setup({ hold: async () => { clock.now += 10 * MIN; } }, withCode('ECONNRESET'));
-  const first = ticketOf(relayer.submit(tx(1), 'a')); // ttl = T0 + 30 min; finishes at T0 + 10 min
+  const first = ticketOf(relayer.submit(tx(1))); // ttl = T0 + 30 min; finishes at T0 + 10 min
   await flush();
   clock.now = T0 + 41 * MIN - 1;
-  assert.equal(ticketOf(relayer.submit(tx(1), 'b')), first);
+  assert.equal(ticketOf(relayer.submit(tx(1))), first);
   clock.now = T0 + 41 * MIN;
-  assert.deepEqual(relayer.submit(tx(1), 'b'), BAD_TTL);
+  assert.deepEqual(relayer.submit(tx(1)), BAD_TTL);
 });
 
 test('relayer: the payer throws something that is not an Error (undefined, null) → unknown, without breaking the worker', async () => {
   for (const thrown of [undefined, null]) {
     const { relayer } = setup({ payer: { relay: async () => { throw thrown; } } });
-    const ticket = ticketOf(relayer.submit(tx(1), 'k'));
+    const ticket = ticketOf(relayer.submit(tx(1)));
     await flush();
     assert.deepEqual(relayer.status(ticket), { state: 'done', outcome: 'unknown' }, String(thrown));
   }
@@ -334,40 +333,41 @@ test('relayer: the payer throws something that is not an Error (undefined, null)
 
 test('relayer: unknown without validUntil with a ttl longer than 30 min → held until ttl + 60 s', async () => {
   const { relayer, clock } = setup({}, withCode('ECONNRESET'));
-  const first = ticketOf(relayer.submit(tx(1, 0xb4), 'a')); // ttl = T0 + 34 min
+  const first = ticketOf(relayer.submit(tx(1, 0xb4))); // ttl = T0 + 34 min
   await flush();
   clock.now = T0 + 35 * MIN - 1;
-  assert.equal(ticketOf(relayer.submit(tx(1, 0xb4), 'b')), first);
+  assert.equal(ticketOf(relayer.submit(tx(1, 0xb4))), first);
   clock.now = T0 + 35 * MIN;
-  assert.deepEqual(relayer.submit(tx(1, 0xb4), 'b'), BAD_TTL);
+  assert.deepEqual(relayer.submit(tx(1, 0xb4)), BAD_TTL);
 });
 
 test('relayer: unknown outliving its ticket: once the ticket expires its bytes and identifiers are forgotten too', async () => {
   const { relayer, sent, clock } = setup({}, { status: 200, body: { status: 'unknown', txHash: 'u', validUntil: T0 + 2 * HOUR } });
-  const first = ticketOf(relayer.submit(tx(1), 'a'));
+  const first = ticketOf(relayer.submit(tx(1)));
   await flush();
   clock.now += HOUR;
-  const second = ticketOf(relayer.submit(tx(1, 0xaa, 0x99), 'b')); // same intent: no longer counts as in flight
+  const second = ticketOf(relayer.submit(tx(1, 0xaa, 0x99))); // same intent: no longer counts as in flight
   assert.notEqual(second, first, 'a ticket that no longer exists is not returned');
   assert.equal(relayer.status(first), undefined);
   await flush();
   assert.equal(sent.length, 2);
 });
 
-test('relayer: per-client and global limit (only accepted ones count) and it resets after an hour', () => {
-  const { relayer, clock } = setup({ hold: () => new Promise(() => {}), limits: { perIpPerHour: 2, globalPerHour: 3 } });
-  assert.ok('ticket' in relayer.submit(tx(1), 'a'));
-  assert.deepEqual(relayer.submit(tx(1, 0xee), 'a'), { error: 'invalid-tx' }); // rejected: does not count
-  assert.ok('ticket' in relayer.submit(tx(2), 'a'));
-  assert.deepEqual(relayer.submit(tx(3), 'a'), RATE_LIMITED);
-  assert.ok('ticket' in relayer.submit(tx(3), 'b'));
-  assert.deepEqual(relayer.submit(tx(4), 'c'), RATE_LIMITED);
+test('relayer: the accepted cap (only accepted ones count) is the same for every client, raises one alarm and resets after an hour', () => {
+  const { relayer, clock, logs } = setup({ hold: () => new Promise(() => {}), limits: { globalPerHour: 2 } });
+  assert.ok('ticket' in relayer.submit(tx(1)));
+  assert.deepEqual(relayer.submit(tx(1, 0xee)), { error: 'invalid-tx' }); // rejected: does not count
+  assert.ok('ticket' in relayer.submit(tx(2)));
+  assert.deepEqual(relayer.submit(tx(3)), RATE_LIMITED);
+  assert.deepEqual(relayer.submit(tx(4)), RATE_LIMITED);
+  assert.deepEqual(logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, relayer-accepted (2 per hour)']);
   clock.now += HOUR;
-  assert.ok('ticket' in relayer.submit(tx(5), 'c'));
+  assert.ok('ticket' in relayer.submit(tx(5)));
 });
 
-// The payer's mint DUST cap is shared by everyone, so one client may only mint a few
-// times per hour. First byte 77 is a valid test-token mint; anything else is fakeParse's plain call.
+// Test-token mints have a cap of their own inside the accepted one, so the faucet cannot
+// use the whole hour of relays. It is shared by everyone (no client address is read).
+// First byte 77 is a valid test-token mint; anything else is fakeParse's plain call.
 const TOKEN = { address: 'cd'.repeat(32), color: 'ef'.repeat(32) };
 function mintSetup(over: Over = {}, reply: Reply | (() => Reply) = INCLUDED) {
   const clock = { now: T0 };
@@ -385,197 +385,129 @@ function mintSetup(over: Over = {}, reply: Reply | (() => Reply) = INCLUDED) {
 }
 const mint = (n: number) => tx(n, 0x77);
 
-test('relayer D: 3 mints per client and hour by default; the 4th is rate-limited until its oldest mint frees', async () => {
-  const { relayer, clock } = mintSetup();
+test('relayer D: 20 mints an hour by default, shared by everyone; past the cap only mints wait until the window frees', async () => {
+  assert.equal(DEFAULT_RELAYER_LIMITS.mintsPerHour, 20);
+  const { relayer, clock, logs } = mintSetup({ limits: { mintsPerHour: 3 } });
   for (const n of [1, 2, 3]) {
-    assert.ok('ticket' in relayer.submit(mint(n), 'a'), `mint ${n}`);
+    assert.ok('ticket' in relayer.submit(mint(n)), `mint ${n}`);
     await flush();
     clock.now += 10 * MIN;
   }
-  assert.deepEqual(relayer.submit(mint(4), 'a'), { error: 'rate-limited', retryAfterS: 30 * 60, limit: 'mint' }, 'the first mint frees in 30 min');
+  assert.deepEqual(relayer.submit(mint(4)), { error: 'rate-limited', retryAfterS: 30 * 60, limit: 'mint' }, 'the window frees in 30 min');
   assert.equal(refusalText({ error: 'rate-limited', retryAfterS: 30 * 60, limit: 'mint' }), 'rate-limited, mints (retry in 1800 s)');
-  assert.ok('ticket' in relayer.submit(tx(5), 'a'), 'plain calls are not mints');
-  assert.ok('ticket' in relayer.submit(mint(6), 'b'), 'other clients still mint');
+  assert.ok('ticket' in relayer.submit(tx(5)), 'plain calls are not mints');
+  assert.deepEqual(logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, relayer-mints (3 per hour)']);
   await flush();
   clock.now += 30 * MIN;
-  assert.ok('ticket' in relayer.submit(mint(7), 'a'), 'an hour after the first mint, one more');
+  assert.ok('ticket' in relayer.submit(mint(7)), 'an hour after the first mint, one more');
 });
 
-test('relayer D: mints also count against the per-client quota; a mint never sent (busy) is refunded', async () => {
-  const counted = mintSetup({ limits: { perIpPerHour: 2 } });
-  assert.ok('ticket' in counted.relayer.submit(mint(1), 'a'));
+test('relayer D: mints also count against the accepted cap; a mint never sent (busy) is refunded', async () => {
+  const counted = mintSetup({ limits: { globalPerHour: 2 } });
+  assert.ok('ticket' in counted.relayer.submit(mint(1)));
   await flush();
-  assert.ok('ticket' in counted.relayer.submit(tx(2), 'a'));
+  assert.ok('ticket' in counted.relayer.submit(tx(2)));
   await flush();
-  assert.deepEqual(counted.relayer.submit(mint(3), 'a'), RATE_LIMITED, 'the shared quota: not marked as the mint cap');
+  assert.deepEqual(counted.relayer.submit(mint(3)), RATE_LIMITED, 'the accepted cap: not marked as the mint cap');
 
-  // Over both caps, the shared quota answers (unmarked): the client must hold back everything, not only its mints.
-  const both = mintSetup({ limits: { perIpPerHour: 1, mintsPerIpPerHour: 1 } });
-  assert.ok('ticket' in both.relayer.submit(mint(1), 'a'));
+  // Over both caps, the accepted cap answers (unmarked): the client must hold back everything, not only its mints.
+  const both = mintSetup({ limits: { globalPerHour: 1, mintsPerHour: 1 } });
+  assert.ok('ticket' in both.relayer.submit(mint(1)));
   await flush();
-  assert.deepEqual(both.relayer.submit(mint(2), 'a'), RATE_LIMITED);
+  assert.deepEqual(both.relayer.submit(mint(2)), RATE_LIMITED);
 
   let busy = true;
-  const refunded = mintSetup({ limits: { mintsPerIpPerHour: 1 } }, () => (busy ? { status: 503, body: { error: 'queue-full', retryAfterS: 30 } } : INCLUDED));
-  assert.ok('ticket' in refunded.relayer.submit(mint(1), 'a'));
+  const refunded = mintSetup({ limits: { mintsPerHour: 1 } }, () => (busy ? { status: 503, body: { error: 'queue-full', retryAfterS: 30 } } : INCLUDED));
+  assert.ok('ticket' in refunded.relayer.submit(mint(1)));
   await flush();
   busy = false;
-  assert.ok('ticket' in refunded.relayer.submit(mint(2), 'a'), 'the busy mint did not use the quota');
+  assert.ok('ticket' in refunded.relayer.submit(mint(2)), 'the busy mint did not use the quota');
   await flush();
-  assert.deepEqual(refunded.relayer.submit(mint(3), 'a'), { error: 'rate-limited', retryAfterS: 3600, limit: 'mint' });
+  assert.deepEqual(refunded.relayer.submit(mint(3)), { error: 'rate-limited', retryAfterS: 3600, limit: 'mint' });
 });
 
-// Deserializing (WASM, synchronous) is the expensive part, so attempts are limited per client before it,
-// whether or not they count afterwards.
-test('relayer: attempts per client and hour before deserializing (invalid ones too), then rate-limited without parse', () => {
-  const { relayer, parsed, clock } = setup({ hold: () => new Promise(() => {}), limits: { attemptsPerIpPerHour: 2 } });
-  assert.deepEqual(relayer.submit(tx(1, 0xee), 'a'), { error: 'invalid-tx' });
-  assert.ok('ticket' in relayer.submit(tx(2), 'a'));
-  assert.deepEqual(relayer.submit(tx(3), 'a'), RATE_LIMITED);
-  assert.deepEqual(parsed, [1, 2], 'the third one is not deserialized');
-  assert.ok('ticket' in relayer.submit(tx(5), 'b'));
+// Deserializing (WASM, synchronous) is the expensive part, so attempts are capped before it, whether or not they count
+// afterwards. The cap is shared by everyone.
+test('relayer: attempts per hour from everyone before deserializing (invalid ones too), then rate-limited without parse', () => {
+  const { relayer, parsed, clock, logs } = setup({ hold: () => new Promise(() => {}), limits: { attemptsPerHour: 2 } });
+  assert.deepEqual(relayer.submit(tx(1, 0xee)), { error: 'invalid-tx' });
+  assert.ok('ticket' in relayer.submit(tx(2)));
+  assert.deepEqual(relayer.submit(tx(3)), RATE_LIMITED);
+  assert.deepEqual(relayer.submit(tx(5)), RATE_LIMITED, 'whoever sends it');
+  assert.deepEqual(parsed, [1, 2], 'neither is deserialized');
+  assert.deepEqual(logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, relayer-attempts (2 per hour)']);
   clock.now += HOUR;
-  assert.ok('ticket' in relayer.submit(tx(3), 'a'));
+  assert.ok('ticket' in relayer.submit(tx(3)));
 });
 
-// With broken proofs (free to make) a handful of IPs could exhaust the global quota. A node rejection returns
-// the global quota, counts as a client fault (3/h, then blocked for the rest of the hour) and has its own
-// global cap (beyond it, busy).
+// With broken proofs (free to make) a client could exhaust the accepted quota. A node rejection returns it and counts
+// in a cap of its own (beyond it, busy for everyone for the rest of the hour).
 test('relayer: a rejected one returns its global quota, an included one does not', async () => {
   const rejected = setup({ limits: { globalPerHour: 1 } }, REJECTED);
-  rejected.relayer.submit(tx(1), 'a');
+  rejected.relayer.submit(tx(1));
   await flush();
-  assert.ok('ticket' in rejected.relayer.submit(tx(2), 'b'), 'the global quota was returned');
+  assert.ok('ticket' in rejected.relayer.submit(tx(2)), 'the global quota was returned');
 
   const included = setup({ limits: { globalPerHour: 1 } });
-  included.relayer.submit(tx(1), 'a');
+  included.relayer.submit(tx(1));
   await flush();
-  assert.deepEqual(included.relayer.submit(tx(2), 'b'), RATE_LIMITED);
+  assert.deepEqual(included.relayer.submit(tx(2)), RATE_LIMITED);
 });
 
-test('relayer: the per-client quota is spent by a rejected one', async () => {
-  const { relayer } = setup({ limits: { perIpPerHour: 1 } }, REJECTED);
-  relayer.submit(tx(1), 'a');
-  await flush();
-  assert.deepEqual(relayer.submit(tx(2), 'a'), RATE_LIMITED);
-});
-
-test('relayer: 3 rejections from a client within the hour → blocked (without deserializing) until its hour ends', async () => {
-  const { relayer, clock, parsed } = setup({}, REJECTED);
+test('relayer: rejections are not charged to a client: the next submissions go in while the rejection cap has room', async () => {
+  const { relayer, logs, parsed } = setup({ limits: { rejectedPerHour: 3 } }, REJECTED);
   for (const n of [1, 2, 3]) {
-    assert.ok('ticket' in relayer.submit(tx(n), 'a'), `submission ${n}`);
+    assert.ok('ticket' in relayer.submit(tx(n)), `submission ${n}`);
     await flush();
   }
   const before = parsed.length;
-  assert.deepEqual(relayer.submit(tx(4), 'a'), RATE_LIMITED);
-  assert.equal(parsed.length, before, 'blocked before deserializing');
-  assert.ok('ticket' in relayer.submit(tx(4), 'b'), 'the others continue');
-  clock.now += HOUR;
-  assert.ok('ticket' in relayer.submit(tx(5), 'a'), 'after the hour, it can again');
+  assert.deepEqual(relayer.submit(tx(4)), { error: 'busy', retryAfterS: 3600 }, 'the cap is full: busy for everyone');
+  assert.equal(parsed.length, before, 'without deserializing');
+  assert.deepEqual(logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, relayer-rejected (3 per hour)']);
 });
 
-// If the fault were recorded on completion, a burst would get through entirely (20 per IP) before the first
-// rejection. It is recorded provisionally on acceptance: at most 3 "in progress or rejected" submissions per hour.
-test('relayer: a burst from one client without waiting for replies → only 3 accepted, the rest get a short wait', async () => {
-  const hold = gate();
-  const { relayer, clock } = setup({ hold: () => hold.promise }, REJECTED);
-  const results = Array.from({ length: 20 }, (_, n) => relayer.submit(tx(n + 1), 'a'));
-  assert.equal(results.filter((r) => 'ticket' in r).length, 3);
-  assert.deepEqual(results[3], { error: 'rate-limited', retryAfterS: 60 }, 'with submissions in progress, come back soon');
-  assert.ok('ticket' in relayer.submit(tx(30), 'b'), 'the others continue');
-  hold.open();
+
+
+test('relayer: a refused from the payer counts as a rejection (in the rejection cap, and returns the accepted quota)', async () => {
+  const { relayer } = setup({ limits: { rejectedPerHour: 2, globalPerHour: 1 } }, { status: 422, body: { error: 'not-relayable' } });
+  relayer.submit(tx(1));
   await flush();
-  clock.now += 10 * MIN;
-  assert.deepEqual(relayer.submit(tx(31), 'a'), { error: 'rate-limited', retryAfterS: 50 * 60 }, 'confirmed: the rest of its hour');
+  assert.ok('ticket' in relayer.submit(tx(2)), 'the accepted quota was returned');
+  await flush();
+  assert.deepEqual(relayer.submit(tx(3)), { error: 'busy', retryAfterS: 3600 }, 'two rejections: the cap is full');
 });
 
-test('relayer: while it has ONE submission in progress, the wait stays short', async () => {
-  const gates = [gate<Reply>(), gate<Reply>()];
-  let i = 0;
-  const { relayer } = setup({ limits: { faultsPerIpPerHour: 2 }, payer: { relay: () => gates[i++]!.promise } });
-  relayer.submit(tx(1), 'a');
-  relayer.submit(tx(2), 'a');
-  await flush();
-  assert.deepEqual(relayer.submit(tx(3), 'a'), { error: 'rate-limited', retryAfterS: 60 });
-  gates[0]!.open(REJECTED);
-  await flush();
-  assert.deepEqual(relayer.submit(tx(3), 'a'), { error: 'rate-limited', retryAfterS: 60 }, '1 confirmed strike + 1 in progress');
-  gates[1]!.open(REJECTED);
-  await flush();
-  assert.deepEqual(relayer.submit(tx(3), 'a'), RATE_LIMITED, 'both confirmed');
-});
-
-test('relayer: a confirmed strike counts in the current window even if accepted in the previous one', async () => {
-  const hold = gate();
-  let calls = 0;
-  const { relayer, clock } = setup({ limits: { faultsPerIpPerHour: 2 }, hold: () => (calls++ === 1 ? hold.promise : Promise.resolve()) }, REJECTED);
-  relayer.submit(tx(9), 'a'); // confirmed fault: 'a' fault window from T0, with 1
-  await flush();
-  clock.now = T0 + 58 * MIN;
-  assert.ok('ticket' in relayer.submit(tx(1), 'a')); // provisional in the T0 window (2/2)
-  clock.now = T0 + HOUR; // the window expires with the submission still in progress...
-  hold.open();
-  await flush(); // ...and it is rejected in the next hour: counts there (1)
-  clock.now = T0 + 61 * MIN;
-  assert.ok('ticket' in relayer.submit(tx(2), 'a')); // 2/2 in the new window
-  await flush(); // rejected
-  clock.now = T0 + 62 * MIN;
-  assert.deepEqual(relayer.submit(tx(3), 'a'), { error: 'rate-limited', retryAfterS: 58 * 60 }, 'new window from T0 + 60 min');
-  clock.now = T0 + 2 * HOUR;
-  assert.ok('ticket' in relayer.submit(tx(4), 'a'), 'pasada esa hora, vuelve a poder');
-});
-
-test('relayer: the provisional strike is returned if the result is not a rejection', async () => {
-  for (const reply of [
-    INCLUDED, { status: 200, body: { status: 'FailFallible', txHash: 'e' } }, { status: 200, body: { status: 'unknown', txHash: 'u', validUntil: T0 } },
-    { status: 503, body: {} },
-  ] as Reply[]) {
-    const { relayer } = setup({ limits: { faultsPerIpPerHour: 1 } }, reply);
-    relayer.submit(tx(1), 'a');
-    await flush();
-    assert.ok('ticket' in relayer.submit(tx(2), 'a'), JSON.stringify(reply.body));
-  }
-});
-
-test('relayer: a refused from the payer counts as a rejection (strike, and returns the global quota)', async () => {
-  const { relayer } = setup({ limits: { faultsPerIpPerHour: 1, globalPerHour: 1 } }, { status: 422, body: { error: 'not-relayable' } });
-  relayer.submit(tx(1), 'a');
-  await flush();
-  assert.deepEqual(relayer.submit(tx(2), 'a'), RATE_LIMITED, 'falta');
-  assert.ok('ticket' in relayer.submit(tx(3), 'b'), 'the global quota was returned');
-});
-
-test('relayer: the payer\'s fee-over-cap is the operator\'s limit: no fault, nothing in `rejected`, quotas returned', async () => {
+test('relayer: the payer\'s fee-over-cap is the operator\'s limit: nothing in `rejected`, the accepted quota returned', async () => {
   const { relayer } = setup(
-    { limits: { faultsPerIpPerHour: 1, rejectedPerHour: 1, perIpPerHour: 1, globalPerHour: 1 } },
+    { limits: { rejectedPerHour: 1, globalPerHour: 1 } },
     { status: 422, body: { error: 'fee-over-cap' } },
   );
-  const first = ticketOf(relayer.submit(tx(1), 'a'));
+  const first = ticketOf(relayer.submit(tx(1)));
   await flush();
   assert.deepEqual(relayer.status(first), { state: 'done', outcome: 'refused', error: 'fee-over-cap' });
-  const second = relayer.submit(tx(2), 'a');
-  assert.ok('ticket' in second, 'no fault and the client quota returned');
+  const second = relayer.submit(tx(2));
+  assert.ok('ticket' in second, 'nothing in rejected and the accepted quota returned');
   await flush();
-  assert.ok('ticket' in relayer.submit(tx(3), 'b'), 'the global quota returned and the global rejected counter untouched');
+  assert.ok('ticket' in relayer.submit(tx(3)), 'the accepted quota returned and the rejection cap untouched');
 });
 
 // With the payer stopped or out of DUST, a retry must not consume quota when nothing was sent.
-test('relayer M-2: what was not sent (busy, payer stopped) returns the global quota and the client one', async () => {
+test('relayer M-2: what was not sent (busy, payer stopped) returns the accepted quota', async () => {
   for (const reply of [{ status: 503, body: { error: 'not-ready' } }, withCode('ECONNREFUSED')] as (Reply | Error)[]) {
-    const { relayer } = setup({ limits: { perIpPerHour: 1, globalPerHour: 1 } }, reply);
-    relayer.submit(tx(1), 'a');
+    const { relayer } = setup({ limits: { globalPerHour: 1 } }, reply);
+    relayer.submit(tx(1));
     await flush();
-    assert.ok('ticket' in relayer.submit(tx(2), 'a'), String(reply));
+    assert.ok('ticket' in relayer.submit(tx(2)), String(reply));
   }
 });
 
-/** One forward in flight (from client 'x', held by the payer) and `tx(1)` from 'a' waiting behind it. */
+/** One forward in flight (held by the payer) and `tx(1)` waiting behind it; the accepted cap is full. */
 function queuedBehindOne() {
   const hold = gate();
   let first = true;
-  const h = setup({ maxInFlight: 1, hold: () => (first ? ((first = false), hold.promise) : Promise.resolve()), limits: { perIpPerHour: 1, globalPerHour: 2 } });
-  ticketOf(h.relayer.submit(tx(9), 'x'));
-  const ticket = ticketOf(h.relayer.submit(tx(1), 'a')); // ttl = T0 + 30 min
+  const h = setup({ maxInFlight: 1, hold: () => (first ? ((first = false), hold.promise) : Promise.resolve()), limits: { globalPerHour: 2 } });
+  ticketOf(h.relayer.submit(tx(9)));
+  const ticket = ticketOf(h.relayer.submit(tx(1))); // ttl = T0 + 30 min
   return { ...h, hold, ticket };
 }
 
@@ -586,7 +518,7 @@ test('relayer: if it has less than 3 min of ttl left when leaving the queue → 
   await flush();
   assert.deepEqual(relayer.status(ticket), { state: 'done', outcome: 'expired' });
   assert.deepEqual(sent, [tx(9)]);
-  assert.ok('ticket' in relayer.submit(tx(2), 'a'), 'the quota was returned');
+  assert.ok('ticket' in relayer.submit(tx(2)), 'the quota was returned');
 });
 
 test('relayer: exactly 3 min before the ttl it is still sent', async () => {
@@ -600,31 +532,25 @@ test('relayer: exactly 3 min before the ttl it is still sent', async () => {
 test('relayer: global hourly rejection cap → busy for everyone, without deserializing, until the hour ends', async () => {
   const { relayer, clock, parsed } = setup({ limits: { rejectedPerHour: 2 } }, REJECTED);
   for (const key of ['a', 'b']) {
-    relayer.submit(tx(key.charCodeAt(0)), key);
+    relayer.submit(tx(key.charCodeAt(0)));
     await flush();
   }
   clock.now += 15 * MIN;
   const before = parsed.length;
-  assert.deepEqual(relayer.submit(tx(3), 'c'), { error: 'busy', retryAfterS: 45 * 60 }, 'the rest of the hour');
+  assert.deepEqual(relayer.submit(tx(3)), { error: 'busy', retryAfterS: 45 * 60 }, 'the rest of the hour');
   assert.equal(parsed.length, before, 'without deserializing or spending attempts');
   clock.now += 45 * MIN;
-  assert.ok('ticket' in relayer.submit(tx(3), 'c'));
+  assert.ok('ticket' in relayer.submit(tx(3)));
 });
 
-test('relayer: expired limiter windows are swept (IPs are not kept for more than an hour)', async () => {
-  const { relayer, clock } = setup();
-  relayer.submit(tx(1), '203.0.113.9');
-  await flush();
-  clock.now += HOUR + MIN;
-  relayer.status('00'.repeat(16)); // any call sweeps
-  const limiters = ['perIp', 'global', 'attempts', 'faults', 'rejected'].map((name) => (relayer as unknown as Record<string, { size: number }>)[name]!.size);
-  assert.deepEqual(limiters, [0, 0, 0, 0, 0]);
+test('relayer: submit takes only the transaction: no client key exists to keep', () => {
+  assert.equal(Relayer.prototype.submit.length, 1);
 });
 
 test('relayer: with more than maxInFlight*4 waiting → busy 60 s, without spending quota', async () => {
   const hold = gate();
-  const { relayer } = setup({ hold: () => hold.promise, maxInFlight: 1, limits: { perIpPerHour: 100, globalPerHour: 100, attemptsPerIpPerHour: 100, faultsPerIpPerHour: 100 } });
-  const results = [1, 2, 3, 4, 5, 6].map((n) => relayer.submit(tx(n), 'k')); // 1 in flight + 4 waiting
+  const { relayer } = setup({ hold: () => hold.promise, maxInFlight: 1, limits: { globalPerHour: 100, attemptsPerHour: 100 } });
+  const results = [1, 2, 3, 4, 5, 6].map((n) => relayer.submit(tx(n))); // 1 in flight + 4 waiting
   assert.ok(results.slice(0, 5).every((r) => 'ticket' in r));
   assert.deepEqual(results[5], BUSY);
 });
@@ -638,7 +564,7 @@ test('relayer: never more than maxInFlight forwards at once, the others wait the
     maxInFlight: 2,
     payer: { relay: async () => { running++; peak = Math.max(peak, running); const r = await gates[i++]!.promise; running--; return r; } },
   });
-  const tickets = [1, 2, 3].map((n) => ticketOf(relayer.submit(tx(n), 'k')));
+  const tickets = [1, 2, 3].map((n) => ticketOf(relayer.submit(tx(n))));
   await flush();
   assert.equal(running, 2);
   gates[0]!.open({ status: 200, body: { status: 'SucceedEntirely', txHash: 'a' } });
@@ -653,7 +579,7 @@ test('relayer: never more than maxInFlight forwards at once, the others wait the
 
 test('relayer: a finished ticket expires 1 h after finishing', async () => {
   const { relayer, clock } = setup();
-  const ticket = ticketOf(relayer.submit(tx(1), 'k'));
+  const ticket = ticketOf(relayer.submit(tx(1)));
   await flush();
   clock.now += HOUR - 1;
   assert.equal(relayer.status(ticket)?.state, 'done');
@@ -662,68 +588,68 @@ test('relayer: a finished ticket expires 1 h after finishing', async () => {
 });
 
 test('relayer: memory is bounded (expired entries purged on each submit)', async () => {
-  const { relayer, clock } = setup({ limits: { perIpPerHour: 100, globalPerHour: 100 } });
-  const old = ticketOf(relayer.submit(tx(1), 'k'));
+  const { relayer, clock } = setup({ limits: { globalPerHour: 100 } });
+  const old = ticketOf(relayer.submit(tx(1)));
   await flush();
   clock.now += HOUR;
-  relayer.submit(tx(2), 'k');
+  relayer.submit(tx(2));
   assert.equal(relayer.status(old), undefined);
 });
 
 test('relayer: the log carries no IP, ticket or hash of an included one, but does carry the hash of unknown and failed', async () => {
   const included = setup();
-  const ticket = ticketOf(included.relayer.submit(tx(1), '203.0.113.9'));
+  const ticket = ticketOf(included.relayer.submit(tx(1)));
   await flush();
   assert.deepEqual(included.logs.filter((l) => /203\.0\.113|f1|aa01/.test(l) || l.includes(ticket)), []);
 
   const unknown = setup({}, { status: 200, body: { status: 'unknown', txHash: 'u9', validUntil: 1 } });
-  unknown.relayer.submit(tx(1), '203.0.113.9');
+  unknown.relayer.submit(tx(1));
   await flush();
   assert.ok(unknown.logs.some((l) => l.startsWith('warn') && l.includes('u9')));
   assert.ok(!unknown.logs.some((l) => l.includes('203.0.113')));
 
   const failed = setup({}, { status: 200, body: { status: 'FailFallible', txHash: 'e7' } });
-  failed.relayer.submit(tx(1), 'k');
+  failed.relayer.submit(tx(1));
   await flush();
   assert.ok(failed.logs.some((l) => l.startsWith('warn') && l.includes('e7')));
 
   const rejected = setup({}, REJECTED);
-  rejected.relayer.submit(tx(1), '203.0.113.9');
+  rejected.relayer.submit(tx(1));
   await flush();
   assert.deepEqual(rejected.logs.filter((l) => /203\.0\.113/.test(l)), [], 'a strike does not log the IP either');
 });
 
 test('relayer: a rejection is logged with its reason only (node code, or the payer error word)', async () => {
   const node = setup({}, REJECTED);
-  const ticket = ticketOf(node.relayer.submit(tx(1), '203.0.113.9'));
+  const ticket = ticketOf(node.relayer.submit(tx(1)));
   await flush();
   assert.deepEqual(node.logs, ['info relayer: rejected by the node (code 115)']);
   assert.ok(!node.logs.some((l) => l.includes(ticket)));
 
   const noCode = setup({}, { status: 200, body: { status: 'rejected', code: null } });
-  noCode.relayer.submit(tx(1), 'k');
+  noCode.relayer.submit(tx(1));
   await flush();
   assert.deepEqual(noCode.logs, ['info relayer: rejected by the node (code none)']);
 
   const payer = setup({}, { status: 422, body: { error: 'fee-over-cap' } });
-  payer.relayer.submit(tx(1), 'k');
+  payer.relayer.submit(tx(1));
   await flush();
   assert.deepEqual(payer.logs, ['info relayer: refused by the payer, fee-over-cap']);
 
   const odd = setup({}, { status: 422, body: { error: 'Secret Detail 0xabc' } });
-  odd.relayer.submit(tx(1), 'k');
+  odd.relayer.submit(tx(1));
   await flush();
   assert.deepEqual(odd.logs, ['info relayer: refused by the payer, other'], 'free text from the payer is never logged');
 });
 
 test('relayer: an odd status or a payer failure leaves a warn with only the HTTP status / the error class', async () => {
   const odd = setup({}, { status: 418, body: { secret: 'tx-detail' } });
-  odd.relayer.submit(tx(1), 'k');
+  odd.relayer.submit(tx(1));
   await flush();
   assert.deepEqual(odd.logs, ['warn relayer: unexpected payer reply (HTTP 418)']);
 
   const down = setup({}, Object.assign(new Error('connect to /secret/path'), { code: 'ECONNREFUSED' }));
-  down.relayer.submit(tx(1), 'k');
+  down.relayer.submit(tx(1));
   await flush();
   assert.deepEqual(down.logs, ['warn relayer: payer unreachable (Error/ECONNREFUSED)']);
 });
@@ -731,13 +657,13 @@ test('relayer: an odd status or a payer failure leaves a warn with only the HTTP
 test('relayer: close() rejects new work and waits for what is in flight', async () => {
   const hold = gate<Reply>();
   const { relayer } = setup({ payer: { relay: () => hold.promise } });
-  const ticket = ticketOf(relayer.submit(tx(1), 'k'));
+  const ticket = ticketOf(relayer.submit(tx(1)));
   await flush();
   let closed = false;
   const closing = relayer.close().then(() => { closed = true; });
   await flush();
   assert.equal(closed, false);
-  assert.deepEqual(relayer.submit(tx(2), 'k'), BUSY);
+  assert.deepEqual(relayer.submit(tx(2)), BUSY);
   hold.open(INCLUDED);
   await closing;
   assert.equal(relayer.status(ticket)?.state, 'done');
@@ -745,9 +671,9 @@ test('relayer: close() rejects new work and waits for what is in flight', async 
 
 test('relayer: the sha256 of the bytes is the identity (same bytes in hex, same ticket)', () => {
   const { relayer } = setup({ hold: () => new Promise(() => {}) });
-  const a = relayer.submit('aabb', 'k');
-  assert.deepEqual(relayer.submit('aabb', 'k'), a);
-  assert.notDeepEqual(relayer.submit('aabc', 'k'), a);
+  const a = relayer.submit('aabb');
+  assert.deepEqual(relayer.submit('aabb'), a);
+  assert.notDeepEqual(relayer.submit('aabc'), a);
 });
 
 test('relayer: a null body from the payer (200 or 422) does not throw: unknown / refused "unknown"', async () => {
@@ -756,7 +682,7 @@ test('relayer: a null body from the payer (200 or 422) does not throw: unknown /
     [{ status: 422, body: null }, { outcome: 'refused', error: 'unknown' }],
   ] as [Reply, Record<string, unknown>][]) {
     const { relayer } = setup({}, reply);
-    const ticket = ticketOf(relayer.submit(tx(1), 'k'));
+    const ticket = ticketOf(relayer.submit(tx(1)));
     await flush();
     assert.deepEqual(relayer.status(ticket), { state: 'done', ...expected });
   }
@@ -769,7 +695,7 @@ test('relayer: a 0 or an empty text from the payer is respected (code 0, retryAf
     [{ status: 422, body: { error: '' } }, { outcome: 'refused', error: '' }],
   ] as [Reply, Record<string, unknown>][]) {
     const { relayer } = setup({}, reply);
-    const ticket = ticketOf(relayer.submit(tx(1), 'k'));
+    const ticket = ticketOf(relayer.submit(tx(1)));
     await flush();
     assert.deepEqual(relayer.status(ticket), { state: 'done', ...expected });
   }
@@ -778,7 +704,7 @@ test('relayer: a 0 or an empty text from the payer is respected (code 0, retryAf
 test('relayer: a 200 without status or without txHash (even with the other one) → unknown, neither included nor failed', async () => {
   for (const body of [{ status: 'SucceedEntirely' }, { txHash: 'f1' }, { status: 'FailFallible' }]) {
     const { relayer } = setup({}, { status: 200, body });
-    const ticket = ticketOf(relayer.submit(tx(1), 'k'));
+    const ticket = ticketOf(relayer.submit(tx(1)));
     await flush();
     assert.deepEqual(relayer.status(ticket), { state: 'done', outcome: 'unknown' }, JSON.stringify(body));
   }
@@ -786,7 +712,7 @@ test('relayer: a 200 without status or without txHash (even with the other one) 
 
 test('relayer: maxInFlight 0 is respected (it does not fall back to the default)', async () => {
   const none = setup({ maxInFlight: 0 });
-  assert.deepEqual(none.relayer.submit(tx(1), 'k'), BUSY);
+  assert.deepEqual(none.relayer.submit(tx(1)), BUSY);
 });
 
 test('relayer: onIncluded is told of each included forward before its ticket says so, and of nothing else', async () => {
@@ -794,14 +720,14 @@ test('relayer: onIncluded is told of each included forward before its ticket say
   let included = 0;
   const replies = [INCLUDED, REJECTED, INCLUDED];
   const { relayer } = setup({ onIncluded: () => { included += 1; seen.push(relayer.status(ticket)); } }, () => replies.shift()!);
-  let ticket = ticketOf(relayer.submit(tx(1), 'k'));
+  let ticket = ticketOf(relayer.submit(tx(1)));
   await flush();
   assert.equal(included, 1);
   assert.deepEqual(seen, [{ state: 'queued' }], 'the window starts before the client can read included');
-  ticket = ticketOf(relayer.submit(tx(2), 'k2'));
+  ticket = ticketOf(relayer.submit(tx(2)));
   await flush();
   assert.equal(included, 1, 'a rejection is not an inclusion');
-  ticket = ticketOf(relayer.submit(tx(3), 'k3'));
+  ticket = ticketOf(relayer.submit(tx(3)));
   await flush();
   assert.equal(included, 2);
 });

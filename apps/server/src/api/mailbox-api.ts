@@ -21,10 +21,12 @@
 // Large envelopes use a few send slots (429 when full) and all responses have a deadline, so a stalled
 // reader cannot pin memory. `since` is a per-mailbox cursor, not a date (stored dates are rounded).
 //
-// Per-IP limits key IPv6 by its /64. Behind a reverse proxy (NIGHTMAIL_API_TRUSTED_PROXY=1) the client IP is
-// the last X-Forwarded-For entry (see client-ip.ts); without one that header is ignored. Through Tor or an
-// onion service every client arrives from the same few addresses, so per-IP limits protect nothing useful
-// there: what holds is the per-box and global limits (slots, connections, quotas).
+// No limit looks at the client's IP (the server never reads it): through the onion service every client arrives
+// from tor itself. What holds is a cap from everyone on signed requests, counted before the signature check (the
+// expensive step) so it bounds that work, the per-address limits of signed requests, and the slots, connections and
+// quotas. Cheap requests (`/v1/time`, unknown paths, a request without signature headers) do not count against it,
+// so flooding them cannot shut out the mailboxes; deliveries have their own caps (deliver.ts). Reaching the global
+// cap raises the operator's alarm (limits.ts).
 //
 // Known risk, to be solved with the anonymous sender stamp (a zero-knowledge proof of holding a plan, limited
 // per sender and day without telling who): anyone can use up the per-box limits or
@@ -33,8 +35,7 @@
 // it down (at least 7.5 hours to fill an empty 300 MiB box); it does not prevent it.
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { authenticateRequest, MAILBOX_API_VERSION, type NonceStore, parseAuthHeaders } from '@nightmail/core-ts';
-import { clientAddress, ipKey } from '../issuer/client-ip.ts';
-import { RateLimiter, type RateLimit, Slots } from '../limits.ts';
+import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import { errorKind, type Logger } from '../log.ts';
 import type { MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
@@ -43,8 +44,8 @@ import { BUSY, INTERNAL_ERROR, json, NOT_FOUND, rateLimited, type Reply, send } 
 
 /** API limits. The defaults are provisional. */
 export type ApiLimits = {
-  /** Requests per IP (all of them, before authentication: bounds signature verification work). */
-  perIp: RateLimit;
+  /** Signed requests from everyone, counted before the signature check: bounds signature verification work. */
+  global: RateLimit;
   /** Authenticated requests per address: only the key holder can use them up. */
   perAddress: RateLimit;
   /** Messages per listing page. */
@@ -66,14 +67,16 @@ export type ApiLimits = {
   newAddressWaitMs: number;
   /** Requests waiting for a new address at once; past it an unknown address gets its 401 at once. */
   newAddressWaiters: number;
-  /** Of those, how many one IP may hold (IPv6 by its /64), so one client cannot take every place. */
-  newAddressWaitersPerIp: number;
+  /** Of those, how many may wait for one same address (only its key holder can sign for it). */
+  newAddressWaitersPerAddress: number;
   /** How often a waiting request looks the address up again. */
   newAddressPollMs: number;
 };
 
 export const DEFAULT_API_LIMITS: ApiLimits = {
-  perIp: { limit: 600, windowMs: 60_000 },
+  // Ten times the old per-IP limit (600 a minute): a profile polls each mailbox every 10-30 s (two signed requests at
+  // most), so this serves a few hundred mailboxes polling at once, while signature checks stay around 100 a second.
+  global: { limit: 6000, windowMs: 60_000 },
   perAddress: { limit: 120, windowMs: 60_000 },
   pageSize: 500,
   largeDownloadBytes: 1024 * 1024,
@@ -87,8 +90,8 @@ export const DEFAULT_API_LIMITS: ApiLimits = {
   // covers the same lag and stays longer.
   newAddressWaitMs: 45_000,
   newAddressWaiters: 32,
-  // The app syncs addresses one at a time; 2 leaves room for a retry still open. Behind Tor, see the top of the file.
-  newAddressWaitersPerIp: 2,
+  // The app syncs an address one request at a time; 2 leaves room for a retry still open.
+  newAddressWaitersPerAddress: 2,
   newAddressPollMs: 250,
 };
 
@@ -110,8 +113,6 @@ export type ApiDeps = {
   now?: () => number;
   /** Whether the address index is up to date (`RegistrySync.healthy`; always true by default). */
   directoryHealthy?: () => boolean;
-  /** The client IP for the per-IP limits: the socket's by default, `clientAddress(true)` behind a trusted proxy. */
-  clientAddress?: (req: IncomingMessage) => string;
 };
 
 export type Route =
@@ -150,26 +151,26 @@ class MailboxApi {
   private readonly deps: ApiDeps;
   private readonly limits: ApiLimits;
   private readonly now: () => number;
-  private readonly perIp: RateLimiter;
+  private readonly global: GlobalCap;
   private readonly perAddress: RateLimiter;
   private readonly downloads: Slots;
   private readonly newAddressWaiters: Slots;
-  /** Waiting requests per IP key (absent: none). */
-  private readonly waitingByIp = new Map<string, number>();
+  private readonly waitersFull: Alarm;
+  /** Waiting requests per address (hex addrKey; absent: none). */
+  private readonly waitingByAddress = new Map<string, number>();
   private readonly deliveries: Deliveries;
-  private readonly clientAddress: (req: IncomingMessage) => string;
 
   constructor(deps: ApiDeps) {
     this.deps = deps;
     this.limits = { ...DEFAULT_API_LIMITS, ...deps.limits };
     this.now = deps.now ?? Date.now;
-    this.perIp = new RateLimiter(this.limits.perIp);
+    this.global = new GlobalCap('api-requests', this.limits.global, deps.log);
     this.perAddress = new RateLimiter(this.limits.perAddress);
     this.downloads = new Slots(this.limits.largeDownloadSlots);
     this.newAddressWaiters = new Slots(this.limits.newAddressWaiters);
-    this.clientAddress = deps.clientAddress ?? clientAddress(false);
+    this.waitersFull = new Alarm(deps.log, 'new-address-waiters', `${this.limits.newAddressWaiters} at once`);
     this.deliveries = new Deliveries({
-      directory: deps.directory, store: deps.store, log: deps.log, now: this.now, clientAddress: this.clientAddress,
+      directory: deps.directory, store: deps.store, log: deps.log, now: this.now,
       ...(deps.deliverLimits && { limits: deps.deliverLimits }),
       ...(deps.directoryHealthy && { directoryHealthy: deps.directoryHealthy }),
     });
@@ -198,12 +199,17 @@ class MailboxApi {
    * does not within the wait, or too many requests are already waiting. The address only ever comes from the index,
    * which only holds what the finalized chain has: nothing is trusted earlier.
    */
-  private async newAddress(addrKeyHex: string, ip: string): Promise<DirectoryEntry | undefined> {
-    const { newAddressWaitMs, newAddressPollMs, newAddressWaitersPerIp } = this.limits;
+  private async newAddress(addrKeyHex: string): Promise<DirectoryEntry | undefined> {
+    const { newAddressWaitMs, newAddressPollMs, newAddressWaitersPerAddress } = this.limits;
     if (newAddressWaitMs <= 0) return undefined;
-    const waiting = this.waitingByIp.get(ip) ?? 0;
-    if (waiting >= newAddressWaitersPerIp || !this.newAddressWaiters.tryAcquire()) return undefined;
-    this.waitingByIp.set(ip, waiting + 1);
+    const waiting = this.waitingByAddress.get(addrKeyHex) ?? 0;
+    if (waiting >= newAddressWaitersPerAddress) return undefined;
+    if (!this.newAddressWaiters.tryAcquire()) {
+      const now = this.now();
+      this.waitersFull.raise(now, now + 60_000);
+      return undefined;
+    }
+    this.waitingByAddress.set(addrKeyHex, waiting + 1);
     try {
       const deadline = Date.now() + newAddressWaitMs;
       while (Date.now() < deadline) {
@@ -214,9 +220,9 @@ class MailboxApi {
       return undefined;
     } finally {
       this.newAddressWaiters.release();
-      const left = (this.waitingByIp.get(ip) ?? 1) - 1;
-      if (left > 0) this.waitingByIp.set(ip, left);
-      else this.waitingByIp.delete(ip);
+      const left = (this.waitingByAddress.get(addrKeyHex) ?? 1) - 1;
+      if (left > 0) this.waitingByAddress.set(addrKeyHex, left);
+      else this.waitingByAddress.delete(addrKeyHex);
     }
   }
 
@@ -255,9 +261,10 @@ class MailboxApi {
       this.deps.log.debug('api: unauthorized (bad-headers)');
       return UNAUTHORIZED;
     }
+    if (!this.global.hit(time)) return rateLimited(this.limits.global);
     const known = this.deps.directory.box(route.addrKey);
     if (known) return this.authorized(req, route, time, credentials, known);
-    return this.newAddress(route.addrKey, ipKey(this.clientAddress(req))).then((box) => {
+    return this.newAddress(route.addrKey).then((box) => {
       if (box) return this.authorized(req, route, time, credentials, box);
       this.deps.log.debug('api: unauthorized (unknown-address)');
       return UNAUTHORIZED;
@@ -274,7 +281,6 @@ class MailboxApi {
   /** A reply now (the body is not read), or a promise of one from the delivery route (null: connection lost). */
   private route(req: IncomingMessage): Reply | Promise<Reply | null> {
     const time = this.now();
-    if (!this.perIp.hit(ipKey(this.clientAddress(req)), time)) return rateLimited(this.limits.perIp);
     const route = parseRoute(req.url);
     if (!route) return NOT_FOUND;
     if (route.kind === 'deliver') return req.method === 'POST' ? this.deliveries.deliver(req, route.addrKey, time) : POST_ONLY;

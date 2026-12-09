@@ -100,6 +100,9 @@ enum Opening {
 /// Caps on input coming from the UI.
 const MAX_NAME_BYTES: usize = 256;
 const MAX_AMOUNT_CHARS: usize = 40;
+/// TestToken units each press of the faucet mints: the most the relayer accepts in one mint (`MAX_MINT_AMOUNT` in
+/// `apps/server/src/chain/relayable.ts`), several paid plans at the test networks' price.
+const FAUCET_AMOUNT: &str = "1000";
 /// Messages per `set_flags_many` call: what fits in one list page (`MAX_PAGE`), the most the UI can have selected.
 pub const MAX_BULK_IDS: usize = MAX_PAGE as usize;
 /// Deadline for each NightMail server check ([`App::server_health`]).
@@ -1325,14 +1328,13 @@ impl Session {
         Ok(WalletView::build(&balance, self.config.test_token.as_ref()))
     }
 
-    /// TestToken faucet (test networks only): mints the current price, just enough for a paid plan. The mint is sealed
+    /// TestToken faucet (test networks only): mints `FAUCET_AMOUNT` per press, whatever the price. The mint is sealed
     /// by the wallet and its fee paid by the relayer's payer, like the purchase.
     pub async fn faucet(&self, op: u64) -> Result<()> {
         let _op = self.enter("faucet")?;
         let token = self.config.test_token.clone().ok_or(AppError::Core(CoreError::NoTestToken))?;
         let orch = self.orchestrator().await?;
-        let price = orch.current_price().await?;
-        Ok(logged("faucet", op, orch.faucet(&token.address, &price)).await?)
+        Ok(logged("faucet", op, orch.faucet(&token.address, FAUCET_AMOUNT)).await?)
     }
 
     pub async fn addresses(&self) -> Result<Vec<AddressView>> {

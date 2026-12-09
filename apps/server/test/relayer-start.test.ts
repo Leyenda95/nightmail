@@ -11,32 +11,36 @@ const goodTx = () => ({
   },
   stage: 'Unbound' as const,
 });
-const LIMITS = { perIpPerHour: 20, globalPerHour: 300, attemptsPerIpPerHour: 60, faultsPerIpPerHour: 3, rejectedPerHour: 100, mintsPerIpPerHour: 3 };
-const CONFIG: RelayerConfig = { port: 0, trustedProxy: false, ...LIMITS, maxInFlight: 8 };
+const LIMITS = { globalPerHour: 300, attemptsPerHour: 600, rejectedPerHour: 100, mintsPerHour: 20 };
+const CONFIG: RelayerConfig = { port: 0, ...LIMITS, maxInFlight: 8 };
 
-test('loadRelayerConfig: defaults (20 per hour and client, 300 global, 60 attempts, 3 strikes, 100 rejections, 3 mints, 8 in flight)', () => {
+test('loadRelayerConfig: defaults (300 accepted, 600 attempts, 100 rejections and 20 mints per hour from everyone, 8 in flight)', () => {
   assert.deepEqual(loadRelayerConfig({}), { ...CONFIG, port: 8789 });
 });
 
 test('loadRelayerConfig: everything can be changed through the environment', () => {
   const env = {
-    NIGHTMAIL_RELAYER_PORT: '9001', NIGHTMAIL_RELAYER_TRUSTED_PROXY: '1', NIGHTMAIL_RELAYER_PER_IP_PER_HOUR: '5',
-    NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR: '50', NIGHTMAIL_RELAYER_ATTEMPTS_PER_IP_PER_HOUR: '7',
-    NIGHTMAIL_RELAYER_FAULTS_PER_IP_PER_HOUR: '2', NIGHTMAIL_RELAYER_REJECTED_PER_HOUR: '9',
-    NIGHTMAIL_RELAYER_MAX_IN_FLIGHT: '2', NIGHTMAIL_RELAYER_MINTS_PER_IP_PER_HOUR: '4',
+    NIGHTMAIL_RELAYER_PORT: '9001', NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR: '50', NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR: '7',
+    NIGHTMAIL_RELAYER_REJECTED_PER_HOUR: '9', NIGHTMAIL_RELAYER_MAX_IN_FLIGHT: '2', NIGHTMAIL_RELAYER_MINTS_PER_HOUR: '4',
   };
   assert.deepEqual(loadRelayerConfig(env), {
-    port: 9001, trustedProxy: true, perIpPerHour: 5, globalPerHour: 50, attemptsPerIpPerHour: 7, faultsPerIpPerHour: 2,
-    rejectedPerHour: 9, mintsPerIpPerHour: 4, maxInFlight: 2,
+    port: 9001, globalPerHour: 50, attemptsPerHour: 7, rejectedPerHour: 9, mintsPerHour: 4, maxInFlight: 2,
   });
 });
 
+test('loadRelayerConfig: the per-IP settings and the trusted proxy flag are no longer read', () => {
+  const old = {
+    NIGHTMAIL_RELAYER_TRUSTED_PROXY: 'x', NIGHTMAIL_RELAYER_PER_IP_PER_HOUR: '1', NIGHTMAIL_RELAYER_ATTEMPTS_PER_IP_PER_HOUR: '1',
+    NIGHTMAIL_RELAYER_FAULTS_PER_IP_PER_HOUR: '1', NIGHTMAIL_RELAYER_MINTS_PER_IP_PER_HOUR: '1',
+  };
+  assert.deepEqual(loadRelayerConfig(old), { ...CONFIG, port: 8789 });
+});
+
 test('loadRelayerConfig: invalid values throw with the variable name', () => {
-  for (const name of ['PORT', 'PER_IP_PER_HOUR', 'GLOBAL_PER_HOUR', 'ATTEMPTS_PER_IP_PER_HOUR', 'FAULTS_PER_IP_PER_HOUR', 'REJECTED_PER_HOUR', 'MINTS_PER_IP_PER_HOUR', 'MAX_IN_FLIGHT']) {
+  for (const name of ['PORT', 'GLOBAL_PER_HOUR', 'ATTEMPTS_PER_HOUR', 'REJECTED_PER_HOUR', 'MINTS_PER_HOUR', 'MAX_IN_FLIGHT']) {
     for (const value of ['0', '-1', '1.5', 'x', '']) assert.throws(() => loadRelayerConfig({ [`NIGHTMAIL_RELAYER_${name}`]: value }), new RegExp(name), `${name}=${value}`);
   }
   assert.throws(() => loadRelayerConfig({ NIGHTMAIL_RELAYER_PORT: '65536' }), /PORT/);
-  for (const value of ['', 'yes', '2']) assert.throws(() => loadRelayerConfig({ NIGHTMAIL_RELAYER_TRUSTED_PROXY: value }), /TRUSTED_PROXY/, value);
 });
 
 async function post(port: number, path: string, body: object) {
@@ -59,15 +63,15 @@ test('startRelayer: serves the API, forwards to the payer and closes', async () 
   const status = await post(relayer.port, '/v1/relay/status', { ticket: submitted.body.ticket });
   assert.deepEqual(status.body, { state: 'done', outcome: 'included', txHash: 'f1' });
   assert.ok(logs.some((l) => /relayer: listening on port \d+/.test(l)));
-  assert.ok(logs.some((l) => /NIGHTMAIL_RELAYER_TRUSTED_PROXY/.test(l)), 'warns about the proxy on loopback');
+  assert.ok(!logs.some((l) => /PROXY|per-IP/.test(l)), 'no warning about proxies or client addresses');
   await relayer.close();
   await assert.rejects(post(relayer.port, '/v1/relay', { tx: 'aa01' }));
 });
 
-test('startRelayer: the configured limits reach the service (attempts per client)', async () => {
+test('startRelayer: the configured limits reach the service (attempts per hour)', async () => {
   const relayer = await startRelayer({
     dataDir: '/nonexistent', payer: { relay: () => new Promise(() => {}) }, registry: REGISTRY, log: capturingLogger([]),
-    config: { ...CONFIG, attemptsPerIpPerHour: 1 }, parse: () => { throw new Error('not a tx'); },
+    config: { ...CONFIG, attemptsPerHour: 1 }, parse: () => { throw new Error('not a tx'); },
   });
   assert.equal((await post(relayer.port, '/v1/relay', { tx: 'aa01' })).status, 422);
   assert.equal((await post(relayer.port, '/v1/relay', { tx: 'aa02' })).status, 429);
@@ -84,18 +88,3 @@ test('startRelayer: with a transaction malformed for the production parse → 42
   await relayer.close();
 });
 
-test('startRelayer: the loopback warning only appears without a trusted proxy AND on loopback', async () => {
-  const warned = async (config: RelayerConfig, host?: string) => {
-    const logs: string[] = [];
-    const relayer = await startRelayer({
-      dataDir: '/nonexistent', payer: { relay: async () => ({ status: 200, body: {} }) }, registry: REGISTRY,
-      log: capturingLogger(logs), config, ...(host !== undefined && { host }),
-    });
-    await relayer.close();
-    return logs.some((l) => /NIGHTMAIL_RELAYER_TRUSTED_PROXY/.test(l));
-  };
-  assert.equal(await warned(CONFIG), true, 'loopback by default, no proxy');
-  assert.equal(await warned({ ...CONFIG, trustedProxy: true }), false, 'with a trusted proxy');
-  assert.equal(await warned(CONFIG, '0.0.0.0'), false, 'listening outside loopback');
-  assert.equal(await warned(CONFIG, ''), false, 'an empty host is respected, it does not fall back to 127.0.0.1');
-});

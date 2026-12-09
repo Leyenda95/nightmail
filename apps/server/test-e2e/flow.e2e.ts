@@ -5,7 +5,7 @@
 //   NIGHTMAIL_NETWORK=undeployed npm run operator-wallet -w apps/server
 //   NIGHTMAIL_NETWORK=undeployed npm run mail-server -w apps/server     (Issuer on 8788, relayer on 8789)
 // Optional NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:... (printed at server startup) also checks the receipt key.
-// In-memory server limits allow 3 runs per IP per hour (then 429 until restart).
+// The issuer's free-plan cap is shared by every client (30 an hour by default; then 429 until the hour ends).
 // Not a model for the app: the seed and HKDF labels here are test-only, and the app spaces issuance,
 // registration and aliases out in time so they cannot be linked.
 import { before, after, test, type TestContext } from 'node:test';

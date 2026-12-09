@@ -1,34 +1,40 @@
 // Anonymous delivery: `POST /v1/box/<addrKey>/deliver` stores an envelope already sealed by the sender's app
 // to the box's public encryption key.
 //
-// The sender is neither authenticated nor recorded. Its IP is only a key of in-memory rate limits (never
-// logged or stored), and no request header other than Content-Type, Content-Length and Transfer-Encoding is
-// read (and X-Forwarded-For, only behind a trusted proxy and only as that key, see client-ip.ts). The server
-// cannot open the envelope and does not try: it only checks what is public, that its length is a bucket of
+// The sender is neither authenticated nor recorded. Its IP is not read at all (through the onion service every
+// sender is tor itself), and no request header other than Content-Type, Content-Length and Transfer-Encoding is
+// read. The server cannot open the envelope and does not try: it only checks what is public, that its length is a bucket of
 // the table (62-byte header + 4 KiB..32 MiB, so the padding is already in it) and that it
 // starts with version and suite 0x01 0x01 (checked as soon as those two bytes arrive: a wrong one gets its 400
 // without waiting for the rest). It is then stored exactly like mail received by SMTP
 // (`MailboxStore.deliver`: own row, random id, date rounded to the minute, size), so the two cannot be told
 // apart afterwards.
 //
-// Checks go from the cheapest: headers (400 / 413), per-IP limits, the box (404, or 503 while the address
-// index is stale; past a number of unknown boxes per IP everything is 429, so existence is not probed faster
-// than through SMTP), per-box limits, quota (507), upload slots (429 busy, which gives back what the per-IP
-// limits had just counted: a full server is not the sender's fault). Only then is the body read into a buffer
-// of the declared length, under a deadline that grows with that length (a few seconds for a small envelope,
-// so a client that declares one and sends nothing does not hold its slot for long). Small envelopes, most
-// mail, have many slots of their own; larger ones share a few, and the largest fewer still.
+// Checks go from the cheapest: headers (400 / 413), the global cap on delivery attempts from everyone, the box
+// (404, or 503 while the address index is stale; past a global number of unknown boxes those get 429 at once,
+// without reading their body), per-box limits, the global byte cap (checked, not yet counted), quota (507), upload
+// slots and uploads in flight to that box (429 busy, which gives back the attempt: a full server is not the
+// sender's fault). Only then is the body read into a buffer of the declared length, under a deadline that grows
+// with that length (a few seconds for a small envelope, so a client that declares one and sends nothing does not
+// hold its slot for long). Bytes, per box and from everyone, are counted only once the whole body is in: a declared
+// Content-Length that never arrives (or is refused) costs nothing, so it cannot use up the global byte cap.
+// Small envelopes, most mail, have many slots of their own; larger ones share a few, and the largest fewer still.
+// Reaching a global cap, or finding every slot of a size taken, raises the operator's alarm (limits.ts). Which boxes
+// exist is public anyway (the registry is on chain), so the unknown-box cap only bounds the work.
+//
+// Uploads in flight to one box are counted apart for small envelopes and for the rest: slow large uploads (up to two
+// minutes each) aimed at one person cannot hold back their ordinary mail, and small ones are cut within seconds.
+// Senders are anonymous, so nothing tells a known sender apart; the slot deadline is what frees a box.
 //
 // Answers to malformed or rate-limited requests are sent at once and close the connection without reading the
 // body. 404, 503 and 507 are sent after discarding the body, so a well-behaved client can read them; that
-// discarding counts as one of the IP's uploads in flight and has the same deadline as an upload of that length,
-// so it cannot hold connections longer. The API server also caps its open connections (`maxConnections`).
+// discarding holds one of a few discard slots and has the same deadline as an upload of that length, so it cannot
+// hold connections longer. The API server also caps its open connections (`maxConnections`).
 import type { IncomingMessage } from 'node:http';
 import {
   bucketOfEnvelope, ENVELOPE_HEADER_LENGTH, ENVELOPE_SUITE, ENVELOPE_VERSION, envelopeLengthFor, MAX_ENVELOPE_LENGTH,
 } from '@nightmail/core-ts';
-import { clientAddress, ipKey } from '../issuer/client-ip.ts';
-import { RateLimiter, type RateLimit, Slots } from '../limits.ts';
+import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import type { Logger } from '../log.ts';
 import { type MailboxStore, QuotaExceeded } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
@@ -36,15 +42,15 @@ import { BUSY, json, NOT_FOUND, rateLimited, type Reply } from './reply.ts';
 
 /** Delivery limits. The defaults are provisional. */
 export type DeliverLimits = {
-  /** Delivery attempts per IP, counted before the body is read. */
-  perIp: RateLimit;
-  /** Envelope bytes per IP (declared length), counted before the body is read. */
-  bytesPerIp: RateLimit;
+  /** Delivery attempts from everyone, counted before the body is read. */
+  global: RateLimit;
+  /** Stored envelope bytes from everyone, counted once the whole body is in (checked against the declared length first). */
+  bytesGlobal: RateLimit;
   /** Stored deliveries per destination box. */
   perBox: RateLimit;
   /** Stored envelope bytes per destination box. */
   bytesPerBox: RateLimit;
-  /** Deliveries to a box that does not exist, per IP, before answering 429 to everything from that IP. */
+  /** Deliveries to a box that does not exist, from everyone; past it they get 429 at once (other boxes are not affected). */
   unknownBoxes: RateLimit;
   /** Largest envelope accepted (413 above it). */
   maxEnvelopeBytes: number;
@@ -58,8 +64,10 @@ export type DeliverLimits = {
   slots: number;
   /** Concurrent large uploads (at most `slots`). */
   largeSlots: number;
-  /** Concurrent uploads (and body discards before a 404, 503 or 507) per IPv4 address or IPv6 /56. */
-  inFlightPerIp: number;
+  /** Concurrent uploads (and body discards before a 507) to one same box, counted apart for small envelopes and the rest. */
+  inFlightPerBox: number;
+  /** Concurrent body discards before a 404, 503 or 507 (no memory held); with none free the reply goes at once. */
+  discardSlots: number;
   /** Fixed part of the deadline to receive a body. */
   bodyGraceMs: number;
   /** Slowest upload accepted: the deadline adds the time to receive the declared length at this rate. */
@@ -72,21 +80,21 @@ const HOUR_MS = 3_600_000;
 const KIB = 1024;
 const MIB = 1024 * KIB;
 
-// Uploads in flight group IPv6 by /56, not by the /64 of the hourly limits: a home connection usually gets a
-// /56 (or larger) and could otherwise hold 256 times more slots at once. An upload lasts seconds (two minutes
-// at most), so sharing them with a neighbour in the same /56 (some mobile networks) costs a brief `busy`.
-const IN_FLIGHT_V6_PREFIX_BITS = 56;
-
 // Upload memory is bounded by smallSlots × smallEnvelopeBytes + (slots - largeSlots) × largeEnvelopeBytes +
 // largeSlots × maxEnvelopeBytes: with the defaults 4 MiB + 6 MiB + 64 MiB, about 74 MiB.
 export const DEFAULT_DELIVER_LIMITS: DeliverLimits = {
-  perIp: { limit: 60, windowMs: HOUR_MS },
-  bytesPerIp: { limit: 256 * MIB, windowMs: HOUR_MS },
+  // 20 times the old per-IP limit (60 an hour): a few dozen testers sending a mail every few minutes, each with its
+  // copy to the sender's own address, stay well below it.
+  global: { limit: 1200, windowMs: HOUR_MS },
+  // Four times the old per-IP budget (256 MiB): the most the disk can grow through this route in a day is 24 GiB,
+  // and filling it takes many boxes (each one takes at most 40 MiB an hour, below).
+  bytesGlobal: { limit: 1024 * MIB, windowMs: HOUR_MS },
   perBox: { limit: 120, windowMs: HOUR_MS },
   // One largest envelope (a 25 MiB message) plus 8 MiB of other mail per hour: filling the 300 MiB quota of
-  // an empty box takes at least 7.5 hours, whatever the number of IPs (see the known risk in mailbox-api.ts).
+  // an empty box takes at least 7.5 hours, whatever the number of senders (see the known risk in mailbox-api.ts).
   bytesPerBox: { limit: 40 * MIB, windowMs: HOUR_MS },
-  unknownBoxes: { limit: 10, windowMs: 60_000 },
+  // An app only delivers to addresses it found in the registry; a box that does not exist is a typo or a probe.
+  unknownBoxes: { limit: 120, windowMs: 60_000 },
   // A 25 MiB message (the SMTP limit) lands in the 32 MiB bucket, the largest one.
   maxEnvelopeBytes: MAX_ENVELOPE_LENGTH,
   // Most mail is text: up to the 64 KiB bucket, many short uploads at once, so a few clients holding the
@@ -96,7 +104,9 @@ export const DEFAULT_DELIVER_LIMITS: DeliverLimits = {
   largeEnvelopeBytes: MIB,
   slots: 8,
   largeSlots: 2,
-  inFlightPerIp: 2,
+  // Mail to one person rarely goes out twice at the same instant; 2 leaves room for a retry still open.
+  inFlightPerBox: 2,
+  discardSlots: 16,
   // A 4 KiB envelope gets about 5 s, 1 MiB about 21 s, 4 MiB about 69 s, and from the 8 MiB bucket on 120 s.
   bodyGraceMs: 5000,
   minUploadBytesPerSecond: 64 * KIB,
@@ -108,15 +118,15 @@ const isPositiveInteger = (n: number) => Number.isSafeInteger(n) && n > 0;
 /** The limits with the defaults filled in, checked for consistency (throws RangeError). */
 export function deliverLimitsOf(overrides: Partial<DeliverLimits> = {}): DeliverLimits {
   const limits = { ...DEFAULT_DELIVER_LIMITS, ...overrides };
-  const { maxEnvelopeBytes, bytesPerIp, bytesPerBox, smallEnvelopeBytes, largeEnvelopeBytes, slots, largeSlots } = limits;
+  const { maxEnvelopeBytes, bytesGlobal, bytesPerBox, smallEnvelopeBytes, largeEnvelopeBytes, slots, largeSlots } = limits;
   if (!Number.isSafeInteger(maxEnvelopeBytes) || maxEnvelopeBytes < envelopeLengthFor(0) || maxEnvelopeBytes > MAX_ENVELOPE_LENGTH) {
     throw new RangeError('maxEnvelopeBytes: outside the envelope sizes');
   }
-  if (bytesPerIp.limit < maxEnvelopeBytes || bytesPerBox.limit < maxEnvelopeBytes) {
+  if (bytesGlobal.limit < maxEnvelopeBytes || bytesPerBox.limit < maxEnvelopeBytes) {
     throw new RangeError('byte limits: smaller than the largest envelope');
   }
   const positive = [
-    smallEnvelopeBytes, limits.smallSlots, largeEnvelopeBytes, slots, largeSlots, limits.inFlightPerIp,
+    smallEnvelopeBytes, limits.smallSlots, largeEnvelopeBytes, slots, largeSlots, limits.inFlightPerBox, limits.discardSlots,
     limits.bodyGraceMs, limits.minUploadBytesPerSecond, limits.bodyTimeoutMs,
   ];
   if (!positive.every(isPositiveInteger)) throw new RangeError('deliver limits: expected positive integers');
@@ -139,8 +149,6 @@ export type DeliverDeps = {
   now: () => number;
   /** Whether the address index is up to date (`RegistrySync.healthy`; always true by default). */
   directoryHealthy?: () => boolean;
-  /** The sender's IP for the limits: the socket's by default, `clientAddress(true)` behind a trusted proxy. */
-  clientAddress?: (req: IncomingMessage) => string;
 };
 
 // Fixed bodies, no details.
@@ -222,16 +230,17 @@ export class Deliveries {
   private readonly deps: DeliverDeps;
   private readonly limits: DeliverLimits;
   private readonly directoryHealthy: () => boolean;
-  private readonly clientAddress: (req: IncomingMessage) => string;
-  private readonly perIp: RateLimiter;
-  private readonly bytesPerIp: RateLimiter;
+  private readonly global: GlobalCap;
+  private readonly bytesGlobal: GlobalCap;
   private readonly perBox: RateLimiter;
   private readonly bytesPerBox: RateLimiter;
-  private readonly unknownBoxes: RateLimiter;
+  private readonly unknownBoxes: GlobalCap;
   private readonly smallSlots: Slots;
   private readonly slots: Slots;
   private readonly largeSlots: Slots;
-  /** Uploads and body discards in progress per network key (memory only, dropped at 0). */
+  private readonly discardSlots: Slots;
+  private readonly slotsFull: Alarm;
+  /** Uploads and body discards in progress per destination box (hex addrKey; memory only, dropped at 0). */
   private readonly inFlight = new Map<string, number>();
   /** Same answer for every delivery rate limit, so it does not tell which one was hit. */
   private readonly rateLimited: Reply;
@@ -240,24 +249,26 @@ export class Deliveries {
     this.deps = deps;
     this.limits = deliverLimitsOf(deps.limits);
     this.directoryHealthy = deps.directoryHealthy ?? (() => true);
-    this.clientAddress = deps.clientAddress ?? clientAddress(false);
-    const { perIp, bytesPerIp, perBox, bytesPerBox, unknownBoxes } = this.limits;
-    this.perIp = new RateLimiter(perIp);
-    this.bytesPerIp = new RateLimiter(bytesPerIp);
+    const { global, bytesGlobal, perBox, bytesPerBox, unknownBoxes } = this.limits;
+    this.global = new GlobalCap('deliver-attempts', global, deps.log);
+    this.bytesGlobal = new GlobalCap('deliver-bytes', bytesGlobal, deps.log);
     this.perBox = new RateLimiter(perBox);
     this.bytesPerBox = new RateLimiter(bytesPerBox);
-    this.unknownBoxes = new RateLimiter(unknownBoxes);
+    this.unknownBoxes = new GlobalCap('deliver-unknown-boxes', unknownBoxes, deps.log);
     this.smallSlots = new Slots(this.limits.smallSlots);
     this.slots = new Slots(this.limits.slots);
     this.largeSlots = new Slots(this.limits.largeSlots);
-    const longest = Math.max(...[perIp, bytesPerIp, perBox, bytesPerBox, unknownBoxes].map((limit) => limit.windowMs));
+    this.discardSlots = new Slots(this.limits.discardSlots);
+    const { smallSlots, slots, largeSlots } = this.limits;
+    this.slotsFull = new Alarm(deps.log, 'deliver-slots', `${smallSlots} small, ${slots} general, ${largeSlots} large uploads at once`);
+    const longest = Math.max(...[global, bytesGlobal, perBox, bytesPerBox, unknownBoxes].map((limit) => limit.windowMs));
     this.rateLimited = rateLimited({ limit: 1, windowMs: longest });
   }
 
   /**
    * The reason only reaches the debug log, which is off unless NIGHTMAIL_DEBUG=1 and must stay off in
    * production: its timestamps would give the exact second of the stored dates which are kept to the minute (see the line for a stored
-   * envelope). It never carries the IP, the box or a header.
+   * envelope). It never carries the box or a header.
    */
   private rejected(reason: string, reply: Reply): Reply {
     this.deps.log.debug(`api: delivery rejected (${reason})`);
@@ -266,15 +277,15 @@ export class Deliveries {
 
   /**
    * A refusal a well-behaved client should be able to read (404, 503, 507): sent once the body has been read and
-   * discarded, as one of the IP's uploads in flight and under the deadline of an upload of that length (null if it
-   * never arrived whole). It holds no slot: nothing is kept in memory. If the IP has no upload left in flight, the
-   * reply is sent at once and the connection closed without reading the body, like a 400. That says nothing new
-   * (same status, same body); only a client still sending its body may miss the answer.
+   * discarded, holding a discard slot (and, for an existing `box`, one of its uploads in flight) under the deadline of
+   * an upload of that length (null if it never arrived whole). Nothing is kept in memory. With no discard slot (or
+   * upload of that box) free, the reply is sent at once and the connection closed without reading the body, like a
+   * 400. That says nothing new (same status, same body); only a client still sending its body may miss the answer.
    */
-  private afterBody(req: IncomingMessage, network: string, length: number, reason: string, reply: Reply): Reply | Promise<Reply | null> {
+  private afterBody(req: IncomingMessage, box: string | undefined, length: number, reason: string, reply: Reply): Reply | Promise<Reply | null> {
     this.rejected(reason, reply);
-    const release = this.acquire(network, []);
-    if (!release) return reply;
+    const release = this.acquire(box === undefined ? undefined : `${box}:discard`, [this.discardSlots]);
+    if (typeof release !== 'function') return reply;
     return untilDone(req, bodyDeadlineMs(this.limits, length), () => 'more').then((how) => (how === 'end' ? reply : null)).finally(release);
   }
 
@@ -284,30 +295,36 @@ export class Deliveries {
     return length > this.limits.largeEnvelopeBytes ? [this.slots, this.largeSlots] : [this.slots];
   }
 
+  /** The in-flight key of an upload of that length to a box: small envelopes and the rest are counted apart. */
+  private uploadKey(addrKeyHex: string, length: number): string {
+    return `${addrKeyHex}:${length <= this.limits.smallEnvelopeBytes ? 'small' : 'large'}`;
+  }
+
   /**
-   * Takes one of the uploads in flight of the client's network (IPv4 address or IPv6 /56) and a slot of each pool;
-   * returns their release, or undefined if any is full.
+   * Takes one of the uploads in flight under `box` (when given: a key of a box that exists) and a slot of each pool;
+   * returns their release, or which was full: `box` (that box already has its uploads) or `pool` (no slot left).
    */
-  private acquire(network: string, pools: Slots[]): (() => void) | undefined {
-    const inFlight = this.inFlight.get(network) ?? 0;
-    if (inFlight >= this.limits.inFlightPerIp) return undefined;
+  private acquire(box: string | undefined, pools: Slots[]): (() => void) | 'box' | 'pool' {
+    const inFlight = box === undefined ? 0 : (this.inFlight.get(box) ?? 0);
+    if (inFlight >= this.limits.inFlightPerBox) return 'box';
     const taken: Slots[] = [];
     for (const pool of pools) {
       if (!pool.tryAcquire()) {
         for (const held of taken) held.release();
-        return undefined;
+        return 'pool';
       }
       taken.push(pool);
     }
-    this.inFlight.set(network, inFlight + 1);
+    if (box !== undefined) this.inFlight.set(box, inFlight + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       for (const held of taken) held.release();
-      const left = (this.inFlight.get(network) ?? 1) - 1;
-      if (left === 0) this.inFlight.delete(network);
-      else this.inFlight.set(network, left);
+      if (box === undefined) return;
+      const left = (this.inFlight.get(box) ?? 1) - 1;
+      if (left === 0) this.inFlight.delete(box);
+      else this.inFlight.set(box, left);
     };
   }
 
@@ -321,25 +338,26 @@ export class Deliveries {
     if (length > this.limits.maxEnvelopeBytes) return this.rejected('too-large', TOO_LARGE);
     if (!isEnvelopeLength(length)) return this.rejected('bad-length', BAD_REQUEST);
 
-    const address = this.clientAddress(req);
-    const ip = ipKey(address);
-    const network = ipKey(address, IN_FLIGHT_V6_PREFIX_BITS);
-    if (!this.perIp.hit(ip, time) || !this.bytesPerIp.hit(ip, time, length)) return this.rejected('ip-limit', this.rateLimited);
-    if (!this.unknownBoxes.allows(ip, time)) return this.rejected('unknown-limit', this.rateLimited);
+    if (!this.global.hit(time)) return this.rejected('global-limit', this.rateLimited);
     const box = this.deps.directory.box(addrKeyHex);
     if (!box) {
-      this.unknownBoxes.hit(ip, time);
+      if (!this.unknownBoxes.hit(time)) return this.rejected('unknown-limit', this.rateLimited);
       return this.directoryHealthy()
-        ? this.afterBody(req, network, length, 'unknown-box', NOT_FOUND)
-        : this.afterBody(req, network, length, 'stale-directory', UNAVAILABLE);
+        ? this.afterBody(req, undefined, length, 'unknown-box', NOT_FOUND)
+        : this.afterBody(req, undefined, length, 'stale-directory', UNAVAILABLE);
     }
     if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit', this.rateLimited);
-    if (!this.deps.store.hasRoomFor(box.addrKey, length)) return this.afterBody(req, network, length, 'quota', MAILBOX_FULL);
-    const release = this.acquire(network, this.poolsFor(length));
-    if (!release) {
-      // Not the sender's fault: what was just counted against its IP is given back.
-      this.perIp.refund(ip, time);
-      this.bytesPerIp.refund(ip, time, length);
+    if (!this.bytesGlobal.allows(time, length)) {
+      this.global.refund(time); // refused for bytes, not for the attempt
+      return this.rejected('global-limit', this.rateLimited);
+    }
+    if (!this.deps.store.hasRoomFor(box.addrKey, length)) return this.afterBody(req, addrKeyHex, length, 'quota', MAILBOX_FULL);
+    const release = this.acquire(this.uploadKey(addrKeyHex, length), this.poolsFor(length));
+    if (typeof release !== 'function') {
+      // No slot of that size left for anyone: the operator is told (one sender may be holding them all).
+      if (release === 'pool') this.slotsFull.raise(time, time + 60_000);
+      // Not the sender's fault: the attempt just counted is given back.
+      this.global.refund(time);
       return this.rejected('busy', BUSY);
     }
     return this.receive(req, box, addrKeyHex, length).finally(release);
@@ -359,12 +377,16 @@ export class Deliveries {
     const time = this.deps.now();
     // Counted only once there is something to store; other uploads may have used the room meanwhile.
     if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit', this.rateLimited);
+    if (!this.bytesGlobal.hit(time, length)) return this.rejected('global-limit', this.rateLimited);
     this.perBox.hit(addrKeyHex, time);
     this.bytesPerBox.hit(addrKeyHex, time, length);
     try {
       this.deps.store.deliver([{ addrKey: box.addrKey, envelope }], Math.floor(time / 1000));
     } catch (error) {
-      if (error instanceof QuotaExceeded) return this.rejected('quota', MAILBOX_FULL);
+      if (error instanceof QuotaExceeded) {
+        this.bytesGlobal.refund(time, length);
+        return this.rejected('quota', MAILBOX_FULL);
+      }
       throw error;
     }
     // Debug only (off in production): the log timestamp would give the exact second of `received_at`, which is kept to the minute.

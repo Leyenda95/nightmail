@@ -32,6 +32,10 @@ $serverLog = @'
 [mail] relayer: refused, not-relayable (fallible-transcript)
 [mail] registry sync: block 1202, 200 new address(es), 843 in total (state of 99999 bytes)
 [mail] warn storage: snapshot to /app/.data/server/preprod/snapshots/x.sqlite failed (ENOSPC)
+[mail] WARN limits: global cap reached, issuer-free-signups (30 per hour)
+[mail] WARN limits: global cap reached, deliver-attempts (1200 per hour)
+[mail] WARN limits: global cap reached, issuer-free-signups (30 per hour)
+[mail] WARN limits: global cap reached, some-new-cap (5 per minute)
 '@
 $f = Get-LogFindings $payerLog $serverLog
 Check 'lost fee lines' ($f.LostFee -eq 2)
@@ -41,6 +45,8 @@ Check 'fallible lines' ($f.Fallible -eq 2)
 Check 'busy lines (not rate-limited)' ($f.Busy -eq 1)
 Check 'snapshot failed' ($f.SnapshotFailed -eq 1)
 Check 'registry: last count wins' ($f.Registry -eq 843)
+Check 'global caps: each name once, in order' ((@($f.GlobalCaps) -join ',') -eq 'issuer-free-signups,deliver-attempts,some-new-cap')
+Check 'no global cap in empty logs' (@((Get-LogFindings '' '').GlobalCaps).Count -eq 0)
 $f2 = Get-LogFindings '' "[mail] registry sync: chain head is block 9 with 12 address(es), 3 to sync"
 Check 'registry from startup line' ($f2.Registry -eq 12)
 Check 'empty logs' ((Get-LogFindings '' '').LostFee -eq 0 -and $null -eq (Get-LogFindings '' '').Registry)
@@ -97,6 +103,12 @@ Check 'logs alone: lost fee, early wrong, fallible, busy, cap, snapshot' (
   ($keys -contains 'lost-fee') -and ($keys -contains 'early-wrong') -and ($keys -contains 'fallible') -and
   ($keys -contains 'queue') -and ($keys -contains 'hourly-cap') -and ($keys -contains 'snapshot-failed'))
 Check 'payer down: no baseline change' ($null -eq $e.LostFees)
+$capKeys = @($e.Alerts | Where-Object { $_.Key -like 'global-cap-*' } | ForEach-Object Key)
+Check 'one global cap alert per cap name' (($capKeys -join ',') -eq 'global-cap-issuer-free-signups,global-cap-deliver-attempts,global-cap-some-new-cap')
+$cap = $e.Alerts | Where-Object Key -eq 'global-cap-issuer-free-signups'
+Check 'global cap alert names what, in plain words' ($cap -and $cap.Text -match '\(bonos gratis\)' -and $cap.Repeat -eq 'every6h')
+Check 'unknown cap name shown as is' (($e.Alerts | Where-Object Key -eq 'global-cap-some-new-cap').Text -match '\(some-new-cap\)')
+Check 'no global cap alert without the log line' (-not (@((Get-EventAlerts $none $null @{ lostFees = 0; earlyWrong = 0; payerStartedAt = $null } $null).Alerts | ForEach-Object Key) -like 'global-cap*'))
 Check 'fallible count in text' (($e.Alerts | Where-Object Key -eq 'fallible').Text -match ' 2 ')
 
 # ---- Registry ----

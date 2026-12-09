@@ -14,7 +14,6 @@ import { canonicalHost, MemoryNonceStore } from '@nightmail/core-ts';
 import { fetchRegistry, type RegistryAt } from '@nightmail/midnight';
 import type { DeliverLimits } from './api/deliver.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
-import { clientAddress } from './issuer/client-ip.ts';
 import { errorKind, type Logger } from './log.ts';
 import { OnionHost } from './onion-host.ts';
 import { MailboxStore } from './mailbox/store.ts';
@@ -65,8 +64,6 @@ export type MailServerOptions = {
   apiLimits?: Partial<ApiLimits>;
   /** Limits of the anonymous delivery route of the API. */
   deliverLimits?: Partial<DeliverLimits>;
-  /** A trusted proxy sits in front of the API: its per-IP limits use the last X-Forwarded-For entry (off by default). */
-  trustedProxy?: boolean;
   quotaBytes?: number;
   /** Retries of the registry sync (retry.ts). */
   syncBackoff?: RetryPolicy;
@@ -191,7 +188,6 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     });
     const api = createApiServer({
       hosts, directory, store: mailboxes, log, now, directoryHealthy,
-      clientAddress: clientAddress(options.trustedProxy ?? false),
       // In memory: it records its start time, so the API rejects requests that could predate it (replays).
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),

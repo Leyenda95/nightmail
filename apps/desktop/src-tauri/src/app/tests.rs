@@ -1659,6 +1659,7 @@ async fn inputs_are_bounded() {
     let invalid = AppError::Core(CoreError::InvalidInput);
     assert_eq!(session.check_name("a".repeat(MAX_NAME_BYTES + 1)).await.unwrap_err(), invalid);
     assert_eq!(session.pay_shielded("9".repeat(MAX_AMOUNT_CHARS + 1), 1).await.unwrap_err(), invalid);
+    assert_eq!(FAUCET_AMOUNT, "1000", "the most the relayer accepts in one mint (MAX_MINT_AMOUNT)");
     // Without a `token` in the deployment there is no faucet (and Midnight is never reached).
     assert_eq!(session.faucet(1).await.unwrap_err(), AppError::Core(CoreError::NoTestToken));
     let bad = MessageQuery { addr_key: Some("zz".into()), ..Default::default() };

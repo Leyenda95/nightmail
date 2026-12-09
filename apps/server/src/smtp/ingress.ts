@@ -2,7 +2,8 @@
 //
 // RCPT TO: every non-deliverable address gets the same `550`. Past a per-IP `550` limit the IP gets
 // `451` for everything, so it cannot probe which addresses exist; while chain sync is unhealthy,
-// unknown addresses get `451` instead of a permanent `550`.
+// unknown addresses get `451` instead of a permanent `550`. Per IP here, unlike the HTTP services: SMTP comes from
+// other mail servers, straight and never through Tor, so their addresses do tell them apart.
 // DATA: kept in memory only, byte-counted as it arrives (SIZE alone is not trusted). Large messages take
 // one of a few slots, since sealing 25 MiB needs about 96 MiB transiently. Sealed per recipient and
 // stored all or nothing; the assembled plaintext is zeroed and never logged or written to disk.

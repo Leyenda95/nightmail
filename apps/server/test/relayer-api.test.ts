@@ -10,11 +10,11 @@ import { capturingLogger } from './smtp-helpers.ts';
 const TICKET = '0f'.repeat(16);
 type Answer = { status: number; headers: http.IncomingHttpHeaders; body: any };
 
-async function start(t: TestContext, submit: (tx: string, key: string) => SubmitResult = () => ({ ticket: TICKET }), over: Partial<RelayerApiDeps> = {}) {
+async function start(t: TestContext, submit: (tx: string) => SubmitResult = () => ({ ticket: TICKET }), over: Partial<RelayerApiDeps> = {}) {
   const logs: string[] = [];
-  const submitted: { tx: string; key: string }[] = [];
+  const submitted: { tx: string }[] = [];
   const relayer = {
-    submit: (tx: string, key: string) => { submitted.push({ tx, key }); return submit(tx, key); },
+    submit: (tx: string) => { submitted.push({ tx }); return submit(tx); },
     status: (ticket: string): TicketStatus | undefined =>
       ticket === TICKET ? { state: 'done', outcome: 'included', txHash: 'f1' } : ticket === '11'.repeat(16) ? { state: 'queued' } : undefined,
   };
@@ -103,14 +103,19 @@ test('415 without JSON, 413 with a large body (a 64 KiB purchase in hex fits), 4
   assert.equal((await call(s.port, 'POST', '/v1/nada', {})).status, 404);
 });
 
-test('per-client request limit → 429 with Retry-After, the key comes from clientKey', async (t) => {
-  const s = await start(t, undefined, { limits: { perIpAll: { limit: 2, windowMs: 60_000 } }, clientKey: () => 'cliente-x' });
-  await call(s.port, 'POST', '/v1/relay', { tx: 'aa' });
-  await call(s.port, 'POST', '/v1/relay/status', { ticket: TICKET });
-  const third = await call(s.port, 'POST', '/v1/relay', { tx: 'aa' });
+test('request cap from everyone → 429 with Retry-After, whatever client each one claims to be, and one alarm', async (t) => {
+  const s = await start(t, undefined, { limits: { all: { limit: 2, windowMs: 60_000 } } });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await call(s.port, 'POST', '/v1/nada', {})).status, 404, 'unknown routes are free');
+    assert.equal((await call(s.port, 'GET', '/v1/relay')).status, 405, 'other methods are free');
+  }
+  await call(s.port, 'POST', '/v1/relay', { tx: 'aa' }, { 'X-Forwarded-For': '203.0.113.1' });
+  await call(s.port, 'POST', '/v1/relay/status', { ticket: TICKET }, { 'X-Forwarded-For': '203.0.113.2' });
+  const third = await call(s.port, 'POST', '/v1/relay', { tx: 'aa' }, { 'X-Forwarded-For': '198.51.100.7' });
   assert.equal(third.status, 429);
   assert.equal(third.headers['retry-after'], '60');
-  assert.equal(s.submitted[0]!.key, 'cliente-x');
+  assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, relayer-requests (2 per minute)']);
+  assert.equal(DEFAULT_RELAYER_API_LIMITS.all.limit, 3000);
 });
 
 test('an internal failure → fixed 500 and a warn with only the error class', async (t) => {
@@ -120,10 +125,10 @@ test('an internal failure → fixed 500 and a warn with only the error class', a
   assert.deepEqual(s.logs, ['warn relayer-api: internal error (TypeError)']);
 });
 
-test('the default limit key is the socket IP: X-Forwarded-For is ignored (without a trusted proxy)', async (t) => {
+test('no client address reaches the relayer: submit gets the transaction only', async (t) => {
   const s = await start(t);
   await call(s.port, 'POST', '/v1/relay', { tx: 'aa' }, { 'X-Forwarded-For': '198.51.100.7' });
-  assert.match(s.submitted[0]!.key, /^(127\.0\.0\.1|::1)$/);
+  assert.deepEqual(s.submitted, [{ tx: 'aa' }]);
 });
 
 test('server maxConnections: the one from limits (also 0) or the default 256', async (t) => {

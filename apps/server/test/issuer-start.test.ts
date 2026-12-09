@@ -14,33 +14,33 @@ import { tempDir } from './temp-dir.ts';
 const ID = '1a'.repeat(32);
 const CONTRACT = 'c0'.repeat(32);
 const CONFIG: IssuerConfig = {
-  port: 0, captchaToken: 'cap', cardToken: 'card', trustedProxy: false, globalPerHour: 100, maxPending: 100,
+  port: 0, captchaToken: 'cap', cardToken: 'card', globalPerHour: 100, freePerHour: 30, paidPerHour: 30, maxPending: 100,
 };
 
 test('loadIssuerConfig: demo defaults', () => {
   assert.deepEqual(loadIssuerConfig({}), {
     port: 8788, captchaToken: 'nightmail-demo-captcha', cardToken: 'tok_nightmail_demo',
-    trustedProxy: false, globalPerHour: 100, maxPending: 100,
+    globalPerHour: 100, freePerHour: 30, paidPerHour: 30, maxPending: 100,
   });
 });
 
 test('loadIssuerConfig: everything can be changed through the environment', () => {
   const env = {
-    NIGHTMAIL_ISSUER_PORT: '9000', NIGHTMAIL_ISSUER_CAPTCHA_TOKEN: 'a', NIGHTMAIL_ISSUER_CARD_TOKEN: 'b', NIGHTMAIL_ISSUER_TRUSTED_PROXY: '1',
-    NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR: '40', NIGHTMAIL_ISSUER_MAX_PENDING: '30',
+    NIGHTMAIL_ISSUER_PORT: '9000', NIGHTMAIL_ISSUER_CAPTCHA_TOKEN: 'a', NIGHTMAIL_ISSUER_CARD_TOKEN: 'b',
+    NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR: '40', NIGHTMAIL_ISSUER_FREE_PER_HOUR: '12', NIGHTMAIL_ISSUER_PAID_PER_HOUR: '8',
+    NIGHTMAIL_ISSUER_MAX_PENDING: '30',
   };
   assert.deepEqual(loadIssuerConfig(env), {
-    port: 9000, captchaToken: 'a', cardToken: 'b', trustedProxy: true, globalPerHour: 40, maxPending: 30,
+    port: 9000, captchaToken: 'a', cardToken: 'b', globalPerHour: 40, freePerHour: 12, paidPerHour: 8, maxPending: 30,
   });
-  assert.equal(loadIssuerConfig({ NIGHTMAIL_ISSUER_TRUSTED_PROXY: '0' }).trustedProxy, false);
+  assert.equal('trustedProxy' in loadIssuerConfig({ NIGHTMAIL_ISSUER_TRUSTED_PROXY: '1' }), false, 'no longer read: no client address is');
 });
 
 test('loadIssuerConfig: invalid values throw with the variable name', () => {
   for (const port of ['0', '65536', 'abc', '80.5', '']) assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_PORT: port }), /NIGHTMAIL_ISSUER_PORT/, port);
-  for (const name of ['NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR', 'NIGHTMAIL_ISSUER_MAX_PENDING']) {
+  for (const name of ['NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR', 'NIGHTMAIL_ISSUER_FREE_PER_HOUR', 'NIGHTMAIL_ISSUER_PAID_PER_HOUR', 'NIGHTMAIL_ISSUER_MAX_PENDING']) {
     for (const value of ['0', '-1', '1.5', 'x', '']) assert.throws(() => loadIssuerConfig({ [name]: value }), new RegExp(name), `${name}=${value}`);
   }
-  for (const value of ['', 'yes', 'true', '2']) assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_TRUSTED_PROXY: value }), /NIGHTMAIL_ISSUER_TRUSTED_PROXY/, value);
   assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_CAPTCHA_TOKEN: '' }), /token/);
 });
 
@@ -97,26 +97,23 @@ test('startIssuer: warns if the demo tokens are used', async (t) => {
   assert.ok(logs.some((l) => l.startsWith('warn ') && l.includes('demo')));
 });
 
-test('startIssuer: on loopback without a trusted proxy it warns that per-IP limits will see the proxy', async (t) => {
-  const logs: string[] = [];
-  const a = await startIssuer(options(tempDir(t), logs));
-  t.after(() => a.close());
-  assert.equal(logs.filter((l) => l.startsWith('warn ') && l.includes('NIGHTMAIL_ISSUER_TRUSTED_PROXY')).length, 1);
-  const quiet: string[] = [];
-  const b = await startIssuer(options(tempDir(t), quiet, { config: { ...CONFIG, trustedProxy: true } }));
-  t.after(() => b.close());
-  assert.ok(!quiet.some((l) => l.includes('TRUSTED_PROXY')));
+test('startIssuer: no warning about proxies or client addresses, wherever it listens', async (t) => {
+  for (const host of ['127.0.0.1', '']) {
+    const logs: string[] = [];
+    const running = await startIssuer(options(tempDir(t), logs, { host }));
+    await running.close();
+    assert.ok(!logs.some((l) => /PROXY|per-IP/.test(l)), logs.join('\n'));
+  }
 });
 
-test('startIssuer: with a trusted proxy the per-IP limit uses the last X-Forwarded-For entry', async (t) => {
-  const issuer = await startIssuer(options(tempDir(t), [], {
-    config: { ...CONFIG, trustedProxy: true }, apiOptions: { limits: { freePerIp: { limit: 1, windowMs: 60_000 } } },
-  }));
+test('startIssuer: the free and paid caps come from the config and are shared by every client', async (t) => {
+  const issuer = await startIssuer(options(tempDir(t), [], { config: { ...CONFIG, freePerHour: 1, paidPerHour: 1 } }));
   t.after(() => issuer.close());
   const signup = (id: string, xff: string) => post(issuer.port, '/v1/bono/free', { id, captchaToken: 'cap' }, { 'X-Forwarded-For': xff });
-  assert.equal((await signup('01'.repeat(32), '6.6.6.6, 203.0.113.1')).status, 200);
-  assert.equal((await signup('02'.repeat(32), '6.6.6.6, 203.0.113.2')).status, 200);
-  assert.equal((await signup('03'.repeat(32), '7.7.7.7, 203.0.113.1')).status, 429);
+  assert.equal((await signup('01'.repeat(32), '203.0.113.1')).status, 200);
+  assert.equal((await signup('02'.repeat(32), '203.0.113.2')).status, 429, 'another client, same cap');
+  assert.equal((await post(issuer.port, '/v1/bono/fiat', { id: '03'.repeat(32), cardToken: 'card' })).status, 200, 'paid counts apart');
+  assert.equal((await post(issuer.port, '/v1/bono/fiat', { id: '04'.repeat(32), cardToken: 'card' })).status, 429);
 });
 
 test('startIssuer: the global and pending limits come from the configuration', async (t) => {
@@ -203,13 +200,6 @@ test('startIssuer: warns about demo tokens if EITHER of the two is one, and not 
     await running.close();
     assert.equal(logs.some((l) => l.startsWith('warn ') && l.includes('demo')), warned, name);
   }
-});
-
-test('startIssuer: an empty host does not count as loopback (no warning about per-IP limits)', async (t) => {
-  const logs: string[] = [];
-  const running = await startIssuer(options(tempDir(t), logs, { host: '' }));
-  t.after(() => running.close());
-  assert.ok(!logs.some((l) => l.includes('TRUSTED_PROXY')), logs.join('\n'));
 });
 
 test('startIssuer: a given dbFile overrides <dataDir>/issuer.sqlite, even if empty (not a valid path)', async (t) => {

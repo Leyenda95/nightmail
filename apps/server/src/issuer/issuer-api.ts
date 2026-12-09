@@ -9,11 +9,12 @@
 // Order: validate -> known id (same receipt, skips CAPTCHA and limits; other plan: 409) -> too many pending
 // (503, so no receipt is signed that the payer cannot honor in time) -> CAPTCHA/card -> rate limits -> create.
 // A failed request is not "known": a new POST goes through CAPTCHA and limits again.
-// Per-client limits live in memory only, never stored or logged. Errors have a fixed body.
+// The limits are caps shared by every client: the server never reads client addresses (through the onion service
+// every client is tor itself). Per bono, the id is the key: asking again for a known id costs no quota. A refusal by
+// a full cap raises the operator's alarm (limits.ts). Errors have a fixed body.
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import { RateLimiter, type RateLimit } from '../limits.ts';
+import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
-import { clientKey } from './client-ip.ts';
 import { fail, json, readJsonObject, type Reply, respond } from './http.ts';
 import type { Issuer } from './issuer.ts';
 import type { IssuePlan } from './payer-client.ts';
@@ -22,13 +23,13 @@ import type { BonoRequest } from './store.ts';
 
 /** Limits. The defaults are provisional. */
 export type IssuerLimits = {
-  /** All requests per client. */
-  perIpAll: RateLimit;
-  /** Free-plan sign-ups per client. */
-  freePerIp: RateLimit;
-  /** Paid-plan sign-ups per client (separate counter, since the demo token is public). */
-  paidPerIp: RateLimit;
-  /** Sign-ups (free and paid) from everyone: bounds DUST spending even if clients rotate IPs. */
+  /** Requests to a real route from everyone, status polls included, counted before the body is read (404/405 are free). */
+  all: RateLimit;
+  /** Free-plan sign-ups from everyone. */
+  free: RateLimit;
+  /** Paid-plan sign-ups from everyone (separate counter, since the demo token is public). */
+  paid: RateLimit;
+  /** Sign-ups (free and paid) from everyone: bounds DUST spending. */
   global: RateLimit;
   /** With this many pending (queued + retrying), new sign-ups get 503 busy. */
   maxPending: number;
@@ -40,9 +41,12 @@ export type IssuerLimits = {
 };
 
 export const DEFAULT_ISSUER_LIMITS: IssuerLimits = {
-  perIpAll: { limit: 600, windowMs: 60_000 },
-  freePerIp: { limit: 3, windowMs: 3_600_000 },
-  paidPerIp: { limit: 3, windowMs: 3_600_000 },
+  // Five times the old per-IP limit (600 a minute): an app polls a pending request every few seconds.
+  all: { limit: 3000, windowMs: 60_000 },
+  // Ten times the old per-IP limits (3 an hour each), and together below the total: one kind of plan cannot use the
+  // whole hour, so a flood of free sign-ups still leaves room for paid ones and the other way round.
+  free: { limit: 30, windowMs: 3_600_000 },
+  paid: { limit: 30, windowMs: 3_600_000 },
   global: { limit: 100, windowMs: 3_600_000 },
   maxPending: 100,
   busyRetryAfterS: 300,
@@ -60,8 +64,6 @@ export type IssuerApiDeps = {
   log: Logger;
   limits?: Partial<IssuerLimits>;
   now?: () => number;
-  /** Per-client rate-limit key; defaults to the socket IP (IPv6 grouped by /64). */
-  clientKey?: (req: IncomingMessage) => string;
 };
 
 type RouteKind = 'free' | 'fiat' | 'status';
@@ -100,20 +102,19 @@ class IssuerApi {
   private readonly deps: IssuerApiDeps;
   private readonly limits: IssuerLimits;
   private readonly now: () => number;
-  private readonly clientKey: (req: IncomingMessage) => string;
-  private readonly perIpAll: RateLimiter;
-  private readonly perIp: Record<IssuePlan, { limiter: RateLimiter; limit: RateLimit }>;
-  private readonly global: RateLimiter;
+  private readonly all: GlobalCap;
+  private readonly perPlan: Record<IssuePlan, { cap: GlobalCap; limit: RateLimit }>;
+  private readonly global: GlobalCap;
 
   constructor(deps: IssuerApiDeps) {
     this.deps = deps;
     this.limits = { ...DEFAULT_ISSUER_LIMITS, ...deps.limits };
     this.now = deps.now ?? Date.now;
-    this.clientKey = deps.clientKey ?? clientKey(false);
-    this.perIpAll = new RateLimiter(this.limits.perIpAll);
-    const perPlan = (limit: RateLimit) => ({ limiter: new RateLimiter(limit), limit });
-    this.perIp = { free: perPlan(this.limits.freePerIp), paid: perPlan(this.limits.paidPerIp) };
-    this.global = new RateLimiter({ ...this.limits.global, maxKeys: 1 });
+    const { log } = deps;
+    this.all = new GlobalCap('issuer-requests', this.limits.all, log);
+    const plan = (name: string, limit: RateLimit) => ({ cap: new GlobalCap(name, limit, log), limit });
+    this.perPlan = { free: plan('issuer-free-signups', this.limits.free), paid: plan('issuer-paid-signups', this.limits.paid) };
+    this.global = new GlobalCap('issuer-signups', this.limits.global, log);
   }
 
   private receipt(request: BonoRequest): Reply {
@@ -148,20 +149,20 @@ class IssuerApi {
     return checks.card(signup.token) ? undefined : fail(402, 'payment_failed');
   }
 
-  /** Charges the sign-up against the global and per-client plan limits. A refusal consumes no quota. */
-  private admit(plan: IssuePlan, key: string, time: number): Reply | undefined {
-    const perIp = this.perIp[plan];
-    if (!this.global.allows('all', time)) return rateLimited(this.limits.global);
-    if (!perIp.limiter.allows(key, time)) return rateLimited(perIp.limit);
-    this.global.hit('all', time);
-    perIp.limiter.hit(key, time);
+  /** Charges the sign-up against the total and its plan's cap. A refusal consumes no quota. */
+  private admit(plan: IssuePlan, time: number): Reply | undefined {
+    const perPlan = this.perPlan[plan];
+    if (!this.global.allows(time)) return rateLimited(this.limits.global);
+    if (!perPlan.cap.allows(time)) return rateLimited(perPlan.limit);
+    this.global.hit(time);
+    perPlan.cap.hit(time);
     return undefined;
   }
 
-  private signup(kind: 'free' | 'fiat', body: Record<string, unknown>, key: string, time: number): Reply {
+  private signup(kind: 'free' | 'fiat', body: Record<string, unknown>, time: number): Reply {
     const signup = parseSignup(kind, body);
     if (!signup) return BAD_REQUEST;
-    const reply = this.known(signup) ?? this.busy() ?? this.unpaid(signup) ?? this.admit(signup.plan, key, time);
+    const reply = this.known(signup) ?? this.busy() ?? this.unpaid(signup) ?? this.admit(signup.plan, time);
     if (reply) return reply;
     const result = this.deps.issuer.submit(signup.id, signup.plan, null);
     return result.ok ? this.receipt(result.request) : CONFLICT;
@@ -175,17 +176,17 @@ class IssuerApi {
 
   private route(req: IncomingMessage): Promise<Reply> | Reply {
     const time = this.now();
-    const key = this.clientKey(req);
-    if (!this.perIpAll.hit(key, time)) return rateLimited(this.limits.perIpAll);
     const kind = parseRoute(req.url);
     if (!kind) return NOT_FOUND;
-    return req.method === 'POST' ? this.dispatch(req, kind, key, time) : METHOD_NOT_ALLOWED;
+    if (req.method !== 'POST') return METHOD_NOT_ALLOWED;
+    if (!this.all.hit(time)) return rateLimited(this.limits.all);
+    return this.dispatch(req, kind, time);
   }
 
-  private async dispatch(req: IncomingMessage, kind: RouteKind, key: string, time: number): Promise<Reply> {
+  private async dispatch(req: IncomingMessage, kind: RouteKind, time: number): Promise<Reply> {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
     if (!body.ok) return body.reply;
-    return kind === 'status' ? this.status(body.value) : this.signup(kind, body.value, key, time);
+    return kind === 'status' ? this.status(body.value) : this.signup(kind, body.value, time);
   }
 
   handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

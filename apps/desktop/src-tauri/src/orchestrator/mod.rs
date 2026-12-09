@@ -72,8 +72,8 @@ const REQUIRED_METHODS: &[&str] = &[
 /// Proof cap per slot and operation (reserve or reveal) before the slot is paused. Counts every distinct proof the
 /// relayer receives (ticket, `bad-ttl` or rejection) plus `not-a-bono` rejections; it is not reset between turns, only
 /// when the slot is resumed. Rejections cost no fee. After a node rejection `drive` makes the next proof right away
-/// (after one block). The relayer allows 3 rejections per client per hour (`faultsPerIpPerHour`); beyond that it
-/// answers 429 and the app waits as asked without proving anything.
+/// (after one block). The relayer has no per-client count (it never reads client addresses): past its hourly cap of
+/// rejections from everyone it answers `busy` and the app waits as asked without proving anything.
 pub const MAX_PROOFS: u32 = 10;
 
 /// Retry caps (provisional defaults).

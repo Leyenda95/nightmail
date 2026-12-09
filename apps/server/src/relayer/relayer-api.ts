@@ -8,17 +8,17 @@
 //     outcome: included | rejected | unknown | failed | refused | busy | expired (never sent; prove again)
 //
 // Asynchronous because the payer queue can take minutes and proxies cut at ~60 s. The ticket never goes in the
-// URL. 409 means the same intent is already in progress with other bytes. IPs are never stored or logged.
+// URL. 409 means the same intent is already in progress with other bytes. Client addresses are never read: every
+// limit is a cap shared by every client (relayer.ts).
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import { clientKey } from '../issuer/client-ip.ts';
 import { fail, json, readJsonObject, type Reply, respond } from '../issuer/http.ts';
-import { RateLimiter, type RateLimit } from '../limits.ts';
+import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
 import { MAX_TX_BYTES, type Relayer, type SubmitResult } from './relayer.ts';
 
 export type RelayerApiLimits = {
-  /** All requests per client, status polls included. */
-  perIpAll: RateLimit;
+  /** Requests to a real route from everyone, status polls included, counted before the body is read (404/405 are free). */
+  all: RateLimit;
   maxConnections: number;
   /** Hex of a MAX_TX_BYTES transaction (twice the length) plus the JSON around it. */
   maxBodyBytes: number;
@@ -26,7 +26,8 @@ export type RelayerApiLimits = {
 };
 
 export const DEFAULT_RELAYER_API_LIMITS: RelayerApiLimits = {
-  perIpAll: { limit: 600, windowMs: 60_000 },
+  // Five times the old per-IP limit (600 a minute): an app polls its ticket every few seconds while it waits.
+  all: { limit: 3000, windowMs: 60_000 },
   maxConnections: 256,
   maxBodyBytes: MAX_TX_BYTES * 2 + 1024,
   responseTimeoutMs: 30_000,
@@ -37,8 +38,6 @@ export type RelayerApiDeps = {
   log: Logger;
   limits?: Partial<RelayerApiLimits>;
   now?: () => number;
-  /** Per-client rate-limit key; defaults to the socket IP (IPv6 grouped by /64). */
-  clientKey?: (req: IncomingMessage) => string;
 };
 
 type RouteKind = 'submit' | 'status';
@@ -51,7 +50,7 @@ const TICKET_NOT_FOUND = fail(404, 'not-found');
 const BAD_REQUEST = fail(400, 'bad_request');
 const METHOD_NOT_ALLOWED = fail(405, 'method_not_allowed', { Allow: 'POST' });
 
-/** `limit: 'mint'` (only the per-client test-token cap): the client holds back only its mints, not its other relays. */
+/** `limit: 'mint'` (only the test-token cap): the client holds back only its mints, not its other relays. */
 const retryReply = (status: number, error: string, retryAfterS: number, limit?: 'mint') =>
   json(status, { error, retryAfterS, ...(limit && { limit }) }, { 'Retry-After': String(retryAfterS) });
 
@@ -75,21 +74,19 @@ class RelayerApi {
   private readonly deps: RelayerApiDeps;
   private readonly limits: RelayerApiLimits;
   private readonly now: () => number;
-  private readonly clientKey: (req: IncomingMessage) => string;
-  private readonly perIpAll: RateLimiter;
+  private readonly all: GlobalCap;
 
   constructor(deps: RelayerApiDeps) {
     this.deps = deps;
     this.limits = { ...DEFAULT_RELAYER_API_LIMITS, ...deps.limits };
     this.now = deps.now ?? Date.now;
-    this.clientKey = deps.clientKey ?? clientKey(false);
-    this.perIpAll = new RateLimiter(this.limits.perIpAll);
+    this.all = new GlobalCap('relayer-requests', this.limits.all, deps.log);
   }
 
-  private submit(body: Record<string, unknown>, key: string): Reply {
+  private submit(body: Record<string, unknown>): Reply {
     const tx = onlyString(body, 'tx');
     if (tx === undefined) this.deps.log.info('relayer: refused, bad-request (body)');
-    return tx === undefined ? BAD_REQUEST : submitReply(this.deps.relayer.submit(tx, key)); // the relayer logs its refusals
+    return tx === undefined ? BAD_REQUEST : submitReply(this.deps.relayer.submit(tx)); // the relayer logs its refusals
   }
 
   private status(body: Record<string, unknown>): Reply {
@@ -99,22 +96,22 @@ class RelayerApi {
     return status ? json(200, status) : TICKET_NOT_FOUND;
   }
 
-  private async dispatch(req: IncomingMessage, kind: RouteKind, key: string): Promise<Reply> {
+  private async dispatch(req: IncomingMessage, kind: RouteKind): Promise<Reply> {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
     if (!body.ok && kind === 'submit') this.deps.log.info(`relayer: refused, unreadable body (HTTP ${body.reply.status})`);
     if (!body.ok) return body.reply;
-    return kind === 'status' ? this.status(body.value) : this.submit(body.value, key);
+    return kind === 'status' ? this.status(body.value) : this.submit(body.value);
   }
 
   private async route(req: IncomingMessage): Promise<Reply> {
-    const key = this.clientKey(req);
-    if (!this.perIpAll.hit(key, this.now())) {
-      this.deps.log.info('relayer: refused, rate-limited (all requests)');
-      return retryReply(429, 'rate-limited', Math.ceil(this.limits.perIpAll.windowMs / 1000));
-    }
     const kind = ROUTES.get(req.url ?? '');
     if (!kind) return NOT_FOUND;
-    return req.method === 'POST' ? this.dispatch(req, kind, key) : METHOD_NOT_ALLOWED;
+    if (req.method !== 'POST') return METHOD_NOT_ALLOWED;
+    if (!this.all.hit(this.now())) {
+      this.deps.log.info('relayer: refused, rate-limited (all requests)');
+      return retryReply(429, 'rate-limited', Math.ceil(this.limits.all.windowMs / 1000));
+    }
+    return this.dispatch(req, kind);
   }
 
   handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

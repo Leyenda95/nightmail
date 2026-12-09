@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RateLimiter, Slots } from '../src/limits.ts';
+import { Alarm, GLOBAL_CAP_ALARM, GlobalCap, RateLimiter, Slots } from '../src/limits.ts';
 
 test('RateLimiter: lets `limit` events through per window and not one more', () => {
   const limiter = new RateLimiter({ limit: 3, windowMs: 1000 });
@@ -164,4 +164,67 @@ test('Slots: as many slots as configured, no queue, and they are returned', () =
   assert.equal(new Slots(1).tryAcquire(), true, 'a single slot is valid');
   assert.throws(() => new Slots(0), RangeError);
   assert.throws(() => new Slots(1.5), RangeError);
+});
+
+/** A logger that keeps the WARN lines. */
+function warnings(): { log: { warn(line: string): void }; lines: string[] } {
+  const lines: string[] = [];
+  return { log: { warn: (line) => lines.push(line) }, lines };
+}
+
+test('GlobalCap: one window for every client, `limit` events and not one more', () => {
+  const { log } = warnings();
+  const cap = new GlobalCap('test-cap', { limit: 2, windowMs: 1000 }, log);
+  assert.deepEqual([0, 1, 2].map((i) => cap.hit(100 + i)), [true, true, false]);
+  assert.equal(cap.allows(500), false);
+  assert.equal(cap.resetIn(500), 600);
+  assert.equal(cap.hit(1100), true, 'a new window after windowMs');
+  cap.refund(1100);
+  assert.equal(cap.hit(1101), true);
+  assert.equal(cap.hit(1102), true, 'the refunded event left room');
+  assert.equal(cap.hit(1103), false);
+  const bytes = new GlobalCap('bytes', { limit: 10, windowMs: 1000 }, log);
+  assert.equal(bytes.hit(0, 8), true);
+  assert.equal(bytes.allows(1, 3), false, 'a cost that does not fit');
+  assert.equal(bytes.hit(1, 2), true);
+});
+
+test('GlobalCap: the first refusal of a window raises one alarm, naming the cap only; the next window can raise it again', () => {
+  const { log, lines } = warnings();
+  const cap = new GlobalCap('deliver-attempts', { limit: 1, windowMs: 3_600_000 }, log);
+  assert.equal(cap.hit(0), true);
+  assert.deepEqual(lines, [], 'no alarm while there is room');
+  assert.equal(cap.hit(10), false);
+  assert.equal(cap.allows(20), false);
+  assert.equal(cap.hit(3_599_999), false);
+  assert.deepEqual(lines, [`${GLOBAL_CAP_ALARM}, deliver-attempts (1 per hour)`], 'once per window');
+  assert.equal(cap.hit(3_600_000), true, 'new window');
+  assert.equal(cap.hit(3_600_001), false);
+  assert.equal(lines.length, 2, 'a full new window raises it again');
+  assert.equal(GLOBAL_CAP_ALARM, 'limits: global cap reached', 'the text the server watch looks for');
+});
+
+test('GlobalCap: the window is described as minute, hour, day or seconds', () => {
+  const { log, lines } = warnings();
+  for (const [windowMs, name] of [[60_000, 'a'], [86_400_000, 'b'], [90_000, 'c']] as const) {
+    const cap = new GlobalCap(name, { limit: 1, windowMs }, log);
+    cap.hit(0);
+    cap.hit(1);
+  }
+  assert.deepEqual(lines, [
+    `${GLOBAL_CAP_ALARM}, a (1 per minute)`, `${GLOBAL_CAP_ALARM}, b (1 per day)`, `${GLOBAL_CAP_ALARM}, c (1 per 90 s)`,
+  ]);
+  assert.throws(() => new GlobalCap('x', { limit: 0, windowMs: 1 }, log), RangeError);
+});
+
+test('Alarm: quiet until the given end, at least 1 ms; the name is lowercase words and dashes', () => {
+  const { log, lines } = warnings();
+  const alarm = new Alarm(log, 'new-address-waiters', '32 at once');
+  alarm.raise(1000, 61_000);
+  alarm.raise(60_999, 0);
+  assert.equal(lines.length, 1);
+  alarm.raise(61_000, 61_000);
+  alarm.raise(61_000, 0);
+  assert.deepEqual(lines, Array(2).fill(`${GLOBAL_CAP_ALARM}, new-address-waiters (32 at once)`), 'an end in the past still quiets 1 ms');
+  for (const bad of ['', 'Upper', 'with space', '1st', 'a_b']) assert.throws(() => new Alarm(log, bad, 'x'), RangeError, bad);
 });

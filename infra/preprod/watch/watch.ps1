@@ -72,12 +72,35 @@ function ConvertTo-WholeDust([string]$BaseUnits) {
   return [long][System.Numerics.BigInteger]::Divide($big, [System.Numerics.BigInteger]::Pow(10, 15))
 }
 
+# What each cap shared by every client protects, by the name the server logs (apps/server/src/limits.ts).
+$GlobalCapNames = @{
+  'api-requests' = 'peticiones al correo'
+  'new-address-waiters' = 'direcciones nuevas en espera'
+  'deliver-attempts' = 'envíos de correo'
+  'deliver-bytes' = 'tamaño de los envíos de correo'
+  'deliver-unknown-boxes' = 'envíos a direcciones que no existen'
+  'deliver-slots' = 'envíos de correo a la vez'
+  'issuer-requests' = 'peticiones al emisor de bonos'
+  'issuer-signups' = 'bonos'
+  'issuer-free-signups' = 'bonos gratis'
+  'issuer-paid-signups' = 'bonos de pago'
+  'relayer-requests' = 'peticiones al servicio de direcciones'
+  'relayer-accepted' = 'operaciones aceptadas'
+  'relayer-attempts' = 'intentos de operación'
+  'relayer-rejected' = 'operaciones rechazadas por la red'
+  'relayer-mints' = 'peticiones de tokens de prueba'
+}
+
 # What the payer and server logs say since the last run.
 function Get-LogFindings([string]$PayerLog, [string]$ServerLog) {
   $count = { param($text, $pattern) ([regex]::Matches([string]$text, $pattern)).Count }
   $registry = $null
   foreach ($m in [regex]::Matches([string]$ServerLog, '(?m)registry sync: (?:block \d+, \d+ new address\(es\), (\d+) in total|chain head is block \d+ with (\d+) address\(es\))')) {
     $registry = [int]($m.Groups[1].Value + $m.Groups[2].Value)
+  }
+  $caps = New-Object System.Collections.ArrayList
+  foreach ($m in [regex]::Matches([string]$ServerLog, 'limits: global cap reached, ([a-z-]+)')) {
+    if (-not $caps.Contains($m.Groups[1].Value)) { [void]$caps.Add($m.Groups[1].Value) }
   }
   return [pscustomobject]@{
     LostFee        = & $count $PayerLog 'WARN lost fee:'
@@ -86,6 +109,7 @@ function Get-LogFindings([string]$PayerLog, [string]$ServerLog) {
     Fallible       = & $count $ServerLog 'relayer: refused, not-relayable \(fallible-transcript\)'
     Busy           = & $count $ServerLog 'relayer: refused, busy'
     SnapshotFailed = & $count $ServerLog 'storage: snapshot to .* failed'
+    GlobalCaps     = @($caps)
     Registry       = $registry
   }
 }
@@ -200,6 +224,10 @@ function Get-EventAlerts($Findings, $Health, $State, [string]$PayerStartedAt) {
   if ($parts.Count -gt 0) { $alerts += New-Alert 'queue' ($parts -join ' ') }
   if ($Findings.HourlyCap -gt 0) {
     $alerts += New-Alert 'hourly-cap' 'El pagador ha llegado a su límite de gasto por hora y deja de pagar un rato. Puede ser mucho uso o un abuso.'
+  }
+  foreach ($name in @($Findings.GlobalCaps)) {
+    $what = if ($GlobalCapNames.ContainsKey($name)) { $GlobalCapNames[$name] } else { $name }
+    $alerts += New-Alert "global-cap-$name" "El servidor ha llegado a un tope compartido por todos los usuarios ($what) y durante un rato rechaza esas peticiones a todos. Puede ser mucho uso o un abuso."
   }
   if ($Findings.SnapshotFailed -gt 0) {
     $alerts += New-Alert 'snapshot-failed' 'El servidor no ha podido guardar su copia diaria de los buzones. Vea el motivo con: docker compose logs server'

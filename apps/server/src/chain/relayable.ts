@@ -42,7 +42,7 @@ export type SponsoredContracts = { registry: string | null; token: { address: st
  * (proof of the input), so six fit MAX_PURCHASE_TX_BYTES (relayer/validate.ts) with room to spare.
  */
 export const MAX_PURCHASE_INPUTS = 6;
-/** Test-token units one mint may create. The app mints the plan price (100 on devnet and preprod): ten plans. */
+/** Test-token units one mint may create. The app mints exactly this much per press (FAUCET_AMOUNT): ten plans at 100. */
 export const MAX_MINT_AMOUNT = 1000n;
 export const PURCHASE_CIRCUIT = 'buyBono';
 export const MINT_CIRCUIT = 'mint';

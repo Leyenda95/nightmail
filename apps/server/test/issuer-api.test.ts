@@ -106,7 +106,7 @@ test('repeated POST with the same id: same receipt, no CAPTCHA or limit', async 
 });
 
 test('wrong CAPTCHA or card: 403 / 402, nothing is created, no quota is spent, and the tokens are not logged', async (t) => {
-  const s = await start(t, { limits: { freePerIp: { limit: 1, windowMs: 60_000 } } });
+  const s = await start(t, { limits: { free: { limit: 1, windowMs: 60_000 } } });
   for (let i = 0; i < 3; i++) {
     const r = await call(s.port, 'POST', '/v1/bono/free', free(ID, 'malo'));
     assert.deepEqual([r.status, r.body], [403, { error: 'captcha_failed' }]);
@@ -195,12 +195,14 @@ test('status of an unknown id: 404', async (t) => {
   assert.deepEqual([r.status, r.body], [404, { error: 'not_found' }]);
 });
 
-test('default limits: global 100/h, per IP 3/hour on free and a separate 3/hour on paid, 100 pending', () => {
+test('default limits: 100 sign-ups an hour, of them at most 30 free and 30 paid, 3000 requests a minute, 100 pending', () => {
   assert.deepEqual(DEFAULT_ISSUER_LIMITS.global, { limit: 100, windowMs: 3_600_000 });
-  assert.deepEqual(DEFAULT_ISSUER_LIMITS.freePerIp, { limit: 3, windowMs: 3_600_000 });
-  assert.deepEqual(DEFAULT_ISSUER_LIMITS.paidPerIp, { limit: 3, windowMs: 3_600_000 });
+  assert.deepEqual(DEFAULT_ISSUER_LIMITS.free, { limit: 30, windowMs: 3_600_000 });
+  assert.deepEqual(DEFAULT_ISSUER_LIMITS.paid, { limit: 30, windowMs: 3_600_000 });
+  assert.deepEqual(DEFAULT_ISSUER_LIMITS.all, { limit: 3000, windowMs: 60_000 });
   assert.equal(DEFAULT_ISSUER_LIMITS.maxPending, 100);
   assert.equal(DEFAULT_ISSUER_LIMITS.maxConnections, 256);
+  assert.ok(!('freePerIp' in DEFAULT_ISSUER_LIMITS) && !('perIpAll' in DEFAULT_ISSUER_LIMITS), 'nothing per client IP');
 });
 
 test('the server caps simultaneous connections', async (t) => {
@@ -208,32 +210,46 @@ test('the server caps simultaneous connections', async (t) => {
   assert.equal(s.server.maxConnections, 7);
 });
 
-test('free plan limit per IP: the next one is 429 with Retry-After, paid has its own counter', async (t) => {
-  const s = await start(t, { limits: { freePerIp: { limit: 3, windowMs: 3_600_000 } } });
+test('free plan cap, shared by everyone: the next one is 429 with Retry-After and one alarm, paid has its own counter', async (t) => {
+  const s = await start(t, { limits: { free: { limit: 3, windowMs: 3_600_000 } } });
   const [a, b, c, d, e] = ids(5);
-  for (const id of [a, b, c]) assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(id))).status, 200);
-  const r = await call(s.port, 'POST', '/v1/bono/free', free(d));
-  assert.deepEqual([r.status, r.body, r.headers['retry-after']], [429, { error: 'rate_limited' }, '3600']);
+  for (const [id, client] of [[a, '203.0.113.1'], [b, '203.0.113.2'], [c, '203.0.113.3']] as const) {
+    assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(id), { 'X-Forwarded-For': client })).status, 200);
+  }
+  const r = await call(s.port, 'POST', '/v1/bono/free', free(d), { 'X-Forwarded-For': '198.51.100.9' });
+  assert.deepEqual([r.status, r.body, r.headers['retry-after']], [429, { error: 'rate_limited' }, '3600'], 'another client: same cap');
   assert.equal(s.issuer.lookup(d!), undefined);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(d))).status, 429);
+  assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, issuer-free-signups (3 per hour)'], 'one alarm');
   assert.equal((await call(s.port, 'POST', '/v1/bono/fiat', fiat(e))).status, 200);
 });
 
-test('paid plan limit per IP (the demo token is public): 429, free is not affected', async (t) => {
-  const s = await start(t, { limits: { paidPerIp: { limit: 2, windowMs: 3_600_000 } } });
+test('paid plan cap (the demo token is public): 429 with one alarm, free is not affected', async (t) => {
+  const s = await start(t, { limits: { paid: { limit: 2, windowMs: 3_600_000 } } });
   const [a, b, c, d] = ids(4);
   for (const id of [a, b]) assert.equal((await call(s.port, 'POST', '/v1/bono/fiat', fiat(id))).status, 200);
   const r = await call(s.port, 'POST', '/v1/bono/fiat', fiat(c));
   assert.deepEqual([r.status, r.body, r.headers['retry-after']], [429, { error: 'rate_limited' }, '3600']);
   assert.equal(s.issuer.lookup(c!), undefined);
+  assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, issuer-paid-signups (2 per hour)']);
   assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(d))).status, 200);
 });
 
-test('global limit: counts paid and free, and a global rejection does not spend the IP quota', async (t) => {
-  const s = await start(t, { limits: { global: { limit: 2, windowMs: 60_000 }, freePerIp: { limit: 2, windowMs: 60_000 } } });
+test('total cap: counts paid and free, a refusal by it does not spend the plan quota, and it raises its own alarm', async (t) => {
+  const s = await start(t, { limits: { global: { limit: 2, windowMs: 60_000 }, free: { limit: 2, windowMs: 60_000 } } });
   const [a, b, c] = ids(3);
   assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a))).status, 200);
   assert.equal((await call(s.port, 'POST', '/v1/bono/fiat', fiat(b))).status, 200);
   assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(c))).status, 429);
+  assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, issuer-signups (2 per minute)']);
+});
+
+test('per bono: asking again for a known id returns its receipt without spending any cap', async (t) => {
+  const s = await start(t, { limits: { free: { limit: 1, windowMs: 60_000 } } });
+  const [a, b] = ids(2);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a))).status, 200);
+  for (let i = 0; i < 3; i++) assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a))).status, 200, 'same id');
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(b))).status, 429, 'a new id is the second sign-up');
 });
 
 test('too many pending: 503 busy with retryAfterS BEFORE signing a receipt, charging or spending quota, an already known id still sees its own', async (t) => {
@@ -251,19 +267,16 @@ test('too many pending: 503 busy with retryAfterS BEFORE signing a receipt, char
   assert.equal((await status(s.port, a)).status, 200);
 });
 
-test('general per-IP limit: also applies to status', async (t) => {
-  const s = await start(t, { limits: { perIpAll: { limit: 2, windowMs: 60_000 } } });
+test('cap on all requests from everyone: also applies to status, with one alarm; unknown routes and other methods are free', async (t) => {
+  const s = await start(t, { limits: { all: { limit: 2, windowMs: 60_000 } } });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await call(s.port, 'POST', '/v1/nada', {})).status, 404);
+    assert.equal((await call(s.port, 'GET', '/v1/bono/free')).status, 405);
+  }
   assert.equal((await status(s.port)).status, 404);
   assert.equal((await status(s.port)).status, 404);
   assert.equal((await status(s.port)).status, 429);
-});
-
-test('the per-client limit key can be injected (trusted proxy)', async (t) => {
-  const s = await start(t, { limits: { freePerIp: { limit: 1, windowMs: 60_000 } }, clientKey: (req) => String(req.headers['x-test-client']) });
-  const [a, b, c] = ids(3);
-  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a), { 'X-Test-Client': 'uno' })).status, 200);
-  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(b), { 'X-Test-Client': 'dos' })).status, 200);
-  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(c), { 'X-Test-Client': 'uno' })).status, 429);
+  assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, issuer-requests (2 per minute)']);
 });
 
 test('a request that used up its retries is requeued with another POST, which goes through CAPTCHA and limit again', async (t) => {
@@ -287,8 +300,8 @@ test('an internal failure is 500 with a fixed body and the log only carries the 
   assert.ok(!s.logs.join('\n').includes('/secret/path'));
 });
 
-test('by default the per-client limit uses the socket IP and ignores X-Forwarded-For', async (t) => {
-  const s = await start(t, { limits: { freePerIp: { limit: 1, windowMs: 60_000 } } });
+test('X-Forwarded-For plays no part: a client cannot get a quota of its own by claiming another address', async (t) => {
+  const s = await start(t, { limits: { free: { limit: 1, windowMs: 60_000 } } });
   const [a, b] = ids(2);
   assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a), { 'X-Forwarded-For': '203.0.113.1' })).status, 200);
   assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(b), { 'X-Forwarded-For': '203.0.113.2' })).status, 429);

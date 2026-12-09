@@ -138,14 +138,15 @@ services:
       NIGHTMAIL_API_ONION_HOSTNAME_FILE: /run/nightmail-onion/correo
       # Every interface inside the container; nothing is published, only caddy reaches it.
       NIGHTMAIL_LISTEN_HOST: 0.0.0.0
-      # caddy sits in front of the three servers: the client address is the last X-Forwarded-For entry.
-      NIGHTMAIL_API_TRUSTED_PROXY: '1'
-      NIGHTMAIL_ISSUER_TRUSTED_PROXY: '1'
-      NIGHTMAIL_RELAYER_TRUSTED_PROXY: '1'
-      NIGHTMAIL_RELAYER_PER_IP_PER_HOUR: ${NIGHTMAIL_RELAYER_PER_IP_PER_HOUR:-20}
-      NIGHTMAIL_RELAYER_ATTEMPTS_PER_IP_PER_HOUR: ${NIGHTMAIL_RELAYER_ATTEMPTS_PER_IP_PER_HOUR:-60}
-      NIGHTMAIL_RELAYER_FAULTS_PER_IP_PER_HOUR: ${NIGHTMAIL_RELAYER_FAULTS_PER_IP_PER_HOUR:-3}
-      NIGHTMAIL_RELAYER_MINTS_PER_IP_PER_HOUR: ${NIGHTMAIL_RELAYER_MINTS_PER_IP_PER_HOUR:-3}
+      # The servers never read client addresses (through the onion services every client is tor itself): their limits
+      # are caps shared by everyone, and reaching one writes `limits: global cap reached` to the log (README, "Limits").
+      NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR: ${NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR:-100}
+      NIGHTMAIL_ISSUER_FREE_PER_HOUR: ${NIGHTMAIL_ISSUER_FREE_PER_HOUR:-30}
+      NIGHTMAIL_ISSUER_PAID_PER_HOUR: ${NIGHTMAIL_ISSUER_PAID_PER_HOUR:-30}
+      NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR: ${NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR:-300}
+      NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR: ${NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR:-600}
+      NIGHTMAIL_RELAYER_REJECTED_PER_HOUR: ${NIGHTMAIL_RELAYER_REJECTED_PER_HOUR:-100}
+      NIGHTMAIL_RELAYER_MINTS_PER_HOUR: ${NIGHTMAIL_RELAYER_MINTS_PER_HOUR:-20}
     # `docker compose up -d server` waits here until the payer is healthy (its first catch-up can take long). The
     # README starts the payer first and the server once the payer is ready, so no command waits for hours.
     depends_on:

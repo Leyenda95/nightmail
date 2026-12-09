@@ -1,5 +1,9 @@
-// Mail server limits: per-key rate (IP or address) and slots for expensive work.
-// In memory and timer-free: the caller passes the current time in milliseconds.
+// Mail server limits: per-key rate (a mailbox address, a bono id), caps shared by every client, and slots for
+// expensive work. In memory and timer-free: the caller passes the current time in milliseconds.
+//
+// No limit is keyed by the client's IP: through the onion services every client arrives from the same address
+// (tor itself), so a per-IP limit would be one bucket shared by everyone.
+import type { Logger } from './log.ts';
 
 export type RateLimit = { limit: number; windowMs: number; maxKeys?: number };
 
@@ -104,5 +108,78 @@ export class Slots {
 
   release(): void {
     this.free += 1;
+  }
+}
+
+/** Text the server watch (infra/preprod/watch/watch.ps1) looks for in the server log. */
+export const GLOBAL_CAP_ALARM = 'limits: global cap reached';
+
+/** "per minute", "per hour", "per day", or "per <n> s". */
+function perWindow(windowMs: number): string {
+  const named: Record<number, string> = { 60_000: 'minute', 3_600_000: 'hour', 86_400_000: 'day' };
+  return `per ${named[windowMs] ?? `${Math.ceil(windowMs / 1000)} s`}`;
+}
+
+/**
+ * The operator's alarm for a cap shared by every client: one WARN line `limits: global cap reached, <name> (<what>)`,
+ * at most once until `until` (the end of the window that is full). It names the cap only, never a client, box or
+ * request. The server watch turns it into an alert: reaching a global cap means everyone is being refused, which is
+ * either heavy use or abuse.
+ */
+export class Alarm {
+  private readonly log: Pick<Logger, 'warn'>;
+  private readonly text: string;
+  private quietUntil = Number.NEGATIVE_INFINITY;
+
+  constructor(log: Pick<Logger, 'warn'>, name: string, what: string) {
+    if (!/^[a-z][a-z-]*$/.test(name)) throw new RangeError('alarm: the name is lowercase words and dashes');
+    this.log = log;
+    this.text = `${GLOBAL_CAP_ALARM}, ${name} (${what})`;
+  }
+
+  /** Logs the alarm unless it already did and `now` is before the end it was given then. */
+  raise(now: number, until: number): void {
+    if (now < this.quietUntil) return;
+    this.quietUntil = Math.max(until, now + 1);
+    this.log.warn(this.text);
+  }
+}
+
+/**
+ * A rate cap shared by every client (one window for all), with an `Alarm` the first time it refuses in a window.
+ * Same semantics as a RateLimiter with a single key.
+ */
+export class GlobalCap {
+  private readonly limiter: RateLimiter;
+  private readonly alarm: Alarm;
+
+  constructor(name: string, rate: RateLimit, log: Pick<Logger, 'warn'>) {
+    this.limiter = new RateLimiter({ limit: rate.limit, windowMs: rate.windowMs, maxKeys: 1 });
+    this.alarm = new Alarm(log, name, `${rate.limit} ${perWindow(rate.windowMs)}`);
+  }
+
+  private refused(now: number): false {
+    this.alarm.raise(now, now + this.limiter.resetIn('all', now));
+    return false;
+  }
+
+  /** Whether there is room for an event of that `cost` (1 by default). Counts nothing; a refusal raises the alarm. */
+  allows(now: number, cost = 1): boolean {
+    return this.limiter.allows('all', now, cost) || this.refused(now);
+  }
+
+  /** Counts an event of that `cost` if there is room and returns whether there was; a refusal raises the alarm. */
+  hit(now: number, cost = 1): boolean {
+    return this.limiter.hit('all', now, cost) || this.refused(now);
+  }
+
+  /** Undoes an event counted at `at` if it belongs to the current window (see RateLimiter.refund). */
+  refund(at: number, cost = 1): void {
+    this.limiter.refund('all', at, cost);
+  }
+
+  /** Milliseconds until the current window ends (0 if there is none). */
+  resetIn(now: number): number {
+    return this.limiter.resetIn('all', now);
   }
 }

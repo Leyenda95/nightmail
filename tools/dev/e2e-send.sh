@@ -7,8 +7,8 @@
 #   bash tools/dev/e2e-send.sh --own-server  # always starts a mail server of its own for the test
 #   bash tools/dev/e2e-send.sh --keep        # keeps the two profiles in .data/dev/e2e-send and reuses them next time
 #
-# Each new profile takes a plan from the Issuer, which gives 3 free plans per IP and hour (then the simulated card,
-# 3 more): with --keep, runs after the first one create no addresses and take seconds.
+# Each new profile takes a plan from the Issuer, which gives 30 free plans an hour to everyone together (then the
+# simulated card, 30 more): with --keep, runs after the first one create no addresses and take seconds.
 #
 # Needs the stack running (tools/dev/up.sh: devnet, payer, mail server with its Issuer and relayer) and Node.js 24.12.0 or later (nvm).
 # It does not stop or restart anything of the stack, and never touches the app's own profiles.
