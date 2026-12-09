@@ -34,7 +34,8 @@ use crate::blockfrost::ProjectKey;
 /// 3.0: the wallet is shielded only and the sponsor pays the fees: `wallet.buyBono` and `wallet.faucet` return the
 /// sealed transaction for the relayer instead of submitting it, `wallet.releasePurchase` is new, `wallet.registerDust`,
 /// NIGHT and DUST (in `WalletBalance`, `WalletOpenResult` and `FundsAsset`) and `TX_REJECTED` are gone.
-pub const PROTOCOL_VERSION: &str = "3.0";
+/// 3.1: the sidecar goes through the app's Tor: `tor` and `withoutTor` in `initialize`, `network.route`.
+pub const PROTOCOL_VERSION: &str = "3.1";
 
 /// Major part of a `major.minor` string.
 pub fn major(version: &str) -> &str {
@@ -143,6 +144,56 @@ pub struct InitializeParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "string")]
     pub blockfrost_key: Option<ProjectKey>,
+    /// The app's Tor bridge: every connection of the sidecar off this machine goes through it. Absent (tests, or Tor
+    /// could not start at all): nothing leaves this machine, unless `without_tor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tor: Option<SidecarTor>,
+    /// The profile's user chose to connect without Tor this time (only while Tor is not ready): connections off this
+    /// machine go straight out. `network.route` changes it later (back to Tor once Tor is ready).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub without_tor: bool,
+}
+
+/// The core's SOCKS5 bridge into Tor, for the sidecar: on 127.0.0.1, with this run's password (never in `Debug`,
+/// removed from every log line; it reaches the sidecar on stdin, as the Blockfrost key does) and the SOCKS user name
+/// (isolation key) of each kind of traffic, so no two of them, and no two profiles, share a circuit.
+#[derive(Serialize, Deserialize, TS, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SidecarTor {
+    pub port: u16,
+    pub password: String,
+    pub circuits: SidecarCircuits,
+}
+
+impl fmt::Debug for SidecarTor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SidecarTor").field("port", &self.port).field("password", &"<redacted>").finish_non_exhaustive()
+    }
+}
+
+/// SOCKS user names (isolation keys) of the sidecar's kinds of traffic: the wallet (its indexer sync), the indexer
+/// reads (contract state, bono lookups), the node (`chain.head`) and the health check (`ping`).
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SidecarCircuits {
+    pub wallet: String,
+    pub indexer: String,
+    pub node: String,
+    pub health: String,
+}
+
+/// `network.route` (core → sidecar): whether the profile goes without Tor now. Sent whenever that changes: `true`
+/// after the user's choice while Tor is not ready, `false` once Tor is ready (the sidecar then closes whatever went
+/// out directly). Answered with `null`.
+#[derive(Serialize, Deserialize, TS, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NetworkRouteParams {
+    pub without_tor: bool,
 }
 
 impl InitializeParams {
@@ -165,6 +216,8 @@ impl InitializeParams {
             endpoints: network.spec().midnight.endpoints(),
             debug,
             blockfrost_key,
+            tor: None,
+            without_tor: false,
         }
     }
 }

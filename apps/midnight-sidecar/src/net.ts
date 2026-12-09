@@ -1,9 +1,11 @@
-// The sidecar's only network gateway, so all traffic can go out through the
-// core. It makes direct requests today; a Tor proxy from the core would be
-// injected here without touching the rest of the code.
+// The sidecar's only network gateway: every request goes out through the app's Tor (egress.ts decides how each
+// connection leaves), with a circuit per kind of traffic, except those to this machine (the local proof server, the
+// local test network).
 //
-// No other module may use the global `fetch` or `WebSocket` directly.
+// No other module may use the global `fetch` or `WebSocket` directly (the wallet SDK does: its traffic takes the
+// wallet's circuit through the global dispatcher, see egress.ts).
 import { AppError, codes } from './codes.ts';
+import { type Circuit, dispatchers } from './egress.ts';
 import type { Endpoints } from './protocol/Endpoints.ts';
 
 // IPs only, not 'localhost' (it depends on the hosts file or DNS). `URL` normalises
@@ -112,7 +114,7 @@ let countingSince = Date.now();
 
 /**
  * One log line with the requests made through `net.fetch` since the last summary, and starts counting again. The
- * wallet uses the SDK's own fetch and WebSocket, so its traffic is not in it.
+ * wallet's SDK makes its own requests (the global fetch and WebSocket), so its traffic is not in it.
  */
 export function requestSummary(now = Date.now()): string {
   const minutes = Math.max(0, Math.round((now - countingSince) / 60_000));
@@ -125,11 +127,14 @@ export function requestSummary(now = Date.now()): string {
 }
 
 export const net = {
-  fetch(upstream: Upstream, url: string, init?: RequestInit): Promise<Response> {
+  /**
+   * A request to `upstream`, on the circuit of its kind of traffic (`circuit`, by default the upstream's own). The
+   * proof server is only ever reached on this machine: its dispatcher refuses anything else.
+   */
+  fetch(upstream: Upstream, url: string, init?: RequestInit, circuit?: Circuit): Promise<Response> {
     requests[upstream] += 1;
-    return fetchImpl(url, init);
-  },
-  webSocket(url: string): WebSocket {
-    return new WebSocket(url);
+    const dispatcher = upstream === 'prover' ? dispatchers.local : dispatchers[circuit ?? upstream];
+    // `dispatcher` is undici's option of Node's fetch (not in the DOM `RequestInit` type).
+    return fetchImpl(url, { ...init, dispatcher } as RequestInit);
   },
 };

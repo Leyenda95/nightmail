@@ -1,8 +1,10 @@
 // midnight-sidecar: the only component of the app that uses the Midnight SDK
 // (which exists only in TypeScript). Speaks JSON-RPC over stdio with the Rust core.
 //
-// The stdout guard must load before any dependency.
+// The stdout guard must load before any dependency, and the way out (egress.ts: through Tor, nothing direct) right
+// after it, before any dependency that might open a connection.
 import { protocolOut } from './stdio.ts';
+import './egress.ts';
 import { createHandlers, type SidecarState } from './handlers.ts';
 import { requestSummary } from './net.ts';
 import { serve } from './rpc.ts';

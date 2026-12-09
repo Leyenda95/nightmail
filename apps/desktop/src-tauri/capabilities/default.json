@@ -67,6 +67,7 @@
     "allow-available-networks",
     "allow-confirm-exit",
     "allow-tor-status",
+    "allow-connect-without-tor",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

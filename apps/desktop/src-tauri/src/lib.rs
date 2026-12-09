@@ -45,7 +45,7 @@ mod rpc;
 #[allow(dead_code)]
 mod store;
 mod supervisor;
-// The parts for the HTTP client, the sidecar and the "without Tor" button are not wired yet.
+// Some of its parts are only used by tests.
 #[allow(dead_code)]
 mod tor;
 mod transport;
@@ -60,7 +60,7 @@ use commands::{AppState, Profile};
 use instance::ProfileLock;
 use orchestrator::BusyKind;
 use protocol::{InitializeParams, Network};
-use supervisor::{SidecarConfig, SidecarSupervisor};
+use supervisor::{SidecarConfig, SidecarNet, SidecarSupervisor};
 use tor::Tor;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
@@ -155,7 +155,7 @@ fn build_app(
         log::error!("[app] could not take the profile {}: {e:?}", profile.display());
         e.core_error()
     })?;
-    let circuits = profile.display().to_string();
+    let circuits = profile_circuits(&profile);
     let env = |name: &str| std::env::var(name).ok();
     let config = app::AppConfig::new(network, profile, env, dev::deployment_file(network).as_deref()).map_err(|e| {
         log::error!("[app] incomplete configuration for {}: {e:?}", network.id());
@@ -269,6 +269,12 @@ fn network_or_error(network: Option<Network>) -> Result<Network, CoreError> {
     })
 }
 
+/// How a profile is named to Tor (its folder): the key of its circuits and of its choice to go without Tor, for the
+/// core's HTTP and for the sidecar alike.
+fn profile_circuits(profile: &std::path::Path) -> String {
+    profile.display().to_string()
+}
+
 /// The profile's Midnight, prepared for its network. A network that cannot be read is never guessed: no Midnight is
 /// started at all (and the app does not open), instead of one prepared for a network borrowed from elsewhere. The
 /// parameters it holds then are never sent, since it never starts.
@@ -292,7 +298,17 @@ fn sidecar_for(network: Option<Network>) -> SidecarSupervisor {
 pub(crate) fn open_profile(handle: &AppHandle, root: Option<PathBuf>, lock_wait: Duration) -> (Profile, bool) {
     let accounts = root.map(Accounts::at_startup);
     let network = opening_network(accounts.as_ref(), available_networks);
-    let sidecar = Arc::new(sidecar_for(network));
+    // Through the app's Tor (started in `setup` before any profile opens), as this profile: its own circuits and its
+    // own choice to go without Tor, the same as its transport (`build_app`). Without Tor or a profile, the sidecar gets
+    // no bridge and nothing of it leaves this machine.
+    let tor = handle.try_state::<Arc<Tor>>().map(|tor| Arc::clone(&*tor));
+    let sidecar = match (tor, accounts.as_ref()) {
+        (Some(tor), Some(accounts)) => {
+            sidecar_for(network).through_tor(SidecarNet::new(tor, profile_circuits(&accounts.current_dir())))
+        }
+        _ => sidecar_for(network),
+    };
+    let sidecar = Arc::new(sidecar);
     let show_accounts = accounts.as_ref().is_some_and(|a| accounts::take_show_accounts(a.root()));
     let built = network_or_error(network)
         .and_then(|network| build_app(handle, network, Arc::clone(&sidecar), accounts.as_ref(), lock_wait));
@@ -448,6 +464,7 @@ pub fn run() {
             commands::available_networks,
             commands::confirm_exit,
             commands::tor_status,
+            commands::connect_without_tor,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NightMail");

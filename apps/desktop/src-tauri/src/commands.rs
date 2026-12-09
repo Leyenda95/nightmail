@@ -1101,6 +1101,15 @@ pub async fn tor_status(state: State<'_>, tor: tauri::State<'_, Arc<crate::tor::
     Ok(state.tor_view(&tor).await)
 }
 
+/// The user's choice ("Conectar sin Tor esta vez", after confirming its warning): the open profile connects without Tor
+/// until Tor is ready, then through Tor again by itself (`crate::app::App::connect_without_tor_this_time`). Only this
+/// profile, in memory only. `false` if Tor is ready meanwhile (nothing changes). The new state arrives as
+/// `AppEvent::Tor`.
+#[tauri::command]
+pub async fn connect_without_tor(state: State<'_>) -> Reply<bool> {
+    Ok(state.profile().await.app()?.connect_without_tor_this_time())
+}
+
 /// Names of all commands (the same ones `build.rs` declares for capabilities).
 #[cfg(test)]
 pub const COMMANDS: &[&str] = &[
@@ -1165,6 +1174,7 @@ pub const COMMANDS: &[&str] = &[
     "available_networks",
     "confirm_exit",
     "tor_status",
+    "connect_without_tor",
 ];
 
 #[cfg(test)]

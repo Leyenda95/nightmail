@@ -2,6 +2,8 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHandlers, type SidecarState } from '../src/handlers.ts';
+import { redact } from '@nightmail/midnight/redact';
+import { routeFor } from '../src/egress.ts';
 import { net, requestSummary, setFetchForTests } from '../src/net.ts';
 import { AppError, codes } from '../src/codes.ts';
 
@@ -35,9 +37,9 @@ test('initialize with the example params', async () => {
   const state: SidecarState = { initialized: null };
   const h = createHandlers(state);
   const res = (await h.initialize(initParams(), ctx())) as { protocolVersion: string; methods: string[] };
-  assert.equal(res.protocolVersion, '3.0');
+  assert.equal(res.protocolVersion, '3.1');
   assert.deepEqual(res.methods.sort(),
-    ['chain.head', 'contract.findBonos', 'contract.hashes', 'contract.proveCall', 'contract.snapshot', 'initialize', 'ping',
+    ['chain.head', 'contract.findBonos', 'contract.hashes', 'contract.proveCall', 'contract.snapshot', 'initialize', 'network.route', 'ping',
       'wallet.balance', 'wallet.buyBono', 'wallet.close', 'wallet.faucet', 'wallet.open', 'wallet.releasePurchase', 'wallet.sync']);
   assert.ok(state.initialized);
 });
@@ -215,4 +217,38 @@ test('net.fetch counts requests per upstream only; the summary is one line and s
   assert.equal(line, 'requests in the last 61 min: indexer 2, node 1, prover 1 (wallet not counted)');
   assert.doesNotMatch(line, /SECRET|example|127\.0\.0\.1/);
   assert.equal(requestSummary(61 * 60_000), 'requests in the last 0 min: indexer 0, node 0, prover 0 (wallet not counted)');
+});
+
+const TOR = { port: 9050, password: 'a1'.repeat(16), circuits: { wallet: 'w-key', indexer: 'i-key', node: 'n-key', health: 'h-key' } };
+
+test('initialize takes the Tor bridge (its password is redacted from then on) and the without-Tor choice', async () => {
+  const state: SidecarState = { initialized: null };
+  const h = createHandlers(state);
+  await h.initialize({ ...initParams(), tor: TOR, withoutTor: false }, ctx());
+  assert.equal(redact(`bridge ${TOR.password}`), 'bridge ***', 'the password never reaches a log');
+  assert.equal(routeFor('indexer.example'), 'tor');
+  assert.ok(!JSON.stringify(state.initialized).includes(TOR.password), 'the bridge is not kept next to the params');
+  await h.initialize({ ...initParams(), tor: TOR, withoutTor: true }, ctx());
+  assert.equal(routeFor('indexer.example'), 'direct');
+  await h['network.route']({ withoutTor: false }, ctx());
+  assert.equal(routeFor('indexer.example'), 'tor');
+  assert.equal(routeFor('127.0.0.1'), 'local');
+  // Without a bridge nothing leaves this machine.
+  await h.initialize(initParams(), ctx());
+  assert.equal(routeFor('indexer.example'), 'none');
+});
+
+test('initialize and network.route reject a malformed bridge or route', async () => {
+  const bad = [
+    { ...TOR, port: 0 }, { ...TOR, port: 70000 }, { ...TOR, port: '9050' }, { ...TOR, password: '' }, { ...TOR, password: 'a b' },
+    { ...TOR, password: 'x'.repeat(256) }, { ...TOR, circuits: { ...TOR.circuits, node: undefined } }, { port: 9050, password: 'p' }, 'tor',
+  ];
+  for (const tor of bad) {
+    assert.equal(await code(createHandlers({ initialized: null }).initialize({ ...initParams(), tor }, ctx())), codes.INVALID_PARAMS, JSON.stringify(tor));
+  }
+  assert.equal(await code(createHandlers({ initialized: null }).initialize({ ...initParams(), withoutTor: 'yes' }, ctx())), codes.INVALID_PARAMS);
+  const h = createHandlers({ initialized: null });
+  assert.equal(await code(h['network.route']({ withoutTor: true }, ctx())), codes.NOT_INITIALIZED);
+  await h.initialize(initParams(), ctx());
+  for (const params of [null, {}, { withoutTor: 1 }]) assert.equal(await code(h['network.route'](params, ctx())), codes.INVALID_PARAMS);
 });

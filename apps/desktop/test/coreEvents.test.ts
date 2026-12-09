@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { AppEvent } from '../src/bindings/AppEvent.ts';
 import { IDLE_PASS } from '../src/pending.ts';
-import { INITIAL, reduce, withoutSession, type CoreState } from '../src/useCoreEvents.ts';
+import { INITIAL, reduce, withoutSession, withTorRead, type CoreState } from '../src/useCoreEvents.ts';
 
 const run = (events: AppEvent[], from: CoreState = INITIAL) => events.reduce(reduce, from);
 const sync = (percent: number | null): AppEvent => ({ kind: 'walletBackgroundSync', percent });
@@ -78,4 +78,12 @@ test('Tor: the latest state is kept and locking does not forget it (Tor belongs 
   const state = run([connecting, ready]);
   assert.deepEqual(state.tor, { status: { state: 'ready' }, localDirect: true, withoutTor: false });
   assert.deepEqual(withoutSession(state).tor, state.tor);
+});
+
+test('Tor: the state read on mounting fills in only what no event has said yet (an event is always newer)', () => {
+  const read = { status: { state: 'connecting', percent: 10, problem: null }, localDirect: false, withoutTor: false } as const;
+  assert.deepEqual(withTorRead(INITIAL, read).tor, read, 'nothing heard yet: the read counts');
+  const ready: AppEvent = { kind: 'tor', tor: { status: { state: 'ready' }, localDirect: false, withoutTor: false } };
+  const heard = run([ready]);
+  assert.equal(withTorRead(heard, read), heard, 'an event came first: the older read is dropped');
 });

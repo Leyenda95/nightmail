@@ -32,6 +32,7 @@ use crate::mail::client::{ClientConfig, MailboxClient};
 use crate::mail::directory::DirectoryError;
 use crate::mail::inbox::{BoxFuture, SenderAnswer, SenderDirectory};
 use crate::mail::parser::{Breaker, parse_once};
+use crate::mail::schedule;
 use crate::mail::send::Outbox;
 use crate::mail::sync::{MailSync, SyncTarget};
 use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
@@ -205,7 +206,12 @@ pub struct Session {
     usage: std::sync::Mutex<Usage>,
     /// Set on lock (and on any close): background loops end, and nothing more reaches the UI (`sink`).
     stop: watch::Sender<bool>,
+    /// Wakes the mail loop: the addresses changed, or the user asked to refresh (`refresh`, set first).
     wake: Notify,
+    refresh: std::sync::atomic::AtomicBool,
+    /// Tests: mail loops alive ([`MailLoopCount`]).
+    #[cfg(test)]
+    mail_loops: std::sync::atomic::AtomicUsize,
     tasks: std::sync::Mutex<Vec<(JoinHandle<()>, OnLock)>>,
     /// The UI's events. Silent once `stop` is set: a locked app shows nothing (results are saved and seen on unlock).
     sink: EventSink,
@@ -348,9 +354,8 @@ impl App {
 
     /// The user's choice (the button of 5.4) to connect this profile without Tor until Tor is ready: only this
     /// profile, in memory only, and through Tor again by itself once Tor is ready
-    /// ([`Transport::connect_without_tor_this_time`]). `false` while Tor is ready (nothing changes). The command that
-    /// calls it comes with the button.
-    #[allow(dead_code)]
+    /// ([`Transport::connect_without_tor_this_time`]). `false` while Tor is ready (nothing changes). Called only by the
+    /// `connect_without_tor` command.
     pub fn connect_without_tor_this_time(&self) -> bool {
         self.transport.connect_without_tor_this_time()
     }
@@ -771,6 +776,9 @@ impl App {
             usage: Default::default(),
             stop,
             wake: Notify::new(),
+            refresh: Default::default(),
+            #[cfg(test)]
+            mail_loops: Default::default(),
             tasks: Default::default(),
             sink,
             hurry: watch::channel(None).0,
@@ -807,28 +815,73 @@ impl SenderDirectory for SessionSenders<'_> {
     }
 }
 
-/// MailSync loop: one round, then wait for the interval, a wake-up (`sync_now`, new address) or shutdown.
+/// The mail loop: each address fetched at its own random moment, one by one ([`schedule::poll`]), until a lock. The
+/// loop starts with the session and again at each unlock, so both spread the first fetches ([`schedule`]). A lock
+/// ends it and cuts the fetch in progress ([`Session::start_closing`]).
 async fn sync_loop(session: Arc<Session>) {
-    let mut stop = session.stop.subscribe();
     // A loop left over from before a lock ends once the session comes back with a loop of its own.
     let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
-    let live = |stop: &watch::Receiver<bool>| {
-        !*stop.borrow() && session.opened.load(std::sync::atomic::Ordering::SeqCst) == opened
-    };
-    while live(&stop) {
-        if let Ok(targets) = session.targets().await
-            && !targets.is_empty()
-            // Checked again right before the round: a lock during `targets` must not start one.
-            && live(&stop)
-            && let Some(report) = session.sync.sync_all(&targets, &SessionSenders(&session)).await
-        {
-            (session.sink)(AppEvent::Synced { report: report.into() });
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(session.config.sync_interval) => {}
-            _ = session.wake.notified() => {}
-            _ = stop.changed() => {}
-        }
+    #[cfg(test)]
+    let _counted = MailLoopCount::new(&session);
+    let mailboxes = SessionMailboxes { session: &session, opened };
+    let signals = schedule::Signals { wake: &session.wake, refresh: &session.refresh, stop: session.stop.subscribe() };
+    schedule::poll(&mailboxes, session.config.polling, signals, || mailboxes.live()).await;
+}
+
+/// Tests: counts the mail loops alive in a session (a quick lock and unlock must leave exactly one).
+#[cfg(test)]
+struct MailLoopCount<'s>(&'s Session);
+
+#[cfg(test)]
+impl<'s> MailLoopCount<'s> {
+    fn new(session: &'s Session) -> Self {
+        session.mail_loops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(session)
+    }
+}
+
+#[cfg(test)]
+impl Drop for MailLoopCount<'_> {
+    fn drop(&mut self) {
+        self.0.mail_loops.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The session's addresses, for the mail loop.
+struct SessionMailboxes<'s> {
+    session: &'s Session,
+    /// The session's count of comebacks when the loop started (see [`sync_loop`]).
+    opened: u64,
+}
+
+impl SessionMailboxes<'_> {
+    fn live(&self) -> bool {
+        !*self.session.stop.borrow() && self.session.opened.load(std::sync::atomic::Ordering::SeqCst) == self.opened
+    }
+}
+
+impl schedule::Mailboxes for SessionMailboxes<'_> {
+    fn addresses(&self) -> BoxFuture<'_, Option<Vec<[u8; 32]>>> {
+        Box::pin(async move { Some(self.session.targets().await.ok()?.iter().map(|t| t.addr_key).collect()) })
+    }
+
+    fn fetch(&self, addr_key: [u8; 32]) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Ok(targets) = self.session.targets().await else { return };
+            let Some(target) = targets.iter().find(|t| t.addr_key == addr_key) else { return };
+            // The stop generation first, then the check: a lock between the two bumps the generation
+            // (`start_closing`: `stop`, then `interrupt`), so the round stops before sending anything.
+            let generation = self.session.sync.generation();
+            if !self.live() {
+                return;
+            }
+            let senders = SessionSenders(self.session);
+            if let Some(fetched) = self.session.sync.sync_one_since(target, &senders, generation).await
+                && fetched.changed_anything()
+            {
+                (self.session.sink)(AppEvent::Synced { report: fetched.report.into() });
+            }
+        })
     }
 }
 
@@ -1240,8 +1293,16 @@ impl Session {
         if self.recovery_pending().await? { Err(AppError::Core(CoreError::RecoveryPending)) } else { Ok(()) }
     }
 
-    /// Requests a sync round now.
+    /// The user's "Refresh": every address is fetched soon, each at its own moment of the next few seconds and one by
+    /// one ([`crate::mail::schedule`]), never all at once.
     pub fn sync_now(&self) {
+        self.refresh.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// The addresses changed (one created, named, resumed or restored): the mail loop reads them again, and a new one
+    /// gets its own first moment. Nothing is brought forward.
+    fn addresses_changed(&self) {
         self.wake.notify_one();
     }
 
@@ -1278,7 +1339,7 @@ impl Session {
                 Ok(report)
             })
             .await?;
-        self.sync_now();
+        self.addresses_changed();
         Ok(report)
     }
 
@@ -1374,7 +1435,7 @@ impl Session {
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         let view = logged("create_mailbox", op, orch.create_mailbox(&name)).await?;
-        self.sync_now();
+        self.addresses_changed();
         Ok(view)
     }
 
@@ -1383,7 +1444,7 @@ impl Session {
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         let view = logged("create_alias", op, orch.create_alias()).await?;
-        self.sync_now();
+        self.addresses_changed();
         Ok(view)
     }
 
@@ -1409,7 +1470,7 @@ impl Session {
         }
         let orch = self.orchestrator().await?;
         let view = logged("provide_name", op, orch.provide_name(slot, &name)).await?;
-        self.sync_now();
+        self.addresses_changed();
         Ok(view)
     }
 
@@ -1463,7 +1524,7 @@ impl Session {
         };
         match result {
             Ok(report) => {
-                self.wake.notify_one();
+                self.addresses_changed();
                 let notice = report.bonos_error.is_some() || !report.failed.is_empty();
                 let turn = Turn { retry: report.needs_retry(), hint: report.retry, notice };
                 (self.sink)(AppEvent::Resumed { report });
@@ -1603,7 +1664,7 @@ impl Session {
         self.require_recovered().await?;
         let orch = self.orchestrator().await?;
         let view = logged("resume_paused_slot", op, orch.resume_paused_slot(slot)).await?;
-        self.sync_now();
+        self.addresses_changed();
         Ok(view)
     }
 

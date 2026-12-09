@@ -1,7 +1,8 @@
 //! MailSync: downloads each address's mail separately.
 //!
-//! Rounds ([`MailSync::sync_all`]) never overlap. Addresses go in random order with a random pause between them,
-//! each with its own [`Session`] (its own server time and pace). Per address:
+//! A round ([`MailSync::sync_one`]) fetches one address, with its own [`Session`] (its own server time and pace).
+//! Rounds never overlap; when each address is fetched is decided by [`super::schedule`] (one by one, each at its own
+//! random moment). Per address:
 //! 1. **Pass from the stored cursor**, so new mail arrives first.
 //! 2. **Relist from 0**, once per app session: recovers what the cursor may have skipped, retries `failed` messages
 //!    and, if the server is behind the stored cursor, moves back to it. It may span several rounds and only advances
@@ -34,12 +35,12 @@
 //! - a byte budget per address and round, and a round deadline.
 //!
 //! [`MailSync::stop`] is immediate and awaitable: it interrupts pauses, waits and in-flight requests, and returns once
-//! the round has released the store. Dropping the [`MailSync::sync_all`] future is also safe: every store write is
+//! the round has released the store. Dropping the [`MailSync::sync_one`] future is also safe: every store write is
 //! atomic and one already running finishes on its own blocking thread.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -51,7 +52,6 @@ use super::directory::DirectoryError;
 use super::e2e::{Address, Party, SenderProblem, is_e2e_mail};
 use super::inbox::{self, Arrival, SenderAnswer, SenderDirectory, Settled};
 use super::parser::{self, Breaker};
-use super::{random_below, random_between};
 use crate::crypto::open_envelope;
 use crate::keys::AddressKeys;
 use crate::store::{E2eInsert, LocalStore, NewMessage, PendingE2e, SkipReason, StoreError};
@@ -60,9 +60,6 @@ use crate::transport::TransportError;
 /// Provisional defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncConfig {
-    /// Random pause between two addresses, in `[pause_min, pause_max]`.
-    pub pause_min: Duration,
-    pub pause_max: Duration,
     /// Maximum pages per pass.
     pub max_pages: u32,
     /// Wait after an address's first failure; doubles with each consecutive failure up to `backoff_cap`.
@@ -76,7 +73,7 @@ pub struct SyncConfig {
     pub max_pending_in_a_row: u32,
     /// Envelope bytes per address and round.
     pub round_budget: u64,
-    /// Deadline for a whole round.
+    /// Deadline for a round (one address in the app: `MailSync::sync_one`).
     pub round_timeout: Duration,
     /// Wait before looking up the sender of an end-to-end mail again after the registry did not answer; doubles with
     /// each try up to `sender_retry_cap`.
@@ -99,8 +96,6 @@ pub struct SyncConfig {
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
-            pause_min: Duration::from_secs(1),
-            pause_max: Duration::from_secs(10),
             max_pages: 20,
             backoff_base: Duration::from_secs(1),
             backoff_cap: Duration::from_secs(300),
@@ -108,7 +103,10 @@ impl Default for SyncConfig {
             attempt_spacing: Duration::from_secs(10 * 60),
             max_pending_in_a_row: 3,
             round_budget: 256 << 20,
-            round_timeout: Duration::from_secs(30 * 60),
+            // Per address (a round is one address: `sync_one`). Two whole requests at Tor's 150 s limit, so one slow
+            // request does not cut every turn; and one stalled address holds the others back 5 minutes at most. What
+            // it leaves (a long backlog) goes on from its cursor at its next turn.
+            round_timeout: Duration::from_secs(5 * 60),
             sender_retry_base: Duration::from_secs(60),
             sender_retry_cap: Duration::from_secs(60 * 60),
             sender_max_attempts: 8,
@@ -141,6 +139,22 @@ pub struct SyncReport {
     /// The new mail within `stored`: what the from-cursor pass stored for addresses that were already caught up when
     /// the round started (see `MailSync::caught_up`). Backlog and relist recoveries do not count.
     pub fresh: usize,
+}
+
+/// What a round ([`MailSync::sync_one`]) did: its report, and how many stored mails got their final sender verdict
+/// (shown in the reader as "checking sender" until then; not in the report, which the UI gets as it is).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fetched {
+    pub report: SyncReport,
+    pub verdicts: usize,
+}
+
+impl Fetched {
+    /// Whether the UI has anything new to read: mail stored or skipped, or a sender verdict. A round that only found
+    /// nothing new (or an address still waiting after a failure) changes nothing on screen.
+    pub fn changed_anything(&self) -> bool {
+        self.report.stored > 0 || self.report.skipped > 0 || self.verdicts > 0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +208,8 @@ struct Round<'a> {
     senders: &'a dyn SenderDirectory,
     /// A lookup in this round found the registry not answering: the rest of the round does not ask again.
     registry_down: AtomicBool,
+    /// Stored mail whose sender check got its final verdict in this round ([`Fetched::verdicts`]).
+    verdicts: AtomicUsize,
 }
 
 /// One address in one round.
@@ -249,15 +265,6 @@ pub struct MailSync {
     now: LocalClock,
     /// Our mail domain (the network's): mail that is not end-to-end and claims to come from it is forged.
     mail_domain: Arc<str>,
-}
-
-/// Fisher-Yates.
-fn shuffled<T>(items: &[T]) -> Vec<&T> {
-    let mut order: Vec<&T> = items.iter().collect();
-    for i in (1..order.len()).rev() {
-        order.swap(i, random_below(i as u64 + 1) as usize);
-    }
-    order
 }
 
 /// Cursor after finishing the first `done` messages of the page. Without the whole page, a message's sequence number
@@ -482,24 +489,54 @@ impl MailSync {
         self.round.lock().await
     }
 
-    /// One round over every address, looking up the senders of end-to-end mail in `senders`; `None` if another one
-    /// is already running.
+    /// The current stop generation. Read it BEFORE checking that the caller may still fetch (not locked) and hand it
+    /// to [`MailSync::sync_one_since`]: a stop between the two then still stops the round before any request.
+    pub fn generation(&self) -> u64 {
+        self.stop_generation.load(Ordering::SeqCst)
+    }
+
+    /// One round for one address, looking up the senders of end-to-end mail in `senders`; `None` if another one is
+    /// already running.
+    pub async fn sync_one(&self, target: &SyncTarget, senders: &dyn SenderDirectory) -> Option<Fetched> {
+        self.sync_one_since(target, senders, self.generation()).await
+    }
+
+    /// [`MailSync::sync_one`] as of `generation` ([`MailSync::generation`]): if a stop came after it, nothing is
+    /// requested.
+    pub async fn sync_one_since(
+        &self,
+        target: &SyncTarget,
+        senders: &dyn SenderDirectory,
+        generation: u64,
+    ) -> Option<Fetched> {
+        self.round_over(std::slice::from_ref(target), senders, generation).await
+    }
+
+    /// Tests: one round over several addresses in a row, in their order and without pauses (the app only ever fetches
+    /// one per round, at its own moment: [`super::schedule`]).
+    #[cfg(test)]
     pub async fn sync_all(&self, targets: &[SyncTarget], senders: &dyn SenderDirectory) -> Option<SyncReport> {
-        // Read the generation before taking the round, so a `stop()` arriving in between stops it.
-        let generation = self.stop_generation.load(Ordering::SeqCst);
+        Some(self.round_over(targets, senders, self.generation()).await?.report)
+    }
+
+    async fn round_over(
+        &self,
+        targets: &[SyncTarget],
+        senders: &dyn SenderDirectory,
+        generation: u64,
+    ) -> Option<Fetched> {
         let _round = self.round.try_lock().ok()?;
         let deadline = Instant::now() + self.config.round_timeout;
-        let round = Round { generation, deadline, senders, registry_down: AtomicBool::new(false) };
+        let round =
+            Round { generation, deadline, senders, registry_down: AtomicBool::new(false), verdicts: AtomicUsize::new(0) };
         let mut report = SyncReport::default();
-        for (i, target) in shuffled(targets).into_iter().enumerate() {
-            let pause =
-                if i > 0 { random_between(self.config.pause_min, self.config.pause_max) } else { Duration::ZERO };
-            if self.halted(&round) || self.interruptible(&round, sleep_ok(pause)).await.is_err() {
+        for target in targets {
+            if self.halted(&round) {
                 break;
             }
             self.sync_target(target, &round, &mut report).await;
         }
-        Some(report)
+        Some(Fetched { report, verdicts: round.verdicts.load(Ordering::SeqCst) })
     }
 
     fn halted(&self, round: &Round<'_>) -> bool {
@@ -861,6 +898,7 @@ impl MailSync {
                 // It decoded when it arrived; if a newer app reads it differently, it stays unverified.
                 let problem = Some(SenderProblem::Undecodable);
                 self.store.with(move |store| store.settle_sender_check(id, &plaintext, problem)).await?;
+                round.verdicts.fetch_add(1, Ordering::SeqCst);
                 continue;
             };
             let answer = self.lookup(round, &declared).await?;
@@ -871,12 +909,16 @@ impl MailSync {
             let last = attempts >= self.config.sender_checks;
             let next = (attempts, self.now().saturating_add(self.sender_check_wait(attempts)), last);
             let address = target.address.clone();
-            self.store
+            let rechecked = self
+                .store
                 .with(move |store| {
                     let me = Party { addr_key, address: &address };
                     inbox::recheck(store, &me, id, &plaintext, (&declared, answer), next)
                 })
                 .await?;
+            if matches!(rechecked, inbox::Rechecked::Settled(_)) {
+                round.verdicts.fetch_add(1, Ordering::SeqCst);
+            }
         }
         Ok(())
     }
@@ -910,12 +952,6 @@ fn arrival(target: &SyncTarget, server_id: &str, received_at: i64, size_bucket: 
         received_at,
         size_bucket,
     }
-}
-
-/// A pause shaped as a request that cannot fail (so [`MailSync::interruptible`] can cut it).
-async fn sleep_ok(pause: Duration) -> Result<(), MailError> {
-    tokio::time::sleep(pause).await;
-    Ok(())
 }
 
 #[cfg(test)]

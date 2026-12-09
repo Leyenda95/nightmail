@@ -6,6 +6,7 @@ import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import { NEW_MESSAGE_ID } from '../compose.ts';
 import type { PlanView } from '../bindings/PlanView.ts';
+import type { TorView } from '../bindings/TorView.ts';
 import { t } from '../i18n/index.ts';
 import type { Unread } from '../inbox.ts';
 import type { Nav, NavAction, View } from '../nav.ts';
@@ -46,6 +47,10 @@ interface Props {
   bump: number | null;
   /** The NightMail server line with its deadline (`useServerLine`): the same one that decides the mail notice. */
   serverNow: StatusLineView;
+  /** Where Tor is, for the open profile (`useCoreEvents`): the status panel shows it. */
+  tor: TorView | null;
+  /** Tor has gone `TOR_SLOW_MS` without connecting (`useTorNotice`): the summary says so, like the notice. */
+  torSlow: boolean;
 }
 
 /** `aria-current` of the menu: only on what is in view (with an address chosen, it carries the mark). */
@@ -283,7 +288,7 @@ function SettingsMenu({ on, onSettings, onLogOut }: { on: boolean; onSettings: (
   );
 }
 
-export function Sidebar({ nav, addresses, unread, planKey, onNav, onCompose, onLock, onLogOut, locking, pending, syncing, spinning, onSync, bump, serverNow }: Props) {
+export function Sidebar({ nav, addresses, unread, planKey, onNav, onCompose, onLock, onLogOut, locking, pending, syncing, spinning, onSync, bump, serverNow, tor, torSlow }: Props) {
   const go = (view: View) => onNav({ type: 'go', view });
   return (
     <nav className="nm-side" aria-label={t().screensMail.sidebar.navLabel}>
@@ -306,7 +311,7 @@ export function Sidebar({ nav, addresses, unread, planKey, onNav, onCompose, onL
       </div>
       <div className="nm-side__pie">
         <Quota planKey={planKey} onClick={() => go('plan')} />
-        <ServiceStatus serverNow={serverNow} />
+        <ServiceStatus serverNow={serverNow} tor={tor} torSlow={torSlow} />
         <ul className="nm-nav">
           <SettingsMenu on={nav.view === 'ajustes'} onSettings={() => go('ajustes')} onLogOut={onLogOut} />
           <li>

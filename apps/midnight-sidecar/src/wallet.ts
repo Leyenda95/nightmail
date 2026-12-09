@@ -14,8 +14,8 @@
 // - Spending operations run serially (`exclusive`), and only while they spend: waiting for a purchase to land stays
 //   outside. `close` aborts whatever is running (`signal`), waits for the queue and only then saves, stops the SDK
 //   and wipes the key.
-// - Network: the SDK uses the global fetch/WebSocket, not net.ts (to be routed through that layer, with Tor, later).
-//   It only talks to the indexer: one subscription to the global stream of shielded events (no viewing key, no
+// - Network: the SDK uses the global fetch/WebSocket, not net.ts; they go through Tor on the wallet's own circuit
+//   (the global dispatcher, egress.ts). It only talks to the indexer: one subscription to the global stream of shielded events (no viewing key, no
 //   address: the wallet finds its coins locally) and a periodic read of the latest block. The per-transaction
 //   history queries the SDK makes by default (one per transaction that touches the wallet) are switched off
 //   (`quietHistory`). Proving the spends goes to the local proof server through prover.ts.

@@ -478,7 +478,7 @@ fn only_an_onion_server_has_a_clearnet_name_and_it_is_a_public_https_name() {
     }
     let records = [
         crate::network::Server::at("http://127.0.0.1:8787"),
-        crate::network::Server { address: crate::network::PLACEHOLDER_PREPROD_MAIL_API, clearnet: Some(CLEARNET) },
+        crate::network::Server { address: crate::network::PREPROD_MAIL_API_ONION, clearnet: Some(CLEARNET) },
     ];
     assert_eq!(BaseUrl::of(&records[0]).unwrap().clearnet_host(), None);
     assert_eq!(BaseUrl::of(&records[1]).unwrap().clearnet_host(), Some("correo.nightmail.invalid"));

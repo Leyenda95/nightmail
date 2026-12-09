@@ -182,10 +182,13 @@ export function partLine(ok: boolean | null, pending = false): StatusLineView {
  *  "no disponible", if one of the two has a serious failure (mail cannot be read or Midnight used: the Midnight
  *  network, the component that talks to it, the mail or the whole server). Yellow, "con incidencias", if only
  *  something minor fails (the proof server, bono issuing or address creation). Green, "operativo", if both
- *  confirm it. Grey, "comprobando..." or "sin comprobar", with nothing to say yet. */
-export function serviceLine(midnight: StatusLineView, server: StatusLineView): StatusLineView {
+ *  confirm it. Grey, "comprobando..." or "sin comprobar", with nothing to say yet.
+ *  `tor` (`torLine`, `tor.ts`) only adds red when Tor cannot connect (nothing goes out) and yellow when the profile
+ *  goes without Tor by its choice: while it connects, or on the local network, the other two decide. */
+export function serviceLine(midnight: StatusLineView, server: StatusLineView, tor?: StatusLineView): StatusLineView {
   const w = t().mail.status;
-  const tones = [midnight.tone, server.tone];
+  const torTone = tor?.tone === 'caido' || tor?.tone === 'aviso' ? [tor.tone] : [];
+  const tones = [midnight.tone, server.tone, ...torTone];
   if (tones.includes('caido')) return { tone: 'caido', text: w.unavailable };
   if (tones.includes('aviso')) return { tone: 'aviso', text: w.withIssues };
   if (midnight.tone === 'ok' && server.tone === 'ok') return { tone: 'ok', text: w.operational };

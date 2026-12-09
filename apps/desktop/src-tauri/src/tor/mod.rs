@@ -12,9 +12,10 @@
 //!   ([`TorView::local_direct`]): the local test network's servers are on this machine, so its traffic never goes
 //!   through Tor even though Tor runs exactly the same.
 //! - Nothing goes out without Tor: [`Tor::route`] only gives the bridge while Tor is ready, and the bridge itself
-//!   refuses every request until then. The one exception is the user's explicit choice, for one profile, to connect
-//!   without Tor this time ([`Tor::connect_without_tor_this_time`], the button of 5.4), never taken by the app on its
-//!   own. It only counts while Tor is not ready, only for that profile, and only in memory: once Tor is ready it is
+//!   holds every request until then (up to [`BRIDGE_WAIT`]; refused at once if Tor stops or a profile's user chooses
+//!   to go without Tor, so that sidecar can try again directly). The one exception is the user's explicit choice,
+//!   for one profile, to connect without Tor this time ([`Tor::connect_without_tor_this_time`], the button of 5.4),
+//!   never taken by the app on its own. It only counts while Tor is not ready, only for that profile, and only in memory: once Tor is ready it is
 //!   forgotten (that profile's traffic goes through Tor again), and it never outlives the app.
 //! - The bridge ([`socks`]) listens on 127.0.0.1, on a port picked by the system, with a password drawn for each run.
 //!   The SOCKS5 user name is the isolation key ([`IsolationKey`]): connections with the same key may share a circuit,
@@ -28,7 +29,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -170,12 +171,48 @@ struct Shared {
     /// The profiles (their text, as the transport gives it) whose user chose to connect without Tor this time. Memory
     /// only, and emptied whenever Tor becomes ready.
     without_tor: Mutex<HashSet<String>>,
+    /// How many times a user chose to go without Tor: a request held by the bridge gives up when it changes.
+    choices: AtomicU64,
+    /// How long the bridge holds a request while Tor is not ready ([`BRIDGE_WAIT`]; shorter in tests), in ms.
+    bridge_wait_ms: AtomicU64,
 }
+
+/// How long the bridge holds a request that arrives while Tor is not ready, as the core's own HTTP waits for it.
+pub const BRIDGE_WAIT: Duration = Duration::from_secs(60);
 
 impl Shared {
     fn new(state: TorState) -> Self {
         let (state, _) = watch::channel(state);
-        Self { state, engine: Mutex::new(None), bootstrapped: false.into(), without_tor: Mutex::default() }
+        Self {
+            state,
+            engine: Mutex::new(None),
+            bootstrapped: false.into(),
+            without_tor: Mutex::default(),
+            choices: AtomicU64::new(0),
+            bridge_wait_ms: AtomicU64::new(BRIDGE_WAIT.as_millis() as u64),
+        }
+    }
+
+    /// The engine once Tor is ready, waiting for it up to the bridge's limit. `None` at once if Tor stops or a user
+    /// chooses to go without Tor meanwhile: the bridge cannot tell which profile a SOCKS user belongs to, so every held
+    /// request gives up; those of other profiles are simply asked again, and wait again.
+    async fn engine_when_ready(&self) -> Option<Arc<dyn Engine>> {
+        let mut states = self.state.subscribe();
+        let choices = self.choices.load(Ordering::SeqCst);
+        let limit = Duration::from_millis(self.bridge_wait_ms.load(Ordering::SeqCst));
+        let wait = async {
+            loop {
+                // Marked as seen before looking, so a change right after it still wakes the wait below.
+                let stopped = *states.borrow_and_update() == TorState::Stopped;
+                if let Some(engine) = self.ready_engine() {
+                    return Some(engine);
+                }
+                if stopped || self.choices.load(Ordering::SeqCst) != choices || states.changed().await.is_err() {
+                    return None;
+                }
+            }
+        };
+        tokio::time::timeout(limit, wait).await.ok().flatten()
     }
 
     fn set(&self, state: TorState) {
@@ -272,7 +309,10 @@ impl Tor {
         crate::redact::register(&password);
         let shared = Arc::new(Shared::new(TorState::Connecting { percent: 0, problem: None }));
         let gate_shared = Arc::clone(&shared);
-        let gate: Gate = Arc::new(move || gate_shared.ready_engine());
+        let gate: Gate = Arc::new(move || {
+            let shared = Arc::clone(&gate_shared);
+            Box::pin(async move { shared.engine_when_ready().await })
+        });
         let bridge = Arc::new(Bridge::new(&password, IsolationTable::default(), gate));
         let tasks = vec![
             tokio::spawn(socks::serve(listener, bridge)),
@@ -288,9 +328,15 @@ impl Tor {
         self.shared.state.borrow().clone()
     }
 
-    /// Every change of [`Self::state`] from now on.
+    /// Every change of [`Self::state`] from now on, and every choice to connect a profile without Tor.
     pub fn subscribe(&self) -> watch::Receiver<TorState> {
         self.shared.state.subscribe()
+    }
+
+    /// The bridge, for the sidecar (which connects to it itself, so it gets it whatever the state: the bridge refuses
+    /// everything while Tor is not ready). `None` if Tor could not start at all.
+    pub fn endpoint(&self) -> Option<SocksEndpoint> {
+        self.endpoint.clone()
     }
 
     /// What the UI is told, for the open profile: on `network` (`None`: unknown), and whether it goes without Tor by
@@ -336,6 +382,7 @@ impl Tor {
                 return false;
             }
             self.shared.without_tor.lock().unwrap_or_else(|e| e.into_inner()).insert(profile.to_owned());
+            self.shared.choices.fetch_add(1, Ordering::SeqCst);
             taken = true;
             // Wakes those waiting in `wait_route`, and the UI hears of it.
             true
@@ -349,6 +396,12 @@ impl Tor {
     /// Whether `profile` goes without Tor by the user's choice now (only until Tor is ready).
     pub fn without_tor(&self, profile: &str) -> bool {
         self.shared.chose_without_tor(profile)
+    }
+
+    /// Tests: how long the bridge holds a request while Tor is not ready.
+    #[cfg(test)]
+    pub(crate) fn hold_requests_for(&self, limit: Duration) {
+        self.shared.bridge_wait_ms.store(limit.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// Stops Tor and the bridge: every open connection through it ends. Idempotent.
@@ -484,6 +537,68 @@ mod tests {
     use socks::tests::FakeEngine;
     use std::sync::atomic::AtomicU32;
     use tokio::sync::Notify;
+
+    /// A CONNECT through the bridge of `tor` to `x.example:443`, as `user`: the reply code and how long it took.
+    async fn connect_through(tor: &Tor, user: &str) -> (u8, Duration) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let endpoint = tor.endpoint().unwrap();
+        let started = std::time::Instant::now();
+        let mut socket = tokio::net::TcpStream::connect(endpoint.addr()).await.unwrap();
+        let host = b"x.example";
+        let mut hello = vec![5, 1, 2, 1, user.len() as u8];
+        hello.extend_from_slice(user.as_bytes());
+        hello.push(endpoint.password().len() as u8);
+        hello.extend_from_slice(endpoint.password().as_bytes());
+        hello.extend_from_slice(&[5, 1, 0, 3, host.len() as u8]);
+        hello.extend_from_slice(host);
+        hello.extend_from_slice(&443u16.to_be_bytes());
+        socket.write_all(&hello).await.unwrap();
+        let mut answers = [0u8; 6];
+        socket.read_exact(&mut answers).await.unwrap();
+        (answers[5], started.elapsed())
+    }
+
+    /// The bridge holds a request while Tor connects and lets it through once ready, as the core's own HTTP waits.
+    #[tokio::test]
+    async fn the_bridge_holds_a_request_until_tor_is_ready() {
+        let release = Arc::new(Notify::new());
+        let (tor, network) = testing::tor_released_by("127.0.0.1:9".parse().unwrap(), Arc::clone(&release)).await;
+        let held = tokio::spawn({
+            let tor = Arc::clone(&tor);
+            async move { connect_through(&tor, "sidecar-user").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!held.is_finished(), "held while Tor connects");
+        assert!(network.connections.lock().unwrap().is_empty(), "nothing went out meanwhile");
+        release.notify_one();
+        let (code, _) = held.await.unwrap();
+        // The far end (port 9) refuses, so the reply is "connection refused": what matters is that Tor was asked.
+        assert_ne!(code, 1, "not refused for want of Tor");
+        assert_eq!(network.connections.lock().unwrap().len(), 1, "through Tor once ready");
+        tor.shutdown();
+    }
+
+    /// A held request is refused at once when a user chooses to go without Tor (that sidecar then goes directly),
+    /// and after the limit if Tor never gets ready. Nothing goes out either way.
+    #[tokio::test]
+    async fn a_held_request_gives_up_at_the_choice_to_go_without_tor_or_at_the_limit() {
+        let (tor, network) = testing::tor("127.0.0.1:9".parse().unwrap(), false).await;
+        let held = tokio::spawn({
+            let tor = Arc::clone(&tor);
+            async move { connect_through(&tor, "sidecar-user").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!held.is_finished());
+        assert!(tor.connect_without_tor_this_time(P));
+        let (code, _) = tokio::time::timeout(Duration::from_secs(2), held).await.expect("at once").unwrap();
+        assert_eq!(code, 1);
+        tor.hold_requests_for(Duration::from_millis(400));
+        let (code, took) = connect_through(&tor, "sidecar-user").await;
+        assert_eq!(code, 1);
+        assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(3), "{took:?}");
+        assert!(network.connections.lock().unwrap().is_empty());
+        tor.shutdown();
+    }
 
     /// A fake Tor whose bootstrap fails the first `failures` times and then waits for `release` (if any) before
     /// working.

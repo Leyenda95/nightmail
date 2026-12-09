@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-connect-without-tor"
+description = "Enables the connect_without_tor command without any pre-configured scope."
+commands.allow = ["connect_without_tor"]
+
+[[permission]]
+identifier = "deny-connect-without-tor"
+description = "Denies the connect_without_tor command without any pre-configured scope."
+commands.deny = ["connect_without_tor"]

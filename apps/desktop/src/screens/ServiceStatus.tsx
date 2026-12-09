@@ -1,17 +1,20 @@
 // "Estado del servicio" line at the foot of the sidebar: a summary of Midnight (whether the network, the indexer and the
-// proof server respond) and of the NightMail server (whether mail, bono issuing and address creation, which is the
-// relayer, answer). Each part according to its last check (`health.ts`, every 30 s and on opening the panel) and, on
-// pressing the line, a panel opening upwards with the detail of both and "Comprobar conexión": a coloured dot only in
+// proof server respond), of the NightMail server (whether mail, bono issuing and address creation, which is the
+// relayer, answer) and of Tor (connected or not, and whether this profile goes through it). Each part according to
+// its last check (`health.ts`, every 30 s and on opening the panel; Tor by its events) and, on pressing the line, a
+// panel opening upwards with the detail of the three and "Comprobar conexión": a coloured dot only in
 // the summary and in each part's title (its word goes to the screen reader, once), and in each row its name and a
 // word ("responde", "no responde", "comprobando", "sin comprobar"). Nothing on hover and no sentences.
 import { useEffect, useState } from 'react';
 import { api } from '../api.ts';
 import type { SidecarStatus } from '../bindings/SidecarStatus.ts';
+import type { TorView } from '../bindings/TorView.ts';
 import { Icon } from '../components/Icon.tsx';
 import { health, useHealth, useServerHealth, type HealthSnapshot, type ServerSnapshot } from '../health.ts';
 import { checkAll, checkAllOnOpen, useOverdue } from '../serviceStatus.ts';
 import { t } from '../i18n/index.ts';
 import { midnightLine, partLine, serverParts, serviceLine, type StatusLineView } from '../sidebar.ts';
+import { torLine, torRows } from '../tor.ts';
 import { usePopup } from '../usePopup.ts';
 
 const PANEL_ID = 'servicio-detalle';
@@ -83,6 +86,24 @@ function ServerDetail({ snap, line }: { snap: ServerSnapshot; line: StatusLineVi
   );
 }
 
+/** Tor (`tor.ts`): its title with the dot of how this profile goes out, and two rows, the Tor connection as it is and
+ *  this profile (through Tor, without it this time, on the local network or on hold). */
+function TorDetail({ tor, slow }: { tor: TorView | null; slow: boolean }) {
+  return (
+    <section className="nm-estado-panel__parte">
+      <PartTitle label={t().status.tor.title} line={torLine(tor, slow)} />
+      <dl className="nm-estado-panel__filas">
+        {torRows(tor).map((row) => (
+          <div key={row.key}>
+            <dt>{row.label}</dt>
+            <dd className={`nm-estado-panel__palabra nm-estado-panel__palabra--${row.line.tone}`}>{row.line.text}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
+}
+
 /** The state of Midnight's helper component (starting, ready, down...), every 2 s. */
 function useSidecarStatus(): SidecarStatus | null {
   const [status, setStatus] = useState<SidecarStatus | null>(null);
@@ -102,13 +123,14 @@ function useSidecarStatus(): SidecarStatus | null {
 }
 
 /** The line with its detail panel. `serverNow`: the server line already with its deadline (`useServerLine`), computed in
- *  `Main` and shared with the list's mail notice. */
-export function ServiceStatus({ serverNow }: { serverNow: StatusLineView }) {
+ *  `Main` and shared with the list's mail notice. `tor`: where Tor is, for the open profile, and `torSlow` whether it
+ *  has gone `TOR_SLOW_MS` without connecting (`useTorNotice`). */
+export function ServiceStatus({ serverNow, tor, torSlow }: { serverNow: StatusLineView; tor: TorView | null; torSlow: boolean }) {
   const status = useSidecarStatus();
   const midnight = useHealth();
   const server = useServerHealth();
   const midnightNow = useOverdue(midnightLine(status, midnight));
-  const line = serviceLine(midnightNow, serverNow);
+  const line = serviceLine(midnightNow, serverNow, torLine(tor, torSlow));
   const [checking, setChecking] = useState(false);
   // The panel closes on pressing outside the box or with Esc (`usePopup`).
   const { open, setOpen, box, toggle } = usePopup(PANEL_ID);
@@ -130,6 +152,7 @@ export function ServiceStatus({ serverNow }: { serverNow: StatusLineView }) {
         <div className="nm-estado-panel" id={PANEL_ID}>
           <MidnightDetail status={status} snap={midnight} line={midnightNow} />
           <ServerDetail snap={server} line={serverNow} />
+          <TorDetail tor={tor} slow={torSlow} />
           <button
             type="button"
             className="button button-small button-outline-weak nm-btn"

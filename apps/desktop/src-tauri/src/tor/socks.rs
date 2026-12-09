@@ -7,7 +7,8 @@
 //!   into an arti isolation token by the [`IsolationTable`].
 //! - CONNECT to a host name only. An IP address is refused: it would mean the caller resolved the name itself, on this
 //!   machine and outside Tor (a DNS leak). The name is resolved by the exit relay, or is an onion address.
-//! - only while Tor is ready ([`Gate`]): otherwise the request is refused at once and nothing leaves the machine.
+//! - only once Tor is ready ([`Gate`]): a request that arrives before is held until then (up to a limit) or refused,
+//!   and nothing leaves the machine meanwhile.
 //!
 //! The negotiation must finish within [`HANDSHAKE_LIMIT`], at most [`MAX_NEGOTIATING`] connections may be negotiating
 //! at once and at most [`MAX_CONNECTIONS`] run at once, and a connection that carries nothing either way for
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -72,8 +74,8 @@ impl From<ConnectFailure> for Reply {
     }
 }
 
-/// The engine to connect through, only while Tor is ready; `None` otherwise.
-pub type Gate = Arc<dyn Fn() -> Option<Arc<dyn Engine>> + Send + Sync>;
+/// The engine to connect through once Tor is ready (it may wait for it); `None`: the request is refused.
+pub type Gate = Arc<dyn Fn() -> BoxFuture<'static, Option<Arc<dyn Engine>>> + Send + Sync>;
 
 /// What the bridge needs to serve a connection.
 pub struct Bridge {
@@ -154,7 +156,7 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     drop(pending);
     let target = target.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     let Some(Target { host, port, user }) = target else { return Ok(()) };
-    let Some(engine) = (bridge.gate)() else {
+    let Some(engine) = (bridge.gate)().await else {
         return reply(&mut socket, Reply::GeneralFailure).await;
     };
     let isolation = bridge.table.lock().unwrap_or_else(|e| e.into_inner()).token(&user, Instant::now());
@@ -366,7 +368,10 @@ pub(crate) mod tests {
         idle_limit: Duration,
     ) -> (u16, tokio::task::JoinHandle<()>) {
         let engine: Arc<dyn Engine> = engine;
-        let gate: Gate = Arc::new(move || ready.then(|| Arc::clone(&engine)));
+        let gate: Gate = Arc::new(move || {
+            let engine = ready.then(|| Arc::clone(&engine));
+            Box::pin(async move { engine })
+        });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let bridge = Bridge::new(PASSWORD, IsolationTable::default(), gate).with_limits(max_negotiating, idle_limit);

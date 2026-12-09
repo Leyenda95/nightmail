@@ -1041,6 +1041,9 @@
 /* Strip of global notices over the panels: it does not eat their height; the notices carry their own padding and bottom line, edge to edge. */
 .nm-main__avisos { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; max-block-size: 40%; overflow: auto; padding: 0; }
 .nm-main__avisos:empty { display: none; }
+/* The Tor notice's box: it takes focus when its button goes away (the choice was taken). The ring goes inside, since
+   the strip scrolls and would cut it. */
+.nm-tor-aviso { outline-offset: -2px; }
 
 .nm-pagina__estrecha { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; max-inline-size: 46rem; }
 .nm-raiz fieldset.nm-ajuste { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.875rem; min-inline-size: 0; margin: 0; padding: 0; border: 0; }

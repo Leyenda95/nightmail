@@ -14,8 +14,6 @@ use crate::store::{Address, MessageFilter, ParsedFields, SlotKind, StoreScope};
 use crate::transport::{BaseUrl, Transport, TransportConfig};
 
 pub(super) const QUICK: SyncConfig = SyncConfig {
-    pause_min: Duration::ZERO,
-    pause_max: Duration::ZERO,
     max_pages: 20,
     backoff_base: Duration::from_secs(60),
     backoff_cap: Duration::from_secs(600),
@@ -347,11 +345,49 @@ async fn address_missing_from_the_store_fails() {
 
 #[tokio::test]
 async fn rounds_do_not_overlap() {
-    let pause = Duration::from_millis(200);
-    let f = fixture(2, SyncConfig { pause_min: pause, pause_max: pause, ..QUICK }).await;
+    let f = fixture(2, QUICK).await;
     let targets = f.targets();
-    let (first, second) = tokio::join!(f.sync.sync_all(&targets, &NoRegistry), f.sync.sync_all(&targets, &NoRegistry));
-    assert!(first.is_some() && second.is_none());
+    let running = f.sync.hold_round().await;
+    assert!(f.sync.sync_one(&targets[0], &NoRegistry).await.is_none(), "another address waits for its own moment");
+    drop(running);
+    assert!(f.sync.sync_one(&targets[1], &NoRegistry).await.is_some());
+}
+
+#[tokio::test]
+async fn a_round_fetches_only_its_own_address() {
+    let f = fixture(2, QUICK).await;
+    f.fake.deliver(&f.boxes[0], b"Subject: a\r\n\r\nx");
+    f.fake.deliver(&f.boxes[1], b"Subject: b\r\n\r\ny");
+    let targets = f.targets();
+    let report = f.sync.sync_one(&targets[0], &NoRegistry).await.unwrap().report;
+    assert_eq!(report.stored, 1);
+    assert_eq!(f.server.requests().iter().filter(|r| r.target.contains(&hex::encode(f.boxes[1].addr_key))).count(), 0);
+}
+
+#[tokio::test]
+async fn a_round_says_whether_it_changed_anything() {
+    let f = fixture(1, QUICK).await;
+    f.deliver_many(1);
+    let target = &f.targets()[0];
+    assert!(f.sync.sync_one(target, &NoRegistry).await.unwrap().changed_anything(), "new mail stored");
+    let nothing = f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert!(!nothing.changed_anything(), "nothing new: {nothing:?}");
+    let verdict = Fetched { verdicts: 1, ..Fetched::default() };
+    assert!(verdict.changed_anything(), "a sender verdict is news for the reader");
+}
+
+/// A stop that comes after the caller read the generation (and then found itself still unlocked) stops the round
+/// before it sends anything: the lock race of the mail loop.
+#[tokio::test]
+async fn a_stop_after_the_generation_was_read_sends_nothing() {
+    let f = fixture(1, QUICK).await;
+    f.deliver_many(1);
+    let target = &f.targets()[0];
+    let generation = f.sync.generation();
+    f.sync.interrupt();
+    let fetched = f.sync.sync_one_since(target, &NoRegistry, generation).await.unwrap();
+    assert_eq!(fetched.report, report_zero());
+    assert!(f.server.requests().is_empty(), "not even the server time");
 }
 
 #[tokio::test]
@@ -370,28 +406,6 @@ fn cursor_after_a_partial_page() {
     assert_eq!(cursor_after(10, &page(13), 1), 11);
     assert_eq!(cursor_after(10, &page(20), 3), 20);
     assert_eq!(cursor_after(10, &page(20), 2), 10, "without contiguity the sequence is unknown");
-}
-
-#[test]
-fn shuffle_is_a_permutation_and_varies() {
-    let items: Vec<u32> = (0..20).collect();
-    let orders: Vec<Vec<u32>> = (0..5).map(|_| shuffled(&items).into_iter().copied().collect()).collect();
-    for order in &orders {
-        let mut sorted = order.clone();
-        sorted.sort();
-        assert_eq!(sorted, items);
-    }
-    assert!(orders.iter().any(|o| *o != items));
-    assert!(shuffled::<u32>(&[]).is_empty());
-}
-
-#[tokio::test]
-async fn pauses_are_applied_between_addresses() {
-    let pause = Duration::from_millis(150);
-    let f = fixture(3, SyncConfig { pause_min: pause, pause_max: pause, ..QUICK }).await;
-    let started = Instant::now();
-    f.run().await;
-    assert!(started.elapsed() >= pause * 2);
 }
 
 // ---------- Failing messages ----------
@@ -495,24 +509,6 @@ async fn hanging_server() -> TestServer {
 }
 
 #[tokio::test]
-async fn stop_interrupts_a_pause_and_waits_for_the_round() {
-    let pause = Duration::from_secs(10);
-    let f = fixture(2, SyncConfig { pause_min: pause, pause_max: pause, ..QUICK }).await;
-    for tb in &f.boxes {
-        f.fake.deliver(tb, b"Subject: x\r\n\r\ny");
-    }
-    let targets = f.targets();
-    let started = Instant::now();
-    let stopper = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        f.sync.stop().await;
-    };
-    let (report, ()) = tokio::join!(f.sync.sync_all(&targets, &NoRegistry), stopper);
-    assert_eq!(report.unwrap().stored, 1);
-    assert!(started.elapsed() < Duration::from_secs(8));
-}
-
-#[tokio::test]
 async fn stop_interrupts_a_request_in_flight() {
     let f = fixture(1, QUICK).await;
     let server = hanging_server().await;
@@ -523,8 +519,8 @@ async fn stop_interrupts_a_request_in_flight() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         sync.stop().await;
     };
-    let (report, ()) = tokio::join!(sync.sync_all(&targets, &NoRegistry), stopper);
-    assert_eq!(report.unwrap(), report_zero());
+    let (report, ()) = tokio::join!(sync.sync_one(&targets[0], &NoRegistry), stopper);
+    assert_eq!(report.unwrap().report, report_zero());
     assert!(started.elapsed() < Duration::from_secs(8));
 }
 

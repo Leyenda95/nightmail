@@ -8,23 +8,31 @@
 //! - Restart with growing backoff if the process dies or the channel closes. Restarting is cheap because the sidecar
 //!   holds no secrets.
 //! - stderr is captured and only logged in debug builds, without the Blockfrost key (`crate::redact`).
+//! - Through the app's Tor ([`SidecarNet`]): `initialize` brings the bridge (port, this run's password, a circuit per
+//!   kind of traffic of this profile) and whether the profile goes without Tor by the user's choice; every change of
+//!   that choice (made, or forgotten once Tor is ready) is sent with `network.route`. A sidecar that cannot be told is
+//!   closed, so it never keeps an old route. Without a [`SidecarNet`] nothing of the sidecar leaves this machine.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
 
-use crate::protocol::{self, InitializeParams, InitializeResult};
+use crate::protocol::{self, InitializeParams, InitializeResult, NetworkRouteParams, SidecarCircuits, SidecarTor};
 use crate::rpc::{RpcClient, RpcError, RpcOptions};
+use crate::tor::{IsolationKey, Route, Tor, TorState};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time for the sidecar to take a change of route; past it, it is closed (it starts again with the route of then).
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time for the sidecar to close the wallet and release its state, so a payment is not cut off.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -141,12 +149,62 @@ pub enum SidecarStatus {
     Unavailable,
 }
 
+/// The app's Tor and the profile the sidecar works for: the profile's text names its circuits and its choice to go
+/// without Tor, exactly as for the core's own HTTP (`Transport::tor`).
+pub struct SidecarNet {
+    tor: Arc<Tor>,
+    profile: String,
+}
+
+impl SidecarNet {
+    pub fn new(tor: Arc<Tor>, profile: String) -> Self {
+        Self { tor, profile }
+    }
+
+    /// Whether the profile goes without Tor now: only by the user's choice, and only while Tor is not ready.
+    fn without_tor(&self) -> bool {
+        without_tor(&self.tor, &self.profile)
+    }
+
+    /// The bridge for the sidecar, with a circuit per kind of traffic of this profile (never shared with the core's
+    /// circuits: their parts differ). `None` if Tor could not start at all.
+    fn bridge(&self) -> Option<SidecarTor> {
+        let endpoint = self.tor.endpoint()?;
+        let circuit = |kind: &str| IsolationKey::scoped(&[&self.profile, "sidecar", kind]).as_str().to_owned();
+        Some(SidecarTor {
+            port: endpoint.addr().port(),
+            password: endpoint.password().to_owned(),
+            circuits: SidecarCircuits {
+                wallet: circuit("wallet"),
+                indexer: circuit("indexer"),
+                node: circuit("node"),
+                health: circuit("health"),
+            },
+        })
+    }
+}
+
+fn without_tor(tor: &Tor, profile: &str) -> bool {
+    matches!(tor.route(profile), Ok(Route::Direct))
+}
+
+/// Aborts the task when dropped (with the sidecar it serves).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Running {
     client: Arc<RpcClient>,
     child: Child,
     sidecar_version: String,
     // Full handshake (version and methods): the orchestrator requires `wallet.*` at startup.
     init: InitializeResult,
+    /// Tells this sidecar every change of route ([`follow_route`]).
+    _route: Option<AbortOnDrop>,
 }
 
 #[derive(Default)]
@@ -161,6 +219,7 @@ struct Inner {
 pub struct SidecarSupervisor {
     launch: Result<SidecarConfig, String>,
     init: InitializeParams,
+    net: Option<SidecarNet>,
     inner: Mutex<Inner>,
     /// Set by [`SidecarSupervisor::kill`]: a start in progress stops at once (it holds `inner` meanwhile).
     killed: tokio::sync::watch::Sender<bool>,
@@ -176,7 +235,13 @@ fn backoff(failures: u32) -> Duration {
 
 impl SidecarSupervisor {
     pub fn new(launch: Result<SidecarConfig, String>, init: InitializeParams) -> Self {
-        Self { launch, init, inner: Mutex::new(Inner::default()), killed: tokio::sync::watch::Sender::new(false) }
+        Self { launch, init, net: None, inner: Mutex::new(Inner::default()), killed: watch::Sender::new(false) }
+    }
+
+    /// The sidecar's connections off this machine go through the app's Tor, as `net`'s profile.
+    pub fn through_tor(mut self, net: SidecarNet) -> Self {
+        self.net = Some(net);
+        self
     }
 
     /// Client ready to use; spawns or respawns the sidecar if needed.
@@ -257,8 +322,19 @@ impl SidecarSupervisor {
             tokio::spawn(drain_stderr(stderr));
         }
 
+        // The route as it is now; watched from before reading it, so no change in between is missed.
+        let mut params = self.init.clone();
+        let mut states = None;
+        if let Some(net) = &self.net {
+            let mut watching = net.tor.subscribe();
+            watching.borrow_and_update();
+            params.tor = net.bridge();
+            params.without_tor = net.without_tor();
+            states = Some(watching);
+        }
+
         let client = Arc::new(RpcClient::new(stdout, stdin, RpcOptions::default()));
-        let result: InitializeResult = match client.call("initialize", &self.init, STARTUP_TIMEOUT).await {
+        let result: InitializeResult = match client.call("initialize", &params, STARTUP_TIMEOUT).await {
             Ok(r) => r,
             Err(e) => {
                 client.close();
@@ -275,7 +351,12 @@ impl SidecarSupervisor {
             });
         }
         log::info!("[sidecar] ready (v{}, protocol {})", result.sidecar_version, result.protocol_version);
-        Ok(Running { client, child, sidecar_version: result.sidecar_version.clone(), init: result })
+        let route = self.net.as_ref().zip(states).map(|(net, states)| {
+            let (tor, profile) = (Arc::clone(&net.tor), net.profile.clone());
+            let told = params.without_tor;
+            AbortOnDrop(tokio::spawn(follow_route(Arc::downgrade(&client), tor, profile, states, told, ROUTE_TIMEOUT)))
+        });
+        Ok(Running { client, child, sidecar_version: result.sidecar_version.clone(), init: result, _route: route })
     }
 
     /// `initialize` handshake of the running sidecar (spawned if needed): protocol version and methods.
@@ -337,6 +418,53 @@ impl SidecarSupervisor {
                     log::warn!("[sidecar] did not exit within {SHUTDOWN_GRACE:?}: killing it");
                     let _ = r.child.kill().await;
                 }
+            }
+        }
+    }
+}
+
+/// Tells the sidecar whenever the profile's route changes: the user chose to go without Tor while it is not ready, or
+/// Tor became ready and that choice was forgotten. `told`: what the sidecar was told in `initialize`; `wait`: how long
+/// it has to take each change ([`ROUTE_TIMEOUT`]).
+/// - Back to Tor is the change that matters (a sidecar left going straight out would bypass Tor): if it is not taken,
+///   it is asked once more, and then the sidecar is closed: the next call starts another one with the route of that
+///   moment. Closing cuts whatever it was doing (a purchase is retried with the same id, as after a crash).
+/// - Going without Tor is not: a sidecar that did not take it stays on Tor, which lets nothing out until Tor is ready.
+///   It is logged, the sidecar stays, and the next change is told as usual.
+async fn follow_route(
+    client: Weak<RpcClient>,
+    tor: Arc<Tor>,
+    profile: String,
+    mut states: watch::Receiver<TorState>,
+    mut told: bool,
+    wait: Duration,
+) {
+    while states.changed().await.is_ok() {
+        let now = without_tor(&tor, &profile);
+        if now == told {
+            continue;
+        }
+        let Some(client) = client.upgrade().filter(|client| !client.is_closed()) else { return };
+        let params = NetworkRouteParams { without_tor: now };
+        let attempts = if now { 1 } else { 2 };
+        let mut result = Ok(serde_json::Value::Null);
+        for _ in 0..attempts {
+            result = client.call::<_, serde_json::Value>("network.route", &params, wait).await;
+            if result.is_ok() {
+                break;
+            }
+        }
+        match result {
+            Ok(_) => {
+                told = now;
+                let how = if now { "goes without Tor (the user's choice)" } else { "goes through Tor" };
+                log::info!("[sidecar] {how}");
+            }
+            Err(e) if now => log::warn!("[sidecar] could not tell it to go without Tor ({e}): it stays on Tor"),
+            Err(e) => {
+                log::warn!("[sidecar] could not tell it to go back to Tor ({e}): closing it");
+                client.close();
+                return;
             }
         }
     }
@@ -618,6 +746,290 @@ mod tests {
         let cfg = SidecarConfig::resolve().expect("debug build");
         assert_eq!(cfg.args, SidecarConfig::dev().args);
         assert_eq!(cfg.working_dir, SidecarConfig::dev().working_dir);
+    }
+
+    /// A far end on this machine standing in for the indexer and the node: answers `ping`'s GraphQL and `chain.head`'s
+    /// JSON-RPC, one request per connection, and counts them.
+    async fn far_end() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&served);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    // Headers, then the body by its length.
+                    loop {
+                        let Ok(n) = socket.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let header =
+                                |l: &str| l.to_ascii_lowercase().strip_prefix("content-length:").map(str::to_owned);
+                            let length = text[..end].lines().find_map(header);
+                            let length = length.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                            if request.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let text = String::from_utf8_lossy(&request);
+                    let body = if text.contains("state_getStorage") {
+                        let now = hex::encode(1_700_000_000_000u64.to_le_bytes());
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{now}"}}"#)
+                    } else {
+                        r#"{"data":{"block":{"height":1}}}"#.to_owned()
+                    };
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                    let answer = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (addr, served)
+    }
+
+    /// The local network's parameters with the indexer and the node at `indexer` and `node`.
+    fn params_at(indexer: &str, node: &str) -> InitializeParams {
+        let mut init = InitializeParams::new(Network::Undeployed, false);
+        init.endpoints.proof_server = "http://127.0.0.1:9".into();
+        init.endpoints.indexer = format!("{indexer}/graphql");
+        init.endpoints.indexer_ws = format!("{}/graphql/ws", indexer.replacen("http", "ws", 1));
+        init.endpoints.node = node.into();
+        init
+    }
+
+    async fn ping(client: &RpcClient) -> PingResult {
+        client.call("ping", &serde_json::Value::Null, Duration::from_secs(20)).await.unwrap()
+    }
+
+    /// Asks `ping` until the indexer answers as `wanted` (the route changes reach the sidecar a moment later).
+    async fn ping_until(sup: &SidecarSupervisor, wanted: bool) {
+        for _ in 0..50 {
+            let client = sup.client().await.unwrap();
+            if ping(&client).await.indexer == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the indexer never became {wanted}");
+    }
+
+    #[tokio::test]
+    async fn through_tor_the_sidecar_reaches_names_with_a_circuit_per_kind_of_traffic_and_profile() {
+        use crate::protocol::ChainHead;
+        let (far, served) = far_end().await;
+        let (tor, network) = crate::tor::testing::tor(far, true).await;
+        let init = params_at("http://indexer.nightmail.invalid", "ws://node.nightmail.invalid:9944");
+        let through = |profile: &str| {
+            SidecarSupervisor::new(Ok(SidecarConfig::dev()), init.clone())
+                .through_tor(SidecarNet::new(Arc::clone(&tor), profile.into()))
+        };
+        let sup = through("profile-1");
+        let client = sup.client().await.expect("client");
+        let pong = ping(&client).await;
+        assert!(pong.indexer, "the indexer answered through Tor");
+        assert!(!pong.proof_server, "the local prover (closed port) is never asked through Tor");
+        let null = serde_json::Value::Null;
+        let head: ChainHead = client.call("chain.head", &null, Duration::from_secs(20)).await.unwrap();
+        assert_eq!(head.timestamp, 1_700_000_000_000);
+        let seen = network.connections.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter().map(|(host, port, _)| (host.as_str(), *port)).collect::<Vec<_>>(),
+            [("indexer.nightmail.invalid", 80), ("node.nightmail.invalid", 9944)],
+            "Tor got the names, the sidecar resolved nothing"
+        );
+        assert_ne!(seen[0].2, seen[1].2, "health check and node: different circuits");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Another profile: the same kind of traffic on another circuit.
+        let other = through("profile-2");
+        assert!(ping(&other.client().await.unwrap()).await.indexer);
+        let seen = network.connections.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_ne!(seen[2].2, seen[0].2, "two profiles never share a circuit");
+        // Again for profile 1: its health circuit is kept.
+        assert!(ping(&client).await.indexer);
+        assert_eq!(network.connections.lock().unwrap()[3].2, seen[0].2);
+        sup.shutdown().await;
+        other.shutdown().await;
+        tor.shutdown();
+    }
+
+    #[tokio::test]
+    async fn without_tor_nothing_leaves_until_the_user_chooses_and_tor_takes_over_once_ready() {
+        let (far, served) = far_end().await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (tor, network) = crate::tor::testing::tor_released_by(far, Arc::clone(&release)).await;
+        // `localhost` stands for a server off this machine: it is a name, so never "this machine" to the sidecar.
+        let server = format!("http://localhost:{}", far.port());
+        let sup = SidecarSupervisor::new(Ok(SidecarConfig::dev()), params_at(&server, &server))
+            .through_tor(SidecarNet::new(Arc::clone(&tor), "profile-1".into()));
+        let client = sup.client().await.expect("client");
+        assert!(!ping(&client).await.indexer, "Tor is not ready: nothing gets out");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0, "not even directly");
+        assert!(network.connections.lock().unwrap().is_empty());
+        // The user chooses to go without Tor for this profile: the sidecar is told and goes straight out.
+        assert!(tor.connect_without_tor_this_time("profile-1"));
+        ping_until(&sup, true).await;
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert!(network.connections.lock().unwrap().is_empty(), "directly, not through Tor");
+        // Tor becomes ready: the choice is forgotten and the same request goes through Tor.
+        release.notify_one();
+        for _ in 0..50 {
+            if !network.connections.lock().unwrap().is_empty() {
+                break;
+            }
+            ping(&client).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let seen = network.connections.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "through Tor once it is ready");
+        assert!(seen.iter().all(|(host, _, _)| host == "localhost"));
+        assert!(Arc::ptr_eq(&client, &sup.client().await.unwrap()), "the same sidecar, told, not restarted");
+        sup.shutdown().await;
+        tor.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_without_the_bridge_lets_nothing_off_this_machine() {
+        let (far, served) = far_end().await;
+        let server = format!("http://localhost:{}", far.port());
+        let sup = SidecarSupervisor::new(Ok(SidecarConfig::dev()), params_at(&server, &server));
+        let client = sup.client().await.expect("client");
+        assert!(!ping(&client).await.indexer);
+        let head: Result<serde_json::Value, _> =
+            client.call("chain.head", &serde_json::Value::Null, Duration::from_secs(10)).await;
+        assert!(
+            matches!(head, Err(RpcError::Remote { code, .. }) if code == protocol::codes::UPSTREAM_UNAVAILABLE),
+            "{head:?}"
+        );
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+        sup.shutdown().await;
+    }
+
+    /// A sidecar played by the test that never answers: the `network.route` requests it receives, as they arrive.
+    fn stuck_sidecar() -> (Arc<RpcClient>, tokio::sync::mpsc::UnboundedReceiver<bool>) {
+        use tokio::io::AsyncBufReadExt;
+        let (core_side, peer_side) = tokio::io::duplex(64 * 1024);
+        let (core_read, core_write) = tokio::io::split(core_side);
+        let client = Arc::new(RpcClient::new(core_read, core_write, RpcOptions::default()));
+        let (seen, routes) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (peer_read, _peer_write) = tokio::io::split(peer_side);
+            let mut lines = tokio::io::BufReader::new(peer_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if message["method"] == "network.route" {
+                    let _ = seen.send(message["params"]["withoutTor"].as_bool().unwrap());
+                }
+            }
+        });
+        (client, routes)
+    }
+
+    const WAIT: Duration = Duration::from_millis(200);
+
+    /// A sidecar that does not take "go without Tor" is left as it is: it stays on Tor, which lets nothing out.
+    #[tokio::test]
+    async fn a_sidecar_that_misses_going_without_tor_stays_open_on_tor() {
+        let (tor, _) = crate::tor::testing::tor("127.0.0.1:9".parse().unwrap(), false).await;
+        let (client, mut routes) = stuck_sidecar();
+        let mut states = tor.subscribe();
+        states.borrow_and_update();
+        let follow = follow_route(Arc::downgrade(&client), Arc::clone(&tor), "p".into(), states, false, WAIT);
+        let task = tokio::spawn(follow);
+        assert!(tor.connect_without_tor_this_time("p"));
+        assert_eq!(routes.recv().await, Some(true));
+        tokio::time::sleep(WAIT * 4).await;
+        assert!(routes.try_recv().is_err(), "asked once");
+        assert!(!client.is_closed(), "not closed: it stays on Tor");
+        assert!(!task.is_finished(), "it keeps following the route");
+        task.abort();
+        tor.shutdown();
+    }
+
+    /// A sidecar that does not take "back to Tor" is asked once more and then closed: never left going straight out.
+    #[tokio::test]
+    async fn a_sidecar_that_misses_going_back_to_tor_is_asked_again_and_then_closed() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (tor, _) = crate::tor::testing::tor_released_by("127.0.0.1:9".parse().unwrap(), Arc::clone(&release)).await;
+        assert!(tor.connect_without_tor_this_time("p"));
+        let (client, mut routes) = stuck_sidecar();
+        let mut states = tor.subscribe();
+        states.borrow_and_update();
+        let follow = follow_route(Arc::downgrade(&client), Arc::clone(&tor), "p".into(), states, true, WAIT);
+        let task = tokio::spawn(follow);
+        release.notify_one();
+        assert_eq!(routes.recv().await, Some(false));
+        assert_eq!(routes.recv().await, Some(false), "asked a second time");
+        tokio::time::timeout(Duration::from_secs(3), task).await.expect("it ends").unwrap();
+        assert!(client.is_closed(), "closed: the next call starts a sidecar on Tor");
+        tor.shutdown();
+    }
+
+    /// What the sidecar is given: the bridge's port and password and a user name per kind of traffic, the same for
+    /// the same profile, different between profiles; the password never in `Debug`.
+    #[tokio::test]
+    async fn the_bridge_is_given_with_a_circuit_per_kind_of_traffic_and_its_password_hidden() {
+        let (tor, _) = crate::tor::testing::tor("127.0.0.1:9".parse().unwrap(), true).await;
+        let net = SidecarNet::new(Arc::clone(&tor), "profile-1".into());
+        let bridge = net.bridge().expect("bridge");
+        let endpoint = tor.endpoint().unwrap();
+        assert_eq!((bridge.port, bridge.password.as_str()), (endpoint.addr().port(), endpoint.password()));
+        let c = &bridge.circuits;
+        let users = [&c.wallet, &c.indexer, &c.node, &c.health];
+        assert_eq!(users.iter().collect::<std::collections::HashSet<_>>().len(), 4, "a circuit per kind");
+        assert_eq!(net.bridge().unwrap(), bridge, "stable for the run");
+        let o = SidecarNet::new(Arc::clone(&tor), "profile-2".into()).bridge().unwrap().circuits;
+        let others = [&o.wallet, &o.indexer, &o.node, &o.health];
+        assert!(users.iter().all(|u| !others.contains(u)), "never shared between profiles");
+        let mut params = InitializeParams::new(Network::Undeployed, false);
+        params.tor = Some(bridge.clone());
+        assert!(!format!("{params:?} {params:#?}").contains(&bridge.password));
+        assert!(!net.without_tor());
+        tor.shutdown();
+        assert!(SidecarNet::new(Tor::unavailable("test"), "p".into()).bridge().is_none(), "no Tor, no bridge");
+    }
+
+    /// By hand: the real sidecar reaches Blockfrost (preprod's indexer over HTTPS and node) through the real Tor
+    /// (arti in a temporary folder). Two read-only requests on the project's quota. The key comes from the
+    /// environment, never printed: `BLOCKFROST_PROJECT_ID=… cargo test real_tor_sidecar -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "joins the real Tor network and uses the Blockfrost quota"]
+    async fn real_tor_sidecar_reaches_blockfrost_through_tor() {
+        use crate::protocol::ChainHead;
+        let key = std::env::var("BLOCKFROST_PROJECT_ID").ok().and_then(|k| crate::blockfrost::ProjectKey::parse(&k));
+        let key = key.expect("BLOCKFROST_PROJECT_ID with a project id");
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let tor = Tor::start(dir.path().join(crate::tor::TOR_DIR)).await;
+        let mut states = tor.subscribe();
+        tokio::time::timeout(Duration::from_secs(180), states.wait_for(|s| *s == TorState::Ready))
+            .await
+            .expect("Tor ready in time")
+            .unwrap();
+        println!("[{:6.2}s] Tor ready", started.elapsed().as_secs_f32());
+        let init = InitializeParams::with_key(Network::Preprod, true, Some(key));
+        let sup = SidecarSupervisor::new(Ok(SidecarConfig::dev()), init)
+            .through_tor(SidecarNet::new(Arc::clone(&tor), "profile-real".into()));
+        let client = sup.client().await.expect("client");
+        let pong: PingResult = client.call("ping", &serde_json::Value::Null, Duration::from_secs(60)).await.unwrap();
+        println!("[{:6.2}s] ping: indexer {}", started.elapsed().as_secs_f32(), pong.indexer);
+        let null = serde_json::Value::Null;
+        let head: ChainHead = client.call("chain.head", &null, Duration::from_secs(60)).await.unwrap();
+        println!("[{:6.2}s] chain.head: block time {}", started.elapsed().as_secs_f32(), head.timestamp);
+        // Ping's own deadline is 3 s: a cold circuit may miss it, so it is reported, and the node read must work.
+        assert!(head.timestamp > 1_700_000_000_000);
+        sup.shutdown().await;
+        tor.shutdown();
     }
 
     #[test]

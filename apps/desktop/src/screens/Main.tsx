@@ -44,6 +44,8 @@ import { PlanSection } from './PlanSection.tsx';
 import { Reader } from './Reader.tsx';
 import { RecoveryDialog, RecoveryRetry } from './Recovery.tsx';
 import { ResumeNotices } from './ResumeNotices.tsx';
+import { TorNotice, TorStatus } from './TorNotice.tsx';
+import { useTorNotice } from '../useTorNotice.ts';
 import { SentFolder } from './Sent.tsx';
 import { SentDrawing } from './SentDrawing.tsx';
 import { Settings } from './Settings.tsx';
@@ -432,6 +434,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
   const goToInbox = useCallback(() => onNav({ type: 'go', view: 'bandeja' }), [onNav]);
   const recovered = late ?? events.recovered;
   const mailDown = mailDownShown(isList(view), serverNow);
+  const { notice: torNotice, slow: torSlow } = useTorNotice(events.tor);
   const domain = mailDomain(addresses ?? []);
   const words = t().screensMail.compose;
   return (
@@ -454,13 +457,18 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
           bump={newMail.bump}
           pending={pending.count}
           serverNow={serverNow}
+          tor={events.tor}
+          torSlow={torSlow}
         />
         <main className="nm-main">
           {/* What the mail notice announces: outside the strip (which, empty, is not visible) and always mounted. */}
           <MailDownStatus shown={mailDown} />
           <NewMailStatus count={newMail.count} />
+          <TorStatus notice={torNotice} />
           {/* Strip of global notices, edge to edge over the panels. Empty, it is not visible. */}
           <div className="nm-main__avisos">
+            {/* Tor first: while it is not connected, nothing reaches or leaves this profile. */}
+            <TorNotice view={events.tor} notice={torNotice} />
             {error && (
               <Aviso tone="error" strip>
                 <p>{error}</p>

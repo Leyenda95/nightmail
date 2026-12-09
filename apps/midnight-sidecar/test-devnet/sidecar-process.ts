@@ -45,11 +45,14 @@ export class Sidecar {
     }));
   }
 
-  /** Launches the sidecar and runs `initialize` (in debug mode: its stderr warnings are visible). */
-  static async start(): Promise<{ sidecar: Sidecar; methods: string[] }> {
+  /**
+   * Launches the sidecar and runs `initialize` (in debug mode: its stderr warnings are visible), with the example
+   * parameters changed by `overrides` (tor.devnet.ts: endpoints by name and the Tor bridge).
+   */
+  static async start(overrides: object = {}): Promise<{ sidecar: Sidecar; methods: string[] }> {
     const sidecar = new Sidecar();
     try {
-      const hello = await sidecar.call('initialize', { ...init, debug: true });
+      const hello = await sidecar.call('initialize', { ...init, debug: true, ...overrides });
       return { sidecar, methods: hello.methods };
     } catch (e) {
       await sidecar.close(); // otherwise the process is orphaned and the test never ends

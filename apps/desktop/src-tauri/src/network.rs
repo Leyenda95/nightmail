@@ -2,8 +2,7 @@
 //! endpoints, the deployment, the NightMail servers). The only place where a network's addresses are written.
 //!
 //! A value that is not known yet is `None`, never a made-up placeholder: a profile on that network cannot reach the
-//! server until the record is filled in. The one exception, marked as such: the preprod server's onion addresses
-//! ([`PLACEHOLDER_PREPROD_MAIL_API`] and the two next to it), until the server publishes them. The local network leaves its deployment values empty on purpose, since each
+//! server until the record is filled in. The local network leaves its deployment values empty on purpose, since each
 //! local deployment brings its own (`contracts.json` and the environment, see `app::config`).
 
 use crate::protocol::{Endpoints, Network};
@@ -113,30 +112,29 @@ pub const LOCAL: NetworkSpec = NetworkSpec {
     dev_overrides: true,
 };
 
-// PLACEHOLDERS: the preprod server's onion addresses are not known yet. Once its Tor container runs (5.S), the server
-// PC prints them with `docker exec nightmail-preprod-tor onion`: write the three `http://<56 characters>.onion` here
-// (the mail API's `correo`, the issuer's `emisor`, the relayer's `direcciones`), one line each, and remove this note.
-// Until then these are well-formed but made-up names that no onion service has, so a preprod profile reaches none of
-// its servers through Tor, as if they were down. Never a clearnet name in their place: through Tor it would leave by
-// an exit relay, and that server only answers on its LAN. The clearnet names ([`PREPROD_MAIL_API`] and the two next
-// to it) are only for a profile whose user chose to connect without Tor this time.
-pub const PLACEHOLDER_PREPROD_MAIL_API: &str = "http://placeholdernightmailpreprodmailapiaaaaaaaaaaaaaaaaaaaaaa.onion";
-pub const PLACEHOLDER_PREPROD_ISSUER: &str = "http://placeholdernightmailpreprodissueraaaaaaaaaaaaaaaaaaaaaaa.onion";
-pub const PLACEHOLDER_PREPROD_RELAYER: &str = "http://placeholdernightmailpreprodrelayeraaaaaaaaaaaaaaaaaaaaaa.onion";
+// The preprod server's onion addresses, as its Tor container prints them (`docker exec nightmail-preprod-tor onion`):
+// the mail API's `correo`, the issuer's `emisor`, the relayer's `direcciones` (`infra/preprod/tor/torrc`). Their keys
+// are kept in the server's onion volume and backed up (README, step 5); if they were ever lost these change and the
+// app must be rebuilt. Never a clearnet name in their place: through Tor it would leave by an exit relay, and that
+// server only answers on its LAN. The clearnet names ([`PREPROD_MAIL_API`] and the two next to it) are only for a
+// profile whose user chose to connect without Tor this time.
+pub const PREPROD_MAIL_API_ONION: &str = "http://iik2sqnxyfbnzq6jve76qolxsthm4vmugr2uzvqzlnoojhlhma5ghkid.onion";
+pub const PREPROD_ISSUER_ONION: &str = "http://bx7kzpo2gxdumsbt2bbowjc23x2mmfjz36b3nw3gtwtl4shritn6qcqd.onion";
+pub const PREPROD_RELAYER_ONION: &str = "http://k47i3jzyt3lqjh3jr24bg4xwvr35uqjkz5mr44jbtbgkegjdcht6syyd.onion";
 
 /// The preprod server's three services (`infra/preprod`): each by its onion address through Tor and by its clearnet
 /// name (Caddy, `infra/preprod/Caddyfile`) without Tor.
 pub const PREPROD_MAIL_API: Server =
-    Server { address: PLACEHOLDER_PREPROD_MAIL_API, clearnet: Some("https://correo.pruebas.nightmail-test.com") };
+    Server { address: PREPROD_MAIL_API_ONION, clearnet: Some("https://correo.pruebas.nightmail-test.com") };
 pub const PREPROD_ISSUER: Server =
-    Server { address: PLACEHOLDER_PREPROD_ISSUER, clearnet: Some("https://emisor.pruebas.nightmail-test.com") };
+    Server { address: PREPROD_ISSUER_ONION, clearnet: Some("https://emisor.pruebas.nightmail-test.com") };
 pub const PREPROD_RELAYER: Server =
-    Server { address: PLACEHOLDER_PREPROD_RELAYER, clearnet: Some("https://direcciones.pruebas.nightmail-test.com") };
+    Server { address: PREPROD_RELAYER_ONION, clearnet: Some("https://direcciones.pruebas.nightmail-test.com") };
 
 /// Midnight preprod through Blockfrost. Base addresses only: the Blockfrost key is added elsewhere and never stored
 /// here. The deployment and the servers are the preprod server's (`infra/preprod`): its registry and payment
 /// token (`.data/operator/preprod/contracts.json`), the fingerprint of its issuer's receipt key (if the server ever
-/// makes a new key, every app must be rebuilt) and its three onion addresses (placeholders for now, see above).
+/// makes a new key, every app must be rebuilt) and its three onion addresses (see above).
 pub const PREPROD: NetworkSpec = NetworkSpec {
     network: Network::Preprod,
     midnight: MidnightEndpoints {
@@ -310,9 +308,9 @@ mod tests {
         let servers = preprod.servers;
         // Through Tor by their onion addresses; their clearnet names (as before Tor) only without Tor.
         let server = |address, clearnet| Some(Server { address, clearnet: Some(clearnet) });
-        let mail_api = server(PLACEHOLDER_PREPROD_MAIL_API, "https://correo.pruebas.nightmail-test.com");
-        let issuer = server(PLACEHOLDER_PREPROD_ISSUER, "https://emisor.pruebas.nightmail-test.com");
-        let relayer = server(PLACEHOLDER_PREPROD_RELAYER, "https://direcciones.pruebas.nightmail-test.com");
+        let mail_api = server(PREPROD_MAIL_API_ONION, "https://correo.pruebas.nightmail-test.com");
+        let issuer = server(PREPROD_ISSUER_ONION, "https://emisor.pruebas.nightmail-test.com");
+        let relayer = server(PREPROD_RELAYER_ONION, "https://direcciones.pruebas.nightmail-test.com");
         assert_eq!(servers.mail_api, mail_api, "the mailbox API");
         assert_eq!(servers.issuer, issuer, "the issuer");
         assert_eq!(servers.relayer, relayer, "the relayer");
@@ -346,8 +344,14 @@ mod tests {
             [PREPROD_MAIL_API, PREPROD_ISSUER, PREPROD_RELAYER].iter().all(|s| s.clearnet.is_some()),
             "every preprod server can be reached without Tor by the user's choice"
         );
-        let placeholders = [PLACEHOLDER_PREPROD_MAIL_API, PLACEHOLDER_PREPROD_ISSUER, PLACEHOLDER_PREPROD_RELAYER];
-        assert!(placeholders.iter().all(|url| url.contains("placeholder")), "easy to find and never mistaken");
+        let onions = [PREPROD_MAIL_API_ONION, PREPROD_ISSUER_ONION, PREPROD_RELAYER_ONION];
+        for url in onions {
+            let host = url::Url::parse(url).unwrap().host_str().unwrap().to_owned();
+            let name = host.strip_suffix(".onion").unwrap();
+            assert_eq!(name.len(), 56, "{url}: a v3 onion address");
+            assert!(name.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)), "{url}: base32");
+        }
+        assert!(onions[0] != onions[1] && onions[1] != onions[2] && onions[0] != onions[2], "one address per service");
     }
 
     #[test]

@@ -1820,3 +1820,137 @@ async fn a_pass_that_lost_addresses_refreshes_them_and_schedules_their_retry() {
     assert!(running && !requested, "a waiting retry, as after any unfinished operation");
     app.shutdown().await;
 }
+
+// ---------- The mail loop ----------
+
+/// A mail server whose mailboxes are always empty.
+async fn empty_mail_server() -> crate::mail::test_server::TestServer {
+    use crate::mail::test_server::{Reply, TestServer};
+    TestServer::start(|r| {
+        if r.target == "/v1/time" {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            Reply::new(200).body(format!("{{\"time\":{now}}}"))
+        } else {
+            Reply::new(200).body("{\"messages\":[],\"next\":0}")
+        }
+    })
+    .await
+}
+
+/// An unlocked app on `server` with short polling timings and mailboxes 7 and 8; its events are recorded.
+async fn polling_app(
+    dir: &std::path::Path,
+    server: &crate::mail::test_server::TestServer,
+) -> (App, Arc<Session>, Arc<StdMutex<Vec<AppEvent>>>) {
+    use crate::mail::schedule::ScheduleConfig;
+    let up = format!("http://{}", server.base.host());
+    let env = |name: &str| match name {
+        "NIGHTMAIL_REGISTRY_ADDRESS" => Some(R.to_string()),
+        "NIGHTMAIL_ISSUER_RECEIPT_KEY" => Some(KEY.to_string()),
+        "NIGHTMAIL_API_URL" | "NIGHTMAIL_RELAYER_URL" | "NIGHTMAIL_ISSUER_URL" => Some(up.clone()),
+        _ => None,
+    };
+    let mut config = AppConfig::new(Network::Undeployed, dir.to_path_buf(), env, None).unwrap();
+    let ms = Duration::from_millis;
+    config.polling = ScheduleConfig {
+        period_min: ms(100),
+        period_max: ms(200),
+        start_max: ms(100),
+        gap_min: ms(10),
+        gap_max: ms(30),
+    };
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let app = app_with(config, Arc::new(move |e| seen.lock().unwrap().push(e)));
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    for key in [7u8, 8] {
+        let address = Address {
+            addr_key: [key; 32],
+            kind: SlotKind::Mailbox,
+            n: 0,
+            j: u32::from(key),
+            display: format!("a{key}@nightmail.local"),
+            name: Some(format!("a{key}")),
+            created_at: 1,
+        };
+        session.store.with(move |s| s.insert_address(&address)).await.unwrap();
+    }
+    session.addresses_changed();
+    (app, session, events)
+}
+
+/// List requests the server got for mailbox `key`.
+fn lists(server: &crate::mail::test_server::TestServer, key: u8) -> usize {
+    let path = format!("/v1/box/{}/messages", hex::encode([key; 32]));
+    server.requests().iter().filter(|r| r.target.starts_with(&path)).count()
+}
+
+/// The mail loop fetches every address again and again (short timings here); fetches that bring nothing new tell the
+/// UI nothing; a lock ends the loop and not one request reaches the server after it; the unlock starts it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mail_loop_fetches_each_address_a_lock_ends_it_and_an_unlock_starts_it_again() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, events) = polling_app(dir.path(), &server).await;
+    assert!(eventually(|| lists(&server, 7) >= 2 && lists(&server, 8) >= 2).await, "each fetched again and again");
+    assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AppEvent::Synced { .. })), "nothing new: no event");
+
+    // Wait for the fetch in progress to end and hold the next ones, so no request is still on its way: from here on,
+    // anything the server gets was sent after the lock.
+    let held = session.sync.hold_round().await;
+    let before = server.requests().len();
+    app.lock().await.unwrap();
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(server.requests().len(), before, "not one request after the lock");
+    assert_eq!(session.mail_loops.load(std::sync::atomic::Ordering::SeqCst), 0, "the loop ended");
+
+    app.unlock(secret("clave")).await.unwrap();
+    let (seven, eight) = (lists(&server, 7), lists(&server, 8));
+    assert!(eventually(|| lists(&server, 7) > seven && lists(&server, 8) > eight).await, "the unlock starts it again");
+    app.shutdown().await;
+}
+
+/// A fetch whose moment comes after the lock sends nothing (the loop checks the session after reading the stop
+/// generation; [`crate::mail::sync`] covers a lock in between).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_due_after_the_lock_sends_nothing() {
+    use crate::mail::schedule::Mailboxes;
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app(dir.path(), &server).await;
+    let held = session.sync.hold_round().await;
+    let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
+    let before = server.requests().len();
+    session.start_closing();
+    drop(held);
+    SessionMailboxes { session: &session, opened }.fetch([7; 32]).await;
+    assert_eq!(server.requests().len(), before);
+    app.shutdown().await;
+}
+
+/// Locking and unlocking straight away (the session comes back, as with an operation still running) leaves exactly
+/// one mail loop, and it fetches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_lock_and_unlock_leaves_one_mail_loop() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app(dir.path(), &server).await;
+    let loops = || session.mail_loops.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(eventually(|| loops() == 1).await);
+    // An operation in flight keeps the locked session from closing, so the unlock brings this one back.
+    let running = session.enter("test").unwrap();
+    for _ in 0..3 {
+        app.lock().await.unwrap();
+        app.unlock(secret("clave")).await.unwrap();
+        assert!(Arc::ptr_eq(&app.session().await.unwrap(), &session), "the same session came back");
+    }
+    drop(running);
+    assert!(eventually(|| loops() == 1).await, "the old loops end: {}", loops());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(loops(), 1, "and no other one comes back");
+    let (seven, eight) = (lists(&server, 7), lists(&server, 8));
+    assert!(eventually(|| lists(&server, 7) > seven && lists(&server, 8) > eight).await);
+    app.shutdown().await;
+}

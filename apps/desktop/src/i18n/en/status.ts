@@ -218,4 +218,47 @@ export default {
       "Midnight isn't responding right now (the indexer isn't answering). The operation is still waiting. If you use " +
       'a local network, start it.',
   },
+
+  // tor.ts
+  tor: {
+    title: 'Tor',
+    connecting: (percent: string): string => `Connecting to Tor… (${percent})`,
+    connectingAnnounce: 'Connecting to Tor…',
+    slowTitle: 'Tor is taking a while to connect.',
+    slowText: 'NightMail keeps trying. Until then, this profile connects to no server, so that it never does so without Tor.',
+    failedTitle: 'Cannot connect to Tor.',
+    failedText:
+      'NightMail tries again on its own. Until then, this profile connects to no server, so that it never does so without ' +
+      'Tor.',
+    stoppedTitle: 'Tor is not running.',
+    stoppedText: 'This profile connects to no server, so that it never does so without Tor.',
+    localText: 'On the local test network, the servers are on this computer and do not need Tor.',
+    withoutTorTitle: 'This profile is connected without Tor this time.',
+    withoutTorText: 'Servers can see where you connect from. Once Tor connects, this profile goes back to it on its own.',
+    backOnTor: 'Tor is connected. This profile uses it again.',
+    dismiss: 'Dismiss notice',
+    button: 'Connect without Tor this time',
+    confirm: {
+      title: 'Connect without Tor this time?',
+      body: [
+        'Until Tor connects, this profile will connect directly to the NightMail and Midnight servers, and they will be ' +
+          'able to see where you connect from.',
+        'It only affects this profile, and only until Tor connects. It then goes back to Tor on its own, although ' +
+          'whatever is under way at that moment may finish without Tor.',
+      ],
+      yes: 'Connect without Tor',
+      no: 'Cancel',
+    },
+    rows: { connection: 'Tor connection', profile: 'This profile' },
+    words: {
+      connected: 'connected',
+      connecting: (percent: string): string => `connecting (${percent})`,
+      failed: 'not connecting',
+      stopped: 'stopped',
+      throughTor: 'through Tor',
+      withoutTor: 'without Tor this time',
+      local: 'local network, no Tor',
+      held: 'on hold',
+    },
+  },
 } satisfies Messages['status'];

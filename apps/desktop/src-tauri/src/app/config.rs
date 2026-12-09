@@ -8,8 +8,7 @@
 //! one), a missing contract or key means the deployment is not there: an error, as before.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
+use crate::mail::schedule::ScheduleConfig;
 use crate::mail::sync::SyncConfig;
 use crate::network::{NetworkSpec, Server, TokenSpec};
 use crate::orchestrator::Pacing;
@@ -53,8 +52,8 @@ pub struct AppConfig {
     pub card_token: String,
     pub pacing: Pacing,
     pub sync: SyncConfig,
-    /// Pause between two sync rounds.
-    pub sync_interval: Duration,
+    /// When each address is fetched ([`crate::mail::schedule`]).
+    pub polling: ScheduleConfig,
     /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
     /// `None` means no faucet.
     pub test_token: Option<TestToken>,
@@ -176,10 +175,10 @@ impl AppConfig {
             // all. Sync talks to our mail server, never to the chain, so a slower network
             // does not change it. Provisional.
             pacing: Pacing::default(),
-            // Random pause between two addresses of 0 to 1 s (SyncConfig's default is 1 to 10 s). Kept as it is, since without Tor every address arrives from the same IP
-            // anyway.
-            sync: SyncConfig { pause_min: Duration::ZERO, pause_max: Duration::from_secs(1), ..SyncConfig::default() },
-            sync_interval: Duration::from_secs(10),
+            sync: SyncConfig::default(),
+            // Each address at its own random moment: the same on every network, the local
+            // devnet included.
+            polling: ScheduleConfig::DEFAULT,
             test_token,
         })
     }

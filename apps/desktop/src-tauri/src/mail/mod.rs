@@ -1,6 +1,6 @@
-//! Mail: mailbox API client ([`client`]), synchronisation ([`sync`]), MIME parsing ([`parser`]), end-to-end mail
-//! between NightMail addresses ([`e2e`]) and what sync does with it ([`inbox`]), and looking those addresses up in the
-//! registry ([`directory`]).
+//! Mail: mailbox API client ([`client`]), synchronisation ([`sync`]) and when each address is fetched
+//! ([`schedule`]), MIME parsing ([`parser`]), end-to-end mail between NightMail addresses ([`e2e`]) and what sync does
+//! with it ([`inbox`]), and looking those addresses up in the registry ([`directory`]).
 // `parser::parse` and `client::…::addr_key` are only used by tests; `directory` until sending is wired.
 #![allow(dead_code)]
 
@@ -13,6 +13,7 @@ pub mod directory;
 pub mod e2e;
 pub mod inbox;
 pub mod parser;
+pub mod schedule;
 pub mod send;
 pub mod sync;
 

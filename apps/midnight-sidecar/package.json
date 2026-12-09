@@ -24,7 +24,8 @@
     "@midnightntwrk/wallet-sdk-capabilities": "4.0.1",
     "@nightmail/contracts": "0.3.3",
     "@nightmail/midnight": "0.3.3",
-    "effect": "3.22.4"
+    "effect": "3.22.4",
+    "undici": "7.30.5"
   },
   "devDependencies": {
     "@midnight-ntwrk/compact-runtime": "0.21.0",

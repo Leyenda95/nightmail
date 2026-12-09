@@ -39,7 +39,8 @@ export interface CoreState {
   exitAsk: BusyKind | null;
   /** New messages that arrived in the session, without backlog (`newMail.ts`): the new-mail notice comes from here. */
   mailArrived: number;
-  /** Where Tor is, from its last `tor` event (`null`: none heard yet; `api.torStatus` reads it). Not shown yet. */
+  /** Where Tor is, for the open profile: read on mounting (`api.torStatus`, also after switching profile) and then
+   *  from each `tor` event (`null`: not known yet). Shown by `TorNotice` and the status panel (`tor.ts`). */
   tor: TorView | null;
 }
 
@@ -114,6 +115,12 @@ export function withoutSession(state: CoreState): CoreState {
   return { ...withoutResume(state), walletSync: null, walletRead: null };
 }
 
+/** The Tor state read on mounting (`api.torStatus`): it only fills in what no `tor` event has said yet, since an event
+ *  that arrived first is newer than the answer. */
+export function withTorRead(state: CoreState, tor: TorView): CoreState {
+  return state.tor === null ? { ...state, tor } : state;
+}
+
 /** The events, and `clearSession` to forget on locking what belonged to that session: the `resume` notice and the
  *  background wallet sync (its task stops with the session, so its end never arrives). */
 export function useCoreEvents(): CoreEvents & { clearSession: () => void } {
@@ -132,6 +139,14 @@ export function useCoreEvents(): CoreEvents & { clearSession: () => void } {
   }, []);
   useEffect(() => {
     const unlisten = listen<AppEvent>('nightmail', (e) => setState((s) => reduce(s, e.payload)));
+    // Tor is only told on change: this mount (startup, or another profile opened) reads where it is now, once the
+    // listener is in place so no change falls in between.
+    void unlisten
+      .then(() => api.torStatus())
+      .then(
+        (tor) => setState((s) => withTorRead(s, tor)),
+        () => undefined,
+      );
     return () => {
       void unlisten.then((f) => f());
     };

@@ -229,4 +229,54 @@ export default {
       'Midnight no responde ahora mismo (el indexer no contesta). La operación sigue esperando. Si usas una red local, ' +
       'arráncala.',
   },
+
+  // tor.ts: what the person sees about Tor. Tor is always on: there is no setting, only the choice for one profile,
+  // and only until Tor connects, of going without it.
+  tor: {
+    title: 'Tor',
+    /** `percent` already written (`formatPercent`). */
+    connecting: (percent: string): string => `Conectando a Tor… (${percent})`,
+    /** For the screen reader, once: without the percentage, which changes often. */
+    connectingAnnounce: 'Conectando a Tor…',
+    slowTitle: 'Tor está tardando en conectar.',
+    slowText: 'NightMail sigue intentándolo. Mientras tanto, este perfil no se conecta a ningún servidor, para no hacerlo sin Tor.',
+    failedTitle: 'No se puede conectar a Tor.',
+    failedText:
+      'NightMail vuelve a intentarlo por su cuenta. Mientras tanto, este perfil no se conecta a ningún servidor, para no ' +
+      'hacerlo sin Tor.',
+    stoppedTitle: 'Tor no está en marcha.',
+    stoppedText: 'Este perfil no se conecta a ningún servidor, para no hacerlo sin Tor.',
+    // The local test network: its servers are on this computer and never need Tor. No button there.
+    localText: 'En la red local de pruebas, los servidores están en este equipo y no necesitan Tor.',
+    withoutTorTitle: 'Este perfil está conectado sin Tor esta vez.',
+    withoutTorText: 'Los servidores pueden ver desde dónde te conectas. Cuando Tor conecte, este perfil volverá a usarlo por su cuenta.',
+    backOnTor: 'Tor ya está conectado. Este perfil vuelve a usarlo.',
+    dismiss: 'Cerrar el aviso',
+    button: 'Conectar sin Tor esta vez',
+    confirm: {
+      title: '¿Conectar sin Tor esta vez?',
+      body: [
+        'Hasta que Tor conecte, este perfil se conectará directamente a los servidores de NightMail y de Midnight, y ' +
+          'estos podrán ver desde dónde te conectas.',
+        'Solo afecta a este perfil y solo hasta que Tor conecte. Entonces volverá a usar Tor por su cuenta, aunque lo ' +
+          'que esté en marcha en ese momento puede terminar sin Tor.',
+      ],
+      yes: 'Conectar sin Tor',
+      no: 'Cancelar',
+    },
+    // The status panel: the Tor connection as it is, and how the open profile goes out.
+    rows: { connection: 'Conexión a Tor', profile: 'Este perfil' },
+    words: {
+      connected: 'conectado',
+      connecting: (percent: string): string => `conectando (${percent})`,
+      failed: 'no conecta',
+      stopped: 'detenido',
+      throughTor: 'por Tor',
+      withoutTor: 'sin Tor esta vez',
+      // The local test network: its servers are on this computer, so its traffic never goes through Tor.
+      local: 'red local, sin Tor',
+      // Tor is not ready and the profile did not choose to go without it: nothing goes out.
+      held: 'en espera',
+    },
+  },
 };
