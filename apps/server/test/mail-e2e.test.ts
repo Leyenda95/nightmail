@@ -85,11 +85,11 @@ const mail = (...args: string[]) => {
 };
 
 /** What the app does: ask the server for the time, then sign with it and the address key. */
-async function api(address: TestAddress, path: string): Promise<Response> {
+async function api(address: TestAddress, path: string, baseUrl = API_URL): Promise<Response> {
   const base = `http://127.0.0.1:${server.apiPort}`;
   const { time } = (await (await fetch(`${base}/v1/time`)).json()) as { time: number };
   const request: MailboxRequest = {
-    host: canonicalHost(API_URL), version: 1, method: 'GET', path, addrKey: address.addrKey, timestamp: time,
+    host: canonicalHost(baseUrl), version: 1, method: 'GET', path, addrKey: address.addrKey, timestamp: time,
     nonce: new Uint8Array(randomBytes(16)),
   };
   const signature = signRequest(address.authSecretKey, request);
@@ -113,7 +113,7 @@ async function download(address: TestAddress, since = 0): Promise<{ raw: Buffer;
 
 test('the server starts once it knows the addresses on chain', () => {
   assert.deepEqual(server.sync.status, { cursor: 12, fetched: 12, addresses: 2, healthy: true });
-  assert.ok(logs.some((l) => /SMTP on 127\.0\.0\.1:\d+ for @nightmail\.local; mailbox API on 127\.0\.0\.1:\d+ \(signed host mail\.nightmail\.test\)/.test(l)));
+  assert.ok(logs.some((l) => /SMTP on 127\.0\.0\.1:\d+ for @nightmail\.local; mailbox API on 127\.0\.0\.1:\d+ \(signed hosts mail\.nightmail\.test\)/.test(l)));
 });
 
 test('the demo-mailer delivers the normal templates to a mailbox and the app downloads, decrypts and parses them', async () => {
@@ -223,9 +223,47 @@ test('one contract database is not opened with another, a base URL that cannot b
   await server.close();
   await assert.rejects(startMailServer({ ...options(), registryAddress: '0b'.repeat(32) }), WrongContract);
   await assert.rejects(startMailServer({ ...options(), apiBaseUrl: 'http://mail_server:8080' }), /host/);
+  await assert.rejects(startMailServer({ ...options(), apiExtraBaseUrls: ['http://mail_server.onion'] }), /host/);
   const db = openDatabase(databaseFile); // the failed attempts closed the database without damaging it
   assert.equal(new RegistryStore(db, REGISTRY).load().index.size, 3);
   db.close();
+  server = await startMailServer(options());
+});
+
+test('with an onion address: the app signs for the clearnet name or the onion address, both download', async () => {
+  const onionHost = `${'q7'.repeat(28)}.onion`;
+  const onion = `http://${onionHost}`;
+  const onionFile = path.join(dir, 'onion-correo');
+  writeFileSync(onionFile, `${onionHost}\n`);
+  await server.close();
+  let clock = Date.now();
+  server = await startMailServer({ ...options(), onionHostnameFile: onionFile, now: () => clock });
+  assert.ok(logs.some((l) => l.includes(`(signed hosts mail.nightmail.test, ${onionHost})`)), 'both hosts in the start line');
+  clock += 61_000; // outside the nonce startup window
+  const box = `/v1/box/${juan.entry.addrKey}/messages?since=0`;
+  assert.equal((await api(juan, box, onion)).status, 200, 'onion');
+  assert.equal((await api(juan, box)).status, 200, 'clearnet');
+  assert.equal((await api(juan, box, `http://${'r6'.repeat(28)}.onion`)).status, 401, 'another onion');
+  await server.close();
+  server = await startMailServer(options());
+});
+
+test('without the onion address file the server starts on its clearnet name and takes the address once it appears', async () => {
+  const onionHost = `${'s5'.repeat(28)}.onion`;
+  const onionFile = path.join(dir, 'onion-later');
+  await server.close();
+  let clock = Date.now();
+  server = await startMailServer({ ...options(), onionHostnameFile: onionFile, onionRefreshMs: 10, now: () => clock });
+  assert.ok(logs.some((l) => l.startsWith('warn ') && l.includes('running without the onion address')), 'warned');
+  assert.ok(logs.some((l) => l.includes('(signed hosts mail.nightmail.test)')), 'started with the clearnet name only');
+  clock += 61_000;
+  const box = `/v1/box/${juan.entry.addrKey}/messages?since=0`;
+  assert.equal((await api(juan, box)).status, 200, 'clearnet works');
+  assert.equal((await api(juan, box, `http://${onionHost}`)).status, 401, 'onion not accepted yet');
+  writeFileSync(onionFile, `${onionHost}\n`); // tor has started
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal((await api(juan, box, `http://${onionHost}`)).status, 200, 'onion accepted without a restart');
+  await server.close();
   server = await startMailServer(options());
 });
 

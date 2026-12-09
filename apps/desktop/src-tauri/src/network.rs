@@ -2,7 +2,8 @@
 //! endpoints, the deployment, the NightMail servers). The only place where a network's addresses are written.
 //!
 //! A value that is not known yet is `None`, never a made-up placeholder: a profile on that network cannot reach the
-//! server until the record is filled in. The local network leaves its deployment values empty on purpose, since each
+//! server until the record is filled in. The one exception, marked as such: the preprod server's onion addresses
+//! ([`PLACEHOLDER_PREPROD_MAIL_API`] and the two next to it), until the server publishes them. The local network leaves its deployment values empty on purpose, since each
 //! local deployment brings its own (`contracts.json` and the environment, see `app::config`).
 
 use crate::protocol::{Endpoints, Network};
@@ -23,9 +24,27 @@ pub struct MidnightEndpoints {
 /// The three NightMail servers of a network: the Mailbox API, the issuer and the relayer (it creates addresses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Servers {
-    pub mail_api: Option<&'static str>,
-    pub issuer: Option<&'static str>,
-    pub relayer: Option<&'static str>,
+    pub mail_api: Option<Server>,
+    pub issuer: Option<Server>,
+    pub relayer: Option<Server>,
+}
+
+/// Where one server is reached (`crate::transport::BaseUrl::with_clearnet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Server {
+    /// Its usual address: an onion address, only ever reached through Tor, or a literal loopback address (this
+    /// machine, the local test network).
+    pub address: &'static str,
+    /// Its public `https://` name, for an onion server: used only by a profile whose user chose to connect without
+    /// Tor this time, and never through Tor.
+    pub clearnet: Option<&'static str>,
+}
+
+impl Server {
+    /// A server with just its usual address.
+    pub const fn at(address: &'static str) -> Self {
+        Self { address, clearnet: None }
+    }
 }
 
 /// Fixed words the issuer accepts while there is no real captcha or card payment.
@@ -86,18 +105,38 @@ pub const LOCAL: NetworkSpec = NetworkSpec {
     issuer_receipt_key: None,
     mail_domain: Some("nightmail.local"),
     servers: Servers {
-        mail_api: Some("http://127.0.0.1:8787"),
-        issuer: Some("http://127.0.0.1:8788"),
-        relayer: Some("http://127.0.0.1:8789"),
+        mail_api: Some(Server::at("http://127.0.0.1:8787")),
+        issuer: Some(Server::at("http://127.0.0.1:8788")),
+        relayer: Some(Server::at("http://127.0.0.1:8789")),
     },
     issuer_tokens: DEMO_ISSUER_TOKENS,
     dev_overrides: true,
 };
 
+// PLACEHOLDERS: the preprod server's onion addresses are not known yet. Once its Tor container runs (5.S), the server
+// PC prints them with `docker exec nightmail-preprod-tor onion`: write the three `http://<56 characters>.onion` here
+// (the mail API's `correo`, the issuer's `emisor`, the relayer's `direcciones`), one line each, and remove this note.
+// Until then these are well-formed but made-up names that no onion service has, so a preprod profile reaches none of
+// its servers through Tor, as if they were down. Never a clearnet name in their place: through Tor it would leave by
+// an exit relay, and that server only answers on its LAN. The clearnet names ([`PREPROD_MAIL_API`] and the two next
+// to it) are only for a profile whose user chose to connect without Tor this time.
+pub const PLACEHOLDER_PREPROD_MAIL_API: &str = "http://placeholdernightmailpreprodmailapiaaaaaaaaaaaaaaaaaaaaaa.onion";
+pub const PLACEHOLDER_PREPROD_ISSUER: &str = "http://placeholdernightmailpreprodissueraaaaaaaaaaaaaaaaaaaaaaa.onion";
+pub const PLACEHOLDER_PREPROD_RELAYER: &str = "http://placeholdernightmailpreprodrelayeraaaaaaaaaaaaaaaaaaaaaa.onion";
+
+/// The preprod server's three services (`infra/preprod`): each by its onion address through Tor and by its clearnet
+/// name (Caddy, `infra/preprod/Caddyfile`) without Tor.
+pub const PREPROD_MAIL_API: Server =
+    Server { address: PLACEHOLDER_PREPROD_MAIL_API, clearnet: Some("https://correo.pruebas.nightmail-test.com") };
+pub const PREPROD_ISSUER: Server =
+    Server { address: PLACEHOLDER_PREPROD_ISSUER, clearnet: Some("https://emisor.pruebas.nightmail-test.com") };
+pub const PREPROD_RELAYER: Server =
+    Server { address: PLACEHOLDER_PREPROD_RELAYER, clearnet: Some("https://direcciones.pruebas.nightmail-test.com") };
+
 /// Midnight preprod through Blockfrost. Base addresses only: the Blockfrost key is added elsewhere and never stored
 /// here. The deployment and the servers are the preprod server's (`infra/preprod`): its registry and payment
 /// token (`.data/operator/preprod/contracts.json`), the fingerprint of its issuer's receipt key (if the server ever
-/// makes a new key, every app must be rebuilt) and the three names its Caddyfile serves.
+/// makes a new key, every app must be rebuilt) and its three onion addresses (placeholders for now, see above).
 pub const PREPROD: NetworkSpec = NetworkSpec {
     network: Network::Preprod,
     midnight: MidnightEndpoints {
@@ -115,9 +154,9 @@ pub const PREPROD: NetworkSpec = NetworkSpec {
     issuer_receipt_key: Some("sha256:b59b683d613f5f71f4004876d28e9a25af51ca17a2e8041aca0b08d2237d63b4"),
     mail_domain: Some("nightmail-test.com"),
     servers: Servers {
-        mail_api: Some("https://correo.pruebas.nightmail-test.com"),
-        issuer: Some("https://emisor.pruebas.nightmail-test.com"),
-        relayer: Some("https://direcciones.pruebas.nightmail-test.com"),
+        mail_api: Some(PREPROD_MAIL_API),
+        issuer: Some(PREPROD_ISSUER),
+        relayer: Some(PREPROD_RELAYER),
     },
     // Provisional: the same demo words as the local server, until the preprod server decides its own.
     issuer_tokens: DEMO_ISSUER_TOKENS,
@@ -226,7 +265,12 @@ mod tests {
         let servers = local.servers;
         assert_eq!(
             (servers.mail_api, servers.issuer, servers.relayer),
-            (Some("http://127.0.0.1:8787"), Some("http://127.0.0.1:8788"), Some("http://127.0.0.1:8789"))
+            (
+                Some(Server::at("http://127.0.0.1:8787")),
+                Some(Server::at("http://127.0.0.1:8788")),
+                Some(Server::at("http://127.0.0.1:8789"))
+            ),
+            "on this machine, with no other name"
         );
         assert_eq!((local.registry, local.issuer_receipt_key), (None, None), "each local deployment brings its own");
         assert_eq!(local.token, None, "the local token comes with its deployment (contracts.json)");
@@ -264,11 +308,46 @@ mod tests {
         );
         assert_eq!(preprod.mail_domain, Some("nightmail-test.com"));
         let servers = preprod.servers;
-        assert_eq!(servers.mail_api, Some("https://correo.pruebas.nightmail-test.com"), "the mailbox API");
-        assert_eq!(servers.issuer, Some("https://emisor.pruebas.nightmail-test.com"), "the issuer");
-        assert_eq!(servers.relayer, Some("https://direcciones.pruebas.nightmail-test.com"), "the relayer");
+        // Through Tor by their onion addresses; their clearnet names (as before Tor) only without Tor.
+        let server = |address, clearnet| Some(Server { address, clearnet: Some(clearnet) });
+        let mail_api = server(PLACEHOLDER_PREPROD_MAIL_API, "https://correo.pruebas.nightmail-test.com");
+        let issuer = server(PLACEHOLDER_PREPROD_ISSUER, "https://emisor.pruebas.nightmail-test.com");
+        let relayer = server(PLACEHOLDER_PREPROD_RELAYER, "https://direcciones.pruebas.nightmail-test.com");
+        assert_eq!(servers.mail_api, mail_api, "the mailbox API");
+        assert_eq!(servers.issuer, issuer, "the issuer");
+        assert_eq!(servers.relayer, relayer, "the relayer");
         let tokens = (preprod.issuer_tokens.captcha, preprod.issuer_tokens.card);
         assert_eq!(tokens, ("nightmail-demo-captcha", "tok_nightmail_demo"), "the preprod server keeps the demo words");
+    }
+
+    /// Every server outside this machine is an onion address: reached only through Tor, never by a name that could
+    /// leave through an exit relay. Its clearnet name, if any, is a public `https://` name (never an onion, never this
+    /// machine), only for the profiles that chose to go without Tor; a server on this machine has none.
+    #[test]
+    fn servers_off_this_machine_are_onion_addresses() {
+        for spec in NETWORKS {
+            let servers = spec.servers;
+            for server in [servers.mail_api, servers.issuer, servers.relayer].into_iter().flatten() {
+                let url = server.address;
+                let host = url::Url::parse(url).unwrap().host_str().unwrap().to_owned();
+                let local = crate::tor::is_loopback_url(url);
+                assert!(local || crate::transport::is_onion_host(&host), "{url}");
+                assert!(local || url.starts_with("http://"), "{url}: Tor already encrypts end to end");
+                assert!(!local || server.clearnet.is_none(), "{url}: this machine has no other name");
+                if let Some(clearnet) = server.clearnet {
+                    let parsed = url::Url::parse(clearnet).unwrap();
+                    assert_eq!(parsed.scheme(), "https", "{clearnet}");
+                    assert!(!crate::tor::is_loopback_url(clearnet), "{clearnet}");
+                    assert!(!parsed.host_str().unwrap().ends_with(".onion"), "{clearnet}");
+                }
+            }
+        }
+        assert!(
+            [PREPROD_MAIL_API, PREPROD_ISSUER, PREPROD_RELAYER].iter().all(|s| s.clearnet.is_some()),
+            "every preprod server can be reached without Tor by the user's choice"
+        );
+        let placeholders = [PLACEHOLDER_PREPROD_MAIL_API, PLACEHOLDER_PREPROD_ISSUER, PLACEHOLDER_PREPROD_RELAYER];
+        assert!(placeholders.iter().all(|url| url.contains("placeholder")), "easy to find and never mistaken");
     }
 
     #[test]
@@ -284,8 +363,9 @@ mod tests {
     fn written_values_are_valid() {
         for spec in NETWORKS {
             let servers = spec.servers;
-            for url in [servers.mail_api, servers.issuer, servers.relayer].into_iter().flatten() {
-                assert!(BaseUrl::parse(url).is_ok(), "{url}");
+            for server in [servers.mail_api, servers.issuer, servers.relayer].into_iter().flatten() {
+                assert!(BaseUrl::parse(server.address).is_ok(), "{server:?}");
+                assert!(BaseUrl::of(&server).is_ok(), "{server:?}");
             }
             let hex32 = |text: &str| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
             if let Some(registry) = spec.registry {

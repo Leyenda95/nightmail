@@ -25,7 +25,7 @@ open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 log = "0.4"
-tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt-multi-thread", "net"] }
 zeroize = "1.9.1"
 ts-rs = "12.0.1"
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
@@ -50,15 +50,37 @@ base64 = "0.23.1"
 # Password NFC normalisation before Argon2id.
 unicode-normalization = "0.1.26"
 # HTTP/1.1 only over rustls (`ring` provider: builds without cmake/NASM on all three platforms); no cookies,
-# environment proxies or decompression. Own ClientConfig (no resumption) with the platform verifier.
+# environment proxies or decompression. Own ClientConfig (no resumption). `socks`: through Tor by the local bridge
+# (`socks5h`, names resolved by Tor). Through Tor the certificates are checked against the roots bundled by
+# `webpki-roots` (update it with each release); the platform verifier only when the user goes without Tor, since its
+# revocation checks reach the network outside the app.
 # mail-parser 1.x needs rustc 1.98, so 0.11 is pinned (with `full_encoding` for CJK and other charsets).
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "socks"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 httpdate = "1.0.3"
 # mail-parser is built patched from vendor/ (depth and part limits; see [patch.crates-io] below).
 # Do not set `panic = "abort"` in any profile: it would defeat the parser's `catch_unwind` (src/mail/parser.rs).
 mail-parser = { version = "0.11.9", features = ["full_encoding"] }
 rustls-platform-verifier = "0.7.1"
+webpki-roots = "1.0.12"
+
+# Tor inside the app (`tor`): the arti client, pinned with "=" (arti publishes monthly and its 0.x APIs change between
+# versions; review it every ~3 months or on a security fix). Before changing it or rusqlite, `cargo tree -i
+# libsqlite3-sys` must still show a single version. Client side only: onion services
+# as a client, vanguards, compressed directory downloads and the onion-service proof of work (`hs-pow-full`, links the
+# LGPL crates equix and hashx). rustls with our `ring`, never native-tls (arti's default, hence no default features).
+arti-client = { version = "=0.49.0", default-features = false, features = [
+  "tokio",
+  "rustls",
+  "onion-service-client",
+  "vanguards",
+  "compression",
+  "hs-pow-full",
+] }
+# Names arti's runtime type (`PreferredRuntime`). Same version and TLS as arti-client.
+tor-rtcompat = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls"] }
+# `StreamExt` for arti's bootstrap events.
+futures = { version = "0.3", default-features = false, features = ["std"] }
 
 # Private profile directory permissions on Windows (DACL, see `fsutil`), the filter for the minimized window's move
 # (`minimized`) and the wipe of the copied recovery phrase from the clipboard (`clipboard_wipe`). 0.61 was already in
@@ -79,8 +101,8 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 tempfile = "3.27.0"
-# Fake HTTP server for tests (TcpListener).
-tokio = { version = "1", features = ["net"] }
+# Fake HTTP server for tests (TcpListener); a paused clock for tests of long waits (`start_paused`).
+tokio = { version = "1", features = ["net", "test-util"] }
 
 # Crypto and hashes optimised in debug too. Not enough for the 32 MiB envelope tests, because the hot code is
 # generic (AES-GCM, GHASH) and monomorphised inside our crate; the `nightmail-desktop` test profile below covers that.
@@ -103,6 +125,204 @@ opt-level = 3
 # Only for `cargo test`, not `tauri dev`. Sealing and opening the 32 MiB envelopes: 41 s at opt 0, 33 s at opt 1,
 # 2.3 s at opt 2.
 [profile.test.package.nightmail-desktop]
+opt-level = 2
+
+# Tor in debug builds too (the published exe is a debug build): arti and the crypto, compression and parsing crates it
+# brought in, at opt-level 2. Warm start of Tor 2.2 s -> 0.34 s; a clean build 38 s longer, daily rebuilds unchanged.
+# Cargo has no wildcard such as `tor-*` and `"*"` costs 4 more minutes per clean
+# build, hence the list. Generated: the packages arti added to Cargo.lock that are `arti-client`, `tor-*` or one of the
+# hot crates of the rehearsal; `name@version` where Cargo.lock has that name in more than one version (an unversioned
+# entry covers every version, and Cargo refuses two entries that match the same package); `aes` is already above.
+# Regenerate it on every arti update.
+[profile.dev.package."arti-client"]
+opt-level = 2
+[profile.dev.package."asn1-rs"]
+opt-level = 2
+[profile.dev.package."async-compression"]
+opt-level = 2
+[profile.dev.package."bitvec"]
+opt-level = 2
+[profile.dev.package."chacha20@0.10.2"]
+opt-level = 2
+[profile.dev.package."cipher@0.5.2"]
+opt-level = 2
+[profile.dev.package."cmov"]
+opt-level = 2
+[profile.dev.package."compression-codecs"]
+opt-level = 2
+[profile.dev.package."compression-core"]
+opt-level = 2
+[profile.dev.package."ctr@0.10.1"]
+opt-level = 2
+[profile.dev.package."ctutils"]
+opt-level = 2
+[profile.dev.package."curve25519-dalek@5.1.0"]
+opt-level = 2
+[profile.dev.package."data-encoding"]
+opt-level = 2
+[profile.dev.package."der@0.7.10"]
+opt-level = 2
+[profile.dev.package."der@0.8.3"]
+opt-level = 2
+[profile.dev.package."der-parser"]
+opt-level = 2
+[profile.dev.package."dynasmrt"]
+opt-level = 2
+[profile.dev.package."ed25519@3.0.0"]
+opt-level = 2
+[profile.dev.package."ed25519-dalek@3.0.0"]
+opt-level = 2
+[profile.dev.package."equix"]
+opt-level = 2
+[profile.dev.package."futures-rustls"]
+opt-level = 2
+[profile.dev.package."growable-bloom-filter"]
+opt-level = 2
+[profile.dev.package."hashx"]
+opt-level = 2
+[profile.dev.package."hkdf@0.13.0"]
+opt-level = 2
+[profile.dev.package."hmac@0.13.0"]
+opt-level = 2
+[profile.dev.package."imara-diff"]
+opt-level = 2
+[profile.dev.package."inout@0.2.6"]
+opt-level = 2
+[profile.dev.package."k12"]
+opt-level = 2
+[profile.dev.package."keccak"]
+opt-level = 2
+[profile.dev.package."liblzma"]
+opt-level = 2
+[profile.dev.package."liblzma-sys"]
+opt-level = 2
+[profile.dev.package."memmap2"]
+opt-level = 2
+[profile.dev.package."nom"]
+opt-level = 2
+[profile.dev.package."num-bigint"]
+opt-level = 2
+[profile.dev.package."num-bigint-dig"]
+opt-level = 2
+[profile.dev.package."num-integer"]
+opt-level = 2
+[profile.dev.package."polyval@0.7.3"]
+opt-level = 2
+[profile.dev.package."postage"]
+opt-level = 2
+[profile.dev.package."ppv-lite86"]
+opt-level = 2
+[profile.dev.package."rand@0.10.5"]
+opt-level = 2
+[profile.dev.package."rand@0.8.8"]
+opt-level = 2
+[profile.dev.package."rand_chacha@0.10.0"]
+opt-level = 2
+[profile.dev.package."rand_chacha@0.3.1"]
+opt-level = 2
+[profile.dev.package."rand_core@0.10.1"]
+opt-level = 2
+[profile.dev.package."rapidhash"]
+opt-level = 2
+[profile.dev.package."rsa"]
+opt-level = 2
+[profile.dev.package."rusqlite@0.42.0"]
+opt-level = 2
+[profile.dev.package."sha1"]
+opt-level = 2
+[profile.dev.package."sha3"]
+opt-level = 2
+[profile.dev.package."shake"]
+opt-level = 2
+[profile.dev.package."slotmap"]
+opt-level = 2
+[profile.dev.package."slotmap-careful"]
+opt-level = 2
+[profile.dev.package."tor-async-utils"]
+opt-level = 2
+[profile.dev.package."tor-basic-utils"]
+opt-level = 2
+[profile.dev.package."tor-bytes"]
+opt-level = 2
+[profile.dev.package."tor-cell"]
+opt-level = 2
+[profile.dev.package."tor-cert"]
+opt-level = 2
+[profile.dev.package."tor-chanmgr"]
+opt-level = 2
+[profile.dev.package."tor-checkable"]
+opt-level = 2
+[profile.dev.package."tor-circmgr"]
+opt-level = 2
+[profile.dev.package."tor-config"]
+opt-level = 2
+[profile.dev.package."tor-config-path"]
+opt-level = 2
+[profile.dev.package."tor-consdiff"]
+opt-level = 2
+[profile.dev.package."tor-dirclient"]
+opt-level = 2
+[profile.dev.package."tor-dircommon"]
+opt-level = 2
+[profile.dev.package."tor-dirmgr"]
+opt-level = 2
+[profile.dev.package."tor-error"]
+opt-level = 2
+[profile.dev.package."tor-general-addr"]
+opt-level = 2
+[profile.dev.package."tor-guardmgr"]
+opt-level = 2
+[profile.dev.package."tor-hsclient"]
+opt-level = 2
+[profile.dev.package."tor-hscrypto"]
+opt-level = 2
+[profile.dev.package."tor-hsservice"]
+opt-level = 2
+[profile.dev.package."tor-key-forge"]
+opt-level = 2
+[profile.dev.package."tor-keymgr"]
+opt-level = 2
+[profile.dev.package."tor-linkspec"]
+opt-level = 2
+[profile.dev.package."tor-llcrypto"]
+opt-level = 2
+[profile.dev.package."tor-log-ratelim"]
+opt-level = 2
+[profile.dev.package."tor-memquota"]
+opt-level = 2
+[profile.dev.package."tor-memquota-cost"]
+opt-level = 2
+[profile.dev.package."tor-netdir"]
+opt-level = 2
+[profile.dev.package."tor-netdoc"]
+opt-level = 2
+[profile.dev.package."tor-persist"]
+opt-level = 2
+[profile.dev.package."tor-proto"]
+opt-level = 2
+[profile.dev.package."tor-protover"]
+opt-level = 2
+[profile.dev.package."tor-relay-selection"]
+opt-level = 2
+[profile.dev.package."tor-rtcompat"]
+opt-level = 2
+[profile.dev.package."tor-socksproto"]
+opt-level = 2
+[profile.dev.package."tor-units"]
+opt-level = 2
+[profile.dev.package."universal-hash@0.6.1"]
+opt-level = 2
+[profile.dev.package."weak-table"]
+opt-level = 2
+[profile.dev.package."x25519-dalek@3.0.0"]
+opt-level = 2
+[profile.dev.package."xxhash-rust"]
+opt-level = 2
+[profile.dev.package."zstd"]
+opt-level = 2
+[profile.dev.package."zstd-safe"]
+opt-level = 2
+[profile.dev.package."zstd-sys"]
 opt-level = 2
 
 # mail-parser 0.11.9 with depth and part limits, and no parsing of encoded message/rfc822 parts

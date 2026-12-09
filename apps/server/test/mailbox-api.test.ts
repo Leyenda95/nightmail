@@ -40,7 +40,7 @@ async function apiWith(addresses: TestAddress[], options: { limits?: Partial<Api
   const clock = { ms: T0 * 1000 + 500 };
   const nonces = new MemoryNonceStore(options.startedAt ?? T0 - 10_000);
   const deps: ApiDeps = {
-    host: HOST, directory: new AddressDirectory(index), store, nonceStore: nonces, log: capturingLogger(logs), now: () => clock.ms,
+    hosts: () => [HOST], directory: new AddressDirectory(index), store, nonceStore: nonces, log: capturingLogger(logs), now: () => clock.ms,
     limits: { ...TEST_NEW_ADDRESS_WAIT, ...options.limits },
   };
   const server = createApiServer(options.override ? options.override(deps) : deps);
@@ -331,6 +331,41 @@ test('the signed host is the configured one: the Host header plays no part', asy
     assert.equal((await call(api, path, { ...signed(juan, path), Host: hostHeader })).status, 200, hostHeader);
   }
   assertUnauthorized(await call(api, path, { ...signed(juan, path, { host: 'evil.example' }), Host: 'evil.example' }), 'signed for the Host header');
+});
+
+const ONION = `${'a2'.repeat(28)}.onion`;
+const withOnion = (deps: ApiDeps): ApiDeps => ({ ...deps, hosts: () => [HOST, ONION] });
+
+test('with an onion address: a request signed for either host is accepted, any other host is not', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], { override: withOnion });
+  const path = listPath(juan);
+  assert.equal((await call(api, path, signed(juan, path))).status, 200, 'clearnet host');
+  assert.equal((await call(api, path, { ...signed(juan, path, { host: ONION }), Host: ONION })).status, 200, 'onion host');
+  assert.equal((await call(api, path, { ...signed(juan, path, { host: ONION }), Host: HOST })).status, 200, 'the Host header plays no part');
+  assertUnauthorized(await call(api, path, signed(juan, path, { host: `${'b3'.repeat(28)}.onion` })), 'another onion');
+  assertUnauthorized(await call(api, path, signed(juan, path, { host: `${ONION}:80` })), 'onion with a port: not the canonical host');
+  assertUnauthorized(await call(api, path, signed(juan, path, { host: ONION, secretKey: mailbox('otra').authSecretKey })), 'wrong key');
+});
+
+test('with an onion address: a nonce is used once whatever host it was signed for, and stale stays stale', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], { override: withOnion });
+  const path = listPath(juan);
+  const nonce = new Uint8Array(randomBytes(16));
+  assert.equal((await call(api, path, signed(juan, path, { host: ONION, nonce }))).status, 200);
+  assertUnauthorized(await call(api, path, signed(juan, path, { host: ONION, nonce })), 'replayed on the onion host');
+  assertUnauthorized(await call(api, path, signed(juan, path, { host: HOST, nonce })), 'same nonce, clearnet host');
+  assertUnauthorized(await call(api, path, signed(juan, path, { host: ONION, timestamp: T0 - 120 })), 'stale');
+  assert.ok(api.logs.some((line) => line.includes('unauthorized (replay)')), 'replay reported as such');
+  assert.ok(api.logs.some((line) => line.includes('unauthorized (stale)')), 'stale reported as such');
+});
+
+test('no configured host: every signed request is refused', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], { override: (deps) => ({ ...deps, hosts: () => [] }) });
+  const path = listPath(juan);
+  assertUnauthorized(await call(api, path, signed(juan, path)), 'no host');
 });
 
 test('a route that is not exactly one of the three is 404, signed or not, another method is 405', async () => {

@@ -213,6 +213,14 @@ impl AppState {
         self.profile.read().await
     }
 
+    /// What the UI is told about Tor, for the open profile (`crate::tor::Tor::view`): its network (`None`: it cannot
+    /// be read) and whether it goes without Tor by the user's choice.
+    pub async fn tor_view(&self, tor: &crate::tor::Tor) -> crate::tor::TorView {
+        let profile = self.profile().await;
+        let without_tor = profile.app.as_ref().is_ok_and(|core| core.without_tor());
+        tor.view(profile.network, without_tor)
+    }
+
     /// What keeps a wallet busy, in the open profile or in one finishing in the background ([`Parked`]), while the
     /// user has not chosen to close anyway: exit then waits for it and the UI asks.
     pub fn busy_kind(&self) -> Option<BusyKind> {
@@ -1086,6 +1094,13 @@ pub async fn available_networks() -> Reply<Vec<Network>> {
     Ok(crate::available_networks())
 }
 
+/// Where Tor is, and whether the open profile's traffic goes through it (`crate::tor`). Changes also arrive as
+/// `AppEvent::Tor`; this is for a screen that opens later.
+#[tauri::command]
+pub async fn tor_status(state: State<'_>, tor: tauri::State<'_, Arc<crate::tor::Tor>>) -> Reply<crate::tor::TorView> {
+    Ok(state.tor_view(&tor).await)
+}
+
 /// Names of all commands (the same ones `build.rs` declares for capabilities).
 #[cfg(test)]
 pub const COMMANDS: &[&str] = &[
@@ -1149,6 +1164,7 @@ pub const COMMANDS: &[&str] = &[
     "take_show_accounts",
     "available_networks",
     "confirm_exit",
+    "tor_status",
 ];
 
 #[cfg(test)]

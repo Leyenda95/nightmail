@@ -1,0 +1,169 @@
+#!/bin/sh
+# Onion services of the preprod server: addresses, checks and the keys. Inside the running tor container:
+#
+#   docker exec nightmail-preprod-tor onion            the three addresses and whether each answers through Tor
+#   docker exec nightmail-preprod-tor onion names      the three addresses only
+#   docker exec nightmail-preprod-tor onion keyhashes  SHA-256 of each secret key (actualizar.ps1 compares them)
+#   onion ready                                        healthcheck: tor runs, wrote the three addresses, and caddy's
+#                                                      three onion listeners answer on the shared loopback
+#
+# And in a throwaway container with the onion volume mounted (README, step 5 and "W8"):
+#
+#   onion export <folder>    copies the keys once into <folder>/onion-keys (C:\nightmail-secrets), with SHA256SUMS
+#   onion restore <folder>   puts the keys of an export (<folder> = the onion-keys folder) back in the volume, with
+#                            the tor container stopped
+#
+# The keys ARE the .onion addresses. They are a secret like the operator keys: they live in the volume, in the one
+# export in C:\nightmail-secrets and on the USB key backup, never in the daily backup (which keeps only the addresses
+# and the SHA-256 of each key). Operator-facing lines are in Spanish, like actualizar.ps1.
+NAMES='correo emisor direcciones'
+KEYS='/var/lib/tor/onion'
+NAMES_DIR='/onion-names'
+KEY_FILES='hs_ed25519_secret_key hs_ed25519_public_key hostname'
+
+# Request path of each service for the check, and the answers that prove it reached the right server: the mailbox
+# API's time, or the issuer's or relayer's own refusal of a GET (405, or 429 when its all-requests limit is used up).
+# Caddy answers 502 when the server is down.
+path_of() {
+  case "$1" in
+    correo) echo '/v1/time' ;;
+    emisor) echo '/v1/bono/status' ;;
+    direcciones) echo '/v1/relay/status' ;;
+  esac
+}
+answered() { # <name> <HTTP code>
+  case "$1:$2" in
+    correo:200) grep -Eq '^\{"time":[0-9]+\}$' /tmp/onion-body ;;
+    emisor:405 | emisor:429 | direcciones:405 | direcciones:429) true ;;
+    *) false ;;
+  esac
+}
+
+names() {
+  for name in $NAMES; do
+    if [ -s "$NAMES_DIR/$name" ]; then
+      printf '%-12s http://%s\n' "$name" "$(cat "$NAMES_DIR/$name")"
+    else
+      printf '%-12s (sin dirección todavía)\n' "$name"
+    fi
+  done
+}
+
+# Also fails when caddy's listeners are gone: a recreated caddy leaves this container in a dead network namespace
+# (compose restarts it with caddy, `restart: true`; otherwise the watch reports it unhealthy).
+ready() {
+  for name in $NAMES; do [ -s "$NAMES_DIR/$name" ] || exit 1; done
+  pgrep -x tor >/dev/null || exit 1
+  for port in 8081 8082 8083; do nc -z -w 3 127.0.0.1 "$port" || exit 1; done
+}
+
+check() {
+  failed=0
+  for name in $NAMES; do
+    if [ ! -s "$NAMES_DIR/$name" ]; then
+      printf '%-12s FALLO  todavía no tiene dirección (¿acaba de arrancar tor?)\n' "$name"
+      failed=1
+      continue
+    fi
+    host=$(cat "$NAMES_DIR/$name")
+    started=$(date +%s)
+    # socks5h: the name is resolved by tor, never by this container. 120 s: the first visit to an onion service that
+    # was published a moment ago can take long.
+    code=$(curl -sS -o /tmp/onion-body -w '%{http_code}' --max-time 120 --socks5-hostname 127.0.0.1:9050 \
+      "http://$host$(path_of "$name")" 2>/tmp/onion-error) || code=000
+    seconds=$(( $(date +%s) - started ))
+    if answered "$name" "$code"; then
+      printf '%-12s OK     http://%s  responde por Tor (%s s)\n' "$name" "$host" "$seconds"
+    else
+      why="HTTP $code"
+      [ "$code" = 000 ] && why=$(tr '\n' ' ' </tmp/onion-error)
+      printf '%-12s FALLO  http://%s  no responde por Tor (%s)\n' "$name" "$host" "$why"
+      failed=1
+    fi
+  done
+  rm -f /tmp/onion-body /tmp/onion-error
+  exit "$failed"
+}
+
+# `<sha256>  <name>` for each secret key in the volume (nothing for a service without keys yet).
+keyhashes() {
+  for name in $NAMES; do
+    [ -s "$KEYS/$name/hs_ed25519_secret_key" ] || continue
+    printf '%s  %s\n' "$(sha256sum "$KEYS/$name/hs_ed25519_secret_key" | cut -d' ' -f1)" "$name"
+  done
+}
+
+# Writes <folder>/onion-keys/<name>/<key files> and <folder>/onion-keys/SHA256SUMS. An export of the same keys is left
+# as it is; an export of other keys is never overwritten (the operator moves it away first).
+export_keys() {
+  set -e
+  to="$1/onion-keys"
+  [ -n "$1" ] && [ -d "$1" ] || { echo "No existe la carpeta '$1'." >&2; exit 1; }
+  for name in $NAMES; do
+    [ -s "$KEYS/$name/hs_ed25519_secret_key" ] || { echo "Todavía no hay clave para $name: arranque tor una vez antes." >&2; exit 1; }
+  done
+  if [ -e "$to" ]; then
+    if (cd "$to" && sha256sum -c -s SHA256SUMS 2>/dev/null) && same_keys "$to"; then
+      echo "Las claves ya estaban exportadas en $to y son las mismas. No se ha cambiado nada."
+      exit 0
+    fi
+    echo "Ya existe $to con otras claves. Muévala a otro sitio (no la borre) y vuelva a ejecutar esta orden." >&2
+    exit 1
+  fi
+  mkdir "$to.partial"
+  for name in $NAMES; do
+    mkdir "$to.partial/$name"
+    for file in $KEY_FILES; do cp "$KEYS/$name/$file" "$to.partial/$name/"; done
+  done
+  (cd "$to.partial" && for name in $NAMES; do for file in $KEY_FILES; do sha256sum "$name/$file"; done; done >SHA256SUMS)
+  mv "$to.partial" "$to"
+  echo "Claves exportadas en $to:"
+  for name in $NAMES; do printf '%-12s http://%s\n' "$name" "$(cat "$to/$name/hostname")"; done
+}
+
+# Do the secret keys in export <folder> equal the ones in the volume?
+same_keys() {
+  for name in $NAMES; do
+    cmp -s "$1/$name/hs_ed25519_secret_key" "$KEYS/$name/hs_ed25519_secret_key" || return 1
+  done
+}
+
+# Copies an export (<folder>/<name>/, written by `onion export`) over the keys in the volume after checking it against
+# its SHA256SUMS. The keys there now are moved aside, never deleted.
+restore() {
+  set -e
+  from="$1"
+  [ -n "$from" ] && [ -f "$from/SHA256SUMS" ] || { echo "No hay una exportación de claves (SHA256SUMS) en '$from'." >&2; exit 1; }
+  [ "$(id -u)" = 0 ] || { echo 'Hay que ejecutarlo con --user root.' >&2; exit 1; }
+  if pgrep -x tor >/dev/null; then echo 'tor está en marcha en este contenedor: use un contenedor aparte.' >&2; exit 1; fi
+  (cd "$from" && sha256sum -c SHA256SUMS)
+  for name in $NAMES; do
+    [ -s "$from/$name/hs_ed25519_secret_key" ] || { echo "Falta la clave de $name en la exportación." >&2; exit 1; }
+  done
+  aside="/var/lib/tor/aside-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$KEYS"
+  if [ -n "$(ls -A "$KEYS")" ]; then
+    mkdir -m 700 "$aside"
+    mv "$KEYS"/* "$aside"/
+    echo "Las claves que había quedan apartadas en $aside"
+  fi
+  for name in $NAMES; do
+    mkdir "$KEYS/$name"
+    for file in $KEY_FILES; do cp "$from/$name/$file" "$KEYS/$name/"; done
+  done
+  chown -R tor:tor /var/lib/tor
+  chmod 700 /var/lib/tor "$KEYS" "$KEYS"/*
+  chmod 600 "$KEYS"/*/*
+  for name in $NAMES; do printf '%-12s http://%s\n' "$name" "$(cat "$KEYS/$name/hostname")"; done
+  echo 'Claves restauradas. Arranque tor con: docker compose up -d tor'
+}
+
+case "${1:-check}" in
+  check) check ;;
+  names) names ;;
+  ready) ready ;;
+  keyhashes) keyhashes ;;
+  export) export_keys "$2" ;;
+  restore) restore "$2" ;;
+  *) echo 'uso: onion [check | names | ready | keyhashes | export <carpeta> | restore <carpeta>]' >&2; exit 2 ;;
+esac

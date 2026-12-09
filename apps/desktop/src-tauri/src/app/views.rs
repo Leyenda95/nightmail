@@ -645,6 +645,8 @@ pub enum AppEvent {
     /// That background sync finished well: the balance it read, shown without pressing a button. Sent before
     /// `WalletBackgroundSyncEnded`, and not when it failed.
     WalletBackgroundSynced { wallet: WalletView },
+    /// Tor changed (connecting, ready, failed, stopped): the whole view, as the `tor_status` command gives it.
+    Tor { tor: crate::tor::TorView },
 }
 
 #[cfg(test)]

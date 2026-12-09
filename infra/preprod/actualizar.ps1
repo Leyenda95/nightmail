@@ -6,13 +6,18 @@
 #
 # The folder this script is in is the source. It copies images.tar, docker-compose.yml, Caddyfile, README.md,
 # COMMIT.txt, this script and the watch scripts into the server folder (default C:\nightmail-preprod), loads the
-# images and starts proof-server, payer, caddy and then server. It never touches .env, C:\nightmail-secrets, the
+# images and starts proof-server, payer, caddy, tor and then server. At the end it checks the HTTPS name and the
+# three .onion addresses through Tor, and prints the addresses. It never touches .env, C:\nightmail-secrets, the
 # volumes (no `down -v`) or any container outside this compose project. Running it is the operator's explicit action
 # to start the payer and the server: nothing here runs on its own.
 param(
   [string]$Target = 'C:\nightmail-preprod',
   [int]$PayerTimeoutMin = 15,
   [int]$ServerTimeoutMin = 10,
+  # A newly started tor needs a minute or two before its addresses are published.
+  [int]$OnionTimeoutMin = 6,
+  # Where `onion export` puts the onion keys (README step 5). Only read here, to remind when they are not there yet.
+  [string]$OnionKeysFolder = 'C:\nightmail-secrets\onion-keys',
   [string]$MailboxUrl = 'https://correo.pruebas.nightmail-test.com/v1/time',
   [string]$ProofServerUrl = 'http://127.0.0.1:6300/version'
 )
@@ -23,6 +28,7 @@ $Target = [IO.Path]::GetFullPath($Target).TrimEnd('\')
 $SameFolder = [string]::Equals([IO.Path]::GetFullPath($Source).TrimEnd('\'), $Target, [StringComparison]::OrdinalIgnoreCase)
 $PayerContainer = 'nightmail-preprod-payer'
 $ServerContainer = 'nightmail-preprod-server'
+$TorContainer = 'nightmail-preprod-tor'
 $WatchTask = 'NightMail vigilancia'
 
 $results = New-Object System.Collections.ArrayList
@@ -185,6 +191,13 @@ $precheckOk = $upCode -eq 0
 Add-Result 'Comprobación previa (precheck)' $precheckOk
 if (-not $precheckOk) { Stop-Update 'No se han podido arrancar el generador de pruebas, el pagador y caddy. Los mensajes de arriba dicen qué ocurre. Si ha fallado la comprobación previa, el pagador no se ha arrancado.' }
 
+# 6b. tor, always recreated: it lives in caddy's network namespace, which changes when caddy is recreated. Its keys
+# stay in their volume, so the addresses do not change. The server does not need it (it runs on its HTTPS name and
+# takes the onion address once tor writes it), so a failure is reported and the update goes on.
+Write-Step 'Arrancando tor (direcciones .onion)'
+$torOk = (Invoke-DockerVisible @('compose', 'up', '-d', '--force-recreate', 'tor')) -eq 0
+Add-Result 'tor arrancado' $torOk $(if ($torOk) { '' } else { "vea por qué con  docker compose logs --tail 50 tor  en $Target" })
+
 # 7. Wait for the payer to be healthy.
 Write-Step "Esperando a que el pagador esté listo (como mucho $PayerTimeoutMin minutos)"
 $deadline = (Get-Date).AddMinutes($PayerTimeoutMin)
@@ -252,6 +265,19 @@ function Test-Url([string]$Name, [string]$Url, [string]$Expect) {
 Test-Url 'Buzones por HTTPS' $MailboxUrl '^\{"time":\d+\}$'
 Test-Url 'Generador de pruebas (proof server)' $ProofServerUrl '\S'
 
+# The three .onion addresses through Tor, from inside the tor container (`onion check`: exit 0 when all three answer).
+# Retried until $OnionTimeoutMin: a newly started tor publishes its addresses after a minute or two.
+Write-Step "Comprobando las direcciones .onion por Tor (como mucho $OnionTimeoutMin minutos)"
+$deadline = (Get-Date).AddMinutes($(if ($torOk) { $OnionTimeoutMin } else { 0 }))
+while ($true) {
+  $onion = Invoke-DockerCapture @('exec', $TorContainer, 'onion', 'check') 400
+  if ($onion.Code -eq 0 -or (Get-Date) -gt $deadline) { break }
+  Write-Host 'Todavía no responden todas. Nuevo intento en 20 segundos.'
+  Start-Sleep -Seconds 20
+}
+Write-Host ($onion.Out + $onion.Err).Trim()
+Add-Result 'Direcciones .onion por Tor' ($onion.Code -eq 0) $(if ($onion.Code -eq 0) { 'las tres responden' } else { "vea arriba, o más tarde con  docker exec $TorContainer onion" })
+
 # 10. Watch back on.
 if ($CreatedPause) {
   Remove-Item -LiteralPath $PauseFile -ErrorAction SilentlyContinue
@@ -264,6 +290,30 @@ if (-not $watchInstalled) {
 }
 
 Show-Summary
+$names = Invoke-DockerCapture @('exec', $TorContainer, 'onion', 'names')
+if ($names.Code -eq 0) {
+  Write-Host 'Direcciones .onion del servidor (se leen de nuevo en cualquier momento con  docker exec nightmail-preprod-tor onion):' -ForegroundColor Cyan
+  Write-Host $names.Out.Trim()
+  Write-Host ''
+}
+# The onion keys must be exported once (and again whenever they change): compare each secret key in the volume with
+# the export in the secrets folder. Only a reminder, never a failure: the export is done by hand.
+$keyHashes = Invoke-DockerCapture @('exec', $TorContainer, 'onion', 'keyhashes')
+if ($keyHashes.Code -eq 0 -and $keyHashes.Out.Trim()) {
+  $exported = $true
+  foreach ($line in ($keyHashes.Out.Trim() -split "`r?`n")) {
+    $hash, $service = $line -split '\s+', 2
+    $file = Join-Path $OnionKeysFolder "$service\hs_ed25519_secret_key"
+    $ok = $false
+    try { $ok = (Test-Path -LiteralPath $file) -and ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $hash.ToUpperInvariant()) } catch { }
+    if (-not $ok) { $exported = $false }
+  }
+  if (-not $exported) {
+    Write-Host "Las claves de las direcciones .onion no están copiadas en $OnionKeysFolder. Cópielas con esta orden y después guarde esa carpeta en el USB de claves (README, paso 5):" -ForegroundColor Yellow
+    Write-Host '  docker run --rm --network none --user root -v nightmail-preprod-onion:/var/lib/tor:ro -v "C:\nightmail-secrets:/dst" --entrypoint onion nightmail-tor:preprod export /dst'
+    Write-Host ''
+  }
+}
 if ($results | Where-Object { $_.Resultado -ne 'OK' }) {
   Write-Host 'La actualización ha terminado con algún fallo. Revise las líneas marcadas FALLO.' -ForegroundColor Red
   exit 1

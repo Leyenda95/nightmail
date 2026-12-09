@@ -45,6 +45,9 @@ mod rpc;
 #[allow(dead_code)]
 mod store;
 mod supervisor;
+// The parts for the HTTP client, the sidecar and the "without Tor" button are not wired yet.
+#[allow(dead_code)]
+mod tor;
 mod transport;
 
 use std::path::PathBuf;
@@ -58,6 +61,7 @@ use instance::ProfileLock;
 use orchestrator::BusyKind;
 use protocol::{InitializeParams, Network};
 use supervisor::{SidecarConfig, SidecarSupervisor};
+use tor::Tor;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 /// Name of the single core-to-UI event (payload: `AppEvent`).
@@ -151,12 +155,16 @@ fn build_app(
         log::error!("[app] could not take the profile {}: {e:?}", profile.display());
         e.core_error()
     })?;
+    let circuits = profile.display().to_string();
     let env = |name: &str| std::env::var(name).ok();
     let config = app::AppConfig::new(network, profile, env, dev::deployment_file(network).as_deref()).map_err(|e| {
         log::error!("[app] incomplete configuration for {}: {e:?}", network.id());
         CoreError::BadConfig
     })?;
-    let transport = Arc::new(Transport::direct(&TransportConfig::default()).map_err(|_| CoreError::BadConfig)?);
+    // Through the app's Tor (started in `setup` before any profile opens), with this profile's own circuits.
+    let tor = Arc::clone(&*handle.state::<Arc<Tor>>());
+    let transport = Transport::tor(tor, &circuits, TransportConfig::TOR);
+    let transport = Arc::new(transport.map_err(|_| CoreError::BadConfig)?);
     let handle = handle.clone();
     let sink: EventSink = Arc::new(move |event| {
         let _ = handle.emit(EVENT, event);
@@ -316,6 +324,23 @@ fn log_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
+/// Sends every change of Tor's state to the UI (`AppEvent::Tor`), with what concerns the profile open at that moment.
+fn forward_tor_states(handle: &AppHandle, tor: &Arc<Tor>) {
+    let (handle, tor) = (handle.clone(), Arc::clone(tor));
+    let mut states = tor.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            states.borrow_and_update();
+            let view = handle.state::<AppState>().tor_view(&tor).await;
+            let stopped = view.status == tor::TorState::Stopped;
+            let _ = handle.emit(EVENT, AppEvent::Tor { tor: view });
+            if stopped || states.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
 /// Log file size before it rotates, and how many rotated files are kept: about 25 MB at most in all.
 const LOG_FILE_BYTES: u128 = 5_000_000;
 const LOG_FILES_KEPT: usize = 4;
@@ -329,12 +354,21 @@ pub fn run() {
             if cfg!(debug_assertions) {
                 app.handle().plugin(log_plugin())?;
             }
+            // Tor starts with the app, for every profile, and stops with it (`RunEvent::Exit`). Before the first
+            // profile opens, so the profile can find it (`handle.state::<Arc<Tor>>()`).
+            let tor = match app.path().app_data_dir() {
+                Ok(dir) => tauri::async_runtime::block_on(Tor::start(dir.join(tor::TOR_DIR))),
+                Err(e) => Tor::unavailable(&format!("no app data folder: {e}")),
+            };
+            app.manage(Arc::clone(&tor));
             // Another account opens in this same window later (`commands::switch_account`), never by restarting.
             let (profile, show_accounts) = open_profile(app.handle(), profile_root(app), LOCK_WAIT);
             // On a cold start the profile list always goes first when there is a profile to choose. Only here: opening
             // another profile from the list in this window lands on its front screen.
             let show_accounts = show_accounts || profile.accounts.as_ref().is_some_and(Accounts::list_first_at_startup);
             app.manage(AppState::new(profile, show_accounts));
+            // Needs `AppState` (the open profile's network).
+            forward_tor_states(app.handle(), &tor);
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 minimized::install(&window);
@@ -413,6 +447,7 @@ pub fn run() {
             commands::take_show_accounts,
             commands::available_networks,
             commands::confirm_exit,
+            commands::tor_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NightMail");
@@ -431,6 +466,8 @@ pub fn run() {
             clipboard_wipe::wipe_at_exit();
             let state = handle.state::<AppState>();
             tauri::async_runtime::block_on(state.shutdown());
+            // Last: what the profiles finished above may still have needed it.
+            handle.state::<Arc<Tor>>().shutdown();
         }
         _ => {}
     });

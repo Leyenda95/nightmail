@@ -8,6 +8,7 @@ import type { OrchError } from './bindings/OrchError.ts';
 import type { Progress } from './bindings/Progress.ts';
 import type { RecoveryReport } from './bindings/RecoveryReport.ts';
 import type { ResumeReport } from './bindings/ResumeReport.ts';
+import type { TorView } from './bindings/TorView.ts';
 import type { WalletView } from './bindings/WalletView.ts';
 import { afterSync } from './newMail.ts';
 import { IDLE_PASS, nextPass, withoutResume, type PassStep, type ResumePass } from './pending.ts';
@@ -38,6 +39,8 @@ export interface CoreState {
   exitAsk: BusyKind | null;
   /** New messages that arrived in the session, without backlog (`newMail.ts`): the new-mail notice comes from here. */
   mailArrived: number;
+  /** Where Tor is, from its last `tor` event (`null`: none heard yet; `api.torStatus` reads it). Not shown yet. */
+  tor: TorView | null;
 }
 
 export interface CoreEvents extends CoreState {
@@ -67,6 +70,7 @@ export const INITIAL: CoreState = {
   exitDeferred: false,
   exitAsk: null,
   mailArrived: 0,
+  tor: null,
 };
 
 const step = (state: CoreState, s: PassStep): CoreState => ({ ...state, resumePass: nextPass(state.resumePass, s) });
@@ -100,6 +104,8 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
     case 'addressesChanged':
       // They re-read the inbox and the plan, as with a sync round.
       return { ...state, syncTick: state.syncTick + 1 };
+    case 'tor':
+      return { ...state, tor: ev.tor };
   }
 }
 

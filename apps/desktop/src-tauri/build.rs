@@ -122,6 +122,7 @@ fn main() {
         "take_show_accounts",
         "available_networks",
         "confirm_exit",
+        "tor_status",
     ];
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("failed to run tauri-build");

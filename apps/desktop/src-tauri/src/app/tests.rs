@@ -131,7 +131,8 @@ async fn a_preprod_profile_opens_again_once_its_contract_is_published() {
     let none_db = dir.path().join("networks/preprod/none/mail.db");
     assert!(none_db.is_file());
 
-    let servers = Servers { mail_api: Some(CLOSED), issuer: Some(CLOSED), relayer: Some(CLOSED) };
+    let closed = Some(crate::network::Server::at(CLOSED));
+    let servers = Servers { mail_api: closed, issuer: closed, relayer: closed };
     let filled = NetworkSpec { servers, ..config::tests::FILLED };
     let published = AppConfig::from_spec(&filled, dir.path().to_path_buf(), |_| None, None).unwrap();
     let contract = published.contract.clone().expect("the record has its contract");

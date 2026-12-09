@@ -11,6 +11,9 @@
 #   server        mail server: mailbox API (8787), issuer (8788), relayer (8789). Not published: only through caddy.
 #                 Its SMTP port (2525) is not published either: no mail from outside.
 #   caddy         HTTPS on port 443 with Let's Encrypt certificates by the Cloudflare DNS challenge (Caddyfile).
+#   tor           C tor publishing three onion services (tor/torrc), the same three servers as the HTTPS names, through
+#                 caddy. Shares caddy's network namespace; nothing published. The way the app reaches the server over
+#                 Tor. Addresses: `docker exec nightmail-preprod-tor onion`.
 #
 # Every setting comes from infra/preprod/.env (copy of .env.example). Secrets are never in this folder: the
 # Blockfrost key file and the Cloudflare token file are mounted read-only from the paths given in .env.
@@ -26,6 +29,9 @@
 #   nightmail-preprod-server    mail server database (mailboxes, address index)
 #   nightmail-preprod-zk-params proof server parameters (downloaded once)
 #   nightmail-preprod-caddy     certificates and the ACME account
+#   nightmail-preprod-onion     tor state and the onion service keys (the keys ARE the .onion addresses: exported once
+#                               to C:\nightmail-secrets and the USB key backup, put back with README "W8")
+#   nightmail-preprod-onion-names  the three onion addresses (public, no key), written by tor, read by the server
 
 name: nightmail-preprod
 
@@ -120,11 +126,16 @@ services:
     volumes:
       - operator:/app/.data/operator
       - server:/app/.data/server
+      # The onion addresses written by tor (no key), read-only.
+      - onion-names:/run/nightmail-onion:ro
     environment:
       <<: *environment
       NIGHTMAIL_MAIL_DOMAIN: ${NIGHTMAIL_MAIL_DOMAIN:?set NIGHTMAIL_MAIL_DOMAIN in infra/preprod/.env}
       # The origin the app uses for the mailbox API: its host is the one signed requests carry.
       NIGHTMAIL_API_URL: https://correo.${PREPROD_BASE_DOMAIN:?set PREPROD_BASE_DOMAIN in infra/preprod/.env}
+      # The mailbox API's onion address: requests signed for http://<it> are accepted too. Not required: without the
+      # file (tor not started) the server runs on its HTTPS name and reads the file again every minute.
+      NIGHTMAIL_API_ONION_HOSTNAME_FILE: /run/nightmail-onion/correo
       # Every interface inside the container; nothing is published, only caddy reaches it.
       NIGHTMAIL_LISTEN_HOST: 0.0.0.0
       # caddy sits in front of the three servers: the client address is the last X-Forwarded-For entry.
@@ -175,6 +186,36 @@ services:
       - '443:443'
     restart: 'no'
 
+  tor:
+    image: ${TOR_IMAGE:-nightmail-tor:preprod}
+    pull_policy: never
+    container_name: nightmail-preprod-tor
+    logging: *logging
+    # caddy's network namespace: tor's 127.0.0.1 is caddy's loopback, where caddy listens for the onion services
+    # (Caddyfile, ports 8081-8083, bound to 127.0.0.1). tor needs IP addresses for its targets, and this way the
+    # target never changes. A recreated caddy needs tor recreated too (`up -d --force-recreate caddy tor`).
+    # `restart: true` makes `docker compose restart caddy` restart tor as well; a caddy recreated alone leaves tor
+    # behind, and then `onion ready` fails, so the container turns unhealthy and the watch alerts.
+    network_mode: service:caddy
+    depends_on:
+      caddy:
+        condition: service_started
+        restart: true
+    volumes:
+      - onion:/var/lib/tor
+      - onion-names:/onion-names
+    # Never started again on its own, like the rest.
+    restart: 'no'
+    healthcheck:
+      # tor runs, has written the three addresses and reaches caddy's three listeners. Whether they answer through
+      # Tor: `onion check` (actualizar.ps1).
+      test: ['CMD', 'onion', 'ready']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+      start_interval: 2s
+
 secrets:
   blockfrost:
     file: ${BLOCKFROST_ENV_FILE:?set BLOCKFROST_ENV_FILE in infra/preprod/.env}
@@ -190,3 +231,7 @@ volumes:
     name: nightmail-preprod-zk-params
   caddy:
     name: nightmail-preprod-caddy
+  onion:
+    name: nightmail-preprod-onion
+  onion-names:
+    name: nightmail-preprod-onion-names

@@ -44,7 +44,7 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   const logs: string[] = [];
   const clock = { ms: (T0 + 1234) * 1000 };
   const deps: ApiDeps = {
-    host: HOST, directory: new AddressDirectory(index), store, nonceStore: new MemoryNonceStore(T0 - 10_000), log: capturingLogger(logs),
+    hosts: () => [HOST], directory: new AddressDirectory(index), store, nonceStore: new MemoryNonceStore(T0 - 10_000), log: capturingLogger(logs),
     now: () => clock.ms,
     ...(options.limits && { deliverLimits: options.limits }),
     ...(options.healthy && { directoryHealthy: options.healthy }),

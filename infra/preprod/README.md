@@ -9,9 +9,13 @@ Let's Encrypt certificates. Nothing is opened on the router: only devices on the
 | `https://correo.pruebas.nightmail-test.com` | mailbox API | server:8787 |
 | `https://emisor.pruebas.nightmail-test.com` | issuer (bonos) | server:8788 |
 | `https://direcciones.pruebas.nightmail-test.com` | relayer (address creation) | server:8789 |
+| `http://<56 letters>.onion` (three addresses: correo, emisor, direcciones) | the same three servers, through Tor | tor -> caddy -> server |
 
-Containers: `proof-server`, `precheck` (one-shot), `payer`, `server`, `caddy`. Only caddy is published to the local
-network (port 443). The proof server is published on this PC's loopback only (127.0.0.1:6300, never the local
+The three .onion addresses are created by tor on its first start and kept in its volume. Read them with
+`docker exec nightmail-preprod-tor onion` (it also checks that each one answers through Tor).
+
+Containers: `proof-server`, `precheck` (one-shot), `payer`, `server`, `caddy`, `tor`. Only caddy is published to the
+local network (port 443). tor publishes the onion services through the Tor network and opens no port here. The proof server is published on this PC's loopback only (127.0.0.1:6300, never the local
 network), so that the NightMail app on the Server PC itself reuses it instead of starting a second one next to the
 payer. Details in `docker-compose.yml`.
 
@@ -41,11 +45,12 @@ cd ~/nightmail
 git status --short            # should print nothing: the images are built from this commit
 docker build -f infra/backend/Dockerfile -t nightmail-backend:preprod .
 docker build -t nightmail-caddy:preprod infra/preprod/caddy
+docker build -t nightmail-tor:preprod infra/preprod/tor
 docker pull midnightntwrk/proof-server:9.0.2    # only if the image is not already present (docker image ls)
 # Must print sha256:787ef99db4b4706eb14d94ad389ca45f1c09bcdf740afecb01899bfbda63dc64 (the proof server already used on preprod)
 docker image inspect midnightntwrk/proof-server:9.0.2 --format '{{join .RepoDigests " "}}'
 mkdir -p /mnt/d/nightmail-preprod
-docker save -o /mnt/d/nightmail-preprod/images.tar nightmail-backend:preprod nightmail-caddy:preprod midnightntwrk/proof-server:9.0.2
+docker save -o /mnt/d/nightmail-preprod/images.tar nightmail-backend:preprod nightmail-caddy:preprod nightmail-tor:preprod midnightntwrk/proof-server:9.0.2
 git rev-parse --short HEAD > /mnt/d/nightmail-preprod/COMMIT.txt   # the code inside the images
 cp infra/preprod/docker-compose.yml infra/preprod/Caddyfile infra/preprod/.env.example infra/preprod/README.md infra/preprod/actualizar.ps1 /mnt/d/nightmail-preprod/
 mkdir -p /mnt/d/nightmail-preprod/watch
@@ -61,10 +66,10 @@ secret.
 
    ```powershell
    docker load -i C:\nightmail-preprod\images.tar
-   docker image inspect nightmail-backend:preprod nightmail-caddy:preprod midnightntwrk/proof-server:9.0.2 --format "{{.Id}}"
+   docker image inspect nightmail-backend:preprod nightmail-caddy:preprod nightmail-tor:preprod midnightntwrk/proof-server:9.0.2 --format "{{.Id}}"
    ```
 
-   The last command must print three lines and no error. The compose file never downloads images (`pull_policy:
+   The last command must print four lines and no error. The compose file never downloads images (`pull_policy:
    never`): a missing image stops it with an error instead.
 
 2. Secrets folder, outside the repository and readable only by your Windows user:
@@ -186,7 +191,7 @@ caddy:
 
 ```powershell
 cd C:\nightmail-preprod
-docker compose up -d proof-server payer caddy
+docker compose up -d proof-server payer caddy tor
 docker compose logs precheck
 docker compose logs -f payer
 ```
@@ -208,7 +213,8 @@ docker compose ps
 (Run before the payer is healthy, `up -d server` waits for it, as long as the payer's catch-up takes.)
 
 Done when, from another device of the local network, `https://correo.pruebas.nightmail-test.com/v1/time` answers a
-number with a valid padlock.
+number with a valid padlock, and `docker exec nightmail-preprod-tor onion` prints OK for the three .onion addresses
+(a minute or two after tor starts).
 
 The issuer's receipt key is created on the first start. The app's preprod network needs its fingerprint:
 
@@ -218,6 +224,17 @@ docker compose exec server node infra/backend/receipt-key.mjs
 
 Right after this first start, copy that receipt key once to the offline key backup: "Watch and backups", W6.
 
+The keys of the three .onion addresses are created on tor's first start. They ARE the addresses: copy them once to
+the secrets folder, then to the USB key backup, like the operator keys (the daily backup never holds them):
+
+```powershell
+docker run --rm --network none --user root -v nightmail-preprod-onion:/var/lib/tor:ro -v "C:\nightmail-secrets:/dst" --entrypoint onion nightmail-tor:preprod export /dst
+Copy-Item -Recurse C:\nightmail-secrets\onion-keys E:\
+```
+
+`E:` is the USB key backup (change the letter). The first command prints the three addresses. It never overwrites an
+earlier export with other keys. `actualizar.ps1` reminds you while the keys in the volume are not the exported ones.
+
 ## Every day
 
 ```powershell
@@ -225,8 +242,9 @@ cd C:\nightmail-preprod
 docker compose ps                               # state
 docker compose logs --tail 100 server           # last lines of a container
 docker compose stop                             # stop (the payer saves its wallet first)
-docker compose up -d proof-server payer caddy   # start again: the payer first,
-docker compose up -d server                     # then the server, once the payer is healthy
+docker compose up -d proof-server payer caddy tor   # start again: the payer first,
+docker compose up -d server                         # then the server, once the payer is healthy
+docker exec nightmail-preprod-tor onion             # the .onion addresses, and whether they answer through Tor
 ```
 
 **Never `docker compose down -v`**: it deletes the volumes, the operator keys included.
@@ -250,8 +268,8 @@ powershell -ExecutionPolicy Bypass -File C:\paquete\actualizar.ps1
 ```
 
 It pauses the watch, stops the server, copies the new files into `C:\nightmail-preprod` (never `.env` or
-`C:\nightmail-secrets`), loads the images, starts the payer and then the server, checks both addresses and prints
-OK or FALLO for each step. The precheck runs again on every start and refuses an image whose contracts are not the
+`C:\nightmail-secrets`), loads the images, starts the payer, tor and then the server, checks the HTTPS name and the
+three .onion addresses through Tor, prints OK or FALLO for each step and, at the end, the .onion addresses. The precheck runs again on every start and refuses an image whose contracts are not the
 deployed ones.
 
 Changed `Caddyfile`: copy the new file over `C:\nightmail-preprod\Caddyfile` (compose mounts it from that folder, it
@@ -260,9 +278,13 @@ certificates stay in their volume:
 
 ```powershell
 cd C:\nightmail-preprod
-docker compose up -d --force-recreate caddy
+docker compose up -d --force-recreate caddy tor
 docker compose logs --tail 30 caddy
 ```
+
+tor shares caddy's network, so whenever caddy is recreated, tor must be recreated with it (as above;
+`docker compose restart caddy` restarts tor by itself). If tor is left behind, its healthcheck fails and the watch alerts. Its
+keys stay in their volume: the .onion addresses do not change.
 
 ## Watch and backups (Server PC)
 
@@ -276,8 +298,11 @@ Two scheduled tasks of Windows, for your user, in the folder `C:\nightmail-prepr
 - **NightMail copia** (`backup.ps1`): every day at 04:00 (or as soon as the PC is on, if it was off) it copies the
   mailboxes and the address index, the issuer's database and the small payer and contract files into the backup
   folder, one folder per day, and keeps the newest 14. It copies the daily snapshots the server writes itself (at
-  every start and every 24 h), so the server is never stopped for it. It never copies the wallet seed, the keys or the
-  wallet state (those are backed up elsewhere, step 4).
+  every start and every 24 h), so the server is never stopped for it. It never copies the wallet seed, the operator
+  keys, the onion keys or the wallet state (those are backed up elsewhere, step 4 and step 5). Of the onion services it
+  keeps only the three addresses and a fingerprint (SHA-256) of each key: once tor runs, the day is an ERROR (and the
+  watch alerts) if the onion volume is missing or a key differs from the previous day's (keys lost and recreated, so
+  the app no longer reaches the server by Tor; W8 brings them back).
 
 ### W1. Keep the PC awake (PowerShell as administrator, plugged in)
 
@@ -451,6 +476,25 @@ docker run --rm --network none --user root -v nightmail-restore-test:/v --entryp
 docker volume rm nightmail-restore-test
 ```
 
+### W8. Restore the .onion addresses from the key export (by hand)
+
+Only if the volume `nightmail-preprod-onion` is lost or its keys changed (a new PC, a deleted volume, a backup ERROR
+about the onion keys). Without this step the app would need an update with new addresses. `$K` is the export of step 5:
+`C:\nightmail-secrets\onion-keys`, or the copy on the USB key backup (`E:\onion-keys`):
+
+```powershell
+cd C:\nightmail-preprod
+docker compose stop tor
+$K = 'C:\nightmail-secrets\onion-keys'
+docker run --rm --network none --user root -v nightmail-preprod-onion:/var/lib/tor -v "${K}:/k:ro" --entrypoint onion nightmail-tor:preprod restore /k
+docker compose up -d tor
+```
+
+The `restore` command checks the export against its `SHA256SUMS` (every line must end with `OK`), sets aside the keys
+that were there (never deleted, in `aside-<date and time>` inside the volume) and prints the three addresses, which
+must be the usual ones (the daily backups have them in `onion\<name>\hostname`). The server takes the address again
+by itself within a minute.
+
 ## Limits
 
 Docker Desktop may show every device of the local network to the containers with one same address. The per-address
@@ -461,3 +505,6 @@ limits are then shared by all testers together:
 - Issuer: 3 free plans and 3 paid plans per address per hour (counted apart). These limits have no setting.
 - Mailbox API: its per-address limits have no setting. Known limitation: with many testers at once, some may get
   "too many requests" for a while.
+- Through the .onion addresses every client arrives as the same address (127.0.0.1, tor itself), so every per-address
+  limit above is shared by all the testers who use Tor. Reviewed before the app uses the .onion
+  addresses by default.

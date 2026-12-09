@@ -3,12 +3,16 @@
 #
 #   powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\backup.ps1
 #
-# It never stops, starts or changes a container: a throwaway container with no network reads the two volumes
-# read-only and writes the copy into the backup folder. No seed, key or wallet state is ever copied (they are backed
-# up elsewhere, README "Watch and backups").
+# It never stops, starts or changes a container: a throwaway container with no network reads the volumes read-only
+# and writes the copy into the backup folder. No seed, operator key or wallet state is ever copied (they are backed
+# up elsewhere, README "Watch and backups"). Neither are the onion service keys (exported once, README step 5): only
+# the three .onion addresses and the SHA-256 of each key. Once tor has been deployed (its container exists, or an
+# earlier backup has the onion folder), a missing onion volume or service is an ERROR, and so is a key whose hash
+# differs from the previous backup's (the copy is kept: the next day compares against it).
 #
 # Result: <backup folder>\<yyyy-MM-dd>\ with server\<registry>.sqlite, operator\issuer.sqlite (both from the snapshots), operator\
-# payer-issues.json, operator\contracts.json and SHA256SUMS. The newest $Keep folders are kept. Every run adds one
+# payer-issues.json, operator\contracts.json, onion\<correo|emisor|direcciones>\hostname, onion\secret-keys.sha256 and
+# SHA256SUMS. The newest $Keep folders are kept. Every run adds one
 # line to <backup folder>\backup.log (OK, STALE or ERROR), which watch.ps1 reads.
 param(
   # Backup folder. Default: the one chosen when install-tasks.ps1 ran (config.json next to this script).
@@ -16,6 +20,8 @@ param(
   [int]$Keep = 14,
   [string]$ServerVolume = 'nightmail-preprod-server',
   [string]$OperatorVolume = 'nightmail-preprod-operator',
+  [string]$OnionVolume = 'nightmail-preprod-onion',
+  [string]$TorContainer = 'nightmail-preprod-tor',
   [string]$Image = 'nightmail-backend:preprod'
 )
 
@@ -74,11 +80,32 @@ try {
       throw "volume ${volume}: docker volume inspect exit $($v.Code): $why"
     }
   }
+  # The newest earlier daily copy: its onion key hashes are what today's must match.
+  $previous = Get-ChildItem -LiteralPath $Destination -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' -and $_.Name -lt $day } |
+    Sort-Object Name -Descending | Select-Object -First 1
+  $previousKeys = $null
+  if ($previous) {
+    $file = Join-Path $previous.FullName 'onion\secret-keys.sha256'
+    if (Test-Path -LiteralPath $file) { $previousKeys = (Get-Content -LiteralPath $file -Raw).Trim() }
+  }
+  # The onion volume exists once tor has started. Before tor is deployed (an update that added it, not started yet)
+  # its absence is only noted; afterwards it is an error.
+  $onionMount = @()
+  $onionRoot = '-'
+  $o = Invoke-Native -Exe $docker -Arguments @('volume', 'inspect', $OnionVolume) -TimeoutSec 60
+  if ($o.Code -eq 0) {
+    $onionMount = @('-v', "${OnionVolume}:/onion:ro"); $onionRoot = '/onion'
+  } else {
+    $t = Invoke-Native -Exe $docker -Arguments @('container', 'inspect', $TorContainer) -TimeoutSec 60
+    if ($t.Code -eq 0 -or $null -ne $previousKeys) {
+      throw "the onion volume $OnionVolume is missing although tor has been deployed: the .onion keys may be lost (README W8)"
+    }
+  }
   # --network none: the container reaches nothing. :ro: it cannot change the volumes. --rm: it leaves nothing behind.
   $arguments = @('run', '--rm', '-i', '--network', 'none', '--user', 'root',
-    '-v', "${ServerVolume}:/server:ro", '-v', "${OperatorVolume}:/operator:ro", '-v', "`"${partial}:/dst`"",
+    '-v', "${ServerVolume}:/server:ro", '-v', "${OperatorVolume}:/operator:ro") + $onionMount + @('-v', "`"${partial}:/dst`"",
     '--entrypoint', 'node', $Image, '--no-warnings', '-',
-    '/server', $ServerSnapshotDir, "/operator/$OperatorDir", $IssuerSnapshotDir, '/dst')
+    '/server', $ServerSnapshotDir, "/operator/$OperatorDir", $IssuerSnapshotDir, '/dst', $onionRoot)
   $r = Invoke-Native -Exe $docker -Arguments $arguments -StdIn $script -TimeoutSec 1800
   if ($r.Code -ne 0) {
     $why = ($r.Err.Trim() -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 3) -join ' | '
@@ -98,6 +125,15 @@ try {
   $ageHours = [int]((Get-Date).ToUniversalTime() - $oldest).TotalHours
   $text = "$day files=$($result.files.Count) snapshot-age=${ageHours}h"
   if ($result.notes.Count -gt 0) { $text += " notes=$($result.notes -join '; ')" }
+  # Onion keys that changed since the previous copy: lost and recreated by tor, or restored from another export. The
+  # copy stays (tomorrow compares against it), but the day is an ERROR so that the watch shows it once.
+  $keysFile = Join-Path $final 'onion\secret-keys.sha256'
+  if ($null -ne $previousKeys -and (Test-Path -LiteralPath $keysFile) -and (Get-Content -LiteralPath $keysFile -Raw).Trim() -ne $previousKeys) {
+    $message = "${text}: the onion keys differ from the backup of $($previous.Name). If they were not restored on purpose (README W8), the .onion addresses changed and the app no longer reaches them."
+    Write-BackupLog 'ERROR' $message
+    [Console]::Error.WriteLine("Backup done with an error: $message")
+    exit 1
+  }
   if ($ageHours -gt $SnapshotMaxAgeHours) { Write-BackupLog 'STALE' $text } else { Write-BackupLog 'OK' $text }
   Write-Output "Backup done: $final ($text)"
 } catch {

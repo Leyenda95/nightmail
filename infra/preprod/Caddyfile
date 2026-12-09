@@ -17,6 +17,8 @@
 	# `email <address>` when ACME_EMAIL is set in .env (Let's Encrypt expiry warnings), nothing otherwise. Built by
 	# the container's command in docker-compose.yml.
 	{$ACME_EMAIL_OPTION}
+	# No admin API: nothing here uses it (configuration changes recreate the container, README).
+	admin off
 	# Only HTTPS is published (port 443); the HTTP redirect listener is not needed.
 	auto_https disable_redirects
 	# HTTP/1.1 and HTTP/2 over TCP only: HTTP/3 would need UDP 443, which is not published.
@@ -53,5 +55,30 @@ emisor.{$PREPROD_BASE_DOMAIN} {
 
 direcciones.{$PREPROD_BASE_DOMAIN} {
 	import server_defaults
+	reverse_proxy server:8789
+}
+
+# Onion services. The tor container (tor/torrc) shares this container's network namespace and sends each onion
+# service to one of these listeners. Plain HTTP (Tor encrypts end to end), bound to the loopback, so only that tor
+# reaches them: no other container and nothing outside. The client address the servers see is then 127.0.0.1 (the
+# X-Forwarded-For a client sends is replaced, as on the HTTPS names), the same for every onion client.
+#   correo   mailbox API   -> server:8787
+#   emisor   issuer        -> server:8788
+#   direcciones relayer    -> server:8789
+http://:8081 {
+	bind 127.0.0.1
+	header -Server
+	reverse_proxy server:8787
+}
+
+http://:8082 {
+	bind 127.0.0.1
+	header -Server
+	reverse_proxy server:8788
+}
+
+http://:8083 {
+	bind 127.0.0.1
+	header -Server
 	reverse_proxy server:8789
 }

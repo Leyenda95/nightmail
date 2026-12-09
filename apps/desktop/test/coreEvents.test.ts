@@ -67,3 +67,15 @@ test('locking forgets the background sync (its end never arrives) and the resume
   // After the lock, the next session starts its own sync.
   assert.deepEqual(reduce(after, sync(null)).walletSync, { percent: null });
 });
+
+test('Tor: the latest state is kept and locking does not forget it (Tor belongs to the app, not the session)', () => {
+  assert.equal(INITIAL.tor, null);
+  const connecting: AppEvent = {
+    kind: 'tor',
+    tor: { status: { state: 'connecting', percent: 40, problem: null }, localDirect: false, withoutTor: false },
+  };
+  const ready: AppEvent = { kind: 'tor', tor: { status: { state: 'ready' }, localDirect: true, withoutTor: false } };
+  const state = run([connecting, ready]);
+  assert.deepEqual(state.tor, { status: { state: 'ready' }, localDirect: true, withoutTor: false });
+  assert.deepEqual(withoutSession(state).tor, state.tor);
+});

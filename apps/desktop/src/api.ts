@@ -25,6 +25,7 @@ import type { ServerHealth } from './bindings/ServerHealth.ts';
 import type { SidecarStatus } from './bindings/SidecarStatus.ts';
 import type { SlotId } from './bindings/SlotId.ts';
 import type { SwitchOutcome } from './bindings/SwitchOutcome.ts';
+import type { TorView } from './bindings/TorView.ts';
 import type { WalletView } from './bindings/WalletView.ts';
 
 let opCounter = 0;
@@ -36,6 +37,8 @@ export const api = {
   sidecarPing: () => invoke<MidnightHealth>('sidecar_ping'),
   serverPing: () => invoke<ServerHealth>('server_ping'),
   appStatus: () => invoke<AppStatus>('app_status'),
+  // Where Tor is (changes also arrive as the `tor` event).
+  torStatus: () => invoke<TorView>('tor_status'),
   // Creating a profile: the words first (kept only in the core's memory), then the password saves them.
   draftSeed: () => invoke<SeedDraft>('draft_seed'),
   createSeed: (draft: number, password: string) => invoke<void>('create_seed', { draft, password }),

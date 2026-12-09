@@ -38,6 +38,7 @@ $Containers = [ordered]@{
   'server'       = 'nightmail-preprod-server'
   'proof-server' = 'nightmail-preprod-proof-server'
   'caddy'        = 'nightmail-preprod-caddy'
+  'tor'          = 'nightmail-preprod-tor'
 }
 $Precheck = 'nightmail-preprod-precheck'
 $ServiceNames = @{
@@ -45,6 +46,7 @@ $ServiceNames = @{
   'server'       = 'El servidor de correo'
   'proof-server' = 'El generador de pruebas'
   'caddy'        = 'El servicio HTTPS'
+  'tor'          = 'El servicio .onion (Tor)'
 }
 
 . (Join-Path $PSScriptRoot 'common.ps1')

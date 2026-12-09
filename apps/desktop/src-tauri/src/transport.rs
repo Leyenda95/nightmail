@@ -1,31 +1,49 @@
 //! The only path for the core's outgoing HTTP traffic.
 //!
 //! - Only to base URLs set by the core configuration ([`BaseUrl`]); callers supply just the path.
+//! - Through Tor ([`crate::tor`]), by the local SOCKS bridge, and never straight out without it: while Tor is not
+//!   ready a request waits for it up to the connect deadline and then fails with [`TransportError::NoTor`], having
+//!   sent nothing. The only exceptions: servers on this machine (a literal loopback address: the local test network),
+//!   which are always reached directly, and the user's explicit choice to connect this profile without Tor this time
+//!   ([`Transport::connect_without_tor_this_time`]), which lasts only until Tor is ready.
+//! - An onion address is never reached without Tor, and a clearnet name never through it: an onion server is reached
+//!   by its clearnet name ([`BaseUrl::with_clearnet`]) only when its profile goes without Tor, and not at all if it has
+//!   none. Signed requests are signed for the name actually used ([`Transport::get_signed`]).
+//! - Every request says which Tor circuit it may share ([`Isolation`]): one per profile and mailbox for its signed
+//!   reads, a new one for each delivery, and so on. One HTTP client per isolation key (the key is the SOCKS user name,
+//!   part of the client's proxy URL).
 //! - One connection per request, so two addresses never share a connection. HTTP/1.1 only, with no redirects,
 //!   cookies, `Referer`, environment proxies or decompression.
-//! - TLS 1.2 and 1.3 with the platform verifier and no session resumption (a reused ticket or session id would link
-//!   connections made for different addresses). ALPN is `http/1.1` only.
+//! - TLS 1.2 and 1.3 with no session resumption (a reused ticket or session id would link connections made for
+//!   different addresses). ALPN is `http/1.1` only. Through Tor the certificate is checked against the roots bundled
+//!   with the app (`webpki-roots`): the platform verifier checks revocation by itself, outside the app and so outside
+//!   Tor. The platform verifier only for direct connections (loopback, or without Tor by the user's choice).
 //! - A total deadline per request, including the body, and a body cap checked before reading (`Content-Length`) and
 //!   while reading (missing or lying length).
 //! - A fixed `User-Agent`, identical across installs and versions.
-//! - Known gap: the platform verifier's revocation check may reach the network outside `Transport`; it will need to
-//!   be disabled or routed once Tor is added.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use reqwest::header::{CONTENT_TYPE, DATE, HeaderMap, HeaderName, RETRY_AFTER};
 use rustls_platform_verifier::BuilderVerifierExt;
 use url::{Host, Position, Url};
 
 use crate::crypto::canonical_host;
+use crate::tor::{IsolationKey, Route, SocksEndpoint, Tor};
 
 /// Fixed, generic value: it carries neither the app version nor the OS.
 pub const USER_AGENT: &str = "Mozilla/5.0";
 /// A larger `Retry-After` is clamped to this many seconds so a server cannot demand absurd waits.
 pub const MAX_RETRY_AFTER: u64 = 3600;
+/// Through Tor, the shortest wait for [`Transport::answers`]: the first contact with an onion service takes up to
+/// ~20 s, far more than a direct check.
+pub const TOR_ANSWER_WAIT: Duration = Duration::from_secs(30);
+/// Most HTTP clients kept for scoped isolation keys (one per mailbox and function); the least recently used goes first.
+const MAX_CLIENTS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportError {
@@ -42,6 +60,9 @@ pub enum TransportError {
     Interrupted,
     /// The network has no address for this server yet ([`BaseUrl::unset`]): nothing was sent.
     NoServer,
+    /// Tor is not connected (and the user did not choose to go without it), or the server is an onion address with no
+    /// clearnet name and the user chose to go without Tor: nothing was sent.
+    NoTor,
 }
 
 impl fmt::Display for TransportError {
@@ -53,30 +74,82 @@ impl fmt::Display for TransportError {
             Self::TooLarge => "response too large",
             Self::Interrupted => "response cut short",
             Self::NoServer => "no server address on this network yet",
+            Self::NoTor => "not connected to Tor",
         })
     }
 }
 
 impl std::error::Error for TransportError {}
 
-/// Base URL of an operator service: `https://`, or `http://` only to the local machine (devnet). No user, path, query
-/// or fragment, and an authority that can be signed (it is the `host` of signed requests). Or [`BaseUrl::unset`]: a
-/// server the network has no address for yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BaseUrl {
-    /// `None`: unset.
-    origin: Option<String>,
-    host: String,
+/// Which Tor circuit a request may share with others. Ignored when the request does not go through Tor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation<'a> {
+    /// The circuit of this profile's `function` for `detail` (a mailbox, a bono, a ticket…), the same for the whole
+    /// run of the app: never shared with another function, detail or profile.
+    Path(&'static str, &'a str),
+    /// A circuit of its own, for this request only.
+    Fresh,
 }
 
-/// Only literal loopback IPs (`127.0.0.0/8`, `::1`). The name `localhost` is resolved by the OS (`hosts`, DNS) and
-/// could send signed requests over the network without TLS.
-fn is_loopback(url: &Url) -> bool {
+impl Isolation<'static> {
+    /// The checks of whether the servers answer ([`Transport::answers`]).
+    pub const HEALTH: Self = Isolation::Path("health", "");
+}
+
+/// Where a server is, which decides how it is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// A literal loopback address: this machine, always reached directly.
+    Loopback,
+    /// An onion address: only through Tor.
+    Onion,
+    /// Anywhere else: through Tor, or directly if the user chose so for this profile until Tor is ready.
+    Public,
+}
+
+/// One address of a server: `scheme://authority`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    origin: String,
+    /// Signable authority (the `host` in the signed message).
+    host: String,
+    place: Place,
+}
+
+/// Base URL of an operator service: `https://`, or `http://` only to the local machine (devnet) or to an onion
+/// address (Tor encrypts it end to end). No user, path, query or fragment, and an authority that can be signed (it is
+/// the `host` of signed requests). An onion server may also have a clearnet name ([`Self::with_clearnet`]). Or
+/// [`BaseUrl::unset`]: a server the network has no address for yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseUrl {
+    /// The usual address. `None`: unset.
+    main: Option<Origin>,
+    /// Only for an onion `main`: its public `https://` name, used only without Tor by the user's choice.
+    clearnet: Option<Origin>,
+}
+
+/// This machine, for the whole core (also [`crate::tor::is_loopback_url`], what the UI is told): only literal loopback
+/// IPs (`127.0.0.0/8`, `::1`). The name `localhost` is resolved by the OS (`hosts`, DNS), so it could send requests
+/// over the network, without TLS and outside Tor; the local network's records only use literal addresses.
+pub(crate) fn is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
         Some(Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
         Some(Host::Domain(_)) | None => false,
     }
+}
+
+/// A version 3 onion address (56 base32 characters, then `.onion`), the only kind Tor still serves.
+pub fn is_onion_host(host: &str) -> bool {
+    host.strip_suffix(".onion").is_some_and(|name| {
+        name.len() == 56 && name.bytes().all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c))
+    })
+}
+
+/// Whether `host` is in the onion domain: its last label (a trailing dot aside) is `onion`. Such a name only exists
+/// inside Tor, whether or not it is well formed: it is never looked up or reached outside it.
+fn in_onion_domain(host: &str) -> bool {
+    host.strip_suffix('.').unwrap_or(host).rsplit('.').next().is_some_and(|label| label.eq_ignore_ascii_case("onion"))
 }
 
 fn is_bare(url: &Url) -> bool {
@@ -87,40 +160,29 @@ fn is_bare(url: &Url) -> bool {
         && url.fragment().is_none()
 }
 
-impl BaseUrl {
-    pub fn parse(text: &str) -> Result<Self, TransportError> {
+impl Origin {
+    fn parse(text: &str) -> Result<Self, TransportError> {
         let url = Url::parse(text).map_err(|_| TransportError::BadUrl)?;
         let host = canonical_host(text).map_err(|_| TransportError::BadUrl)?;
-        let secure_enough = url.scheme() == "https" || is_loopback(&url);
+        let place = match url.host() {
+            _ if is_loopback(&url) => Place::Loopback,
+            // Only a well-formed version 3 name: any other in the onion domain is refused, never taken for clearnet.
+            Some(Host::Domain(name)) if in_onion_domain(name) && !is_onion_host(name) => {
+                return Err(TransportError::BadUrl);
+            }
+            Some(Host::Domain(name)) if in_onion_domain(name) => Place::Onion,
+            _ => Place::Public,
+        };
+        let secure_enough = url.scheme() == "https" || place != Place::Public;
         if !(secure_enough && is_bare(&url)) {
             return Err(TransportError::BadUrl);
         }
-        Ok(Self { origin: Some(format!("{}://{host}", url.scheme())), host })
-    }
-
-    /// A server whose address the network does not have yet (`crate::network`): every request to it fails with
-    /// `NoServer` before anything is sent, and it never answers ([`Transport::answers`]), exactly as a server that is
-    /// down. Release builds do not configure the app yet (`lib.rs`), so nothing uses it there.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
-    pub fn unset() -> Self {
-        Self { origin: None, host: String::new() }
-    }
-
-    /// Whether it has an address (see [`Self::unset`]).
-    #[cfg(test)]
-    pub fn is_set(&self) -> bool {
-        self.origin.is_some()
-    }
-
-    /// Signable authority (the `host` in the signed message). Empty if unset.
-    pub fn host(&self) -> &str {
-        &self.host
+        Ok(Self { origin: format!("{}://{host}", url.scheme()), host, place })
     }
 
     /// URL for a path, sent exactly as written: no normalisation, since this is what gets signed.
     fn join(&self, path: &str) -> Result<Url, TransportError> {
-        let origin = self.origin.as_deref().ok_or(TransportError::NoServer)?;
-        let url = Url::parse(&format!("{origin}{path}")).map_err(|_| TransportError::BadUrl)?;
+        let url = Url::parse(&format!("{}{path}", self.origin)).map_err(|_| TransportError::BadUrl)?;
         if path.starts_with('/') && url.fragment().is_none() && &url[Position::BeforePath..] == path {
             Ok(url)
         } else {
@@ -129,14 +191,84 @@ impl BaseUrl {
     }
 }
 
+impl BaseUrl {
+    pub fn parse(text: &str) -> Result<Self, TransportError> {
+        Ok(Self { main: Some(Origin::parse(text)?), clearnet: None })
+    }
+
+    /// An onion server (`onion`) that also has a public `https://` name (`clearnet`): through Tor always the onion
+    /// address; the clearnet name only when its profile goes without Tor by the user's choice. Refused unless `onion`
+    /// is an onion address and `clearnet` an `https://` name that is neither an onion address nor this machine.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn with_clearnet(onion: &str, clearnet: &str) -> Result<Self, TransportError> {
+        let (main, clearnet) = (Origin::parse(onion)?, Origin::parse(clearnet)?);
+        if main.place != Place::Onion || clearnet.place != Place::Public || !clearnet.origin.starts_with("https://") {
+            return Err(TransportError::BadUrl);
+        }
+        Ok(Self { main: Some(main), clearnet: Some(clearnet) })
+    }
+
+    /// A server of a network's record, with its clearnet name if it has one. Release builds do not configure the app
+    /// yet (`lib.rs`), so nothing uses it there.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn of(server: &crate::network::Server) -> Result<Self, TransportError> {
+        match server.clearnet {
+            Some(clearnet) => Self::with_clearnet(server.address, clearnet),
+            None => Self::parse(server.address),
+        }
+    }
+
+    /// A server whose address the network does not have yet (`crate::network`): every request to it fails with
+    /// `NoServer` before anything is sent, and it never answers ([`Transport::answers`]), exactly as a server that is
+    /// down. Release builds do not configure the app yet (`lib.rs`), so nothing uses it there.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pub fn unset() -> Self {
+        Self { main: None, clearnet: None }
+    }
+
+    /// Whether it has an address (see [`Self::unset`]).
+    #[cfg(test)]
+    pub fn is_set(&self) -> bool {
+        self.main.is_some()
+    }
+
+    /// Signable authority of the usual address (through Tor, or on this machine). Empty if unset. Only for tests:
+    /// without Tor an onion server is reached by its clearnet name instead, so signed requests take the host they are
+    /// sent to from [`Transport::get_signed`].
+    #[cfg(test)]
+    pub fn host(&self) -> &str {
+        self.main.as_ref().map_or("", |main| &main.host)
+    }
+
+    /// The clearnet name's signable authority, if it has one.
+    #[cfg(test)]
+    pub fn clearnet_host(&self) -> Option<&str> {
+        self.clearnet.as_ref().map(|clearnet| clearnet.host.as_str())
+    }
+
+    /// URL for a path on the usual address (see [`Origin::join`]).
+    fn join(&self, path: &str) -> Result<Url, TransportError> {
+        self.main.as_ref().ok_or(TransportError::NoServer)?.join(path)
+    }
+}
+
 /// Per-request deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportConfig {
     /// From sending until the last byte is read. The server gives up at 120 s.
     pub total_timeout: Duration,
+    /// Until the connection is open. Through Tor it also bounds the wait for Tor to be ready.
     pub connect_timeout: Duration,
 }
 
+impl TransportConfig {
+    /// Through Tor: building a circuit and the first contact with an onion service take far longer than a direct
+    /// connection (up to ~20 s seen).
+    pub const TOR: TransportConfig =
+        TransportConfig { total_timeout: Duration::from_secs(150), connect_timeout: Duration::from_secs(60) };
+}
+
+/// Direct connections.
 impl Default for TransportConfig {
     fn default() -> Self {
         Self { total_timeout: Duration::from_secs(150), connect_timeout: Duration::from_secs(15) }
@@ -154,84 +286,238 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Direct connection. The HTTP client never leaves this module.
-pub struct Direct {
-    client: reqwest::Client,
+/// How a server certificate is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verifier {
+    /// The operating system's: only for direct connections.
+    Platform,
+    /// The roots bundled with the app: through Tor (no check reaches the network by itself).
+    Bundled,
 }
 
-/// How traffic goes out. A `Tor` variant (arti, one circuit per function and address) is planned.
-pub enum Transport {
-    Direct(Direct),
-}
-
-/// rustls with `ring`, TLS 1.2/1.3, platform verifier, no resumption and ALPN `http/1.1`.
-fn tls_config() -> Result<rustls::ClientConfig, TransportError> {
+/// rustls with `ring`, TLS 1.2/1.3, no resumption and ALPN `http/1.1`.
+fn tls_config(verifier: Verifier) -> Result<rustls::ClientConfig, TransportError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .and_then(|builder| builder.with_platform_verifier())
-        .map_err(|_| TransportError::Network)?
-        .with_no_client_auth();
+        .map_err(|_| TransportError::Network)?;
+    let builder = match verifier {
+        Verifier::Platform => builder.with_platform_verifier().map_err(|_| TransportError::Network)?,
+        Verifier::Bundled => builder.with_root_certificates(bundled_roots()),
+    };
+    let mut config = builder.with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
 
-impl Transport {
-    pub fn direct(config: &TransportConfig) -> Result<Self, TransportError> {
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls_config()?)
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .no_proxy()
-            .http1_only()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .pool_max_idle_per_host(0)
-            .timeout(config.total_timeout)
-            .connect_timeout(config.connect_timeout)
-            .build()
-            .map_err(|_| TransportError::Network)?;
-        Ok(Self::Direct(Direct { client }))
+/// Mozilla's root certificates, as shipped in this build.
+fn bundled_roots() -> rustls::RootCertStore {
+    rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }
+}
+
+/// An HTTP client with our settings; through `proxy` if given, never through an environment proxy.
+fn http_client(
+    tls: rustls::ClientConfig,
+    config: &TransportConfig,
+    proxy: Option<reqwest::Proxy>,
+) -> Result<reqwest::Client, TransportError> {
+    let builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .pool_max_idle_per_host(0)
+        .timeout(config.total_timeout)
+        .connect_timeout(config.connect_timeout);
+    // `proxy` also turns off the environment's proxies, as `no_proxy` does.
+    let builder = match proxy {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder.no_proxy(),
+    };
+    builder.build().map_err(|_| TransportError::Network)
+}
+
+/// The Tor side of a [`Transport`]: the bridge and one client per isolation key.
+struct TorPaths {
+    tor: Arc<Tor>,
+    /// Tells this profile's circuits from another's: part of every scoped key, never shown.
+    profile: String,
+    config: TransportConfig,
+    tls: rustls::ClientConfig,
+    /// Clients for scoped keys, with when each was last used. A fresh key's client is used once and not kept.
+    clients: Mutex<HashMap<IsolationKey, (reqwest::Client, Instant)>>,
+}
+
+impl TorPaths {
+    /// The client whose connections go through the bridge with `isolation`'s key as SOCKS user name.
+    fn client(&self, endpoint: &SocksEndpoint, isolation: Isolation<'_>) -> Result<reqwest::Client, TransportError> {
+        let key = match isolation {
+            Isolation::Path(function, detail) => IsolationKey::scoped(&[&self.profile, function, detail]),
+            Isolation::Fresh => return self.make(endpoint, &IsolationKey::fresh()),
+        };
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((client, used)) = clients.get_mut(&key) {
+            *used = Instant::now();
+            return Ok(client.clone());
+        }
+        if clients.len() >= MAX_CLIENTS {
+            let oldest = clients.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| key.clone());
+            oldest.map(|key| clients.remove(&key));
+        }
+        let client = self.make(endpoint, &key)?;
+        clients.insert(key, (client.clone(), Instant::now()));
+        Ok(client)
     }
 
-    fn client(&self) -> &reqwest::Client {
-        match self {
-            Self::Direct(direct) => &direct.client,
+    fn make(&self, endpoint: &SocksEndpoint, key: &IsolationKey) -> Result<reqwest::Client, TransportError> {
+        let proxy = reqwest::Proxy::all(endpoint.proxy_url(key)).map_err(|_| TransportError::Network)?;
+        http_client(self.tls.clone(), &self.config, Some(proxy))
+    }
+}
+
+/// How the core's HTTP traffic goes out (see the module docs). The HTTP clients never leave this module.
+pub struct Transport {
+    /// No proxy, platform verifier: servers on this machine, and the rest once the user chose to go without Tor.
+    direct: reqwest::Client,
+    /// `None` only in tests ([`Transport::direct`]): everything goes straight out.
+    tor: Option<TorPaths>,
+}
+
+impl Transport {
+    /// Through `tor`, for the profile `profile` (any text that tells it from the others), with `config`'s deadlines
+    /// ([`TransportConfig::TOR`]).
+    pub fn tor(tor: Arc<Tor>, profile: &str, config: TransportConfig) -> Result<Self, TransportError> {
+        let direct = http_client(tls_config(Verifier::Platform)?, &TransportConfig::default(), None)?;
+        let paths = TorPaths {
+            tor,
+            profile: profile.to_owned(),
+            config,
+            tls: tls_config(Verifier::Bundled)?,
+            clients: Mutex::new(HashMap::new()),
+        };
+        Ok(Self { direct, tor: Some(paths) })
+    }
+
+    /// Everything straight out, without Tor: tests of what goes on the wire, against servers on this machine.
+    #[cfg(test)]
+    pub fn direct(config: &TransportConfig) -> Result<Self, TransportError> {
+        Ok(Self { direct: http_client(tls_config(Verifier::Platform)?, config, None)?, tor: None })
+    }
+
+    /// The user's explicit choice (the button of 5.4) for this profile only: connect without Tor until Tor is ready.
+    /// From then on its requests go through Tor again by themselves. Memory only: never saved, gone when the app
+    /// closes. Never called by the app on its own. `false` (nothing changes) while Tor is ready.
+    pub fn connect_without_tor_this_time(&self) -> bool {
+        self.tor.as_ref().is_some_and(|paths| paths.tor.connect_without_tor_this_time(&paths.profile))
+    }
+
+    /// Whether this profile goes without Tor now, by the user's choice (only until Tor is ready).
+    pub fn without_tor(&self) -> bool {
+        self.tor.as_ref().is_some_and(|paths| paths.tor.without_tor(&paths.profile))
+    }
+
+    /// The client for a request to `base`, and which of its addresses to use, waiting up to `wait` for Tor if it is
+    /// not ready.
+    async fn target<'b>(
+        &self,
+        base: &'b BaseUrl,
+        isolation: Isolation<'_>,
+        wait: Duration,
+    ) -> Result<(reqwest::Client, &'b Origin), TransportError> {
+        let main = base.main.as_ref().ok_or(TransportError::NoServer)?;
+        let Some(paths) = &self.tor else { return Ok((self.direct.clone(), main)) };
+        if main.place == Place::Loopback {
+            return Ok((self.direct.clone(), main));
+        }
+        match paths.tor.wait_route(&paths.profile, wait).await {
+            // Through Tor always the usual address: never the clearnet name.
+            Ok(Route::Tor(endpoint)) => Ok((paths.client(&endpoint, isolation)?, main)),
+            // An onion address only exists inside Tor: without it, the server's clearnet name or nothing.
+            Ok(Route::Direct) if main.place == Place::Onion => match &base.clearnet {
+                Some(clearnet) if clearnet.place == Place::Public => Ok((self.direct.clone(), clearnet)),
+                _ => Err(TransportError::NoTor),
+            },
+            Ok(Route::Direct) => Ok((self.direct.clone(), main)),
+            Err(_) => Err(TransportError::NoTor),
         }
     }
 
-    /// `GET base ‖ path` with these headers; the body may not exceed `max_body` bytes.
+    /// How long a request may wait for Tor: its connect deadline.
+    fn tor_wait(&self) -> Duration {
+        self.tor.as_ref().map_or(Duration::ZERO, |paths| paths.config.connect_timeout)
+    }
+
+    /// Everything a request to `base ‖ path` needs: the client, the URL on the address chosen, that address's host,
+    /// and (with Tor) what is left of the total deadline after waiting for Tor: one deadline for the whole request,
+    /// the wait included. A bad path or an unset server fail before any wait.
+    async fn prepare<'b>(
+        &self,
+        base: &'b BaseUrl,
+        path: &str,
+        isolation: Isolation<'_>,
+    ) -> Result<Prepared<'b>, TransportError> {
+        base.join(path)?;
+        let started = Instant::now();
+        let (client, origin) = self.target(base, isolation, self.tor_wait()).await?;
+        let left = self.tor.as_ref().map(|paths| paths.config.total_timeout.saturating_sub(started.elapsed()));
+        Ok(Prepared { client, url: origin.join(path)?, host: &origin.host, left })
+    }
+
+    /// `GET base ‖ path` with these headers, on `isolation`'s circuit; the body may not exceed `max_body` bytes.
     pub async fn get(
         &self,
         base: &BaseUrl,
         path: &str,
         headers: &[(&str, &str)],
         max_body: usize,
+        isolation: Isolation<'_>,
     ) -> Result<HttpResponse, TransportError> {
-        let request = headers.iter().fold(self.client().get(base.join(path)?), |r, (k, v)| r.header(*k, *v));
-        send(request, max_body).await
+        let p = self.prepare(base, path, isolation).await?;
+        let request = headers.iter().fold(p.client.get(p.url), |r, (k, v)| r.header(*k, *v));
+        send(request, p.left, max_body).await
     }
 
-    /// `POST base ‖ path` with an already serialised JSON body (Issuer and relayer); the response may not exceed
-    /// `max_body` bytes.
+    /// [`Self::get`] with headers made by `sign` for the host the request actually goes to: the usual address's, or
+    /// the clearnet name's when this profile goes without Tor. Signed once the route is chosen, so the signature
+    /// always names the server that receives it.
+    pub async fn get_signed<E: From<TransportError>>(
+        &self,
+        base: &BaseUrl,
+        path: &str,
+        sign: impl FnOnce(&str) -> Result<Vec<(&'static str, String)>, E>,
+        max_body: usize,
+        isolation: Isolation<'_>,
+    ) -> Result<HttpResponse, E> {
+        let Prepared { client, url, host, left } = self.prepare(base, path, isolation).await?;
+        let headers = sign(host)?;
+        let request = headers.into_iter().fold(client.get(url), |r, (k, v)| r.header(k, v));
+        send(request, left, max_body).await.map_err(E::from)
+    }
+
+    /// `POST base ‖ path` with an already serialised JSON body (Issuer and relayer), on `isolation`'s circuit; the
+    /// response may not exceed `max_body` bytes.
     pub async fn post_json(
         &self,
         base: &BaseUrl,
         path: &str,
         body: Vec<u8>,
         max_body: usize,
+        isolation: Isolation<'_>,
     ) -> Result<HttpResponse, TransportError> {
-        let request = self.client().post(base.join(path)?).header(CONTENT_TYPE, "application/json").body(body);
-        send(request, max_body).await
+        let p = self.prepare(base, path, isolation).await?;
+        send(p.client.post(p.url).header(CONTENT_TYPE, "application/json").body(body), p.left, max_body).await
     }
 
     /// `POST base ‖ path` with a binary body (`application/octet-stream`) and no header from the caller: the request
     /// carries only what every request of every install carries (the fixed `User-Agent`, `Accept`, `Host` and the
-    /// length). For an anonymous delivery. The response may not exceed `max_body` bytes.
+    /// length). For an anonymous delivery, so always on a circuit of its own. The response may not exceed `max_body`
+    /// bytes.
     pub async fn post_bytes(
         &self,
         base: &BaseUrl,
@@ -239,20 +525,46 @@ impl Transport {
         body: Vec<u8>,
         max_body: usize,
     ) -> Result<HttpResponse, TransportError> {
-        let request =
-            self.client().post(base.join(path)?).header(CONTENT_TYPE, "application/octet-stream").body(body);
-        send(request, max_body).await
+        let p = self.prepare(base, path, Isolation::Fresh).await?;
+        send(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), p.left, max_body).await
     }
 
-    /// Whether the server answers `GET base ‖ path` within `within`. Any status below 500 counts (404, 405 and 429
-    /// too). A 5xx does not: a proxy in front of a dead service answers 502 or 503. The body is not read.
+    /// Whether the server answers `GET base ‖ path` within `within` (through Tor, at least [`TOR_ANSWER_WAIT`],
+    /// including the wait for Tor). Any status below 500 counts (404, 405 and 429 too). A 5xx does not: a proxy in
+    /// front of a dead service answers 502 or 503. The body is not read. On the circuit of the health checks.
     pub async fn answers(&self, base: &BaseUrl, path: &str, within: Duration) -> bool {
-        let Ok(url) = base.join(path) else { return false };
-        self.client().get(url).timeout(within).send().await.is_ok_and(|r| r.status().as_u16() < 500)
+        if base.join(path).is_err() {
+            return false;
+        }
+        let Some(main) = &base.main else { return false };
+        let within =
+            if self.tor.is_some() && main.place != Place::Loopback { within.max(TOR_ANSWER_WAIT) } else { within };
+        let started = Instant::now();
+        let Ok((client, origin)) = self.target(base, Isolation::HEALTH, within).await else { return false };
+        let Ok(url) = origin.join(path) else { return false };
+        let left = within.saturating_sub(started.elapsed());
+        client.get(url).timeout(left).send().await.is_ok_and(|r| r.status().as_u16() < 500)
     }
 }
 
-async fn send(request: reqwest::RequestBuilder, max_body: usize) -> Result<HttpResponse, TransportError> {
+/// See [`Transport::prepare`].
+struct Prepared<'b> {
+    client: reqwest::Client,
+    url: Url,
+    host: &'b str,
+    left: Option<Duration>,
+}
+
+/// Sends `request`, within `left` if given (else the client's own total deadline).
+async fn send(
+    request: reqwest::RequestBuilder,
+    left: Option<Duration>,
+    max_body: usize,
+) -> Result<HttpResponse, TransportError> {
+    let request = match left {
+        Some(left) => request.timeout(left),
+        None => request,
+    };
     let response = request.send().await.map_err(|e| classify(&e))?;
     read_response(response, max_body).await
 }

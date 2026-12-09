@@ -1,7 +1,7 @@
 use super::*;
 use crate::mail::fake_mailbox::{FakeMailbox, TestBox};
 use crate::mail::test_server::{Reply, TestServer};
-use crate::transport::TransportConfig;
+use crate::transport::{Isolation, TransportConfig};
 
 /// No pacing: tests that do not measure it do not wait.
 const NO_PACE: ClientConfig = ClientConfig {
@@ -180,7 +180,7 @@ async fn bad_time_replies_are_protocol_errors() {
         Reply::new(503),
     ] {
         let server = TestServer::start(move |_| reply.clone()).await;
-        assert_eq!(client_for(&server).server_time().await, Err(MailError::Protocol));
+        assert_eq!(client_for(&server).server_time(Isolation::Fresh).await, Err(MailError::Protocol));
     }
 }
 

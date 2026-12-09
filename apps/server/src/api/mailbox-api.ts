@@ -11,7 +11,7 @@
 //                                                 429 rate_limited | busy, 503 unavailable, 507 mailbox_full.
 //
 // Auth (spec in packages/test-vectors/crypto/README.md): time window, then signature, then nonce. The
-// signature covers the configured host (never the Host header), the method and the raw `req.url`, so the
+// signature covers one of the configured hosts (never the Host header), the method and the raw `req.url`, so the
 // path's addrKey is signed; any path not matching a form above exactly is a 404. Every rejection is an
 // identical 401 with `Date` for clock adjustment; the reason only reaches the debug log. Error bodies are fixed
 // and no route sends CORS headers. A signed request for an address the index does not know yet waits a little for
@@ -93,8 +93,12 @@ export const DEFAULT_API_LIMITS: ApiLimits = {
 };
 
 export type ApiDeps = {
-  /** Signed host: `canonicalHost(configured base URL)`. */
-  host: string;
+  /**
+   * Hosts a request may be signed for: `canonicalHost` of each configured base URL (the clearnet name and the onion
+   * address), asked on every request since the onion address can appear while the server runs. An empty list rejects
+   * every signed request. The Host header plays no part.
+   */
+  hosts: () => readonly string[];
   directory: Pick<AddressDirectory, 'box'>;
   store: Pick<MailboxStore, 'list' | 'get' | 'envelopeSize' | 'deliver' | 'hasRoomFor'>;
   nonceStore: NonceStore;
@@ -173,12 +177,18 @@ class MailboxApi {
 
   /** Whether the request comes from the key holder of `box`: authentic, fresh and not replayed. */
   private authenticate(req: IncomingMessage, box: DirectoryEntry, credentials: Credentials, seconds: number): boolean {
-    const { host, nonceStore, log } = this.deps;
+    const { hosts, nonceStore, log } = this.deps;
     const request = {
-      host, version: MAILBOX_API_VERSION, method: req.method!, path: req.url!, addrKey: box.addrKey,
+      version: MAILBOX_API_VERSION, method: req.method!, path: req.url!, addrKey: box.addrKey,
       timestamp: credentials.timestamp, nonce: credentials.nonce,
     };
-    const result = authenticateRequest(request, credentials.signature, { authPublicKey: box.authPk, now: seconds, nonceStore });
+    // One host after another until the signature matches one. Only a bad signature moves on: a stale request is stale
+    // for every host, and the nonce is stored (or found replayed) only once a signature has matched.
+    let result: ReturnType<typeof authenticateRequest> = { ok: false, reason: 'bad-signature' };
+    for (const host of hosts()) {
+      result = authenticateRequest({ ...request, host }, credentials.signature, { authPublicKey: box.authPk, now: seconds, nonceStore });
+      if (result.ok || result.reason !== 'bad-signature') break;
+    }
     if (!result.ok) log.debug(`api: unauthorized (${result.reason})`);
     return result.ok;
   }

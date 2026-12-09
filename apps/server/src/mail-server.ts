@@ -16,6 +16,7 @@ import type { DeliverLimits } from './api/deliver.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
 import { clientAddress } from './issuer/client-ip.ts';
 import { errorKind, type Logger } from './log.ts';
+import { OnionHost } from './onion-host.ts';
 import { MailboxStore } from './mailbox/store.ts';
 import { AddressDirectory } from './registry/directory.ts';
 import { contractActionSource, httpGraphQL } from './registry/indexer.ts';
@@ -51,6 +52,12 @@ export type MailServerOptions = {
   smtpPort: number;
   apiPort: number;
   apiBaseUrl: string;
+  /** Other base URLs of the API whose host signed requests may also carry. */
+  apiExtraBaseUrls?: readonly string[];
+  /** tor's `hostname` file of the API's onion service, read while the server runs (onion-host.ts). */
+  onionHostnameFile?: string;
+  /** How often that file is read again (one minute by default). */
+  onionRefreshMs?: number;
   databaseFile: string;
   chain: ChainAccess;
   log: Logger;
@@ -130,15 +137,21 @@ function given<K extends string, V>(key: K, value: V | undefined): { [P in K]?: 
 export async function startMailServer(options: MailServerOptions): Promise<RunningMailServer> {
   const { log, chain } = options;
   const now = options.now ?? Date.now;
-  const signedHost = canonicalHost(options.apiBaseUrl); // fails at startup if the base URL cannot be signed
+  // Fails at startup if a base URL cannot be signed. The first host is the main one (the clearnet name).
+  const signedHosts = [...new Set([options.apiBaseUrl, ...(options.apiExtraBaseUrls ?? [])].map(canonicalHost))];
+  // The onion address joins them when (and while) tor's file holds one; its absence never stops the server.
+  const onion = options.onionHostnameFile === undefined ? undefined : new OnionHost(options.onionHostnameFile, log);
+  const hosts = () => (onion?.host === undefined || signedHosts.includes(onion.host) ? signedHosts : [...signedHosts, onion.host]);
   const db = openDatabase(options.databaseFile);
   const stop = new AbortController();
   let syncing: Promise<void> = Promise.resolve();
   const servers: { close(done: () => void): unknown }[] = [];
   let stopCompaction = () => {};
+  let stopOnion = () => {};
   const close = async () => {
     stop.abort();
     stopCompaction();
+    stopOnion();
     await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     await syncing;
     db.close();
@@ -177,7 +190,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       ...given('limits', options.ingressLimits),
     });
     const api = createApiServer({
-      host: signedHost, directory, store: mailboxes, log, now, directoryHealthy,
+      hosts, directory, store: mailboxes, log, now, directoryHealthy,
       clientAddress: clientAddress(options.trustedProxy ?? false),
       // In memory: it records its start time, so the API rejects requests that could predate it (replays).
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
@@ -188,7 +201,8 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     await listen(api, options.apiPort, options.listenHost);
     const smtpPort = (smtp.server.address() as AddressInfo).port;
     const apiPort = (api.address() as AddressInfo).port;
-    log.info(`SMTP on ${options.listenHost}:${smtpPort} for @${options.mailDomain}; mailbox API on ${options.listenHost}:${apiPort} (signed host ${signedHost})`);
+    if (onion) stopOnion = onion.start(options.onionRefreshMs);
+    log.info(`SMTP on ${options.listenHost}:${smtpPort} for @${options.mailDomain}; mailbox API on ${options.listenHost}:${apiPort} (signed hosts ${hosts().join(', ')})`);
     return { smtpPort, apiPort, sync, directory, mailboxes, close };
   } catch (error) {
     await close();

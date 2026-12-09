@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::mail::sync::SyncConfig;
-use crate::network::{NetworkSpec, TokenSpec};
+use crate::network::{NetworkSpec, Server, TokenSpec};
 use crate::orchestrator::Pacing;
 use crate::orchestrator::http::parse_fingerprint;
 use crate::protocol::Network;
@@ -98,12 +98,15 @@ fn is_hex32(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A server's address, or [`BaseUrl::unset`] if there is none yet.
-fn url(text: Option<String>, written: Option<&str>) -> Result<BaseUrl, ConfigError> {
-    match text.as_deref().or(written) {
-        Some(text) => BaseUrl::parse(text).map_err(|_| ConfigError::BadUrl),
-        None => Ok(BaseUrl::unset()),
-    }
+/// A server's address (from the environment, only on a network with `dev_overrides`, or as written in the record with
+/// its clearnet name if any), or [`BaseUrl::unset`] if there is none yet.
+fn url(text: Option<String>, written: Option<Server>) -> Result<BaseUrl, ConfigError> {
+    let base = match (text, written) {
+        (Some(text), _) => BaseUrl::parse(&text),
+        (None, Some(server)) => BaseUrl::of(&server),
+        (None, None) => return Ok(BaseUrl::unset()),
+    };
+    base.map_err(|_| ConfigError::BadUrl)
 }
 
 fn registry(text: &str) -> Result<String, ConfigError> {
@@ -267,6 +270,7 @@ pub(crate) mod tests {
         assert_eq!(config.mail_api.host(), "127.0.0.1:8787");
         assert_eq!(config.issuer.host(), "127.0.0.1:8788");
         assert_eq!(config.relayer.host(), "127.0.0.1:8789");
+        assert_eq!(config.mail_api.clearnet_host(), None, "this machine has no other name");
         assert_eq!(config.issuer_key, parse_fingerprint(KEY));
         assert_eq!(config.store_path(), PathBuf::from(format!("/p/networks/undeployed/{R}/mail.db")));
         assert_eq!(config.wallet_dir(), PathBuf::from(format!("/p/networks/undeployed/{R}/wallet")));
@@ -304,9 +308,9 @@ pub(crate) mod tests {
         issuer_receipt_key: Some(KEY),
         mail_domain: Some("mail.example"),
         servers: Servers {
-            mail_api: Some("https://api.mail.example"),
-            issuer: Some("https://issuer.mail.example"),
-            relayer: Some("https://relayer.mail.example"),
+            mail_api: Some(Server::at("https://api.mail.example")),
+            issuer: Some(Server::at("https://issuer.mail.example")),
+            relayer: Some(Server::at("https://relayer.mail.example")),
         },
         ..*Network::Preprod.spec()
     };
@@ -348,9 +352,18 @@ pub(crate) mod tests {
         assert_eq!(config.contract.as_deref(), preprod.registry);
         assert_eq!(config.issuer_key, preprod.issuer_receipt_key.and_then(parse_fingerprint));
         let hosts = (config.mail_api.host(), config.issuer.host(), config.relayer.host());
-        let names =
-            ("correo.pruebas.nightmail-test.com", "emisor.pruebas.nightmail-test.com", "direcciones.pruebas.nightmail-test.com");
-        assert_eq!(hosts, names, "the mailbox API, the issuer and the relayer");
+        let host = |server: Option<Server>| server.unwrap().address.strip_prefix("http://").unwrap().to_owned();
+        let servers = preprod.servers;
+        let names = (host(servers.mail_api), host(servers.issuer), host(servers.relayer));
+        let names = (names.0.as_str(), names.1.as_str(), names.2.as_str());
+        assert_eq!(hosts, names, "the mailbox API, the issuer and the relayer, by their onion addresses");
+        let clearnet = (config.mail_api.clearnet_host(), config.issuer.clearnet_host(), config.relayer.clearnet_host());
+        let expected = (
+            Some("correo.pruebas.nightmail-test.com"),
+            Some("emisor.pruebas.nightmail-test.com"),
+            Some("direcciones.pruebas.nightmail-test.com"),
+        );
+        assert_eq!(clearnet, expected, "and their names without Tor");
         assert_eq!(config.mail_domain, "nightmail-test.com");
         let token = preprod.token.unwrap();
         let expected = TestToken { address: token.address.into(), color: token.color.into() };
@@ -431,7 +444,7 @@ pub(crate) mod tests {
         assert_eq!(fails(&bad_address), ConfigError::BadToken);
         let bad_color = NetworkSpec { token: Some(TokenSpec { address: TOKEN_UPPER, color: "0a" }), ..FILLED };
         assert_eq!(fails(&bad_color), ConfigError::BadToken);
-        let servers = Servers { relayer: Some("http://example.com"), ..FILLED.servers };
+        let servers = Servers { relayer: Some(Server::at("http://example.com")), ..FILLED.servers };
         let bad_url = NetworkSpec { servers, ..FILLED };
         assert_eq!(fails(&bad_url), ConfigError::BadUrl);
     }

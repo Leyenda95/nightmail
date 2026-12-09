@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use super::random_between;
 use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
-use crate::transport::{BaseUrl, HttpResponse, Transport, TransportError};
+use crate::transport::{BaseUrl, HttpResponse, Isolation, Transport, TransportError};
 
 const TIME_PATH: &str = "/v1/time";
 const API_VERSION: u8 = 1;
@@ -216,6 +216,12 @@ fn into_body(response: HttpResponse) -> Result<Vec<u8>, MailError> {
     }
 }
 
+/// The Tor circuit of one mailbox (`addr_hex`, its key in hex): its signed reads and the server time for them, never
+/// shared with another mailbox, so the server cannot tell two mailboxes belong to the same person by their circuit.
+pub fn mailbox_circuit(addr_hex: &str) -> Isolation<'_> {
+    Isolation::Path("mailbox", addr_hex)
+}
+
 pub struct MailboxClient {
     transport: Arc<Transport>,
     base: BaseUrl,
@@ -227,16 +233,18 @@ impl MailboxClient {
         Self { transport, base, config }
     }
 
-    /// `GET /v1/time` (unsigned): server time, within the signable range.
-    pub async fn server_time(&self) -> Result<u64, MailError> {
-        let response = self.transport.get(&self.base, TIME_PATH, &[], TIME_BODY_LIMIT).await?;
+    /// `GET /v1/time` (unsigned): server time, within the signable range. On `isolation`'s Tor circuit: a mailbox's
+    /// own ([`mailbox_circuit`]) when it opens that mailbox's session.
+    pub async fn server_time(&self, isolation: Isolation<'_>) -> Result<u64, MailError> {
+        let response = self.transport.get(&self.base, TIME_PATH, &[], TIME_BODY_LIMIT, isolation).await?;
         let reply: TimeReply = serde_json::from_slice(&into_body(response)?).map_err(|_| MailError::Protocol)?;
         if reply.time <= MAX_TIMESTAMP { Ok(reply.time) } else { Err(MailError::Protocol) }
     }
 
     /// `POST /v1/box/<addrKey>/deliver`: hands an envelope already sealed to the recipient's `encPk` to its box.
     /// Anonymous: no session, no signature and nothing else that says who sends ([`Transport::post_bytes`]), on a
-    /// connection of its own. The answer is returned as is (`mail::send` reads it); a `429` is not waited out here.
+    /// connection and a Tor circuit of its own. The answer is returned as is (`mail::send` reads it); a `429` is not
+    /// waited out here.
     pub async fn deliver(&self, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<HttpResponse, TransportError> {
         self.transport.post_bytes(&self.base, &deliver_path(recipient), envelope, DELIVER_BODY_LIMIT).await
     }
@@ -247,7 +255,8 @@ impl MailboxClient {
         addr_key: &'a [u8; 32],
         auth_seed: &'a [u8; 32],
     ) -> Result<Session<'a>, MailError> {
-        let clock = Clock::at(self.server_time().await?);
+        let circuit = hex::encode(addr_key);
+        let clock = Clock::at(self.server_time(mailbox_circuit(&circuit)).await?);
         Ok(Session { addr_key, auth_seed, clock, last_request: None })
     }
 
@@ -294,7 +303,7 @@ impl MailboxClient {
         }
         let corrected = match first.date.filter(|&date| date <= MAX_TIMESTAMP) {
             Some(date) => date,
-            None => self.server_time().await?,
+            None => self.server_time(mailbox_circuit(&hex::encode(session.addr_key))).await?,
         };
         session.clock = Clock::at(corrected);
         into_body(self.send_signed(session, path, limit).await?)
@@ -316,17 +325,24 @@ impl MailboxClient {
         limit: usize,
     ) -> Result<HttpResponse, MailError> {
         self.keep_pace(session).await;
-        let request = MailboxRequest {
-            host: self.base.host(),
-            version: API_VERSION,
-            method: "GET",
-            path,
-            addr_key: *session.addr_key,
-            timestamp: session.clock.now(),
-            nonce: random_bytes(),
+        let circuit = hex::encode(session.addr_key);
+        let session = &*session;
+        // Signed for the host the request goes to (the onion address, or the clearnet name without Tor), once the
+        // route is known.
+        let sign = |host: &str| {
+            let request = MailboxRequest {
+                host,
+                version: API_VERSION,
+                method: "GET",
+                path,
+                addr_key: *session.addr_key,
+                timestamp: session.clock.now(),
+                nonce: random_bytes(),
+            };
+            let auth = sign_request(session.auth_seed, &request).map_err(|_| MailError::Protocol)?;
+            Ok(auth.pairs().map(|(name, value)| (name, value.to_owned())).to_vec())
         };
-        let auth = sign_request(session.auth_seed, &request).map_err(|_| MailError::Protocol)?;
-        Ok(self.transport.get(&self.base, path, &auth.pairs(), limit).await?)
+        self.transport.get_signed(&self.base, path, sign, limit, mailbox_circuit(&circuit)).await
     }
 }
 

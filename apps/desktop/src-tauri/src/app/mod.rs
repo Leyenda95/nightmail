@@ -44,7 +44,7 @@ use crate::orchestrator::{
 use crate::recovery::RecoveryReport;
 use crate::store::{BonoStatus, LocalStore, SlotStatus, StoreScope};
 use crate::supervisor::SidecarSupervisor;
-use crate::transport::Transport;
+use crate::transport::{Isolation, Transport};
 pub use config::AppConfig;
 use config::TestToken;
 use crate::protocol::WalletBalance;
@@ -83,8 +83,9 @@ const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Short in tests so the deadline test does not wait 10 real seconds.
 #[cfg(test)]
 const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
-/// Deadline for asking the mail server's time when a profile is restored ([`App::restore_time`]).
-const RESTORE_TIME_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Deadline for asking the mail server's time when a profile is restored ([`App::restore_time`]). Through Tor, with
+/// room for Tor to finish connecting and for a first contact with the onion service (up to ~20 s seen).
+const RESTORE_TIME_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// `meta` mark: the seed was restored and `recover` has not yet completed successfully.
 const RECOVERY_PENDING: &str = "app.recovery-pending";
 
@@ -340,6 +341,20 @@ impl App {
         let has_seed = self.has_seed_file();
         let network_chosen = has_seed || crate::accounts::network_chosen(self.config.seed_dir());
         AppStatus { has_seed, network_chosen, unlocked: self.session.lock().await.is_some() }
+    }
+
+    /// The user's choice (the button of 5.4) to connect this profile without Tor until Tor is ready: only this
+    /// profile, in memory only, and through Tor again by itself once Tor is ready
+    /// ([`Transport::connect_without_tor_this_time`]). `false` while Tor is ready (nothing changes). The command that
+    /// calls it comes with the button.
+    #[allow(dead_code)]
+    pub fn connect_without_tor_this_time(&self) -> bool {
+        self.transport.connect_without_tor_this_time()
+    }
+
+    /// Whether this profile goes without Tor now, by the user's choice.
+    pub fn without_tor(&self) -> bool {
+        self.transport.without_tor()
     }
 
     /// Do the Mailbox API, relayer and Issuer answer? A data-free `GET` to an existing route on each: it need not
@@ -702,7 +717,8 @@ impl App {
     async fn restore_time(&self) -> i64 {
         let (transport, base) = (Arc::clone(&self.transport), self.config.mail_api.clone());
         let client = MailboxClient::new(transport, base, ClientConfig::default());
-        match tokio::time::timeout(RESTORE_TIME_WAIT, client.server_time()).await {
+        // A Tor circuit of its own: this moment is not tied to any mailbox.
+        match tokio::time::timeout(RESTORE_TIME_WAIT, client.server_time(Isolation::Fresh)).await {
             Ok(Ok(time)) => i64::try_from(time).unwrap_or_else(|_| crate::orchestrator::ports::Env::now(&SystemEnv)),
             _ => crate::orchestrator::ports::Env::now(&SystemEnv),
         }

@@ -66,6 +66,7 @@
     "allow-take-show-accounts",
     "allow-available-networks",
     "allow-confirm-exit",
+    "allow-tor-status",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

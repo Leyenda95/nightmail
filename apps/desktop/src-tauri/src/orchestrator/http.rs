@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use super::ports::{IssueReply, IssueRequest, Issuer, IssuerError, RelayError, RelayOutcome, Relayer, Submitted};
 use super::ports::{Receipt, TicketState};
 use crate::protocol::Plan;
-use crate::transport::{BaseUrl, HttpResponse, Transport, TransportError};
+use crate::transport::{BaseUrl, HttpResponse, Isolation, Transport, TransportError};
 
 /// Cap on an Issuer or relayer response (small JSON documents).
 const MAX_REPLY: usize = 64 * 1024;
@@ -39,14 +39,22 @@ enum NoReply {
 }
 
 /// JSON body → `HttpResponse`, or why there is none (the caller maps it to its own error).
-async fn post(transport: &Transport, base: &BaseUrl, path: &str, body: &Value) -> Result<HttpResponse, NoReply> {
-    transport.post_json(base, path, body.to_string().into_bytes(), MAX_REPLY).await.map_err(no_reply)
+async fn post(
+    transport: &Transport,
+    base: &BaseUrl,
+    path: &str,
+    body: &Value,
+    isolation: Isolation<'_>,
+) -> Result<HttpResponse, NoReply> {
+    transport.post_json(base, path, body.to_string().into_bytes(), MAX_REPLY, isolation).await.map_err(no_reply)
 }
 
 fn no_reply(error: TransportError) -> NoReply {
     match error {
-        // No address yet on this network: nobody answers, as a server that is down.
-        TransportError::Network | TransportError::Timeout | TransportError::NoServer => NoReply::Unanswered,
+        // No address yet on this network, or no Tor yet: nobody answers, as a server that is down.
+        TransportError::Network | TransportError::Timeout | TransportError::NoServer | TransportError::NoTor => {
+            NoReply::Unanswered
+        }
         TransportError::Interrupted | TransportError::TooLarge => NoReply::Partial,
         TransportError::BadUrl => NoReply::BadUrl,
     }
@@ -73,14 +81,14 @@ impl HttpIssuer {
         Self { transport, base }
     }
 
-    async fn send(&self, path: &str, body: Value) -> Result<IssueReply, IssuerError> {
-        let response = post(&self.transport, &self.base, path, &body)
-            .await
-            .map_err(|e| match e {
-                NoReply::Unanswered => IssuerError::Unreachable,
-                NoReply::Partial => IssuerError::Unavailable,
-                NoReply::BadUrl => IssuerError::BadConfig,
-            })?;
+    /// On the Tor circuit of bono `id`: its request and every later status check, never shared with another bono.
+    async fn send(&self, path: &str, id: &str, body: Value) -> Result<IssueReply, IssuerError> {
+        let posted = post(&self.transport, &self.base, path, &body, Isolation::Path("issuer", id)).await;
+        let response = posted.map_err(|e| match e {
+            NoReply::Unanswered => IssuerError::Unreachable,
+            NoReply::Partial => IssuerError::Unavailable,
+            NoReply::BadUrl => IssuerError::BadConfig,
+        })?;
         issuer_reply(&response)
     }
 }
@@ -103,16 +111,16 @@ impl Issuer for HttpIssuer {
     async fn request(&self, id: &str, request: &IssueRequest<'_>) -> Result<IssueReply, IssuerError> {
         match *request {
             IssueRequest::Free { captcha_token } => {
-                self.send("/v1/bono/free", json!({ "id": id, "captchaToken": captcha_token })).await
+                self.send("/v1/bono/free", id, json!({ "id": id, "captchaToken": captcha_token })).await
             }
             IssueRequest::Fiat { card_token } => {
-                self.send("/v1/bono/fiat", json!({ "id": id, "cardToken": card_token })).await
+                self.send("/v1/bono/fiat", id, json!({ "id": id, "cardToken": card_token })).await
             }
         }
     }
 
     async fn status(&self, id: &str) -> Result<IssueReply, IssuerError> {
-        self.send("/v1/bono/status", json!({ "id": id })).await
+        self.send("/v1/bono/status", id, json!({ "id": id })).await
     }
 }
 
@@ -184,14 +192,12 @@ impl HttpRelayer {
         Self { transport, base }
     }
 
-    async fn send(&self, path: &str, body: Value) -> Result<HttpResponse, RelayError> {
-        post(&self.transport, &self.base, path, &body)
-            .await
-            .map_err(|e| match e {
-                NoReply::Unanswered => RelayError::Unreachable,
-                NoReply::Partial => RelayError::Unavailable,
-                NoReply::BadUrl => RelayError::BadConfig,
-            })
+    async fn send(&self, path: &str, body: Value, isolation: Isolation<'_>) -> Result<HttpResponse, RelayError> {
+        post(&self.transport, &self.base, path, &body, isolation).await.map_err(|e| match e {
+            NoReply::Unanswered => RelayError::Unreachable,
+            NoReply::Partial => RelayError::Unavailable,
+            NoReply::BadUrl => RelayError::BadConfig,
+        })
     }
 }
 
@@ -256,11 +262,14 @@ impl Relayer for HttpRelayer {
     }
 
     async fn submit(&self, tx: &str) -> Result<Submitted, RelayError> {
-        submit_reply(&self.send("/v1/relay", json!({ "tx": tx })).await?)
+        // A circuit of its own for each transaction; its status checks then share the ticket's.
+        submit_reply(&self.send("/v1/relay", json!({ "tx": tx }), Isolation::Fresh).await?)
     }
 
     async fn status(&self, ticket: &str) -> Result<TicketState, RelayError> {
-        status_reply(&self.send("/v1/relay/status", json!({ "ticket": ticket })).await?)
+        status_reply(
+            &self.send("/v1/relay/status", json!({ "ticket": ticket }), Isolation::Path("relay", ticket)).await?,
+        )
     }
 }
 
@@ -298,6 +307,38 @@ mod tests {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../packages/test-vectors/issuer/receipt-v2.json");
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Through Tor: a bono's request and status checks share its circuit and no other bono's; each relayed
+    /// transaction leaves on a circuit of its own, and the status checks of one ticket share theirs.
+    #[tokio::test]
+    async fn each_bono_and_each_relayed_transaction_has_its_own_tor_circuit() {
+        let server = TestServer::start(|_| Reply::new(503)).await;
+        let (tor, network) = crate::tor::testing::tor(server.base.host().parse().unwrap(), true).await;
+        let transport = Arc::new(Transport::tor(Arc::clone(&tor), "profile-1", TransportConfig::TOR).unwrap());
+        let onion = BaseUrl::parse("http://nightmailtestonionaddressforthetransporttestsonlyaaaaaaa.onion").unwrap();
+        let issuer = HttpIssuer::new(Arc::clone(&transport), onion.clone());
+        let _ = issuer.request("bono-a", &IssueRequest::Free { captcha_token: "t" }).await;
+        let _ = issuer.status("bono-a").await;
+        let _ = issuer.status("bono-b").await;
+        let relayer = HttpRelayer::new(transport, onion);
+        let _ = relayer.submit("tx-1").await;
+        let _ = relayer.submit("tx-2").await;
+        let (ticket, other) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        for t in [ticket, ticket, other] {
+            let _ = relayer.status(t).await;
+        }
+        let t: Vec<_> = network.connections.lock().unwrap().iter().map(|c| c.2).collect();
+        assert_eq!(t.len(), 8, "every call went through Tor");
+        assert_eq!(t[0], t[1], "a bono's request and its status check");
+        assert_ne!(t[0], t[2], "another bono");
+        for fresh in [3, 4] {
+            assert!(t.iter().enumerate().all(|(i, other)| i == fresh || *other != t[fresh]), "submit {fresh} alone");
+        }
+        assert_eq!(t[5], t[6], "one ticket's status checks");
+        assert_ne!(t[5], t[7], "another ticket");
+        assert!(t[5] != t[0] && t[5] != t[2], "the relayer never shares the issuer's circuits");
+        tor.shutdown();
     }
 
     #[test]
@@ -476,6 +517,7 @@ mod tests {
         assert_eq!(no_reply(TransportError::TooLarge), NoReply::Partial);
         assert_eq!(no_reply(TransportError::BadUrl), NoReply::BadUrl);
         assert_eq!(no_reply(TransportError::NoServer), NoReply::Unanswered, "no address yet: as a server that is down");
+        assert_eq!(no_reply(TransportError::NoTor), NoReply::Unanswered, "no Tor yet: as a server that is down");
     }
 
     #[tokio::test]

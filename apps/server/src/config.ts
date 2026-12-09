@@ -128,6 +128,11 @@ export type MailServerConfig = {
   apiPort: number;
   /** Base URL clients use to reach the API; its authority is the `host` they sign. */
   apiBaseUrl: string;
+  /**
+   * tor's `hostname` file of the API's onion service (NIGHTMAIL_API_ONION_HOSTNAME_FILE): requests signed for that
+   * address are accepted too. Read by the server while it runs (onion-host.ts), never required. Absent when not set.
+   */
+  onionHostnameFile?: string;
   /** A trusted proxy sits in front of the API: its per-IP limits use the last X-Forwarded-For entry. */
   trustedProxy: boolean;
   /** Mail server database, one per contract (see registry/store.ts). */
@@ -197,11 +202,32 @@ export function readTokenContract(config: Pick<ServerConfig, 'network' | 'dataDi
   return { address, color };
 }
 
+/** A v3 onion address as tor writes it: 56 lowercase base32 letters and `.onion`. */
+const ONION_HOSTNAME = /^[a-z2-7]{56}\.onion$/;
+
+/**
+ * The onion address in a `hostname` file written by tor (infra/preprod/tor copies the onion service's own file for the
+ * server). Surrounding whitespace is dropped. Throws if the file cannot be read or does not hold exactly one v3 onion
+ * address (the caller, onion-host.ts, logs it and tries again later).
+ */
+export function readOnionHostname(file: string): string {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    throw new Error(`NIGHTMAIL_API_ONION_HOSTNAME_FILE: cannot read ${file} (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+  }
+  const name = text.trim();
+  if (!ONION_HOSTNAME.test(name)) throw new Error(`NIGHTMAIL_API_ONION_HOSTNAME_FILE: ${file} does not hold a v3 onion address`);
+  return name;
+}
+
 /**
  * Mail server configuration. Optional environment variables: NIGHTMAIL_MAIL_DOMAIN,
  * NIGHTMAIL_SMTP_PORT, NIGHTMAIL_API_PORT, NIGHTMAIL_API_URL (public API URL when it is not
- * `http://127.0.0.1:<port>`), NIGHTMAIL_API_TRUSTED_PROXY (1 or 0), NIGHTMAIL_LISTEN_HOST (127.0.0.1 or
- * 0.0.0.0, the latter only inside a container) and NIGHTMAIL_DEBUG=1.
+ * `http://127.0.0.1:<port>`), NIGHTMAIL_API_ONION_HOSTNAME_FILE (tor's `hostname` file of the API's onion service:
+ * requests signed for that address are accepted too), NIGHTMAIL_API_TRUSTED_PROXY (1 or 0), NIGHTMAIL_LISTEN_HOST
+ * (127.0.0.1 or 0.0.0.0, the latter only inside a container) and NIGHTMAIL_DEBUG=1.
  */
 export function loadMailServerConfig(
   config: Pick<ServerConfig, 'network' | 'dataDir'>,
@@ -212,6 +238,7 @@ export function loadMailServerConfig(
   const mailDomain = (env['NIGHTMAIL_MAIL_DOMAIN'] ?? DEFAULT_MAIL_DOMAIN).toLowerCase();
   if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(mailDomain)) throw new Error('NIGHTMAIL_MAIL_DOMAIN is not a domain name');
   const apiPort = portFrom(env['NIGHTMAIL_API_PORT'], DEFAULT_API_PORT, 'NIGHTMAIL_API_PORT');
+  const onionHostnameFile = env['NIGHTMAIL_API_ONION_HOSTNAME_FILE'];
   return {
     registryAddress,
     mailDomain,
@@ -219,6 +246,7 @@ export function loadMailServerConfig(
     smtpPort: portFrom(env['NIGHTMAIL_SMTP_PORT'], DEFAULT_SMTP_PORT, 'NIGHTMAIL_SMTP_PORT'),
     apiPort,
     apiBaseUrl: env['NIGHTMAIL_API_URL'] ?? `http://127.0.0.1:${apiPort}`,
+    ...(onionHostnameFile ? { onionHostnameFile } : {}),
     trustedProxy: parseFlag('NIGHTMAIL_API_TRUSTED_PROXY', env['NIGHTMAIL_API_TRUSTED_PROXY']),
     // Next to the operator data but in its own folder: the mail server never touches the wallet.
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', config.network, `${registryAddress}.sqlite`),

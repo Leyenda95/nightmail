@@ -37,7 +37,7 @@ index.addBlock(1, entries);
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
 const server = createApiServer({
-  host: canonicalHost(base),
+  hosts: () => [canonicalHost(base)],
   directory: new AddressDirectory(index),
   store: new MailboxStore(openDatabase(MEMORY)),
   // Started an hour back: a real server refuses signed requests in its first minute (their nonces may have been seen

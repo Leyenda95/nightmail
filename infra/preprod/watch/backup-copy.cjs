@@ -1,7 +1,7 @@
 // Runs inside a throwaway container started by backup.ps1 (`docker run --rm -i --network none ... node -`), with the
 // two volumes mounted read-only and the day's backup folder mounted at the destination. It only reads the volumes.
 //
-//   node - <server volume root> <snapshot folder, relative> <operator folder> <issuer snapshot folder, relative> <destination>
+//   node - <server volume root> <snapshot folder, relative> <operator folder> <issuer snapshot folder, relative> <destination> [<onion volume root>]
 //
 // - Server: every `*.sqlite` of the snapshot folder (written by the server itself with VACUUM INTO, so it is
 //   consistent). Each copy is checked with `PRAGMA integrity_check` before it counts.
@@ -9,6 +9,10 @@
 //   exist yet (an image older than the snapshots), the live issuer.sqlite with its WAL, checked and rewritten into one
 //   clean file with VACUUM INTO. Then payer-issues.json and contracts.json (checked to be JSON). Never the seed, the
 //   keys or the wallet state.
+// - Onion (when the tor volume is given, `-` = not created yet): never the keys (they are exported once to the
+//   secrets folder and the USB key backup, README step 5). Only each service's address, onion/<name>/hostname, and
+//   onion/secret-keys.sha256 with the SHA-256 of each secret key (`<hash>  <name>`), so that backup.ps1 notices a key
+//   that changed. A missing service folder or a key of the wrong size is an error.
 // - SHA256SUMS in the `sha256sum -c` format.
 // Prints one JSON line with what it did. Exit 0 = complete, 1 = error (message on stderr).
 const fs = require('node:fs');
@@ -16,9 +20,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
-const [serverRoot, snapshotRel, operatorDir, issuerSnapshotRel, dst] = process.argv.slice(2);
+const [serverRoot, snapshotRel, operatorDir, issuerSnapshotRel, dst, onionRoot = '-'] = process.argv.slice(2);
 if (!serverRoot || !snapshotRel || !operatorDir || !issuerSnapshotRel || !dst) {
-  console.error('usage: node - <server root> <snapshot folder> <operator folder> <issuer snapshot folder> <destination>');
+  console.error('usage: node - <server root> <snapshot folder> <operator folder> <issuer snapshot folder> <destination> [<onion root>]');
   process.exit(1);
 }
 // One short line for backup.log instead of a stack trace.
@@ -104,7 +108,29 @@ for (const name of ['payer-issues.json', 'contracts.json']) {
   put(file, `operator/${name}`);
 }
 
-// 4. Checksums.
+// 4. Onion services (infra/preprod/tor/torrc: /var/lib/tor/onion/<name>/): addresses and key hashes, never the keys.
+// The secret key as tor writes it: a 32-byte header and the 64-byte expanded key.
+const ONION_SERVICES = ['correo', 'emisor', 'direcciones'];
+const onionKeys = {};
+if (onionRoot === '-') {
+  notes.push('no onion volume (tor has not started yet)');
+} else {
+  for (const name of ONION_SERVICES) {
+    const dir = path.join(onionRoot, 'onion', name);
+    if (!fs.existsSync(dir)) throw new Error(`onion/${name} not found in the onion volume`);
+    const key = fs.readFileSync(path.join(dir, 'hs_ed25519_secret_key'));
+    if (key.length !== 96) throw new Error(`onion/${name}/hs_ed25519_secret_key: ${key.length} bytes, expected 96`);
+    onionKeys[name] = crypto.createHash('sha256').update(key).digest('hex');
+    const hostname = fs.readFileSync(path.join(dir, 'hostname'), 'utf8');
+    if (!/^[a-z2-7]{56}\.onion\n?$/.test(hostname)) throw new Error(`onion/${name}/hostname is not an onion address`);
+    put(path.join(dir, 'hostname'), `onion/${name}/hostname`);
+  }
+  const list = path.join(work, 'secret-keys.sha256');
+  fs.writeFileSync(list, ONION_SERVICES.map((name) => `${onionKeys[name]}  ${name}\n`).join(''));
+  put(list, 'onion/secret-keys.sha256');
+}
+
+// 5. Checksums.
 const sums = written.map((relative) => {
   const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(dst, relative))).digest('hex');
   return `${hash}  ${relative}\n`;

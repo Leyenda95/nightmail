@@ -1,0 +1,27 @@
+# tor of the preprod server (infra/preprod/docker-compose.yml, service `tor`). The container shares caddy's network
+# namespace, so 127.0.0.1 here is caddy's loopback: each onion service goes to its own caddy listener (Caddyfile,
+# bound to 127.0.0.1 only), and caddy forwards it to the server as it does for the HTTPS names. Nothing is published.
+#
+# Keys and state live in the volume nightmail-preprod-onion (/var/lib/tor). The keys are what keeps the three
+# addresses: exported once with `onion export` (README step 5), put back with `onion restore` (README "W8").
+
+DataDirectory /var/lib/tor
+Log notice stdout
+# Only for `onion check` inside this container (loopback of the shared namespace; no other container reaches it).
+SocksPort 127.0.0.1:9050
+
+# Mailbox API (server:8787, the same as https://correo.<base>).
+HiddenServiceDir /var/lib/tor/onion/correo
+HiddenServicePort 80 127.0.0.1:8081
+# Proof of work for clients only when the service is under attack (effort 0 otherwise).
+HiddenServicePoWDefensesEnabled 1
+
+# Issuer, bonos (server:8788, the same as https://emisor.<base>).
+HiddenServiceDir /var/lib/tor/onion/emisor
+HiddenServicePort 80 127.0.0.1:8082
+HiddenServicePoWDefensesEnabled 1
+
+# Relayer, address creation (server:8789, the same as https://direcciones.<base>).
+HiddenServiceDir /var/lib/tor/onion/direcciones
+HiddenServicePort 80 127.0.0.1:8083
+HiddenServicePoWDefensesEnabled 1

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { loadMailServerConfig, readRegistryAddress, readTokenContract, TEST_NETWORKS } from '../src/config.ts';
+import { loadMailServerConfig, readOnionHostname, readRegistryAddress, readTokenContract, TEST_NETWORKS } from '../src/config.ts';
 import { createLogger, silentLogger } from '../src/log.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'nightmail-config-'));
@@ -49,6 +49,31 @@ test('environment variables change domain, ports, base URL and debug', () => {
   assert.equal(mail.debug, true);
   assert.equal(loadMailServerConfig(deployed(), { NIGHTMAIL_API_PORT: '9000' }).apiBaseUrl, 'http://127.0.0.1:9000');
   assert.equal(loadMailServerConfig(deployed(), { NIGHTMAIL_DEBUG: 'true' }).debug, false, 'only "1" turns debug on');
+});
+
+test('NIGHTMAIL_API_ONION_HOSTNAME_FILE: passed on as is, never read or required at load time', () => {
+  const missing = path.join(root, 'no-such-dir', 'correo');
+  const mail = loadMailServerConfig(deployed(), { NIGHTMAIL_API_URL: 'https://correo.ejemplo.test', NIGHTMAIL_API_ONION_HOSTNAME_FILE: missing });
+  assert.equal(mail.apiBaseUrl, 'https://correo.ejemplo.test', 'the clearnet name stays the main one');
+  assert.equal(mail.onionHostnameFile, missing);
+  assert.equal('onionHostnameFile' in loadMailServerConfig(deployed(), { NIGHTMAIL_API_ONION_HOSTNAME_FILE: '' }), false, 'empty = not set');
+});
+
+test('readOnionHostname: one v3 onion address as tor writes it, anything else throws', () => {
+  const dir = mkdtempSync(path.join(root, 'onion-'));
+  const onion = `${'k5'.repeat(28)}.onion`;
+  const file = path.join(dir, 'correo');
+  writeFileSync(file, `${onion}\n`);
+  assert.equal(readOnionHostname(file), onion);
+  assert.throws(() => readOnionHostname(path.join(dir, 'none')), /cannot read .*ENOENT/);
+  const bad = [
+    '', 'k5'.repeat(28), `${'k5'.repeat(27)}.onion`, `${'K5'.repeat(28)}.onion`, `${'k1'.repeat(28)}.onion`,
+    `${'k5'.repeat(28)}.onion:80`, `${'k5'.repeat(28)}.onion\n${'k5'.repeat(28)}.onion`, 'correo.ejemplo.test',
+  ];
+  for (const text of bad) {
+    writeFileSync(file, text);
+    assert.throws(() => readOnionHostname(file), /does not hold a v3 onion address/, JSON.stringify(text));
+  }
 });
 
 test('NIGHTMAIL_API_TRUSTED_PROXY: 1 or 0, anything else does not start', () => {

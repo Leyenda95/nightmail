@@ -5,9 +5,10 @@ import type { ProgressEvent } from "./ProgressEvent.ts";
 import type { RecoveryReport } from "./RecoveryReport.ts";
 import type { ResumeReport } from "./ResumeReport.ts";
 import type { SyncView } from "./SyncView.ts";
+import type { TorView } from "./TorView.ts";
 import type { WalletView } from "./WalletView.ts";
 
 /**
  * Core-to-UI event (a single Tauri event channel, `nightmail`).
  */
-export type AppEvent = { "kind": "progress", event: ProgressEvent, } | { "kind": "synced", report: SyncView, } | { "kind": "resumeStarted" } | { "kind": "resumed", report: ResumeReport, } | { "kind": "resumeFailed", error: OrchError, } | { "kind": "recovered", report: RecoveryReport, } | { "kind": "recoverFailed", error: OrchError, } | { "kind": "exitDeferred", busy: BusyKind, } | { "kind": "pendingChanged" } | { "kind": "addressesChanged" } | { "kind": "walletBackgroundSync", percent: number | null, } | { "kind": "walletBackgroundSyncEnded" } | { "kind": "walletBackgroundSynced", wallet: WalletView, };
+export type AppEvent = { "kind": "progress", event: ProgressEvent, } | { "kind": "synced", report: SyncView, } | { "kind": "resumeStarted" } | { "kind": "resumed", report: ResumeReport, } | { "kind": "resumeFailed", error: OrchError, } | { "kind": "recovered", report: RecoveryReport, } | { "kind": "recoverFailed", error: OrchError, } | { "kind": "exitDeferred", busy: BusyKind, } | { "kind": "pendingChanged" } | { "kind": "addressesChanged" } | { "kind": "walletBackgroundSync", percent: number | null, } | { "kind": "walletBackgroundSyncEnded" } | { "kind": "walletBackgroundSynced", wallet: WalletView, } | { "kind": "tor", tor: TorView, };
