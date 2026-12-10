@@ -1,6 +1,6 @@
 // Known-answer vectors for mailbox encryption, request signing and end-to-end mail. This package's
 // tests check them and the Rust core must reproduce them.
-//   node scripts/vectors.ts   → writes packages/test-vectors/crypto/{mailbox,request-auth,e2e-mail,sent-copy}.json
+//   node scripts/vectors.ts   → writes packages/test-vectors/crypto/{mailbox,request-auth,e2e-mail,sent-copy,sent-batch}.json
 //   (changing the format requires deliberately regenerating them; the spec is in that folder's README)
 import { createCipheriv, createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -21,6 +21,8 @@ import {
   MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAX_MAIL_DATE, MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH,
   MESSAGE_ID_LENGTH, MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN,
   encodeMailPayload, sealMailDeterministic, sealSentCopyDeterministic, signMail, signSentCopy,
+  MAX_SENT_BATCH_ENTRIES, MAX_SENT_BATCH_LENGTH, SENT_BATCH_ENTRY_OVERHEAD, SENT_BATCH_FORMAT, SENT_BATCH_MAIL,
+  SENT_BATCH_MARK, SENT_BATCH_OVERHEAD, SENT_BATCH_SIGNATURE_DOMAIN, sealSentBatchDeterministic, signSentBatch,
 } from '../src/mail.ts';
 import type { OutgoingMail } from '../src/mail.ts';
 import { NONCE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, canonicalHost, encodeAuthHeaders } from '../src/transport.ts';
@@ -37,6 +39,7 @@ export const MAILBOX_VECTORS_FILE = fileURLToPath(new URL('mailbox.json', VECTOR
 export const REQUEST_AUTH_VECTORS_FILE = fileURLToPath(new URL('request-auth.json', VECTORS_DIR));
 export const MAIL_VECTORS_FILE = fileURLToPath(new URL('e2e-mail.json', VECTORS_DIR));
 export const SENT_COPY_VECTORS_FILE = fileURLToPath(new URL('sent-copy.json', VECTORS_DIR));
+export const SENT_BATCH_VECTORS_FILE = fileURLToPath(new URL('sent-batch.json', VECTORS_DIR));
 
 const utf8 = (text: string) => new TextEncoder().encode(text);
 const sha256 = (bytes: Uint8Array) => Uint8Array.from(createHash('sha256').update(bytes).digest());
@@ -1087,6 +1090,181 @@ export function computeSentCopyVectors() {
   };
 }
 
+// ---------- Sent batches ----------
+
+const SENT_BATCH_DOMAIN_BYTES = utf8(SENT_BATCH_SIGNATURE_DOMAIN);
+
+/** `kind ‖ u32be(length) ‖ body`. */
+const batchEntry = (kind: number, body: Uint8Array) => concatBytes(Uint8Array.of(kind), uintBE(body.length, 4), body);
+
+type RawBatch = {
+  format?: number; count?: number; secretKey?: Uint8Array; domain?: Uint8Array<ArrayBuffer>; tail?: Uint8Array;
+};
+
+/** `magic ‖ 0x03 ‖ format ‖ count ‖ entries ‖ tail ‖ Ed25519(key, domain ‖ all that)`, with any of them. */
+function rawSentBatch(entries: Uint8Array[], raw: RawBatch = {}) {
+  const { format = SENT_BATCH_FORMAT, count = entries.length, tail = new Uint8Array(0) } = raw;
+  const signed = concatBytes(
+    MAIL_MAGIC_BYTES, Uint8Array.of(SENT_BATCH_MARK, format), uintBE(count, 2), ...entries, tail,
+  );
+  return concatBytes(
+    signed, signPayload(raw.secretKey ?? mailSender.authSecretKey, signed, raw.domain ?? SENT_BATCH_DOMAIN_BYTES),
+  );
+}
+
+/** Three short mails of the sender with their own ids, for the partial, forged and invalid cases. */
+const batchMails = ['a', 'b', 'c'].map((label, i): OutgoingMail => ({
+  ...baseMail, messageId: seed(`mail:batch:${label}`).subarray(0, MESSAGE_ID_LENGTH), subject: `Lote ${i + 1}`,
+}));
+const [batchA, batchB] = batchMails as [OutgoingMail, OutgoingMail, OutgoingMail];
+const mailEntry = (mail: OutgoingMail, secretKey = mailSender.authSecretKey) =>
+  batchEntry(SENT_BATCH_MAIL, signMail(secretKey, mail));
+
+function sentBatchValidVectors() {
+  const longest = { ...baseMail, body: '' };
+  const largest = { ...longest, body: mailBodyPattern(bodyLengthFor(longest, MAX_MAIL_LENGTH)) };
+  const cases: [string, OutgoingMail[], Uint8Array][] = [
+    ['one typical mail: the batch is in the same bucket as the mail', [baseMail], mailSender.authSecretKey],
+    ['two mails to two recipients', [batchA, { ...batchB, recipient: partyOf(mailOther) }], mailSender.authSecretKey],
+    ['three mails: accents and emoji, empty subject and body, typical', [
+      { ...batchMails[0]!, subject: 'Reunión 📅 del martes', body: '¡Gracias! 🙂' },
+      { ...batchMails[1]!, subject: '', body: '' },
+      batchMails[2]!,
+    ], mailSender.authSecretKey],
+    ['longest addresses (64 + 1 + 190 bytes)', [{
+      ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
+    }], mailLongSender.authSecretKey],
+    ['largest mail (25 MiB) alone: the batch is 86 bytes more, in the same bucket', [largest], mailSender.authSecretKey],
+  ];
+  const ownEncPublicKey = x25519PublicKey(senderEncSecretKey);
+  return cases.map(([name, mails, authSecretKey]) => {
+    const inline = !mails.includes(largest);
+    const plaintext = signSentBatch(authSecretKey, mails);
+    const randomness = mailRandomness(`sent-batch:${name}`);
+    const envelope = sealSentBatchDeterministic(authSecretKey, ownEncPublicKey, mails, randomness);
+    return {
+      name,
+      me: toHex(mails[0]!.sender.addrKey),
+      mails: mails.map((mail) => mailJson(mail, !inline)),
+      plaintextLength: plaintext.length,
+      plaintextSha256: toHex(sha256(plaintext)),
+      ...(inline ? { plaintext: toHex(plaintext) } : {}),
+      ephemeralSecretKey: toHex(randomness.ephemeralSecretKey),
+      nonce: toHex(randomness.nonce),
+      envelopeLength: envelope.length,
+      envelopeSha256: toHex(sha256(envelope)),
+      ...(inline ? { envelope: toHex(envelope) } : {}),
+    };
+  });
+}
+
+/** Batches whose signature checks out but with entries this app does not take: the rest comes out, `opaque`. */
+function sentBatchPartialVectors() {
+  const ids = (...mails: OutgoingMail[]) => mails.map((mail) => toHex(mail.messageId));
+  const flippedMail = Uint8Array.from(signMail(mailSender.authSecretKey, batchA));
+  flippedMail[flippedMail.length - 1]! ^= 0x01;
+  const cases: [string, Uint8Array[], string[]][] = [
+    ['mail, unknown kind 0x02, mail', [mailEntry(batchA), batchEntry(0x02, utf8('estado')), mailEntry(batchB)],
+      ids(batchA, batchB)],
+    ['unknown kind 0x7f with an empty body, then a mail', [batchEntry(0x7f, new Uint8Array(0)), mailEntry(batchA)],
+      ids(batchA)],
+    ['a mail sent from another address (signed with our key), then a mail',
+      [mailEntry({ ...batchB, sender: partyOf(mailOther) }), mailEntry(batchA)], ids(batchA)],
+    ['a mail whose own signature is altered, then a mail', [batchEntry(SENT_BATCH_MAIL, flippedMail), mailEntry(batchB)],
+      ids(batchB)],
+    ['a mail signed with another key, then a mail', [mailEntry(batchA, mailOther.authSecretKey), mailEntry(batchB)],
+      ids(batchB)],
+    ['a mail, then an entry that does not decode (mail version 0x03)',
+      [mailEntry(batchA), batchEntry(SENT_BATCH_MAIL, signedRaw({ version: Uint8Array.of(0x03) }))], ids(batchA)],
+    ['a mail, then a sent copy as an entry',
+      [mailEntry(batchA), batchEntry(SENT_BATCH_MAIL, signSentCopy(mailSender.authSecretKey, batchB))], ids(batchA)],
+    ['only an unknown kind: nothing is taken', [batchEntry(0x02, utf8('estado'))], []],
+  ];
+  return cases.map(([name, entries, taken]) => ({
+    name, me: toHex(mailSender.addrKey), plaintext: toHex(rawSentBatch(entries)), taken,
+  }));
+}
+
+/** Batches that decode but whose batch signature is not ours: `SentCopyError` 'forged'. */
+function sentBatchForgedVectors() {
+  const entries = [mailEntry(batchA), mailEntry(batchB)];
+  const good = rawSentBatch(entries);
+  const flipped = (offset: number) => {
+    const copy = Uint8Array.from(good);
+    copy[offset]! ^= 0x01;
+    return copy;
+  };
+  const otherMails = [{ ...batchA, sender: partyOf(mailOther) }].map((mail) => mailEntry(mail, mailOther.authSecretKey));
+  const cases: [string, Uint8Array][] = [
+    ['batch signature altered', flipped(good.length - 1)],
+    ['a mail inside altered after signing', flipped(good.length - SIGNATURE_LENGTH - 1)],
+    ['signed with another key', rawSentBatch(entries, { secretKey: mailOther.authSecretKey })],
+    ['a genuine batch of another address', rawSentBatch(otherMails, { secretKey: mailOther.authSecretKey })],
+    ['signed under the sent-copy domain', rawSentBatch(entries, { domain: SENT_COPY_DOMAIN_BYTES })],
+    ['signed under the mail domain', rawSentBatch(entries, { domain: MAIL_DOMAIN_BYTES })],
+    ['signed without a domain', rawSentBatch(entries, { domain: new Uint8Array(0) })],
+  ];
+  return cases.map(([name, plaintext]) => ({ name, me: toHex(mailSender.addrKey), plaintext: toHex(plaintext) }));
+}
+
+/** Plaintexts that are not a sent batch at all: `SentCopyError` 'invalid'. */
+function sentBatchInvalidVectors() {
+  const entries = [mailEntry(batchA), mailEntry(batchB)];
+  const good = rawSentBatch(entries);
+  const past = Uint8Array.from(entries[1]!);
+  past.set(uintBE(past.length - SENT_BATCH_ENTRY_OVERHEAD + 1, 4), 1);
+  const cases: [string, Uint8Array][] = [
+    ['empty', new Uint8Array(0)],
+    ['magic only', MAIL_MAGIC_BYTES],
+    ['magic and mark only', concatBytes(MAIL_MAGIC_BYTES, Uint8Array.of(SENT_BATCH_MARK))],
+    ['magic, mark, format and count only', concatBytes(MAIL_MAGIC_BYTES, Uint8Array.of(SENT_BATCH_MARK, 1, 0, 1))],
+    ['a mail, not a batch', signMail(mailSender.authSecretKey, batchA)],
+    ['a sent copy, not a batch', signSentCopy(mailSender.authSecretKey, batchA)],
+    ['last byte missing', good.subarray(0, good.length - 1)],
+    ['format 0, signed', rawSentBatch(entries, { format: 0 })],
+    ['format 2, signed', rawSentBatch(entries, { format: 2 })],
+    ['count 0 and no entry, signed', rawSentBatch([])],
+    ['count 0 followed by an entry, signed', rawSentBatch(entries.slice(0, 1), { count: 0 })],
+    ['count 2 with one entry, signed', rawSentBatch(entries.slice(0, 1), { count: 2 })],
+    ['count 1 with two entries, signed', rawSentBatch(entries, { count: 1 })],
+    ['extra byte after the entries, signed', rawSentBatch(entries, { tail: new Uint8Array(1) })],
+    ['last entry length one past the end, signed', rawSentBatch([entries[0]!, past])],
+  ];
+  return cases.map(([name, plaintext]) => ({ name, plaintext: toHex(plaintext) }));
+}
+
+export function computeSentBatchVectors() {
+  return {
+    note: 'NightMail sent batch: many sent mails of one address in one envelope to its own address, under one '
+      + 'signature. Generated by packages/core-ts (npm run vectors); the specification is in README.md §4.8. Lowercase '
+      + 'hex without 0x. The Rust core must reproduce plaintext and envelope of every `valid` entry and open them at '
+      + '`me` with every mail and opaque = false, open every `partial` one with exactly the mails of `taken` (their '
+      + 'messageIds, in order) and opaque = true, refuse `forged` as forged and `invalid` as invalid.',
+    constants: {
+      magic: MAIL_MAGIC,
+      mark: SENT_BATCH_MARK,
+      format: SENT_BATCH_FORMAT,
+      mailKind: SENT_BATCH_MAIL,
+      signatureDomain: SENT_BATCH_SIGNATURE_DOMAIN,
+      overhead: SENT_BATCH_OVERHEAD,
+      entryOverhead: SENT_BATCH_ENTRY_OVERHEAD,
+      maxLength: MAX_SENT_BATCH_LENGTH,
+      maxEntries: MAX_SENT_BATCH_ENTRIES,
+    },
+    sender: {
+      authSecretKey: toHex(mailSender.authSecretKey),
+      authPublicKey: toHex(ed25519PublicKey(mailSender.authSecretKey)),
+      encSecretKey: toHex(senderEncSecretKey),
+      encPublicKey: toHex(x25519PublicKey(senderEncSecretKey)),
+      ...partyJson(mailSender),
+    },
+    valid: sentBatchValidVectors(),
+    partial: sentBatchPartialVectors(),
+    forged: sentBatchForgedVectors(),
+    invalid: sentBatchInvalidVectors(),
+  };
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   mkdirSync(fileURLToPath(VECTORS_DIR), { recursive: true });
   const files: [string, object][] = [
@@ -1094,6 +1272,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     [REQUEST_AUTH_VECTORS_FILE, computeRequestAuthVectors()],
     [MAIL_VECTORS_FILE, computeMailVectors()],
     [SENT_COPY_VECTORS_FILE, computeSentCopyVectors()],
+    [SENT_BATCH_VECTORS_FILE, computeSentBatchVectors()],
   ];
   for (const [file, vectors] of files) {
     writeFileSync(file, `${JSON.stringify(vectors, null, 2)}\n`);

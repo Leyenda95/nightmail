@@ -23,6 +23,7 @@ import { randomBytes, verify } from 'node:crypto';
 import { concatBytes, uintBE, withWiped } from './bytes.ts';
 import { KEY_LENGTH, isLowOrderEd25519PublicKey, isUsableAuthPublicKey, publicKeyObject } from './keys.ts';
 import { NONCE_LENGTH, openMailbox, sealMailboxDeterministic } from './mailbox.ts';
+import { MAX_PLAINTEXT_LENGTH } from './padding.ts';
 import type { SealRandomness } from './mailbox.ts';
 import { ADDR_KEY_LENGTH, SIGNATURE_LENGTH, ed25519Sign } from './request-auth.ts';
 
@@ -406,7 +407,7 @@ export class SentCopyError extends Error {
   readonly code: SentCopyErrorCode;
 
   constructor(code: SentCopyErrorCode) {
-    super(code === 'invalid' ? 'invalid sent copy' : 'forged sent copy');
+    super(code === 'invalid' ? 'invalid sent copy or batch' : 'forged sent copy or batch');
     this.name = 'SentCopyError';
     this.code = code;
   }
@@ -463,4 +464,137 @@ export function openSentCopy(plaintext: Uint8Array, me: Uint8Array, authPublicKe
     && verifyMailSignature(authPublicKey, payload, mailSignature);
   if (!genuine) throw new SentCopyError('forged');
   return mail;
+}
+
+// ---------- Sent batches (README §4.8) ----------
+//
+//   batch     = "nightmail:e2e" (13) ‖ 0x03 ‖ format (1) = 0x01 ‖ u16be(count ≥ 1) ‖ entry × count ‖ signature (64)
+//   entry     = kind (1) ‖ u32be(length) ‖ body; kind 0x01: a version 1 mail exactly as signed for its recipient
+//   signature = Ed25519(sender auth key, "nightmail:sent-batch-sig:v1" ‖ everything before it)
+//
+// Many sent mails of one address in one envelope to its own address, padded like any envelope.
+// Opening keeps every good entry when one is bad and then says the batch is `opaque`: an app must
+// never repack nor delete an envelope that holds something it could not read.
+
+/** The byte after the magic of a sent batch. */
+export const SENT_BATCH_MARK = 0x03;
+/** The layout after the mark; another one is invalid. */
+export const SENT_BATCH_FORMAT = 0x01;
+/** Entry kind of a sent mail. `0x02` is kept for the mailbox state; a new entry type is always a new kind. */
+export const SENT_BATCH_MAIL = 0x01;
+/** Signing domain of a sent batch, distinct from the mail, copy and request ones (same key). */
+export const SENT_BATCH_SIGNATURE_DOMAIN = 'nightmail:sent-batch-sig:v1';
+/** Magic, mark, format, count and the batch signature. */
+export const SENT_BATCH_OVERHEAD = MAGIC_BYTES.length + 1 + 1 + 2 + SIGNATURE_LENGTH;
+/** Kind and length before each entry body. */
+export const SENT_BATCH_ENTRY_OVERHEAD = 1 + 4;
+/** Largest batch: what one envelope holds. */
+export const MAX_SENT_BATCH_LENGTH = MAX_PLAINTEXT_LENGTH;
+/** Most entries in one batch: what the count holds. */
+export const MAX_SENT_BATCH_ENTRIES = 0xffff;
+
+const SENT_BATCH_DOMAIN_BYTES = new TextEncoder().encode(SENT_BATCH_SIGNATURE_DOMAIN);
+
+/** A sent batch as opened: the mails taken, in order, and whether an entry was skipped. */
+export type SentBatch = { mails: SentCopy[]; opaque: boolean };
+
+/** Does this decrypted envelope hold a sent batch rather than a mail or a single copy? */
+export function isSentBatch(plaintext: Uint8Array): boolean {
+  return isE2eMail(plaintext) && plaintext[MAGIC_BYTES.length] === SENT_BATCH_MARK;
+}
+
+/** Bytes of a batch holding mails of these lengths, as `signSentBatch` writes it. */
+export const sentBatchLength = (mailLengths: number[]) =>
+  mailLengths.reduce((total, length) => total + SENT_BATCH_ENTRY_OVERHEAD + length, SENT_BATCH_OVERHEAD);
+
+/**
+ * The plaintext of a sent batch of `mails`, each signed as for its recipient, in order. Throws
+ * `MailEncodingError` like `signMail`, and `RangeError` for no mail, too many or too many bytes.
+ */
+export function signSentBatch(authSecretKey: Uint8Array, mails: OutgoingMail[]): Uint8Array {
+  const signed = mails.map((mail) => signMail(authSecretKey, mail));
+  if (signed.length === 0 || signed.length > MAX_SENT_BATCH_ENTRIES
+    || sentBatchLength(signed.map((mail) => mail.length)) > MAX_SENT_BATCH_LENGTH) {
+    throw new RangeError('sent batch out of size');
+  }
+  const body = concatBytes(
+    MAGIC_BYTES, Uint8Array.of(SENT_BATCH_MARK, SENT_BATCH_FORMAT), uintBE(signed.length, 2),
+    ...signed.flatMap((mail) => [Uint8Array.of(SENT_BATCH_MAIL), uintBE(mail.length, 4), mail]),
+  );
+  return concatBytes(body, ed25519Sign(authSecretKey, concatBytes(SENT_BATCH_DOMAIN_BYTES, body)));
+}
+
+/** Deterministic variant of `sealSentBatch` for test vectors. Not the default API. */
+export function sealSentBatchDeterministic(
+  authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mails: OutgoingMail[], randomness: SealRandomness,
+): Uint8Array {
+  const batch = signSentBatch(authSecretKey, mails);
+  return withWiped(batch, () => sealMailboxDeterministic(ownEncPublicKey, batch, randomness));
+}
+
+/** A sent batch of `mails`, sealed to the sender's own encPk. Throws like `signSentBatch` and `sealMail`. */
+export function sealSentBatch(authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mails: OutgoingMail[]): Uint8Array {
+  const randomness = { ephemeralSecretKey: randomBytes(KEY_LENGTH), nonce: randomBytes(NONCE_LENGTH) };
+  return withWiped(
+    randomness.ephemeralSecretKey, () => sealSentBatchDeterministic(authSecretKey, ownEncPublicKey, mails, randomness),
+  );
+}
+
+/** The entries (kind, body) of a batch's signed part, or `null` if its layout is not right. */
+function sentBatchEntries(signed: Uint8Array): [number, Uint8Array][] | null {
+  try {
+    const reader = new Reader(signed);
+    reader.take(MAGIC_BYTES.length + 1);
+    if (reader.uint(1) !== SENT_BATCH_FORMAT) return null;
+    const count = reader.uint(2);
+    if (count === 0) return null;
+    const entries: [number, Uint8Array][] = [];
+    for (let i = 0; i < count; i++) {
+      const kind = reader.uint(1);
+      entries.push([kind, reader.take(reader.uint(4))]);
+    }
+    return reader.done ? entries : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The entry as a mail, or `null` if it is of another kind or does not decode. */
+function batchMail(kind: number, body: Uint8Array): DecodedMail | null {
+  if (kind !== SENT_BATCH_MAIL) return null;
+  try {
+    return decodeMail(body);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Opens a sent batch that arrived at our address `me` (its addrKey), whose own auth public key is
+ * `authPublicKey`. Throws `SentCopyError` 'invalid' for a layout that is not right and 'forged' for a
+ * batch signature that does not check out. Then each entry on its own: a mail sent from `me` whose
+ * own signature checks out is taken; anything else is skipped and the batch comes back `opaque`.
+ */
+export function openSentBatch(plaintext: Uint8Array, me: Uint8Array, authPublicKey: Uint8Array): SentBatch {
+  if (plaintext.length > MAX_SENT_BATCH_LENGTH || plaintext.length < SENT_BATCH_OVERHEAD || !isSentBatch(plaintext)) {
+    throw new SentCopyError('invalid');
+  }
+  const signed = plaintext.subarray(0, plaintext.length - SIGNATURE_LENGTH);
+  const signature = plaintext.subarray(plaintext.length - SIGNATURE_LENGTH);
+  const entries = sentBatchEntries(signed);
+  if (entries === null) throw new SentCopyError('invalid');
+  if (!verifyMailSignature(authPublicKey, signed, signature, SENT_BATCH_DOMAIN_BYTES)) throw new SentCopyError('forged');
+  const batch: SentBatch = { mails: [], opaque: false };
+  for (const [kind, body] of entries) {
+    const decoded = batchMail(kind, body);
+    if (decoded === null) {
+      batch.opaque = true;
+      continue;
+    }
+    const { payload, signature: mailSignature, ...mail } = decoded;
+    const fromMe = mail.sender.addrKey.length === me.length && mail.sender.addrKey.every((byte, i) => byte === me[i]);
+    if (fromMe && verifyMailSignature(authPublicKey, payload, mailSignature)) batch.mails.push(mail);
+    else batch.opaque = true;
+  }
+  return batch;
 }

@@ -206,6 +206,16 @@ fn read_marks_path(addr_key: &[u8; 32], read: &[String], unread: &[String]) -> S
     path
 }
 
+/// Most ids one delete request carries (the server's `MAX_DELETES`).
+pub const MAX_DELETES: usize = 60;
+
+/// `/v1/box/<addrKey>/delete?ids=<ids>`, the ids one after the other.
+fn delete_path(addr_key: &[u8; 32], ids: &[String]) -> String {
+    let mut path = format!("/v1/box/{}/delete?ids=", hex::encode(addr_key));
+    path.extend(ids.iter().map(String::as_str));
+    path
+}
+
 pub(crate) fn deliver_path(addr_key: &[u8; 32]) -> String {
     format!("/v1/box/{}/deliver", hex::encode(addr_key))
 }
@@ -326,6 +336,18 @@ impl MailboxClient {
             return Err(MailError::Protocol);
         }
         let path = read_marks_path(session.addr_key, read, unread);
+        self.signed(session, Verb::Post, &path, READ_MARKS_BODY_LIMIT).await.map(drop)
+    }
+
+    /// `POST /v1/box/<addrKey>/delete`: the server deletes these messages of this address for good (1 to
+    /// [`MAX_DELETES`] ids, none twice); ids it does not have are ignored. Signed like the reads. A server older than
+    /// deletions answers `NotFound`.
+    pub async fn delete(&self, session: &mut Session<'_>, ids: &[String]) -> Result<(), MailError> {
+        let distinct = ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
+        if ids.is_empty() || ids.len() > MAX_DELETES || !distinct || !ids.iter().all(|id| is_message_id(id)) {
+            return Err(MailError::Protocol);
+        }
+        let path = delete_path(session.addr_key, ids);
         self.signed(session, Verb::Post, &path, READ_MARKS_BODY_LIMIT).await.map(drop)
     }
 

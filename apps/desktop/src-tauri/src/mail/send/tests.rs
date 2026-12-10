@@ -8,6 +8,7 @@ use crate::mail::client::ClientConfig;
 use crate::mail::directory::{LocalPart, parse_address};
 use crate::mail::e2e::{ReceivedMail, SenderRecord, open_mail_envelope};
 use crate::mail::fake_mailbox::TestBox;
+use crate::mail::privacy::PrivacyMode;
 use crate::mail::test_server::{Length, Reply, Request, TestServer};
 use crate::store::{SentFilter, SlotKind, StoreScope};
 use crate::transport::{Transport, TransportConfig, USER_AGENT};
@@ -69,6 +70,8 @@ struct Script {
     time: Option<u64>,
     deliveries: VecDeque<Reply>,
     states_seen: Vec<Vec<SentState>>,
+    /// How long each delivery takes to be answered.
+    delay: Duration,
 }
 
 struct Fixture {
@@ -77,6 +80,7 @@ struct Fixture {
     server: TestServer,
     script: Arc<Mutex<Script>>,
     outbox: Outbox,
+    privacy: Arc<Privacy>,
     ctx: Ctx,
 }
 
@@ -97,6 +101,10 @@ fn delivered() -> Reply {
 }
 
 fn answer(script: &Mutex<Script>, store: &LocalStore, request: &Request) -> Reply {
+    if request.target != "/v1/time" {
+        let delay = script.lock().unwrap().delay;
+        std::thread::sleep(delay);
+    }
     let mut script = script.lock().unwrap();
     if request.target == "/v1/time" {
         return match script.time {
@@ -116,13 +124,16 @@ async fn fixture_with(transport: TransportConfig) -> Fixture {
     let store = Arc::new(LocalStore::open(&dir.path().join("db"), &[5; 32], &scope).unwrap());
     let ctx = Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), fail: Mutex::new(None) };
     store.insert_address(&alice_address(&ctx.alice)).unwrap();
-    let script = Script { time: Some(SERVER_TIME), deliveries: VecDeque::new(), states_seen: Vec::new() };
+    let script =
+        Script { time: Some(SERVER_TIME), deliveries: VecDeque::new(), states_seen: Vec::new(), delay: Duration::ZERO };
     let script = Arc::new(Mutex::new(script));
     let (seen_script, seen_store) = (script.clone(), store.clone());
     let server = TestServer::start(move |request| answer(&seen_script, &seen_store, request)).await;
     let transport = Arc::new(Transport::direct(&transport).unwrap());
-    let outbox = Outbox::new(MailboxClient::new(transport, server.base.clone(), NO_PACE), store.clone());
-    Fixture { _dir: dir, store, server, script, outbox, ctx }
+    let privacy = Arc::new(Privacy::default());
+    let client = MailboxClient::new(transport, server.base.clone(), NO_PACE);
+    let outbox = Outbox::new(client, store.clone()).with_privacy(privacy.clone());
+    Fixture { _dir: dir, store, server, script, outbox, privacy, ctx }
 }
 
 async fn fixture() -> Fixture {
@@ -477,7 +488,7 @@ fn errors_are_fixed_codes() {
 
 #[tokio::test]
 async fn messages_with_the_same_id_wait_for_each_other() {
-    let locks = MessageLocks::default();
+    let locks = Locks::<[u8; MESSAGE_ID_LENGTH]>::default();
     let first = locks.lock([1; MESSAGE_ID_LENGTH]).await;
     let other = tokio::time::timeout(Duration::from_millis(50), locks.lock([2; MESSAGE_ID_LENGTH])).await;
     assert!(other.is_ok(), "another message does not wait");
@@ -565,7 +576,7 @@ async fn delivers_through_the_real_mailbox_api() {
     drop(child);
 }
 
-// ---------- Sent copies ----------
+// ---------- Sent copies (one batch per mailbox) ----------
 
 impl Fixture {
     /// Alice as the mail loop knows her: her address and keys.
@@ -576,74 +587,154 @@ impl Fixture {
     fn copy(&self, id: i64) -> Option<PendingCopy> {
         self.store.sent_copy(id).unwrap()
     }
+
+    async fn deliver_batch(&self) -> BatchDelivery {
+        self.outbox.deliver_batch(&self.alice_target()).await.unwrap()
+    }
+
+    /// Every waiting copy `seconds` older.
+    fn age(&self, seconds: i64) {
+        self.store.age_sent_copies(seconds).unwrap();
+    }
+
+    /// The mails of the batch delivered to Alice herself as delivery `index`, opened and checked as hers.
+    fn open_batch(&self, index: usize) -> Vec<ReceivedMail> {
+        let delivery = &self.deliveries()[index];
+        assert_eq!(delivery.target, format!("/v1/box/{}/deliver", hex::encode(self.ctx.alice.addr_key)), "to Alice");
+        let plaintext = crate::crypto::open_envelope(&self.ctx.alice.enc_secret, &delivery.body).unwrap();
+        let batch = e2e::open_sent_batch(&plaintext, &self.ctx.alice.addr_key, &self.ctx.alice.auth_public()).unwrap();
+        assert!(!batch.opaque);
+        batch.mails
+    }
 }
 
 #[tokio::test]
-async fn a_delivered_mail_queues_its_copy_between_five_minutes_and_six_hours_later() {
+async fn a_delivered_mail_queues_its_copy_in_its_mailboxs_batch_at_one_moment() {
     let f = fixture().await;
     let before = local_now();
     let id = f.send().await;
     let copy = f.copy(id).expect("a copy is queued");
     assert_eq!((copy.addr_key, copy.to_addr_key, copy.attempts), (f.ctx.alice.addr_key, f.ctx.bob.addr_key, 0));
     assert!((before..=local_now()).contains(&copy.queued_at));
-    assert!((copy.queued_at + 300..=copy.queued_at + 6 * 3600).contains(&copy.due_at), "{copy:?}");
+    assert!((copy.queued_at + 60..=copy.queued_at + 600).contains(&copy.due_at), "«Privado»: 1 to 10 minutes {copy:?}");
     assert_eq!(f.deliveries().len(), 1, "the copy does not go with the mail");
+    let later = f.send().await;
+    assert_eq!(f.copy(later).unwrap().due_at, copy.due_at, "a later copy takes the mailbox's moment, unmoved");
+    assert_eq!(f.store.copy_batches().unwrap().len(), 1, "one batch");
 
     f.answer_next(Reply::new(503));
     let failed = f.send().await;
     assert_eq!(f.copy(failed), None, "a mail that did not go has no copy");
     f.outbox.retry(&f.ctx, failed).await.unwrap();
-    assert!(f.copy(failed).is_some(), "until a retry delivers it");
+    assert_eq!(f.copy(failed).unwrap().due_at, copy.due_at, "until a retry delivers it, into the same batch");
 }
 
+/// Design test 13: several mails of one mailbox leave as one envelope, the very mails their recipient got, signed as
+/// a batch and sealed to our own address, anonymously like any delivery.
 #[tokio::test]
-async fn the_copy_is_the_same_mail_signed_again_and_sealed_to_our_own_address() {
+async fn the_copies_of_a_mailbox_go_as_one_batch_of_the_mails_their_recipients_got() {
     let f = fixture().await;
-    let id = f.send().await;
-    let mail = f.open_as_bob(&f.deliveries()[0].body);
-    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Delivered);
-    let copy = &f.deliveries()[1];
-    assert_eq!(copy.target, format!("/v1/box/{}/deliver", hex::encode(f.ctx.alice.addr_key)), "to Alice herself");
-    assert_eq!(copy.header("content-type"), Some("application/octet-stream"));
+    let ids = [f.send().await, f.send().await, f.send().await];
+    let got: Vec<ReceivedMail> = f.deliveries().iter().map(|d| f.open_as_bob(&d.body)).collect();
+    f.age(120);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    let deliveries = f.deliveries();
+    assert_eq!(deliveries.len(), 4, "three mails, one batch");
+    let batch = &deliveries[3];
+    assert_eq!(batch.header("content-type"), Some("application/octet-stream"));
     for header in ["nightmail-signature", "nightmail-timestamp", "nightmail-nonce", "cookie"] {
-        assert_eq!(copy.header(header), None, "anonymous, like any delivery: {header}");
+        assert_eq!(batch.header(header), None, "anonymous, like any delivery: {header}");
     }
-    let plaintext = crate::crypto::open_envelope(&f.ctx.alice.enc_secret, &copy.body).unwrap();
-    let opened = e2e::open_sent_copy(&plaintext, &f.ctx.alice.addr_key, &f.ctx.alice.auth_public()).unwrap();
-    assert!(opened == mail, "the very mail Bob got, with Bob inside");
-    assert_eq!(f.copy(id), None, "forgotten once delivered");
-    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Gone);
-    assert_eq!(f.deliveries().len(), 2, "never twice");
+    assert!(f.open_batch(3) == got, "the very mails Bob got, oldest first");
+    assert!(ids.iter().all(|&id| f.copy(id).is_none()), "forgotten once delivered");
+    assert_eq!(f.store.backup_counts().unwrap().sent, 0, "their mails are on the server");
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Gone);
+    assert_eq!(f.deliveries().len(), 4, "never twice");
 }
 
+/// The mode's floor: a copy younger than `min_delay` (1 minute in «Privado», 5 in «Máxima privacidad») stays out of
+/// its mailbox's batch and draws a moment from its own queuing, never before the gap.
 #[tokio::test]
-async fn a_copy_refused_for_a_while_waits_longer_and_one_refused_for_good_is_given_up() {
+async fn copies_too_young_for_the_mode_stay_for_a_moment_of_their_own() {
     let f = fixture().await;
-    let id = f.send().await;
-    for status in [503, 507, 429, 500, 502] {
+    let old = f.send().await;
+    f.age(120);
+    let young = f.send().await;
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert_eq!(f.open_batch(2).len(), 1, "only the one a minute old");
+    assert!(f.copy(old).is_none());
+    let left = f.copy(young).expect("the young one waits");
+    let now = local_now();
+    assert!((left.queued_at + 60..=left.queued_at + 600).contains(&left.due_at), "its own window: {left:?}");
+    assert!(left.due_at >= now + 20 - 1, "never before the gap: {}", left.due_at - now);
+
+    f.privacy.set(PrivacyMode::Maximum);
+    f.age(120);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Gone, "two minutes old: too young in «Máxima privacidad»");
+    assert_eq!(f.deliveries().len(), 3);
+    let left = f.copy(young).unwrap();
+    assert!(left.due_at >= left.queued_at + 300, "drawn in «Máxima privacidad»'s window: {left:?}");
+    f.age(180);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered, "five minutes old: it goes");
+    assert!(f.copy(young).is_none());
+}
+
+/// Design test 12: a failure makes the whole batch wait, all its copies sharing the retry moment and the count of
+/// tries, and never less than the server's `Retry-After`.
+#[tokio::test]
+async fn a_batch_refused_for_a_while_waits_together_and_never_before_the_retry_after() {
+    let f = fixture().await;
+    let ids = [f.send().await, f.send().await];
+    f.age(120);
+    f.answer_next(Reply::new(429).header("Retry-After", "3000"));
+    let before = local_now();
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Later);
+    for id in ids {
+        let copy = f.copy(id).unwrap();
+        assert!(copy.due_at >= before + 3000, "the server asked for 50 minutes: {}", copy.due_at - before);
+        assert_eq!(copy.attempts, 1);
+    }
+    assert_eq!(f.copy(ids[0]).unwrap().due_at, f.copy(ids[1]).unwrap().due_at, "one moment for the batch");
+    for status in [503, 507, 500, 502] {
         f.answer_next(Reply::new(status));
         let before = local_now();
-        assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Later, "{status}");
-        let copy = f.copy(id).unwrap();
-        assert!(copy.due_at >= before + 300, "at least the first retry wait: {copy:?}");
+        assert_eq!(f.deliver_batch().await, BatchDelivery::Later, "{status}");
+        assert!(f.copy(ids[0]).unwrap().due_at >= before + 300, "at least the first retry wait");
     }
-    assert_eq!(f.copy(id).unwrap().attempts, 5);
-    f.answer_next(Reply::new(404));
-    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::GaveUp);
-    assert_eq!(f.copy(id), None, "never tried again");
-    assert_eq!(f.store.given_up_sent_copies().unwrap(), [id], "but kept as a trace");
-
-    let other = f.send().await;
-    f.store.with(move |s| (0..40).try_for_each(|_| s.retry_sent_copy(other, 0))).await.unwrap();
+    assert_eq!(f.copy(ids[1]).unwrap().attempts, 5);
+    f.store.with(move |s| (0..40).try_for_each(|_| s.retry_sent_copy(ids[0], 0))).await.unwrap();
     f.answer_next(Reply::new(503));
-    let done = f.outbox.deliver_copy(&f.alice_target(), other).await.unwrap();
-    assert_eq!(done, CopyDelivery::Later, "no limit of tries");
-    let copy = f.copy(other).unwrap();
-    assert!(copy.due_at <= local_now() + 6 * 3600, "never more than 6 hours away: {copy:?}");
-    for status in [400, 413] {
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Later, "no limit of tries");
+    assert!(f.copy(ids[0]).unwrap().due_at <= local_now() + 6 * 3600, "never more than 6 hours away");
+    assert!(f.store.given_up_sent_copies().unwrap().is_empty());
+}
+
+/// Design test 13: a `413` packs the batch again in pieces half the size, sent one by one; a single mail refused as
+/// too large is given up, and the rest still goes.
+#[tokio::test]
+async fn a_batch_too_large_goes_in_smaller_pieces_and_a_single_mail_too_large_is_given_up() {
+    let f = fixture().await;
+    let ids = [f.send().await, f.send().await, f.send().await];
+    f.age(120);
+    f.answer_next(Reply::new(413));
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Split);
+    assert!(ids.iter().all(|&id| f.copy(id).is_some_and(|c| c.attempts == 0)), "nothing lost, not a failure");
+    assert!(f.copy(ids[0]).unwrap().due_at <= local_now(), "packed again after the gap only");
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert_eq!(f.open_batch(4).len(), 1, "half the size: one mail per piece here");
+    assert!(f.copy(ids[0]).is_none());
+    f.answer_next(Reply::new(413));
+    assert_eq!(f.deliver_batch().await, BatchDelivery::GaveUp, "alone and still too large");
+    assert_eq!(f.store.given_up_sent_copies().unwrap(), [ids[1]], "kept as a trace");
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered, "the rest goes");
+    assert_eq!(f.open_batch(6).len(), 1);
+    assert!(f.store.copy_batches().unwrap().is_empty());
+    for status in [400, 404] {
         let id = f.send().await;
+        f.age(120);
         f.answer_next(Reply::new(status));
-        assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::GaveUp, "{status}");
+        assert_eq!(f.deliver_batch().await, BatchDelivery::GaveUp, "{status}");
+        assert!(f.copy(id).is_none(), "never tried again");
     }
 }
 
@@ -652,6 +743,239 @@ async fn a_message_deleted_before_its_copy_left_sends_nothing() {
     let f = fixture().await;
     let id = f.send().await;
     f.outbox.delete(id).await.unwrap();
-    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Gone);
+    f.age(120);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Gone);
     assert_eq!(f.deliveries().len(), 1, "only the mail itself went");
+}
+
+/// A sent mail deleted from a copy envelope already on the server makes the envelope's other mails go up
+/// again in the mailbox's next batch; only once that batch is on the server does the old envelope get its delete mark.
+#[tokio::test]
+async fn a_deletion_repacks_the_rest_of_its_envelope_into_the_next_batch_then_marks_it() {
+    let f = fixture().await;
+    let ids = [f.send().await, f.send().await];
+    f.age(120);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    // The batch comes back with the mailbox's fetch, as server id "e1".
+    let entries = f.fetched_back(&ids, "e1");
+    let alice = f.ctx.alice.addr_key;
+
+    f.outbox.delete(ids[0]).await.unwrap();
+    let repack = f.copy(ids[1]).expect("the live mail waits to go up again");
+    assert!(repack.due_at > local_now(), "at the mailbox's next moment, not at once");
+    assert!(f.store.pending_delete_marks(&alice, i64::MAX, 60).unwrap().is_empty(), "not before the new batch");
+    f.age(120);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    let mails = f.open_batch(3);
+    assert_eq!(mails.len(), 1);
+    assert_eq!(mails[0].message_id, entries[1].mail.message_id, "the live one only");
+    assert_eq!(f.store.pending_delete_marks(&alice, i64::MAX, 60).unwrap(), ["e1"], "then the old envelope goes");
+}
+
+impl Fixture {
+    /// The batch of these sent mails comes back with the mailbox's fetch, as `server_id`: recorded as a copy envelope.
+    fn fetched_back(&self, ids: &[i64], server_id: &str) -> Vec<crate::store::CopyEntry> {
+        let mut entries = Vec::new();
+        for &id in ids {
+            let sent = self.store.get_sent(id).unwrap().unwrap();
+            let s = &sent.summary;
+            let mail = NewSentMessage {
+                message_id: s.message_id,
+                addr_key: s.addr_key,
+                from_addr: s.from_addr.clone(),
+                to_addr: s.to_addr.clone(),
+                subject: s.subject.clone(),
+                body: sent.body.clone(),
+                sent_at: s.sent_at,
+            };
+            entries.push(crate::store::CopyEntry { mail, to_addr_key: self.ctx.bob.addr_key });
+        }
+        let addr_key = self.ctx.alice.addr_key;
+        let seen = crate::store::SeenEnvelope { addr_key, server_id, entries: &entries, opaque: false, relink: false };
+        self.store.record_copy_envelope(&seen, None, local_now(), local_now() + 600).unwrap();
+        entries
+    }
+
+    fn delete_marks(&self) -> Vec<String> {
+        self.store.pending_delete_marks(&self.ctx.alice.addr_key, i64::MAX, 60).unwrap()
+    }
+}
+
+/// Review M1: a copy too young at the start of an upload that ripens while it is under way is not sent right after it
+/// as a second envelope: it draws its own moment, after the gap.
+#[tokio::test]
+async fn a_copy_that_ripens_during_the_upload_waits_for_a_moment_of_its_own() {
+    let f = fixture().await;
+    let old = f.send().await;
+    f.age(120);
+    let young = f.send().await;
+    f.age(56);
+    f.script.lock().unwrap().delay = Duration::from_secs(5);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert_eq!(f.open_batch(2).len(), 1, "only the one ripe at the start");
+    assert!(f.copy(old).is_none());
+    let left = f.copy(young).unwrap();
+    let now = local_now();
+    assert!(left.queued_at <= now - 60, "it is ripe now");
+    assert!(left.due_at >= now + 19, "but not sent at once: after the gap at least ({})", left.due_at - now);
+}
+
+/// Review L3: once a piece is on the server, what is left of the batch starts its count of failed tries again.
+#[tokio::test]
+async fn after_a_piece_goes_the_rest_starts_its_count_of_failed_tries_again() {
+    let f = fixture().await;
+    let ids = [f.send().await, f.send().await, f.send().await];
+    f.age(120);
+    f.answer_next(Reply::new(413));
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Split);
+    for _ in 0..2 {
+        f.answer_next(Reply::new(503));
+        assert_eq!(f.deliver_batch().await, BatchDelivery::Later);
+    }
+    assert!(ids.iter().all(|&id| f.copy(id).unwrap().attempts == 2));
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert!(f.copy(ids[0]).is_none());
+    for id in &ids[1..] {
+        let copy = f.copy(*id).unwrap();
+        assert_eq!(copy.attempts, 0, "a fresh count: {copy:?}");
+        assert!(copy.due_at <= local_now(), "the next piece, after the gap only");
+    }
+}
+
+/// Review L7: two pieces of one mailbox go apart by the byte spacing (20 MiB an hour): about 3 minutes after a piece
+/// of 1 MiB.
+#[tokio::test]
+async fn two_pieces_of_one_mailbox_go_apart_by_the_byte_spacing() {
+    let f = fixture().await;
+    let body = "a".repeat(1 << 20);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(f.send_to(BOB, "Grande", &body).await.unwrap());
+    }
+    f.age(120);
+    f.answer_next(Reply::new(413));
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Split);
+    let before = local_now();
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert_eq!(f.open_batch(3).len(), 1, "one mail per piece now");
+    let left = f.copy(ids[1]).unwrap();
+    let spacing = left.due_at - before;
+    assert!((175..=185).contains(&spacing), "about 3 minutes after the first piece: {spacing}");
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered, "then the second piece");
+    assert_eq!(f.open_batch(4).len(), 1);
+    assert!(f.store.copy_batches().unwrap().is_empty());
+}
+
+/// Review L7: a repack whose copy is given up (refused for good, or alone and too large) never lets the old envelope
+/// be deleted: it still holds that mail.
+#[tokio::test]
+async fn a_repack_given_up_leaves_the_old_envelope_on_the_server() {
+    for refusal in [400, 413] {
+        let f = fixture().await;
+        let ids = [f.send().await, f.send().await];
+        f.age(120);
+        assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+        f.fetched_back(&ids, "e1");
+        f.outbox.delete(ids[0]).await.unwrap();
+        f.age(120);
+        f.answer_next(Reply::new(refusal));
+        assert_eq!(f.deliver_batch().await, BatchDelivery::GaveUp, "{refusal}");
+        assert_eq!(f.store.given_up_sent_copies().unwrap(), [ids[1]]);
+        assert!(f.delete_marks().is_empty(), "the old envelope stays: {refusal}");
+        assert_eq!(f.deliver_batch().await, BatchDelivery::Gone);
+        assert!(f.delete_marks().is_empty());
+    }
+}
+
+/// Review L4: a piece is packed by the stored sizes before anything is signed, so the stored size must be exactly
+/// what is signed.
+#[tokio::test]
+async fn the_stored_size_of_a_mail_is_what_is_signed() {
+    let f = fixture().await;
+    for body in ["", "Hola", &"x".repeat(5000)] {
+        let id = f.send_to(BOB, "Asunto con tildes: ñandú", body).await.unwrap();
+        let sent = f.store.get_sent(id).unwrap().unwrap();
+        let signed = sign_copy(&sent, &f.copy(id).unwrap(), &f.alice_target()).unwrap();
+        assert_eq!(signed_length(&sent), signed.len());
+    }
+}
+
+/// A server that answers `413` from the request's headers and closes without reading the body, as the real one does
+/// (`apps/server/src/api/deliver.ts`).
+async fn refusing_server() -> crate::transport::BaseUrl {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let answer = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(answer).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    crate::transport::BaseUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+}
+
+/// The server answers `413` from the headers and closes without reading a large body. With
+/// the real transport the app sees the status, or, when the close comes first, a cut connection with no status (both
+/// happen here, at random): never another status. The cut case is what `CUT_SPLIT_MIN` handles.
+#[tokio::test]
+async fn a_413_answered_before_a_large_body_is_read_is_a_413_or_a_cut_connection() {
+    let config = TransportConfig {
+        total_timeout: Duration::from_secs(20),
+        connect_timeout: Duration::from_secs(5),
+        ..TransportConfig::default()
+    };
+    let transport = Arc::new(Transport::direct(&config).unwrap());
+    let client = MailboxClient::new(transport, refusing_server().await, NO_PACE);
+    for size in [4096, 1 << 20, 32 << 20] {
+        if let Ok(response) = client.deliver(&[1; 32], vec![0; size]).await {
+            assert_eq!(response.status, 413, "{size} bytes");
+        }
+    }
+}
+
+/// Review M2: a piece of several mails that goes unanswered twice in a row (a `413` the transport may see as a cut
+/// connection) is packed again half the size; a single mail is never given up for that.
+#[tokio::test]
+async fn a_piece_unanswered_twice_goes_in_smaller_pieces_and_a_single_mail_is_never_given_up() {
+    let f = fixture().await;
+    let body = "b".repeat(3000);
+    for _ in 0..3 {
+        f.send_to(BOB, "Largo", &body).await.unwrap();
+    }
+    f.age(120);
+    let cut = || Reply::new(200).length(Length::Declared(1000));
+    f.answer_next(cut());
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Later, "once: only a retry");
+    assert_eq!(f.outbox.piece_limit(&f.ctx.alice.addr_key), e2e::MAX_SENT_BATCH_LENGTH);
+    f.answer_next(Reply::new(503));
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Later, "an answer breaks the run");
+    f.answer_next(cut());
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Later);
+    f.answer_next(cut());
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Later, "twice in a row");
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert!(f.open_batch(f.deliveries().len() - 1).len() < 3, "packed again in smaller pieces");
+    assert!(f.store.given_up_sent_copies().unwrap().is_empty());
+
+    let g = fixture().await;
+    let alone = g.send_to(BOB, "Largo", &"c".repeat(20_000)).await.unwrap();
+    g.age(120);
+    for _ in 0..4 {
+        g.answer_next(cut());
+        assert_eq!(g.deliver_batch().await, BatchDelivery::Later);
+    }
+    assert!(g.copy(alone).is_some(), "a single mail is never given up on a cut");
+    assert!(g.store.given_up_sent_copies().unwrap().is_empty());
 }

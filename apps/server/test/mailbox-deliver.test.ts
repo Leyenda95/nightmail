@@ -643,7 +643,7 @@ test('an internal failure while storing answers 500 with a fixed body, the detai
     override: (deps) => ({
       ...deps,
       store: {
-        list: () => ({ messages: [], next: 0 }), get: () => undefined, envelopeSize: () => undefined, hasRoomFor: () => true, setRead: () => 0,
+        list: () => ({ messages: [], next: 0 }), get: () => undefined, envelopeSize: () => undefined, hasRoomFor: () => true, setRead: () => 0, delete: () => 0,
         deliver: () => { throw new Error('disk on fire: /secreto'); },
       },
     }),

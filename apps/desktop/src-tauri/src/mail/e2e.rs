@@ -8,7 +8,8 @@
 //!
 //! A sent copy (version `0x02`, §4.7) wraps a sent mail, whole, in a second signature and goes to the sender's own
 //! address, so that a restored profile gets its sent mail back: [`seal_sent_copy`], [`open_sent_copy`]
-//! (`sent-copy.json`).
+//! (`sent-copy.json`). A sent batch (`0x03`, §4.8) carries many sent mails of one address under one signature:
+//! [`seal_sent_batch`], [`open_sent_batch`] (`sent-batch.json`).
 //!
 //! Receiving, with the sender looked up in the registry (asynchronous) between decrypting and verifying:
 //!
@@ -29,7 +30,9 @@ use std::fmt;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
-use crate::crypto::{is_usable_auth_public_key, is_usable_mailbox_public_key, open_envelope, seal_envelope};
+use crate::crypto::{
+    MAX_PLAINTEXT_LENGTH, is_usable_auth_public_key, is_usable_mailbox_public_key, open_envelope, seal_envelope,
+};
 
 pub const MAGIC: &[u8; 13] = b"nightmail:e2e";
 pub const VERSION: u8 = 1;
@@ -481,6 +484,11 @@ pub fn declared_sender(plaintext: &[u8]) -> Result<Address, MailOpenError> {
     decode(plaintext).map(|mail| mail.sender.into()).ok_or(MailOpenError::Invalid)
 }
 
+/// [`declared_sender`] and the mail's `messageId`, as written and not checked: what the store deduplicates by.
+pub fn declared_message(plaintext: &[u8]) -> Result<(Address, [u8; MESSAGE_ID_LENGTH]), MailOpenError> {
+    decode(plaintext).map(|mail| (mail.sender.into(), mail.message_id)).ok_or(MailOpenError::Invalid)
+}
+
 /// Decodes the plaintext of an envelope ([`is_e2e_mail`]) and checks the sender. `me` is the address that received
 /// it. It is not asked when the mail was signed for someone else.
 ///
@@ -550,8 +558,8 @@ pub enum SentCopyError {
 impl fmt::Display for SentCopyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Invalid => "invalid sent copy",
-            Self::Forged => "forged sent copy",
+            Self::Invalid => "invalid sent copy or batch",
+            Self::Forged => "forged sent copy or batch",
         })
     }
 }
@@ -613,7 +621,12 @@ pub fn open_sent_copy(plaintext: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) -
     if !genuine {
         return Err(SentCopyError::Forged);
     }
-    Ok(ReceivedMail {
+    Ok(own_mail(&mail))
+}
+
+/// A mail of ours, both its signatures checked against our own key: no [`SenderProblem`].
+fn own_mail(mail: &Decoded<'_>) -> ReceivedMail {
+    ReceivedMail {
         message_id: mail.message_id,
         date: mail.date,
         sender: mail.sender.into(),
@@ -621,7 +634,183 @@ pub fn open_sent_copy(plaintext: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) -
         recipient: mail.recipient.into(),
         subject: Zeroizing::new(mail.subject.to_owned()),
         body: Zeroizing::new(mail.body.to_owned()),
+    }
+}
+
+// ---------- Sent batches (README §4.8) ----------
+
+/// The byte after the magic of a sent batch: many sent mails of one address in one envelope to its own address, under
+/// one signature. No mail version will take it, nor `0x09`, `0x0A` or `0x0D` any later mark (a MIME reader would take
+/// those for a header line, `inbox::is_unreadable_e2e`).
+pub const SENT_BATCH: u8 = 0x03;
+/// The layout of the batch after [`SENT_BATCH`]. Another one is refused as invalid.
+pub const SENT_BATCH_FORMAT: u8 = 1;
+/// Entry kind of a sent mail: its body is the mail exactly as [`sign_mail`] signs it for its recipient. `0x02` is kept
+/// for the mailbox state (archived, starred). A new kind of entry is a new kind, never a change inside this one.
+pub const SENT_BATCH_MAIL: u8 = 0x01;
+/// Distinct from the mail, copy and request signing domains, which use the same key.
+const SENT_BATCH_SIGNATURE_DOMAIN: &[u8] = b"nightmail:sent-batch-sig:v1";
+/// Magic, [`SENT_BATCH`], format, count and the batch signature: 81 bytes.
+pub const SENT_BATCH_OVERHEAD: usize = MAGIC.len() + 1 + 1 + 2 + SIGNATURE_LENGTH;
+/// Kind and length before each entry's body.
+pub const SENT_BATCH_ENTRY_OVERHEAD: usize = 1 + 4;
+/// Largest batch: what one envelope holds. Padded like any envelope, with no floor: a batch of a few short mails is in
+/// the same 4 KiB bucket as almost all mail.
+pub const MAX_SENT_BATCH_LENGTH: usize = MAX_PLAINTEXT_LENGTH;
+/// Most entries in one batch: what the count holds.
+pub const MAX_SENT_BATCH_ENTRIES: usize = u16::MAX as usize;
+
+/// A sent batch that cannot be built. It never names a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentBatchBuildError {
+    /// No entry, more than [`MAX_SENT_BATCH_ENTRIES`] or more than [`MAX_SENT_BATCH_LENGTH`] bytes: pack the mails into
+    /// smaller batches.
+    Size,
+    /// An entry is not a mail of this address as [`sign_mail`] writes it with this key: written anyway, it would make
+    /// the batch opaque to us, never repacked nor deleted.
+    Entry,
+    /// Our own `encPk` cannot receive mail (non-canonical or low order).
+    OwnKey,
+}
+
+impl fmt::Display for SentBatchBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Size => "sent batch out of size",
+            Self::Entry => "invalid sent batch entry",
+            Self::OwnKey => "unusable own key",
+        })
+    }
+}
+
+impl std::error::Error for SentBatchBuildError {}
+
+/// What a sent batch holds for this app.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SentBatch {
+    /// The sent mails taken, in the batch's order.
+    pub mails: Vec<ReceivedMail>,
+    /// At least one entry was not taken (a kind this app does not know, or a mail that does not check out): this app
+    /// must never repack nor delete the envelope, which may hold what a newer app wrote.
+    pub opaque: bool,
+}
+
+/// Does this decrypted envelope hold a sent batch rather than a mail or a single copy?
+pub fn is_sent_batch(plaintext: &[u8]) -> bool {
+    plaintext.starts_with(MAGIC) && plaintext.get(MAGIC.len()) == Some(&SENT_BATCH)
+}
+
+/// Bytes of a batch holding mails of these lengths, as [`sign_sent_batch`] writes it.
+pub fn sent_batch_length(mail_lengths: impl IntoIterator<Item = usize>) -> usize {
+    mail_lengths.into_iter().fold(SENT_BATCH_OVERHEAD, |total, length| {
+        total.saturating_add(SENT_BATCH_ENTRY_OVERHEAD).saturating_add(length)
     })
+}
+
+/// `"nightmail:e2e" ‖ 0x03 ‖ format ‖ count ‖ (0x01 ‖ length ‖ mail) × count ‖ signature`, the mails being what
+/// [`sign_mail`] produced for each recipient, in order, and the signature by the same key over
+/// `"nightmail:sent-batch-sig:v1"` and everything before it. The plaintext of the envelope that goes to the sender's
+/// own `encPk`. Every mail must have been sent from `me` and signed with `auth_seed`, as [`open_sent_batch`] checks.
+/// Packing the mails into batches that fit ([`sent_batch_length`]) is the caller's.
+pub fn sign_sent_batch<M: AsRef<[u8]>>(
+    auth_seed: &[u8; 32],
+    me: &[u8; 32],
+    mails: &[M],
+) -> Result<Zeroizing<Vec<u8>>, SentBatchBuildError> {
+    let length = sent_batch_length(mails.iter().map(|mail| mail.as_ref().len()));
+    let count = u16::try_from(mails.len()).map_err(|_| SentBatchBuildError::Size)?;
+    if count == 0 || length > MAX_SENT_BATCH_LENGTH {
+        return Err(SentBatchBuildError::Size);
+    }
+    let auth_public = SigningKey::from_bytes(auth_seed).verifying_key().to_bytes();
+    let ours = |mail: &[u8]| {
+        decode(mail).is_some_and(|m| m.sender.addr_key == *me && verify(&auth_public, m.payload, &m.signature))
+    };
+    if !mails.iter().all(|mail| ours(mail.as_ref())) {
+        return Err(SentBatchBuildError::Entry);
+    }
+    // Written once, after the domain, and signed in place, as in `sign_sent_copy`.
+    let mut buffer = Zeroizing::new(Vec::with_capacity(SENT_BATCH_SIGNATURE_DOMAIN.len() + length));
+    buffer.extend_from_slice(SENT_BATCH_SIGNATURE_DOMAIN);
+    buffer.extend_from_slice(MAGIC);
+    buffer.extend_from_slice(&[SENT_BATCH, SENT_BATCH_FORMAT]);
+    buffer.extend_from_slice(&count.to_be_bytes());
+    for mail in mails {
+        let mail = mail.as_ref();
+        let mail_length = u32::try_from(mail.len()).map_err(|_| SentBatchBuildError::Size)?;
+        buffer.push(SENT_BATCH_MAIL);
+        buffer.extend_from_slice(&mail_length.to_be_bytes());
+        buffer.extend_from_slice(mail);
+    }
+    let signature = SigningKey::from_bytes(auth_seed).sign(&buffer);
+    buffer.drain(..SENT_BATCH_SIGNATURE_DOMAIN.len());
+    buffer.extend_from_slice(&signature.to_bytes());
+    Ok(buffer)
+}
+
+/// [`sign_sent_batch`] sealed to the sender's own `encPk` with a fresh ephemeral key and nonce, padded like any
+/// envelope.
+pub fn seal_sent_batch<M: AsRef<[u8]>>(
+    auth_seed: &[u8; 32],
+    me: &[u8; 32],
+    own_enc_public: &[u8; 32],
+    mails: &[M],
+) -> Result<Vec<u8>, SentBatchBuildError> {
+    if !is_usable_mailbox_public_key(own_enc_public) {
+        return Err(SentBatchBuildError::OwnKey);
+    }
+    let plaintext = sign_sent_batch(auth_seed, me, mails)?;
+    seal_envelope(own_enc_public, &plaintext).map_err(|_| SentBatchBuildError::OwnKey)
+}
+
+/// The entries of a batch's signed part (`kind`, `body`), if its layout is right: format 1, a count of at least one,
+/// and entries that fill it exactly.
+fn sent_batch_entries(signed: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut reader = Reader { rest: signed.get(MAGIC.len() + 1..)? };
+    if reader.array()? != [SENT_BATCH_FORMAT] {
+        return None;
+    }
+    let count = u16::from_be_bytes(reader.array()?);
+    if count == 0 {
+        return None;
+    }
+    // An entry takes at least its kind and length: a forged count never reserves more than the bytes can hold.
+    let mut entries = Vec::with_capacity(usize::from(count).min(signed.len() / SENT_BATCH_ENTRY_OVERHEAD));
+    for _ in 0..count {
+        let [kind] = reader.array()?;
+        let length = usize::try_from(u32::from_be_bytes(reader.array()?)).ok()?;
+        entries.push((kind, reader.take(length)?));
+    }
+    reader.rest.is_empty().then_some(entries)
+}
+
+/// Opens a sent batch ([`is_sent_batch`]) that arrived at our address `me` (its `addrKey`), whose own auth public key
+/// is `auth_public`. A layout that is not right is [`SentCopyError::Invalid`]; a batch signature that does not check
+/// out against `auth_public` is [`SentCopyError::Forged`]. Then each entry on its own: a mail sent from `me` whose own
+/// signature checks out is taken; anything else (a kind this app does not know, a mail that does not decode, is not
+/// ours or does not verify) is skipped and the batch comes back [`SentBatch::opaque`]. One bad entry never costs the
+/// good ones; the caller logs the skip once. No registry lookup: the key is our own.
+pub fn open_sent_batch(plaintext: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) -> Result<SentBatch, SentCopyError> {
+    if plaintext.len() > MAX_SENT_BATCH_LENGTH || plaintext.len() < SENT_BATCH_OVERHEAD || !is_sent_batch(plaintext) {
+        return Err(SentCopyError::Invalid);
+    }
+    let (signed, signature) = plaintext.split_at(plaintext.len() - SIGNATURE_LENGTH);
+    let signature: [u8; SIGNATURE_LENGTH] = signature.try_into().map_err(|_| SentCopyError::Invalid)?;
+    let entries = sent_batch_entries(signed).ok_or(SentCopyError::Invalid)?;
+    if !verify_in(SENT_BATCH_SIGNATURE_DOMAIN, auth_public, signed, &signature) {
+        return Err(SentCopyError::Forged);
+    }
+    let mut batch = SentBatch { mails: Vec::with_capacity(entries.len()), opaque: false };
+    for (kind, body) in entries {
+        let mail = (kind == SENT_BATCH_MAIL).then(|| decode(body)).flatten();
+        match mail {
+            Some(mail) if mail.sender.addr_key == *me && verify(auth_public, mail.payload, &mail.signature) => {
+                batch.mails.push(own_mail(&mail));
+            }
+            _ => batch.opaque = true,
+        }
+    }
+    Ok(batch)
 }
 
 /// [`open_envelope`] followed by [`open_mail`], for a resolver that can answer right away; an envelope that does not

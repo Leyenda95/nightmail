@@ -309,6 +309,74 @@ CREATE TABLE copy_read_marks (
 ) STRICT;
 ";
 
+/// v12, additive (copies batched per mailbox, real deletions, «copia completa»):
+/// - `sent_messages.to_addr_key`: the recipient's `addrKey` (a copy rebuilds the very mail that was signed, and a
+///   repack needs it after the copy row is gone). Backfilled here from the copies still waiting; older mail has none.
+/// - `sent_messages.copied_at`: a copy holding the mail is on the server (its batch got a 200, or a copy holding it was
+///   opened), local Unix seconds. `NULL`: not known to be there.
+/// - `copy_envelopes` / `copy_members`: the copy envelopes seen on the server and the mails each holds. `opaque`: it
+///   holds something this app could not read, so this app never repacks or deletes it.
+/// - `deleted_sent`: sent mail the user deleted after it was sent (a tombstone, by Message-ID): never back in «Sent»,
+///   and what makes a copy envelope's member dead. Nothing else does.
+/// - `delete_marks`: envelopes (received mail and copies alike) to delete on the server, with the marks' clock
+///   (`queued_at`, may be ahead: it waits until then). Backfilled here for the mail already deleted on this device, in
+///   mailboxes not abandoned, each set ahead a random 0-60 min so they do not all leave at once. Those messages' read
+///   marks go: an envelope about to be deleted is not marked read first.
+/// - `repack_waits`: a copy envelope that still holds live mail next to a deleted one waits for these mails to be on
+///   the server again (in a later batch) before it gets its delete mark.
+/// - `relink_todo`: the envelopes set aside before v12 (`e2e_dropped`: copies seen and duplicates), to look at once
+///   more during the next relists (one-time relink). Each row goes when handled.
+const MIGRATION_V12: &str = "
+ALTER TABLE sent_messages ADD COLUMN to_addr_key BLOB CHECK(to_addr_key IS NULL OR length(to_addr_key) = 32);
+ALTER TABLE sent_messages ADD COLUMN copied_at INTEGER;
+CREATE TABLE copy_envelopes (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32) REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  server_id TEXT NOT NULL,
+  opaque INTEGER NOT NULL DEFAULT 0 CHECK(opaque IN (0, 1)),
+  PRIMARY KEY(addr_key, server_id)
+) STRICT;
+CREATE TABLE copy_members (
+  addr_key BLOB NOT NULL,
+  server_id TEXT NOT NULL,
+  message_id BLOB NOT NULL CHECK(length(message_id) = 16),
+  PRIMARY KEY(addr_key, server_id, message_id),
+  FOREIGN KEY(addr_key, server_id) REFERENCES copy_envelopes(addr_key, server_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX copy_members_by_message ON copy_members(message_id);
+CREATE TABLE deleted_sent (
+  message_id BLOB PRIMARY KEY CHECK(length(message_id) = 16),
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32)
+) STRICT;
+CREATE TABLE delete_marks (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32) REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  server_id TEXT NOT NULL,
+  queued_at INTEGER NOT NULL,
+  PRIMARY KEY(addr_key, server_id)
+) STRICT;
+CREATE TABLE repack_waits (
+  addr_key BLOB NOT NULL,
+  server_id TEXT NOT NULL,
+  sent_id INTEGER NOT NULL REFERENCES sent_messages(id) ON DELETE CASCADE,
+  PRIMARY KEY(addr_key, server_id, sent_id)
+) STRICT;
+CREATE INDEX repack_waits_by_sent ON repack_waits(sent_id);
+CREATE TABLE relink_todo (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32) REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  server_id TEXT NOT NULL,
+  PRIMARY KEY(addr_key, server_id)
+) STRICT;
+UPDATE sent_messages SET to_addr_key = (SELECT c.to_addr_key FROM sent_copies c WHERE c.sent_id = sent_messages.id)
+  WHERE id IN (SELECT sent_id FROM sent_copies);
+INSERT INTO relink_todo (addr_key, server_id) SELECT addr_key, server_id FROM e2e_dropped WHERE true
+  ON CONFLICT DO NOTHING;
+INSERT INTO delete_marks (addr_key, server_id, queued_at)
+  SELECT addr_key, server_id, CAST(strftime('%s', 'now') AS INTEGER) + abs(random() % 3601) FROM messages
+  WHERE deleted = 1 AND addr_key NOT IN (SELECT addr_key FROM addresses WHERE abandoned_at IS NOT NULL)
+  ON CONFLICT DO NOTHING;
+DELETE FROM read_marks WHERE message_id IN (SELECT m.id FROM messages m JOIN delete_marks d
+  ON d.addr_key = m.addr_key AND d.server_id = m.server_id);
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -321,6 +389,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V9,
     MIGRATION_V10,
     MIGRATION_V11,
+    MIGRATION_V12,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

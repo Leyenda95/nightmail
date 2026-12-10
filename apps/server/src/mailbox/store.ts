@@ -5,6 +5,11 @@
 // quota (only its bucket is exposed), and `is_read`: read or not as the owner last said (NULL until it says), so a
 // restore on another device shows the same mail as read. The app sends these marks in batches at random moments,
 // never as it reads, so the server learns little about when someone reads.
+// The owner can also delete messages (`delete`): the row goes for good. `seq` comes from `mailbox_seq`, the last one
+// each box was given, so a deleted message's `seq` is never given again: a client whose cursor already passed it
+// would otherwise never list the new message. `secure_delete` overwrites the freed bytes in the database file. Copies
+// can still sit in old WAL frames (automatic checkpoints do not truncate it) until they are overwritten or the daily
+// `compact` (VACUUM and `wal_checkpoint(TRUNCATE)`) runs; they stay in the daily backups for up to 14 days.
 import { randomBytes } from 'node:crypto';
 import { bucketOfEnvelope } from '@nightmail/core-ts';
 import { type Database, inTransaction } from '../storage/db.ts';
@@ -29,13 +34,27 @@ CREATE TABLE IF NOT EXISTS message (
   envelope BLOB NOT NULL,
   is_read INTEGER CHECK (is_read IN (0, 1)),
   PRIMARY KEY (addr_key, seq)
+) WITHOUT ROWID, STRICT;
+CREATE TABLE IF NOT EXISTS mailbox_seq (
+  addr_key BLOB PRIMARY KEY CHECK (length(addr_key) = ${ADDR_KEY_BYTES}),
+  last INTEGER NOT NULL
 ) WITHOUT ROWID, STRICT;`;
+
+/**
+ * Brings `mailbox_seq` up to every box's highest stored `seq`, on every open. Idempotent; it covers a database
+ * written before the table existed (every box gets its row, also one that receives nothing afterwards) and one an
+ * older server wrote to in between. `WHERE true` keeps the upsert unambiguous to SQLite's parser.
+ */
+const SYNC_SEQ = `INSERT INTO mailbox_seq (addr_key, last) SELECT addr_key, max(seq) FROM message WHERE true GROUP BY addr_key
+  ON CONFLICT (addr_key) DO UPDATE SET last = max(last, excluded.last)`;
 
 /** Added after the first deployments: a database made before it gets the column, NULL (never said) everywhere. */
 const ADD_IS_READ = 'ALTER TABLE message ADD COLUMN is_read INTEGER CHECK (is_read IN (0, 1))';
 
 /** Most ids one request may mark (`setRead`): with them the signed path stays within its 2048 characters. */
 export const MAX_READ_MARKS = 60;
+/** Most ids one request may delete (`delete`), for the same reason. */
+export const MAX_DELETES = 60;
 
 /** The envelope does not fit in the mailbox quota. */
 export class QuotaExceeded extends Error {}
@@ -55,7 +74,6 @@ function requireAddrKey(addrKey: Uint8Array): Uint8Array {
 
 const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
 
-type Usage = { used: number; last: number };
 type Row = { seq: number; id: Uint8Array; received_at: number; size: number; is_read: number | null };
 
 export class MailboxStore {
@@ -70,18 +88,17 @@ export class MailboxStore {
     db.exec(SCHEMA);
     const columns = db.prepare("SELECT name FROM pragma_table_info('message')").all() as { name: string }[];
     if (!columns.some((column) => column.name === 'is_read')) db.exec(ADD_IS_READ);
-  }
-
-  private usage(addrKey: Uint8Array): Usage {
-    const row = this.db
-      .prepare('SELECT coalesce(sum(size), 0) AS used, coalesce(max(seq), 0) AS last FROM message WHERE addr_key = ?')
-      .get(requireAddrKey(addrKey)) as Usage;
-    return { used: row.used, last: row.last };
+    // Deleted envelopes are overwritten with zeros in the file instead of left in free pages.
+    db.exec('PRAGMA secure_delete = ON');
+    inTransaction(db, () => db.exec(SYNC_SEQ));
   }
 
   /** Envelope bytes used by the mailbox. */
   usedBytes(addrKey: Uint8Array): number {
-    return this.usage(addrKey).used;
+    const row = this.db
+      .prepare('SELECT coalesce(sum(size), 0) AS used FROM message WHERE addr_key = ?')
+      .get(requireAddrKey(addrKey)) as { used: number };
+    return row.used;
   }
 
   /** Whether an envelope of that length fits in the mailbox. */
@@ -103,11 +120,15 @@ export class MailboxStore {
 
   private insert({ addrKey, envelope }: Delivery, receivedAt: number): void {
     bucketOfEnvelope(envelope.length); // only `sealMailbox` envelopes are stored (throws on other sizes)
-    const { used, last } = this.usage(addrKey);
-    if (used + envelope.length > this.quotaBytes) throw new QuotaExceeded('mailbox quota exceeded');
+    if (this.usedBytes(addrKey) + envelope.length > this.quotaBytes) throw new QuotaExceeded('mailbox quota exceeded');
+    // Inside `deliver`'s transaction: a failed insert gives the number back too.
+    const { last } = this.db
+      .prepare(`INSERT INTO mailbox_seq (addr_key, last) VALUES (?, 1)
+        ON CONFLICT (addr_key) DO UPDATE SET last = last + 1 RETURNING last`)
+      .get(addrKey) as { last: number };
     this.db
       .prepare('INSERT INTO message (addr_key, seq, id, received_at, size, envelope) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(addrKey, last + 1, this.randomId(), receivedAt, envelope.length, envelope);
+      .run(addrKey, last, this.randomId(), receivedAt, envelope.length, envelope);
   }
 
   /** Mailbox messages after cursor `since` (0: all), in arrival order, up to `limit`. */
@@ -139,6 +160,24 @@ export class MailboxStore {
       for (const [value, list] of [[1, read], [0, unread]] as const) {
         for (const id of list) found += Number(update.run(value, Buffer.from(id, 'hex'), addrKey).changes);
       }
+      return found;
+    });
+  }
+
+  /**
+   * Deletes messages of this mailbox (hex ids) for good, all or none: at most `MAX_DELETES`, none twice. Ids that are
+   * not in this mailbox are ignored (a request repeated after a lost answer finds nothing). Their bytes stop counting
+   * toward the quota at once, and their `seq` is never given again. Returns how many it deleted.
+   */
+  delete(addrKey: Uint8Array, ids: readonly string[]): number {
+    requireAddrKey(addrKey);
+    if (ids.length > MAX_DELETES || !ids.every((id) => ID_HEX.test(id)) || new Set(ids).size !== ids.length) {
+      throw new RangeError('delete: invalid ids');
+    }
+    const remove = this.db.prepare('DELETE FROM message WHERE id = ? AND addr_key = ?');
+    return inTransaction(this.db, () => {
+      let found = 0;
+      for (const id of ids) found += Number(remove.run(Buffer.from(id, 'hex'), addrKey).changes);
       return found;
     });
   }

@@ -1,24 +1,43 @@
 // Settings page: language, layout, theme, interface size, sound, the taskbar number and the drawings inside the
 // mailbox. They apply instantly and are stored on this device (`localStorage`); there is no save button nor anything that can fail. At the end, the
 // password: changing it goes in a dialog (`PasswordChange`). Then seeing the recovery phrase (`SeedReveal`, with the
-// password) and deleting the open profile from this computer, also in dialogs (`DeleteProfile.tsx`). Those three and
-// the profile name card are the only things on the page that talk to the core. Below everything, the NightMail version.
-import { useCallback, useEffect, useState } from 'react';
+// password) and deleting the open profile from this computer, also in dialogs (`DeleteProfile.tsx`). Those three, the
+// profile name card and the privacy card (the profile's mode, kept in its encrypted store, and «Subir todo ahora») are
+// the only things on the page that talk to the core. Below everything, the NightMail version.
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 // The app version is that of its Tauri package: a single place.
 import { version } from '../../src-tauri/tauri.conf.json';
 import { accountRows, type AccountRow } from '../accounts.ts';
 import { api } from '../api.ts';
+import type { PrivacyMode } from '../bindings/PrivacyMode.ts';
+import type { UploadStatus } from '../bindings/UploadStatus.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { t } from '../i18n/index.ts';
 import { classes } from '../pieces.ts';
 import { prefs, useAppliedSize, useEffectiveLayout, usePrefs } from '../prefs.ts';
+import { ErrorAviso } from './common.tsx';
 import { DeleteProfileDialog } from './DeleteProfile.tsx';
 import { PasswordChange } from './PasswordChange.tsx';
 // The profile name card talks to the core too (`set_account_name`): it lives in its own file.
 import { ProfileNameCard } from './ProfileNameCard.tsx';
 import { SeedReveal } from './SeedReveal.tsx';
-import { badgeCountChoices, drawingChoices, languageChoices, layoutChoices, offersTaskbarBadge, sizeChoices, soundChoices, themeChoices, type Choice } from './settings.ts';
+import {
+  badgeCountChoices,
+  canUploadAll,
+  drawingChoices,
+  languageChoices,
+  layoutChoices,
+  offersTaskbarBadge,
+  privacyChoices,
+  sizeChoices,
+  soundChoices,
+  themeChoices,
+  uploadEnd,
+  uploadLine,
+  type Choice,
+  type UploadEnd,
+} from './settings.ts';
 
 interface GroupProps<T extends string> {
   legend: string;
@@ -28,14 +47,21 @@ interface GroupProps<T extends string> {
   onChange: (value: T) => void;
   columns?: 'tres';
   note?: string;
+  /** A text under the title, before the options. */
+  intro?: string;
+  /** Below the note (a notice). */
+  children?: ReactNode;
+  /** The radios cannot be changed (a change in flight). */
+  disabled?: boolean;
 }
 
 /** A group of native radios (arrows and Tab for free) with the drawing of each option. */
-function Group<T extends string>({ legend, name, choices, value, onChange, columns, note }: GroupProps<T>) {
+function Group<T extends string>({ legend, name, choices, value, onChange, columns, note, intro, children, disabled }: GroupProps<T>) {
   return (
     <section className="nm-tarjeta">
-      <fieldset className="nm-ajuste">
+      <fieldset className="nm-ajuste" disabled={disabled} aria-busy={disabled || undefined}>
         <legend className="nm-tarjeta__titulo">{legend}</legend>
+        {intro && <p className="nm-suave">{intro}</p>}
         <div className={classes('nm-elecciones', columns === 'tres' && 'nm-elecciones--tres')}>
           {choices.map((c) => (
             <label key={c.value} className={classes('nm-eleccion', c.value === value && 'nm-eleccion--activa')} lang={c.lang}>
@@ -61,8 +87,134 @@ function Group<T extends string>({ legend, name, choices, value, onChange, colum
           ))}
         </div>
         {note && <p className="nm-pista">{note}</p>}
+        {children}
       </fieldset>
     </section>
+  );
+}
+
+/** "Privacidad" card: the open profile's privacy mode (`get_privacy_mode`, `set_privacy_mode`), kept in its encrypted
+ *  store and not among this device's preferences. Applied on choosing it; if the core refuses, the previous choice comes
+ *  back with a notice. */
+function PrivacyCard() {
+  const [mode, setMode] = useState<PrivacyMode | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    api.getPrivacyMode().then(
+      (current) => !cancelled && setMode(current),
+      () => !cancelled && setLoadFailed(true),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const s = t().settings.privacy;
+  if (mode === null) {
+    return (
+      <section className="nm-tarjeta">
+        <h2 className="nm-tarjeta__titulo">{s.legend}</h2>
+        <p className="nm-suave">{s.text}</p>
+        <ErrorAviso message={loadFailed ? s.loadFailed : null} />
+      </section>
+    );
+  }
+  const before = mode;
+  // One change at a time: the radios stay disabled until the core answers.
+  function choose(next: PrivacyMode) {
+    if (busy) return;
+    setMode(next);
+    setFailed(false);
+    setBusy(true);
+    api
+      .setPrivacyMode(next)
+      .catch(() => {
+        setMode(before);
+        setFailed(true);
+      })
+      .finally(() => setBusy(false));
+  }
+  return (
+    <Group legend={s.legend} intro={s.text} name="privacidad" choices={privacyChoices()} value={mode} onChange={choose} note={s.note} disabled={busy}>
+      <ErrorAviso message={failed ? s.failed : null} />
+      <UploadAll />
+    </Group>
+  );
+}
+
+/** How often the card reads the state again while a «Subir todo ahora» runs (it lasts about a minute). */
+const UPLOAD_POLL_MS = 2000;
+
+/** «Subir todo ahora», at the end of the "Privacidad" card (`upload_all`, `upload_status`): what is still waiting to go
+ *  up, the address being uploaded while a run goes on (read again every 2 seconds), and how the run ended. The button
+ *  is disabled while one runs or nothing waits; the core refuses it while the profile is locked. */
+function UploadAll() {
+  const [status, setStatus] = useState<UploadStatus | null>(null);
+  const [ended, setEnded] = useState<UploadEnd>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [starting, setStarting] = useState(false);
+  // Whether the last state read showed a run: the first read without one ends it.
+  const wasRunning = useRef(false);
+  const running = status?.running ?? false;
+  const take = useCallback((next: UploadStatus) => {
+    if (wasRunning.current && !next.running) setEnded(uploadEnd(next));
+    wasRunning.current = next.running;
+    setStatus(next);
+  }, []);
+  useEffect(() => {
+    let cancelled = false;
+    const read = () => {
+      api.uploadStatus().then(
+        (next) => {
+          if (cancelled) return;
+          take(next);
+          setLoadFailed(false);
+        },
+        () => !cancelled && setLoadFailed(true),
+      );
+    };
+    read();
+    const timer = running ? window.setInterval(read, UPLOAD_POLL_MS) : undefined;
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [running, take]);
+  const s = t().settings.privacy.upload;
+  function start() {
+    if (starting || !canUploadAll(status)) return;
+    setStarting(true);
+    setFailed(false);
+    setEnded(null);
+    api
+      .uploadAll()
+      .then(take, () => setFailed(true))
+      .finally(() => setStarting(false));
+  }
+  return (
+    <>
+      <p className="nm-suave">{s.text}</p>
+      {status && (
+        <p className="nm-pista" role="status">
+          {uploadLine(status, ended)}
+        </p>
+      )}
+      <ErrorAviso message={failed ? s.failed : loadFailed ? s.loadFailed : null} />
+      <div>
+        <button
+          type="button"
+          className="button button-medium button-outline-weak nm-btn"
+          disabled={starting || !canUploadAll(status)}
+          aria-busy={starting || running || undefined}
+          onClick={start}
+        >
+          {s.button}
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -212,6 +364,7 @@ export function Settings() {
         note={s.drawings.note}
       />
       <ProfileNameCard />
+      <PrivacyCard />
       <PasswordCard />
       <SeedCard />
       <DeleteProfileCard />

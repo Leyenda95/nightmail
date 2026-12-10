@@ -28,7 +28,7 @@ pub(super) const QUICK: SyncConfig = SyncConfig {
     sender_check_base: Duration::ZERO,
     sender_checks: 3,
     sender_checks_per_round: 10,
-    max_read_mark_requests: 20,
+    max_mark_requests: 20,
 };
 
 pub(super) const NO_PACE: ClientConfig = ClientConfig {
@@ -406,7 +406,7 @@ async fn read_marks_wait_only_for_a_round_of_their_own_address() {
     let f = fixture(2, QUICK).await;
     let targets = f.targets();
     let stuck = f.sync.hold_mailbox(targets[0].addr_key).await;
-    let pushing = |target| f.sync.push_read_marks(target, f.sync.generation(), i64::MAX);
+    let pushing = |target| f.sync.push_marks(target, f.sync.generation(), i64::MAX);
     let other = tokio::time::timeout(Duration::from_secs(5), pushing(&targets[1])).await;
     assert_eq!(other, Ok(Ok(0)), "not held by the other address's round");
     let own = tokio::time::timeout(Duration::from_millis(300), pushing(&targets[0])).await;
@@ -780,12 +780,12 @@ async fn waiting_read_marks_go_up_and_are_forgotten() {
     f.run().await;
     let target = &f.targets()[0];
     let before = f.server.requests().len();
-    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), i64::MAX).await, Ok(0));
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(0));
     assert_eq!(f.server.requests().len(), before, "nothing waiting: nothing sent");
     let filter = MessageFilter { addr_key: Some(target.addr_key), ..MessageFilter::default() };
     let local: Vec<i64> = f.store.list_messages(&filter).unwrap().iter().map(|m| m.id).collect();
     f.store.set_flags_many(&local, &crate::store::MessageFlags { is_read: Some(true), ..Default::default() }).unwrap();
-    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), i64::MAX).await, Ok(2));
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(2));
     assert_eq!((f.fake.read_mark(&ids[0]), f.fake.read_mark(&ids[1])), (Some(true), Some(true)));
     assert_eq!(f.fake.read_requests().len(), 1, "one request for both");
     assert!(!f.store.has_read_marks(&target.addr_key, i64::MAX).unwrap());
@@ -804,11 +804,11 @@ async fn read_marks_that_do_not_go_up_stay() {
     let generation = f.sync.generation();
     f.sync.interrupt();
     assert_eq!(
-        f.sync.push_read_marks(target, generation, i64::MAX).await,
+        f.sync.push_marks(target, generation, i64::MAX).await,
         Err(MailError::Transport(TransportError::Interrupted))
     );
     f.fake.set(|s| s.fail_next = 1);
-    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), i64::MAX).await, Err(MailError::Protocol));
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Err(MailError::Protocol));
     assert!(f.fake.read_requests().is_empty());
     assert!(f.store.has_read_marks(&target.addr_key, i64::MAX).unwrap());
 }
@@ -824,29 +824,237 @@ async fn only_old_enough_marks_go_and_a_bad_id_does_not_block_the_queue() {
     let local: Vec<i64> = f.store.list_messages(&filter).unwrap().iter().map(|m| m.id).collect();
     f.store.set_flags_many(&local, &crate::store::MessageFlags { is_read: Some(true), ..Default::default() }).unwrap();
     let five_minutes_ago = local_now() - 300;
-    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(0), "too young");
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(0), "too young");
     assert!(f.fake.read_requests().is_empty());
     f.store.rename_server_id(&target.addr_key, &ids[0], "no-hex").unwrap();
     f.store.age_read_marks(300).unwrap();
-    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(1));
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(1));
     assert_eq!(f.fake.read_mark(&ids[1]), Some(true));
     assert!(!f.store.has_read_marks(&target.addr_key, i64::MAX).unwrap(), "the bad one is gone too");
 }
 
+// ---------- Deletions on the wire ----------
+
+/// The local id of the first address's message with that server id.
+fn local_id(f: &Fixture, server_id: &str) -> i64 {
+    let addr_key = Some(f.boxes[0].addr_key);
+    let filter = MessageFilter { addr_key, include_deleted: true, ..MessageFilter::default() };
+    f.store.list_messages(&filter).unwrap().into_iter().find(|m| m.server_id == server_id).unwrap().id
+}
+
+fn delete_here(f: &Fixture, server_ids: &[String]) {
+    let ids: Vec<i64> = server_ids.iter().map(|id| local_id(f, id)).collect();
+    f.store.set_flags_many(&ids, &crate::store::MessageFlags { deleted: Some(true), ..Default::default() }).unwrap();
+}
+
+fn time_requests(f: &Fixture) -> usize {
+    f.server.requests().iter().filter(|r| r.target == "/v1/time").count()
+}
+
+/// Design test 22: read and delete marks go up in one session; the server deletes the mail, and here its content is
+/// wiped once it confirms.
+#[tokio::test]
+async fn read_and_delete_marks_go_in_one_session_and_a_confirmed_delete_wipes_the_mail() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(3);
+    f.run().await;
+    let target = &f.targets()[0];
+    let read = crate::store::MessageFlags { is_read: Some(true), ..Default::default() };
+    f.store.set_flags(local_id(&f, &ids[0]), &read).unwrap();
+    delete_here(&f, &ids[1..]);
+    let sessions = time_requests(&f);
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(3));
+    assert_eq!(time_requests(&f), sessions + 1, "one session for both kinds");
+    assert_eq!(f.fake.read_mark(&ids[0]), Some(true));
+    assert!(f.fake.is_deleted(&ids[1]) && f.fake.is_deleted(&ids[2]) && !f.fake.is_deleted(&ids[0]));
+    let mut asked = ids[1..].to_vec();
+    asked.sort();
+    let path = format!("/v1/box/{}/delete?ids={}", hex::encode(target.addr_key), asked.concat());
+    assert_eq!(f.fake.delete_requests(), [path], "one request for both, in server-id order");
+    assert!(!f.store.has_marks(&target.addr_key, i64::MAX, true).unwrap(), "nothing left to send");
+    for id in &ids[1..] {
+        let mail = f.store.get_message(local_id(&f, id)).unwrap().unwrap();
+        assert!(mail.raw.is_empty() && mail.summary.parsed.subject.is_none(), "wiped once the server confirmed");
+    }
+    assert_eq!(f.subjects(&f.boxes[0]), ["m00"]);
+    assert_eq!(f.run().await, report(0, 0, 0, 0), "the server no longer lists them, nothing comes back");
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(0));
+}
+
+/// Design test 22: a server without deletions (`404`) still takes the read marks; the deletes stay here, are not asked
+/// again in this session, and go once asked again (an unlock).
+#[tokio::test]
+async fn a_server_without_deletions_still_takes_read_marks_and_the_deletes_wait() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(3);
+    f.run().await;
+    let target = &f.targets()[0];
+    f.fake.set(|s| s.no_deletes = true);
+    let read = crate::store::MessageFlags { is_read: Some(true), ..Default::default() };
+    f.store.set_flags(local_id(&f, &ids[0]), &read).unwrap();
+    delete_here(&f, &ids[1..2]);
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1), "the read mark only");
+    assert_eq!(f.fake.read_mark(&ids[0]), Some(true));
+    assert!(!f.fake.is_deleted(&ids[1]));
+    assert!(f.store.has_delete_marks(&target.addr_key, i64::MAX).unwrap(), "kept for later");
+    assert!(!f.store.get_message(local_id(&f, &ids[1])).unwrap().unwrap().raw.is_empty(), "not wiped");
+    let before = f.server.requests().len();
+    f.store.set_flags(local_id(&f, &ids[2]), &read).unwrap();
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1));
+    let asked: Vec<String> = f.server.requests()[before..].iter().map(|r| r.target.clone()).collect();
+    assert!(asked.iter().all(|path| !path.contains("/delete?")), "not asked again in this session: {asked:?}");
+    let before = f.server.requests().len();
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(0));
+    assert_eq!(f.server.requests().len(), before, "deletes alone, refused: not one request");
+    f.fake.set(|s| s.no_deletes = false);
+    f.sync.ask_deletes_again();
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1));
+    assert!(f.fake.is_deleted(&ids[1]));
+    assert!(!f.store.has_marks(&target.addr_key, i64::MAX, true).unwrap());
+}
+
+/// A delete that fails (a server error, a stop) stays for a later try and wipes nothing; only marks old enough go, at
+/// most 60 ids per request.
+#[tokio::test]
+async fn deletes_that_do_not_go_stay_and_the_rest_go_sixty_at_a_time() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(61);
+    f.run().await;
+    let target = &f.targets()[0];
+    delete_here(&f, &ids);
+    let five_minutes_ago = local_now() - 300;
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(0), "too young");
+    f.store.age_delete_marks(300).unwrap();
+    f.fake.set(|s| s.fail_next = 1);
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Err(MailError::Protocol));
+    let generation = f.sync.generation();
+    f.sync.interrupt();
+    assert_eq!(
+        f.sync.push_marks(target, generation, five_minutes_ago).await,
+        Err(MailError::Transport(TransportError::Interrupted))
+    );
+    assert!(f.fake.delete_requests().is_empty());
+    assert_eq!(f.store.pending_delete_marks(&target.addr_key, i64::MAX, 100).unwrap().len(), 61, "all kept");
+    assert!(!f.store.get_message(local_id(&f, &ids[0])).unwrap().unwrap().raw.is_empty(), "nothing wiped");
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(61));
+    let sizes: Vec<usize> =
+        f.fake.delete_requests().iter().map(|path| path.split_once("ids=").unwrap().1.len() / 32).collect();
+    assert_eq!(sizes, [60, 1]);
+    assert!(ids.iter().all(|id| f.fake.is_deleted(id)));
+}
+
+/// Design test 24 (F13): the newest mail deleted on the server leaves the next session's relist ending below the
+/// saved cursor. The cursor moves back quietly and the next delivery, with a higher `seq`, is fetched.
+#[tokio::test]
+async fn deleting_the_newest_mail_moves_the_cursor_back_and_the_next_mail_still_comes() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(3);
+    f.run().await;
+    let (tb, target) = (&f.boxes[0], &f.targets()[0]);
+    assert_eq!(f.cursor(tb).as_deref(), Some("3"));
+    delete_here(&f, &ids[2..]);
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1));
+    let next_session = f.sync_for(&f.server.base, QUICK);
+    assert_eq!(next_session.sync_all(&f.targets(), &NoRegistry).await.unwrap(), report(0, 0, 0, 0));
+    assert_eq!(f.cursor(tb).as_deref(), Some("2"), "back to the last mail the server still has");
+    f.fake.deliver(tb, plain("nuevo", "x").as_bytes());
+    assert_eq!(next_session.sync_all(&f.targets(), &NoRegistry).await.unwrap().stored, 1);
+    assert_eq!(f.subjects(tb), ["m00", "m01", "nuevo"]);
+    assert_eq!(f.cursor(tb).as_deref(), Some("4"), "its `seq` is new, never the deleted one's");
+}
+
+/// A delete mark whose id the server could never take is dropped, and the others still go.
+#[tokio::test]
+async fn a_delete_mark_with_an_invalid_id_is_dropped_and_the_rest_go() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(2);
+    f.run().await;
+    let target = &f.targets()[0];
+    f.store.rename_server_id(&target.addr_key, &ids[0], "no-hex").unwrap();
+    delete_here(&f, &["no-hex".to_owned(), ids[1].clone()]);
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1));
+    let path = format!("/v1/box/{}/delete?ids={}", hex::encode(target.addr_key), ids[1]);
+    assert_eq!(f.fake.delete_requests(), [path], "only the good one is asked");
+    assert!(f.store.pending_delete_marks(&target.addr_key, i64::MAX, 10).unwrap().is_empty(), "the bad one is gone");
+}
+
+/// Read marks that use up the requests of one go leave the deletes for the next moment.
+#[tokio::test]
+async fn read_marks_that_use_the_budget_leave_the_deletes_for_the_next_moment() {
+    let f = fixture(1, SyncConfig { max_mark_requests: 1, ..QUICK }).await;
+    let ids = f.deliver_many(2);
+    f.run().await;
+    let target = &f.targets()[0];
+    let read = crate::store::MessageFlags { is_read: Some(true), ..Default::default() };
+    f.store.set_flags(local_id(&f, &ids[0]), &read).unwrap();
+    delete_here(&f, &ids[1..]);
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1), "the read mark only");
+    assert_eq!(f.fake.read_mark(&ids[0]), Some(true));
+    assert!(f.fake.delete_requests().is_empty());
+    assert!(f.store.has_delete_marks(&target.addr_key, i64::MAX).unwrap(), "kept for the next moment");
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1), "then the delete");
+    assert!(f.fake.is_deleted(&ids[1]));
+}
+
+/// A deleted sent mail's copy envelope goes from the server through `push_marks`, and what was kept about it here
+/// (the envelope, its members, its read mark) goes with it.
+#[tokio::test]
+async fn a_deleted_sent_mails_copy_envelope_goes_from_the_server_and_is_forgotten() {
+    let f = fixture(1, QUICK).await;
+    let (tb, target) = (&f.boxes[0], &f.targets()[0]);
+    let mail = NewSentMessage {
+        message_id: [1; 16],
+        addr_key: tb.addr_key,
+        from_addr: address(tb).display,
+        to_addr: "bob@nightmail.local".into(),
+        subject: "Enviado 1".into(),
+        body: Zeroizing::new("Hola, Bob.".into()),
+        sent_at: 1_900_000_000,
+    };
+    let sent_id = f.store.insert_sent(&mail).unwrap().id();
+    f.store.mark_sent_with_batch_copy(sent_id, &[0xb0; 32], 100, 500).unwrap();
+    f.store.copies_delivered(&[sent_id], 600).unwrap();
+    let copy = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[1]));
+    f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert_eq!(f.store.copy_envelope_rows(&tb.addr_key).unwrap(), (1, 1, 1), "recorded, its read mark set ahead");
+    f.store.delete_sent_with(sent_id, 700, 900).unwrap();
+    assert_eq!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap(), std::slice::from_ref(&copy));
+    assert_eq!(f.sync.push_marks(target, f.sync.generation(), i64::MAX).await, Ok(1));
+    assert!(f.fake.is_deleted(&copy));
+    assert_eq!(f.store.copy_envelope_rows(&tb.addr_key).unwrap(), (0, 0, 0), "nothing kept about it");
+    assert!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap().is_empty());
+}
+
 // ---------- Sent copies ----------
+
+/// Mail `id` from `tb` (written `sender`) to Bob.
+fn to_bob<'a>(tb: &TestBox, sender: &'a str, id: u8, subject: &'a str) -> crate::mail::e2e::OutgoingMail<'a> {
+    crate::mail::e2e::OutgoingMail {
+        message_id: [id; 16],
+        date: 1_900_000_000,
+        sender: Party { addr_key: tb.addr_key, address: sender },
+        recipient: Party { addr_key: [0xb0; 32], address: "bob@nightmail.local" },
+        subject,
+        body: "Hola, Bob.",
+    }
+}
 
 /// A mail from `tb` to Bob, as a copy signed with `signer`'s key and sealed to `to`.
 fn sent_copy((tb, signer, to): (&TestBox, &TestBox, &TestBox), id: u8, subject: &str) -> Vec<u8> {
     let sender = address(tb).display;
-    let mail = crate::mail::e2e::OutgoingMail {
-        message_id: [id; 16],
-        date: 1_900_000_000,
-        sender: Party { addr_key: tb.addr_key, address: &sender },
-        recipient: Party { addr_key: [0xb0; 32], address: "bob@nightmail.local" },
-        subject,
-        body: "Hola, Bob.",
-    };
+    let mail = to_bob(tb, &sender, id, subject);
     crate::mail::e2e::seal_sent_copy(&signer.auth_seed, &to.enc_public(), &mail).unwrap()
+}
+
+/// Mails `ids` from `tb` to Bob (subject «Enviado <id>»), as a batch signed with `signer`'s key and sealed to `to`.
+fn sent_batch((tb, signer, to): (&TestBox, &TestBox, &TestBox), ids: &[u8]) -> Vec<u8> {
+    let sender = address(tb).display;
+    let sign = |&id: &u8| {
+        let subject = format!("Enviado {id}");
+        crate::mail::e2e::sign_mail(&signer.auth_seed, &to_bob(tb, &sender, id, &subject)).unwrap()
+    };
+    let mails: Vec<_> = ids.iter().map(sign).collect();
+    crate::mail::e2e::seal_sent_batch(&signer.auth_seed, &tb.addr_key, &to.enc_public(), &mails).unwrap()
 }
 
 fn sent_subjects(f: &Fixture) -> Vec<(String, String, crate::store::SentState)> {
@@ -910,4 +1118,357 @@ async fn a_copy_not_signed_by_our_own_key_is_dropped_unseen() {
     assert_eq!(f.skip_reason(mine, &forged), Some(SkipReason::ForgedSender));
     assert_eq!(f.skip_reason(mine, &foreign), Some(SkipReason::ForgedSender));
     assert!(sent_subjects(&f).is_empty() && f.subjects(mine).is_empty());
+}
+
+// ---------- Sent batches ----------
+
+/// The sent mails in «Sent», by subject.
+fn sent_titles(f: &Fixture) -> Vec<String> {
+    let mut titles: Vec<String> = sent_subjects(f).into_iter().map(|(subject, _, _)| subject).collect();
+    titles.sort();
+    titles
+}
+
+/// Test 20: a restore takes single copies and batches alike; a mail held by two envelopes comes back once, and the
+/// round counts every mail it put back.
+#[tokio::test]
+async fn a_restore_brings_back_single_copies_and_batches_each_mail_once() {
+    let f = fixture(1, QUICK).await;
+    let tb = &f.boxes[0];
+    let single = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado 1"));
+    let first = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[2, 3]));
+    // A batch delivered again after a lost answer, plus a later mail.
+    let second = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[3, 4]));
+    let fetched = f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    assert_eq!(fetched.sent_restored, 4, "every mail put back, the overlap once");
+    assert!(fetched.changed_anything());
+    assert_eq!((fetched.report.stored, fetched.report.skipped, fetched.report.fresh), (0, 0, 0), "never new mail");
+    assert_eq!(sent_titles(&f), ["Enviado 1", "Enviado 2", "Enviado 3", "Enviado 4"]);
+    assert!(f.store.list_messages(&MessageFilter::default()).unwrap().is_empty(), "nothing in the inbox");
+    let restored = f.store.list_sent(&crate::store::SentFilter::default()).unwrap();
+    assert!(restored.iter().all(|m| m.state == crate::store::SentState::Sent && m.to_addr == "bob@nightmail.local"));
+    assert!(f.store.copy_batches().unwrap().is_empty(), "on the server already: nothing to upload again");
+    assert_eq!(f.store.backup_counts().unwrap().sent, 0);
+    let mut marks: Vec<String> =
+        f.store.pending_read_marks(&tb.addr_key, i64::MAX, 10).unwrap().into_iter().map(|m| m.server_id).collect();
+    marks.sort();
+    let mut envelopes = vec![single.clone(), first.clone(), second.clone()];
+    envelopes.sort();
+    assert_eq!(marks, envelopes, "each envelope gets its read mark, like any mail read");
+
+    // Seen once: a new session's relisting downloads none of them again.
+    let downloads = f.downloads();
+    let again = f.sync_for(&f.server.base, QUICK);
+    assert_eq!(again.sync_one(&f.targets()[0], &NoRegistry).await.unwrap().sent_restored, 0);
+    assert_eq!(f.downloads(), downloads);
+
+    // Each envelope was recorded with the mails it holds: deleting the mail of the single copy deletes it, deleting a
+    // mail of the first batch repacks the other one.
+    let id = |n: u8| f.store.find_sent(&[n; 16]).unwrap().unwrap();
+    f.store.delete_sent_with(id(1), 0, 0).unwrap();
+    assert_eq!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap(), [single]);
+    f.store.delete_sent_with(id(2), 0, 0).unwrap();
+    assert_eq!(f.store.backup_counts().unwrap().repacks, 1, "mail 3 goes up again before the first batch goes");
+}
+
+/// A batch holding the same mail twice puts it back once and counts it once; a batch the server already has read
+/// gets no read mark.
+#[tokio::test]
+async fn a_mail_twice_in_a_batch_counts_once_and_a_batch_already_read_gets_no_mark() {
+    let f = fixture(1, QUICK).await;
+    let tb = &f.boxes[0];
+    let twice = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[1, 1, 2]));
+    let read = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[3]));
+    f.fake.set(|s| {
+        s.read.insert(read.clone(), true);
+    });
+    let fetched = f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    assert_eq!(fetched.sent_restored, 3);
+    assert_eq!(sent_titles(&f), ["Enviado 1", "Enviado 2", "Enviado 3"]);
+    let marks: Vec<String> =
+        f.store.pending_read_marks(&tb.addr_key, i64::MAX, 10).unwrap().into_iter().map(|m| m.server_id).collect();
+    assert_eq!(marks, [twice], "the server already has the other one read");
+}
+
+/// Test 21: on the device that sent them, a mail deleted before its batch comes back is not brought back; the batch is
+/// repacked on arrival (its live mails go up again, then it is deleted), and a batch with nothing alive is deleted.
+#[tokio::test]
+async fn a_mail_deleted_before_its_batch_comes_back_never_reappears() {
+    let f = fixture(1, QUICK).await;
+    let tb = &f.boxes[0];
+    let sender = address(tb).display;
+    let send = |id: u8| {
+        let mail = NewSentMessage {
+            message_id: [id; 16],
+            addr_key: tb.addr_key,
+            from_addr: sender.clone(),
+            to_addr: "bob@nightmail.local".into(),
+            subject: format!("Enviado {id}"),
+            body: Zeroizing::new("Hola, Bob.".into()),
+            sent_at: 1_900_000_000,
+        };
+        let sent_id = f.store.insert_sent(&mail).unwrap().id();
+        f.store.mark_sent_with_batch_copy(sent_id, &[0xb0; 32], 100, 500).unwrap();
+        sent_id
+    };
+    let ids: Vec<i64> = (1..=5).map(send).collect();
+    // The batches went (200), and the user deleted mails 1, 4 and 5 before they were fetched back.
+    f.store.copies_delivered(&ids, 600).unwrap();
+    for &gone in &[ids[0], ids[3], ids[4]] {
+        f.store.delete_sent_with(gone, 600, 900).unwrap();
+    }
+    let mixed = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[1, 2, 3]));
+    let dead = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[4, 5]));
+    let fetched = f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    assert_eq!(fetched.sent_restored, 0);
+    assert_eq!(sent_titles(&f), ["Enviado 2", "Enviado 3"], "nothing deleted reappears");
+    assert_eq!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap(), std::slice::from_ref(&dead));
+    assert!(f.store.pending_read_marks(&tb.addr_key, i64::MAX, 10).unwrap().iter().all(|m| m.server_id != dead));
+    let batches = f.store.copy_batches().unwrap();
+    assert_eq!((batches.len(), batches[0].copies), (1, 2), "mails 2 and 3 go up again, in one batch");
+    assert_eq!(f.store.backup_counts().unwrap().repacks, 1);
+    // Once they are on the server again, the old batch goes too.
+    assert_eq!(f.store.copies_delivered(&[ids[1], ids[2]], 1000).unwrap(), 1);
+    let mut marks = f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap();
+    marks.sort();
+    let mut expected = vec![mixed, dead];
+    expected.sort();
+    assert_eq!(marks, expected);
+}
+
+/// A batch not signed by our own key is dropped unseen; one that does not decode is set aside, like a single copy.
+#[tokio::test]
+async fn a_batch_not_signed_by_our_own_key_is_dropped_unseen() {
+    let f = fixture(2, QUICK).await;
+    let (mine, other) = (&f.boxes[0], &f.boxes[1]);
+    let forged = f.fake.deliver_envelope(mine, sent_batch((mine, other, mine), &[1, 2]));
+    let foreign = f.fake.deliver_envelope(mine, sent_batch((other, other, mine), &[3]));
+    let sender = address(mine).display;
+    let mail = crate::mail::e2e::sign_mail(&mine.auth_seed, &to_bob(mine, &sender, 4, "Corto")).unwrap();
+    let mut cut = crate::mail::e2e::sign_sent_batch(&mine.auth_seed, &mine.addr_key, &[mail]).unwrap();
+    cut.pop();
+    let invalid = f.fake.deliver_envelope(mine, crate::crypto::seal_envelope(&mine.enc_public(), &cut).unwrap());
+    assert_eq!(f.run().await.skipped, 3);
+    assert_eq!(f.skip_reason(mine, &forged), Some(SkipReason::ForgedSender));
+    assert_eq!(f.skip_reason(mine, &foreign), Some(SkipReason::ForgedSender));
+    assert_eq!(f.skip_reason(mine, &invalid), Some(SkipReason::Unparseable));
+    assert!(sent_subjects(&f).is_empty() && f.subjects(mine).is_empty());
+}
+
+/// A fixture with only the address of the sent-batch vectors (`packages/test-vectors/crypto/sent-batch.json`), with
+/// its keys, and its round's target.
+async fn vector_fixture(vectors: &serde_json::Value) -> (Fixture, TestBox, SyncTarget) {
+    use crate::crypto::test_vectors::array;
+    let sender = &vectors["sender"];
+    let vb = TestBox {
+        addr_key: array(&sender["addrKey"]),
+        enc_secret: array(&sender["encSecretKey"]),
+        auth_seed: array(&sender["authSecretKey"]),
+    };
+    let f = fixture(0, QUICK).await;
+    f.fake.add_box(&vb);
+    f.store.insert_address(&address(&vb)).unwrap();
+    let target = SyncTarget { addr_key: vb.addr_key, address: address(&vb).display, keys: vb.keys() };
+    (f, vb, target)
+}
+
+/// The Message-IDs in «Sent», in hex, sorted.
+fn sent_message_ids(f: &Fixture) -> Vec<String> {
+    let list = f.store.list_sent(&crate::store::SentFilter::default()).unwrap();
+    let mut ids: Vec<String> = list.iter().map(|m| hex::encode(m.message_id)).collect();
+    ids.sort();
+    ids
+}
+
+/// The batch vectors through a round: the batch envelopes TypeScript sealed put their mails back in «Sent».
+#[tokio::test]
+async fn the_batches_typescript_sealed_restore_their_mails() {
+    use crate::crypto::test_vectors::{bytes, items, load, text};
+    let vectors = load("sent-batch.json");
+    let (f, vb, target) = vector_fixture(&vectors).await;
+    let me = text(&vectors["sender"]["addrKey"]);
+    let mut mails = Vec::new();
+    for v in items(&vectors["valid"]).iter().filter(|v| text(&v["me"]) == me) {
+        let Some(envelope) = v.get("envelope") else { continue };
+        f.fake.deliver_envelope(&vb, bytes(envelope));
+        mails.extend(items(&v["mails"]).iter().map(|m| text(&m["messageId"]).to_owned()));
+    }
+    mails.sort();
+    mails.dedup();
+    assert!(mails.len() >= 3);
+    let fetched = f.sync.sync_one(&target, &NoRegistry).await.unwrap();
+    assert_eq!((fetched.sent_restored, fetched.report.skipped), (mails.len(), 0));
+    assert_eq!(sent_message_ids(&f), mails);
+}
+
+/// The batch vectors through a round: a batch with entries this app cannot read gives up only those (one warning), is
+/// remembered as seen, and is never deleted nor repacked, even once every mail taken from it is deleted; forged and
+/// invalid batches are set aside as such.
+#[tokio::test]
+async fn a_batch_with_entries_this_app_cannot_read_keeps_the_rest_and_is_left_as_it_is() {
+    use crate::crypto::test_vectors::{bytes, items, load, text};
+    let vectors = load("sent-batch.json");
+    let (f, vb, target) = vector_fixture(&vectors).await;
+    let deliver = |v: &serde_json::Value| {
+        let envelope = crate::crypto::seal_envelope(&vb.enc_public(), &bytes(&v["plaintext"])).unwrap();
+        f.fake.deliver_envelope(&vb, envelope)
+    };
+    let (mut partial, mut taken) = (Vec::new(), Vec::new());
+    for v in items(&vectors["partial"]) {
+        partial.push(deliver(v));
+        taken.extend(items(&v["taken"]).iter().map(|id| text(id).to_owned()));
+    }
+    taken.sort();
+    taken.dedup();
+    let batches = |name: &str| -> Vec<String> {
+        let batch = |v: &&serde_json::Value| crate::mail::e2e::is_sent_batch(&bytes(&v["plaintext"]));
+        items(&vectors[name]).iter().filter(batch).map(deliver).collect()
+    };
+    let (forged, invalid) = (batches("forged"), batches("invalid"));
+    assert!(partial.len() >= 8 && forged.len() >= 7 && invalid.len() >= 10);
+
+    let fetched = f.sync.sync_one(&target, &NoRegistry).await.unwrap();
+    assert_eq!(fetched.sent_restored, taken.len());
+    assert_eq!(sent_message_ids(&f), taken);
+    assert_eq!(fetched.report.skipped, forged.len() + invalid.len());
+    for id in &partial {
+        assert_eq!(f.skip_reason(&vb, id), None, "a partial batch is taken, never set aside");
+    }
+    assert!(forged.iter().all(|id| f.skip_reason(&vb, id) == Some(SkipReason::ForgedSender)));
+    assert!(invalid.iter().all(|id| f.skip_reason(&vb, id) == Some(SkipReason::Unparseable)));
+    let seen = f.store.known_server_ids(&vb.addr_key, &partial).unwrap();
+    assert_eq!(seen.len(), partial.len(), "never downloaded again, even the one with nothing taken");
+
+    // It may hold what a newer app wrote: deleting every mail taken from it leaves it on the server as it is.
+    for m in f.store.list_sent(&crate::store::SentFilter::default()).unwrap() {
+        f.store.delete_sent_with(m.id, 0, 0).unwrap();
+    }
+    assert!(f.store.pending_delete_marks(&vb.addr_key, i64::MAX, 100).unwrap().is_empty());
+    assert_eq!(f.store.backup_counts().unwrap().repacks, 0, "never repacked");
+    assert!(f.store.copy_batches().unwrap().is_empty());
+}
+
+// ---------- The one-time relink ----------
+
+/// Test 23: the envelopes this device set aside before v12 are downloaded once more in the relist. A copy whose mail is
+/// still in «Sent» is recorded with it (a later deletion finds it); one whose mail was deleted before the update
+/// tombstones it and is deleted; anything else is left alone; one the server no longer gives, and an id no longer
+/// listed, are forgotten. Nothing is restored, nothing is set aside as skipped, and it is done once.
+#[tokio::test]
+async fn the_relink_records_old_copies_once_and_deletes_those_of_mail_deleted_before_v12() {
+    let f = fixture(1, QUICK).await;
+    let tb = &f.boxes[0];
+    let addr = tb.addr_key;
+    let sender = address(tb).display;
+    // As a store from before v12 left them: copy 1 seen with its mail in «Sent», copy 2 seen and its mail deleted
+    // since, a plain mail and copy 3 set aside, and one more envelope gone from the server.
+    let kept = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado 1"));
+    let mail = NewSentMessage {
+        message_id: [1; 16],
+        addr_key: addr,
+        from_addr: sender.clone(),
+        to_addr: "bob@nightmail.local".into(),
+        subject: "Enviado 1".into(),
+        body: Zeroizing::new("Hola, Bob.".into()),
+        sent_at: 1_900_000_000,
+    };
+    assert!(matches!(f.store.insert_sent_from_copy(&addr, &kept, &mail, None), Ok(crate::store::CopyInsert::New(_))));
+    let deleted = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 2, "Enviado 2"));
+    let other = f.fake.deliver(tb, plain("otro", "x").as_bytes());
+    let lost = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 3, "Enviado 3"));
+    f.break_message(&lost, 404);
+    let unlisted = "f".repeat(32);
+    let todo = [kept.clone(), deleted.clone(), other.clone(), lost.clone(), unlisted.clone()];
+    for id in &todo {
+        f.store.set_aside_before_v12(&addr, id).unwrap();
+    }
+
+    let fetched = f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    assert_eq!((fetched.sent_restored, fetched.report.stored, fetched.report.skipped), (0, 0, 0), "{fetched:?}");
+    assert_eq!(f.downloads(), 4, "each listed one downloaded once more");
+    assert_eq!(sent_titles(&f), ["Enviado 1"], "a mail deleted before the update never comes back");
+    assert!(f.store.is_deleted_sent(&[2; 16]).unwrap() && !f.store.is_deleted_sent(&[3; 16]).unwrap());
+    assert_eq!(f.store.pending_delete_marks(&addr, i64::MAX, 10).unwrap(), std::slice::from_ref(&deleted));
+    assert!(f.subjects(tb).is_empty(), "what was set aside stays so");
+    assert!([&kept, &deleted, &other, &lost].iter().all(|id| f.skip_reason(tb, id).is_none()));
+    assert!(f.store.relink_ids(&addr, &todo).unwrap().is_empty(), "every row went, the unlisted one at the end");
+
+    // Done once: a new session's relist downloads none of them again.
+    let again = f.sync_for(&f.server.base, QUICK);
+    assert_eq!(again.sync_one(&f.targets()[0], &NoRegistry).await.unwrap().sent_restored, 0);
+    assert_eq!(f.downloads(), 4);
+
+    // The old copy was recorded with its mail: deleting the mail now deletes it too.
+    f.store.delete_sent_with(f.store.find_sent(&[1; 16]).unwrap().unwrap(), 0, 0).unwrap();
+    let mut marks = f.store.pending_delete_marks(&addr, i64::MAX, 10).unwrap();
+    marks.sort();
+    let mut expected = vec![kept, deleted];
+    expected.sort();
+    assert_eq!(marks, expected);
+}
+
+/// An envelope to relink whose download fails for now keeps its row, and a later round of the session relinks it.
+#[tokio::test]
+async fn an_envelope_to_relink_that_fails_for_now_waits_for_a_later_round() {
+    let f = fixture(1, QUICK).await;
+    let tb = &f.boxes[0];
+    let deleted = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 2, "Enviado 2"));
+    f.store.set_aside_before_v12(&tb.addr_key, &deleted).unwrap();
+    f.break_message(&deleted, 500);
+    f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    let todo = std::slice::from_ref(&deleted);
+    assert_eq!(f.store.relink_ids(&tb.addr_key, todo).unwrap().len(), 1, "kept for a later try");
+    assert!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap().is_empty());
+    f.fake.set(|s| {
+        s.broken.clear();
+    });
+    f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    assert!(f.store.relink_ids(&tb.addr_key, todo).unwrap().is_empty());
+    assert_eq!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap(), todo);
+    assert_eq!(f.skip_reason(tb, &deleted), None, "the attempt counted on it is forgotten");
+}
+
+/// A relist that the round's budget pauses keeps the envelopes to relink it did not reach, and forgets none of the
+/// rest: the next round goes on from there. A batch is relinked like a single copy.
+#[tokio::test]
+async fn a_relist_paused_by_the_budget_keeps_what_it_did_not_reach_to_relink() {
+    let f = fixture(1, SyncConfig { round_budget: 4096 + 62, ..QUICK }).await;
+    let tb = &f.boxes[0];
+    let single = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado 1"));
+    let batch = f.fake.deliver_envelope(tb, sent_batch((tb, tb, tb), &[2, 3]));
+    let unlisted = "f".repeat(32);
+    let todo = [single.clone(), batch.clone(), unlisted.clone()];
+    for id in &todo {
+        f.store.set_aside_before_v12(&tb.addr_key, id).unwrap();
+    }
+    f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    assert_eq!(f.downloads(), 1, "the budget takes one envelope");
+    let mut left: Vec<String> = f.store.relink_ids(&tb.addr_key, &todo).unwrap().into_iter().collect();
+    left.sort();
+    let mut expected = vec![batch.clone(), unlisted];
+    expected.sort();
+    assert_eq!(left, expected, "not reached, and the relist did not end");
+    f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap();
+    assert_eq!(f.downloads(), 2);
+    assert!(f.store.relink_ids(&tb.addr_key, &todo).unwrap().is_empty());
+    assert!(f.store.is_deleted_sent(&[2; 16]).unwrap() && f.store.is_deleted_sent(&[3; 16]).unwrap());
+    let mut marks = f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap();
+    marks.sort();
+    let mut expected = vec![single, batch];
+    expected.sort();
+    assert_eq!(marks, expected);
+}
+
+/// An envelope to relink that runs out of attempts only ends its relink: never set aside as failed, nothing deleted.
+#[tokio::test]
+async fn an_envelope_to_relink_out_of_attempts_is_left_as_it_is() {
+    let f = fixture(1, SyncConfig { max_attempts: 1, ..QUICK }).await;
+    let tb = &f.boxes[0];
+    let deleted = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 2, "Enviado 2"));
+    f.store.set_aside_before_v12(&tb.addr_key, &deleted).unwrap();
+    f.break_message(&deleted, 500);
+    assert_eq!(f.sync.sync_one(&f.targets()[0], &NoRegistry).await.unwrap().report, SyncReport::default());
+    assert!(f.store.relink_ids(&tb.addr_key, std::slice::from_ref(&deleted)).unwrap().is_empty());
+    assert_eq!(f.skip_reason(tb, &deleted), None);
+    assert!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap().is_empty());
 }

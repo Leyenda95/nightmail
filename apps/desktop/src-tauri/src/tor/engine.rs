@@ -65,6 +65,17 @@ pub trait Engine: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Box<dyn TorStream>, ConnectFailure>>;
 }
 
+/// The consensus parameter for the lowest circuit build timeout arti may learn, and our value for it (ms).
+///
+/// arti waits for each step of an onion connection (the introduction, the rendezvous) for a time scaled from the
+/// circuit build timeout it learns. On a fast line it learns about 330 ms (the network's floor is 10 ms), which gives
+/// the introduction point about 0.2 s to answer: on preprod most onion openings failed after about 2 s for that
+/// alone, while the service had no trouble. 3 s leaves about 2 s for that answer and about 10 s for the service to
+/// reach our rendezvous point, still far inside our own deadline (`crate::deadlines::TOR_CONNECT`). It only makes
+/// arti more patient with a slow circuit; nothing on the network sees it.
+const CBT_MIN_TIMEOUT_PARAM: &str = "cbtmintimeout";
+pub(super) const CBT_MIN_TIMEOUT_MS: i32 = 3000;
+
 /// arti inside the process, with its state in `<dir>/state` and its directory cache in `<dir>/cache`.
 pub struct ArtiEngine {
     client: Arc<TorClient<PreferredRuntime>>,
@@ -74,9 +85,9 @@ pub struct ArtiEngine {
 impl ArtiEngine {
     /// Makes the client without joining the network yet (`bootstrap` does). Must run inside the tokio runtime.
     pub fn create(dir: &Path, progress: ProgressSink) -> Result<Self, String> {
-        let config = TorClientConfigBuilder::from_directories(dir.join("state"), dir.join("cache"))
-            .build()
-            .map_err(|e| format!("Tor configuration: {e}"))?;
+        let mut builder = TorClientConfigBuilder::from_directories(dir.join("state"), dir.join("cache"));
+        builder.override_net_params().insert(CBT_MIN_TIMEOUT_PARAM.to_owned(), CBT_MIN_TIMEOUT_MS);
+        let config = builder.build().map_err(|e| format!("Tor configuration: {e}"))?;
         // Manual: nothing connects to the network before the supervisor says so (and never by itself on a request).
         let client = TorClient::builder()
             .config(config)
@@ -132,8 +143,8 @@ impl Engine for ArtiEngine {
     }
 }
 
-/// Whether `host` is an onion service (the same rule as the bridge's log).
-fn is_onion(host: &str) -> bool {
+/// Whether `host` is an onion service.
+pub(super) fn is_onion(host: &str) -> bool {
     host.to_ascii_lowercase().trim_end_matches('.').ends_with(".onion")
 }
 

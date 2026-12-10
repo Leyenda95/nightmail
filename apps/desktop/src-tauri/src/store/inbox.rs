@@ -10,8 +10,9 @@
 //!   until then.
 //!
 //! An envelope that ends up as no message (dropped, or replaced) is remembered in `e2e_dropped`, and one waiting in
-//! `e2e_pending` counts as known too ([`LocalStore::known_server_ids`]), so sync never downloads either again. If
-//! messages are ever really purged, the verified ones must leave a tombstone, or a new delivery would bring them back.
+//! `e2e_pending` counts as known too ([`LocalStore::known_server_ids`]), so sync never downloads either again. Since
+//! v12 such an envelope (a duplicate or a replaced copy) also gets a delete mark, so the server keeps one envelope per
+//! stored message (`store::deletions`). A deleted mail keeps its row as the tombstone that drops a new delivery.
 //!
 //! A mail whose sender the registry did not have yet is stored unverified with a **sender check** (migration v7):
 //! shown as "checking sender" and looked up again a few times. It counts as unverified for deduplication meanwhile.
@@ -23,6 +24,7 @@ use zeroize::Zeroizing;
 
 use super::{Bytes32, LocalStore, NewMessage, Result, StoreError};
 use crate::mail::e2e::{MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, SenderProblem};
+use crate::mail::read_marks::mark_set_now;
 
 /// What identifies a received e2e mail, besides its MIME.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +122,14 @@ fn drop_envelope(tx: &Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> R
     Ok(())
 }
 
+/// [`drop_envelope`] for an envelope that is no message because another one holds the same mail (a duplicate, or an
+/// unverified copy the verified one replaced): the server deletes it too, so it holds one envelope per stored message
+/// and a deleted mail cannot come back through a second envelope.
+fn drop_duplicate(tx: &Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> Result<()> {
+    drop_envelope(tx, addr_key, server_id)?;
+    super::deletions::queue_delete_mark(tx, addr_key, server_id, mark_set_now())
+}
+
 /// (our address, sender `addrKey`, sender messageId): what deduplication goes by.
 type DedupKey = (Bytes32, Bytes32, [u8; MESSAGE_ID_LENGTH]);
 
@@ -142,7 +152,7 @@ fn remove_unverified_copies(tx: &Transaction<'_>, key: &DedupKey, keep: Option<i
         rows.collect::<rusqlite::Result<_>>()?
     };
     for (copy, server_id) in &copies {
-        drop_envelope(tx, &key.0, server_id)?;
+        drop_duplicate(tx, &key.0, server_id)?;
         tx.execute("DELETE FROM messages WHERE id = ?1", [copy])?;
     }
     Ok(copies.len())
@@ -182,7 +192,7 @@ impl LocalStore {
                 return Ok(E2eInsert::Known);
             }
             if verified_exists(tx, &key)? {
-                drop_envelope(tx, &m.addr_key, &m.server_id)?;
+                drop_duplicate(tx, &m.addr_key, &m.server_id)?;
                 return Ok(E2eInsert::Duplicate);
             }
             let replaced = if e2e.sender_verified() { remove_unverified_copies(tx, &key, None)? } else { 0 };
@@ -277,7 +287,7 @@ impl LocalStore {
             let Some((key, server_id)) = row.optional()? else { return Ok(SenderCheckSettled::Gone) };
             let key: DedupKey = key;
             if verified_exists(tx, &key)? {
-                drop_envelope(tx, &key.0, &server_id)?;
+                drop_duplicate(tx, &key.0, &server_id)?;
                 tx.execute("DELETE FROM messages WHERE id = ?1", [message_id])?;
                 return Ok(SenderCheckSettled::Duplicate);
             }

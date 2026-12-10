@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
-  MAILBOX_VECTORS_FILE, MAIL_VECTORS_FILE, REQUEST_AUTH_VECTORS_FILE, SENT_COPY_VECTORS_FILE, computeMailVectors,
-  computeMailboxVectors, computeRequestAuthVectors, computeSentCopyVectors, mailBodyPattern, patternBytes,
+  MAILBOX_VECTORS_FILE, MAIL_VECTORS_FILE, REQUEST_AUTH_VECTORS_FILE, SENT_BATCH_VECTORS_FILE, SENT_COPY_VECTORS_FILE,
+  computeMailVectors, computeMailboxVectors, computeRequestAuthVectors, computeSentBatchVectors, computeSentCopyVectors,
+  mailBodyPattern, patternBytes,
 } from '../scripts/vectors.ts';
 import {
   bucketFor, bucketOfEnvelope, canonicalHost, encodeRequest, envelopeLengthFor, fromHex, isUsableMailboxPublicKey,
@@ -16,9 +17,10 @@ import type { MailboxRequest } from '../src/index.ts';
 import {
   MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, declaredSender, encodeMailPayload, isE2eMail, openMail,
   openMailEnvelope, SentCopyError, isSentCopy, openSentCopy, sealSentCopy, signMail, signSentCopy,
+  isSentBatch, openSentBatch, sealSentBatch, sentBatchLength, signSentBatch,
 } from '../src/mail.ts';
 import type { MailParty, OutgoingMail, ReceivedMail, SenderResolver } from '../src/mail.ts';
-import { sealMailDeterministic, sealSentCopyDeterministic } from '../src/testing.ts';
+import { sealMailDeterministic, sealSentBatchDeterministic, sealSentCopyDeterministic } from '../src/testing.ts';
 import { ed25519Sign } from '../src/request-auth.ts';
 import { concatBytes, uintBE } from '../src/bytes.ts';
 
@@ -364,4 +366,95 @@ test('sent copy: sealing uses fresh randomness and a mail is never a copy', () =
   assert.notEqual(toHex(a!), toHex(b!));
   assert.equal(toHex(openMailbox(encSecretKey, a!)), v.plaintext);
   assert.equal(isSentCopy(signMail(authSecretKey, outgoing)), false);
+});
+
+// ---------- Sent batches (README §4.8) ----------
+
+type SentBatchVectors = ReturnType<typeof computeSentBatchVectors>;
+const sentBatch: SentBatchVectors = JSON.parse(readFileSync(SENT_BATCH_VECTORS_FILE, 'utf8'));
+const batchKeys = {
+  encSecretKey: fromHex(sentBatch.sender.encSecretKey),
+  authSecretKey: fromHex(sentBatch.sender.authSecretKey),
+  authPublicKey: fromHex(sentBatch.sender.authPublicKey),
+};
+const asSentCopy = (json: MailJson) => {
+  const { senderVerified: _, ...mail } = expectedReceived(json, true);
+  return mail;
+};
+
+test('the current code reproduces the stored sent-batch vectors exactly', () => {
+  assert.deepEqual(computeSentBatchVectors(), sentBatch);
+});
+
+test('sent batch: every valid vector is reproduced, opens whole at its own address and is no mail nor copy', () => {
+  const { encSecretKey, authSecretKey, authPublicKey } = batchKeys;
+  assert.equal(sentBatch.constants.overhead, 81);
+  assert.equal(sentBatch.constants.entryOverhead, 5);
+  assert.ok(sentBatch.valid.some((v) => v.plaintextLength === MAX_MAIL_LENGTH + 86), 'there is a batch of the largest mail');
+  for (const v of sentBatch.valid) {
+    const mails = v.mails.map(toMail);
+    const plaintext = signSentBatch(authSecretKey, mails);
+    assert.equal(plaintext.length, v.plaintextLength, v.name);
+    assert.equal(plaintext.length, sentBatchLength(mails.map((mail) => signMail(authSecretKey, mail).length)), v.name);
+    assert.equal(sha256(plaintext), v.plaintextSha256, v.name);
+    if (v.plaintext !== undefined) assert.equal(toHex(plaintext), v.plaintext, v.name);
+    const randomness = { ephemeralSecretKey: fromHex(v.ephemeralSecretKey), nonce: fromHex(v.nonce) };
+    const envelope = sealSentBatchDeterministic(authSecretKey, x25519PublicKey(encSecretKey), mails, randomness);
+    assert.equal(envelope.length, v.envelopeLength, v.name);
+    assert.equal(sha256(envelope), v.envelopeSha256, v.name);
+    if (v.envelope !== undefined) assert.equal(toHex(envelope), v.envelope, v.name);
+    const opened = openMailbox(encSecretKey, envelope);
+    assert.equal(isSentBatch(opened) && !isSentCopy(opened), true, v.name);
+    const expected = { mails: v.mails.map(asSentCopy), opaque: false };
+    assert.deepEqual(openSentBatch(opened, fromHex(v.me), authPublicKey), expected, v.name);
+    // Readers of mail alone, or of single copies, refuse it.
+    assert.throws(() => openMail(opened, mails[0]!.sender, directory), isOpenError, v.name);
+    assert.throws(() => openSentCopy(opened, fromHex(v.me), authPublicKey), copyError('invalid'), v.name);
+  }
+});
+
+test('sent batch: a batch of one mail is padded like the mail, with no floor', () => {
+  const { authSecretKey } = batchKeys;
+  for (const v of sentBatch.valid.filter((v) => v.mails.length === 1)) {
+    const mailLength = signMail(authSecretKey, toMail(v.mails[0]!)).length;
+    assert.equal(v.envelopeLength, envelopeLengthFor(mailLength), v.name);
+  }
+  assert.equal(sentBatch.valid[0]!.envelopeLength, envelopeLengthFor(0), 'a short mail stays in the smallest bucket');
+});
+
+test('sent batch: the partial ones give their good mails and say opaque', () => {
+  const { authPublicKey } = batchKeys;
+  assert.ok(sentBatch.partial.length >= 8);
+  for (const v of sentBatch.partial) {
+    const batch = openSentBatch(fromHex(v.plaintext), fromHex(v.me), authPublicKey);
+    assert.deepEqual(batch.mails.map((mail) => toHex(mail.messageId)), v.taken, v.name);
+    assert.equal(batch.opaque, true, v.name);
+  }
+});
+
+test('sent batch: the forged ones are refused as forged and the invalid ones as invalid', () => {
+  const { authPublicKey } = batchKeys;
+  assert.ok(sentBatch.forged.length >= 7 && sentBatch.invalid.length >= 15);
+  for (const v of sentBatch.forged) {
+    assert.throws(() => openSentBatch(fromHex(v.plaintext), fromHex(v.me), authPublicKey), copyError('forged'), v.name);
+  }
+  const me = fromHex(sentBatch.sender.addrKey);
+  for (const v of sentBatch.invalid) {
+    assert.throws(() => openSentBatch(fromHex(v.plaintext), me, authPublicKey), copyError('invalid'), v.name);
+  }
+});
+
+test('sent batch: 500 mails go and come back in order, no mail is refused, every seal is fresh', () => {
+  const { encSecretKey, authSecretKey, authPublicKey } = batchKeys;
+  const base = toMail(sentBatch.valid[0]!.mails[0]!);
+  const mails = Array.from({ length: 500 }, (_, i) => ({
+    ...base, messageId: concatBytes(base.messageId.subarray(0, 14), uintBE(i, 2)), subject: `Correo ${i}`,
+  }));
+  const envelope = sealSentBatch(authSecretKey, x25519PublicKey(encSecretKey), mails);
+  const batch = openSentBatch(openMailbox(encSecretKey, envelope), base.sender.addrKey, authPublicKey);
+  assert.equal(batch.opaque, false);
+  assert.deepEqual(batch.mails.map((mail) => mail.subject), mails.map((mail) => mail.subject));
+  assert.throws(() => signSentBatch(authSecretKey, []), RangeError);
+  const [a, b] = [0, 1].map(() => sealSentBatch(authSecretKey, x25519PublicKey(encSecretKey), mails.slice(0, 1)));
+  assert.notEqual(toHex(a!), toHex(b!), 'fresh randomness');
 });

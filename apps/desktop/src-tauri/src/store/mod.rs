@@ -21,14 +21,18 @@ mod macros;
 mod addresses;
 mod bonos;
 mod cursors;
+mod deletions;
 mod inbox;
 mod messages;
+mod privacy;
 mod read_marks;
+mod relink;
 mod schema;
 mod sent;
 mod sent_copies;
 mod slots;
 mod types;
+mod upload_all;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -44,9 +48,13 @@ pub use bonos::*;
 #[allow(unused_imports)]
 pub use cursors::*;
 #[allow(unused_imports)]
+pub use deletions::*;
+#[allow(unused_imports)]
 pub use inbox::*;
 #[allow(unused_imports)]
 pub use messages::*;
+#[allow(unused_imports)]
+pub use privacy::*;
 #[allow(unused_imports)]
 pub use read_marks::*;
 #[allow(unused_imports)]
@@ -57,6 +65,7 @@ pub use sent_copies::*;
 pub use slots::*;
 #[allow(unused_imports)]
 pub use types::*;
+pub use upload_all::*;
 
 /// Cap for the `minLeafCount` ratchet: 2^20 leaves.
 pub const MAX_MIN_LEAF_COUNT: u32 = 1 << 20;

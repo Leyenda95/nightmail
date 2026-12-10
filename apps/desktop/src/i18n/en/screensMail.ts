@@ -191,7 +191,8 @@ export default {
     empty: "You haven't sent any messages yet.",
     emptyRestoredTitle: 'There are no sent messages yet.',
     emptyRestored:
-      'Sent messages come back little by little as the mail is fetched. The latest ones can take a little longer.',
+      'Sent messages come back little by little as the mail is fetched. The latest ones can take a little longer. ' +
+      "If they don't show up, open NightMail on the other computer and use \"Upload everything now\", in Settings.",
     refresh: 'Refresh the list',
     toSr: 'To ',
     noSubject: '(no subject)',
@@ -220,7 +221,7 @@ export default {
     retried: 'Message sent.',
     delete: 'Delete',
     deleteTitle: 'Delete this sent message?',
-    deleteText: "It's deleted from this device and can't be recovered.",
+    deleteText: "It's deleted from this device and from the server, and can't be recovered.",
     readerLabel: 'Sent message',
     from: 'From',
     to: 'To',

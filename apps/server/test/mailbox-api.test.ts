@@ -471,7 +471,7 @@ test('an internal failure answers 500 with a fixed body, the detail does not lea
       ...deps,
       store: {
         list: () => { throw new Error('disk on fire: /secreto'); }, get: () => undefined, envelopeSize: () => undefined,
-        deliver: () => {}, hasRoomFor: () => true, setRead: () => 0,
+        deliver: () => {}, hasRoomFor: () => true, setRead: () => 0, delete: () => 0,
       },
     }),
   });
@@ -684,4 +684,90 @@ test('POST flags counts against the per-address limit', async () => {
   const path = flagsPath(juan, `read=${id}`);
   assert.equal((await call(api, path, signed(juan, path, { method: 'POST' }), 'POST')).status, 200);
   assert.equal((await call(api, path, signed(juan, path, { method: 'POST' }), 'POST')).status, 429);
+});
+
+const deletePath = (address: TestAddress, ids: string) => `/v1/box/${address.entry.addrKey}/delete?ids=${ids}`;
+
+test('parseRoute: deletes, written exactly like this, 1 to 60 ids and none twice', () => {
+  const key = 'ab'.repeat(32);
+  const [a, b] = ['0a'.repeat(16), '0b'.repeat(16)];
+  const remove = (query: string) => parseRoute(`/v1/box/${key}/delete?${query}`);
+  assert.deepEqual(remove(`ids=${a}`), { kind: 'delete', addrKey: key, ids: [a] });
+  assert.deepEqual(remove(`ids=${a}${b}`), { kind: 'delete', addrKey: key, ids: [a, b] });
+  const sixty = Array.from({ length: 60 }, (_, i) => i.toString(16).padStart(32, '0'));
+  assert.deepEqual(remove(`ids=${sixty.join('')}`), { kind: 'delete', addrKey: key, ids: sixty });
+  assert.ok(`/v1/box/${key}/delete?ids=${sixty.join('')}`.length <= 2048, 'sixty fit in a signed path');
+  const notRoutes = [
+    `/v1/box/${key}/delete`, `/v1/box/${key}/delete?`, `/v1/box/${key}/delete?ids=`, `/v1/box/${key}/delete?ids=${a}0`,
+    `/v1/box/${key}/delete?ids=${a.toUpperCase()}`, `/v1/box/${key}/delete?ids=${a}&ids=${b}`, `/v1/box/${key}/delete?ids=${a}&x=1`,
+    `/v1/box/${key}/delete/?ids=${a}`, `/v1/box/${key}/delete?id=${a}`, `/v1/box/${key}/delete?ids=${a}${a}`,
+    `/v1/box/${key}/delete?ids=${sixty.join('')}${'ff'.repeat(16)}`, `/v1/box/${key}/delete?read=${a}`,
+    `/v1/box/${key}/flags?ids=${a}`, `/v1/box/${key}/messages/${a}/delete`,
+  ];
+  for (const url of notRoutes) assert.equal(parseRoute(url), undefined, url);
+});
+
+test('POST delete: the owner deletes its messages for good, ids of other boxes are ignored; nobody else can', async () => {
+  const juan = mailbox('juan.perez');
+  const ana = mailbox('ana.garcia');
+  const api = await apiWith([juan, ana]);
+  for (const text of ['uno', 'dos', 'tres']) deliver(api, juan, text);
+  deliver(api, ana, 'de ana');
+  const [first, second, third] = api.store.list(juan.addrKey, 0, 10).messages.map((m) => m.id);
+  const [anas] = api.store.list(ana.addrKey, 0, 10).messages.map((m) => m.id);
+  const post = (path: string, signer = juan) => call(api, path, signed(signer, path, { method: 'POST' }), 'POST');
+
+  const path = deletePath(juan, `${third}${anas}${'ff'.repeat(16)}`);
+  const deleted = await post(path);
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(deleted.json(), { status: 'deleted' });
+  assert.equal(deleted.headers['cache-control'], 'no-store');
+  const list = (await call(api, listPath(juan), signed(juan, listPath(juan)))).json();
+  assert.deepEqual(list.messages.map((m: any) => m.id), [first, second]);
+  assert.equal(list.next, 2);
+  assert.equal(api.store.list(ana.addrKey, 0, 10).messages.length, 1, 'an id of another box is ignored');
+  assert.equal((await call(api, messagePath(juan, third!), signed(juan, messagePath(juan, third!)))).status, 404);
+  assert.equal((await post(path)).status, 200, 'a repeat after a lost answer is harmless');
+  assert.deepEqual(api.store.list(juan.addrKey, 0, 10).messages.map((m) => m.id), [first, second], 'and changes nothing');
+  assert.equal(api.store.list(ana.addrKey, 0, 10).messages.length, 1);
+
+  const unknown = mailbox('nadie.conocido');
+  const unknownPath = deletePath(unknown, first!);
+  assertUnauthorized(await post(unknownPath, unknown), 'a box the index does not know');
+  assert.equal(api.store.list(juan.addrKey, 0, 10).messages.length, 2);
+
+  deliver(api, juan, 'cuatro');
+  const after = (await call(api, listPath(juan, '?since=3'), signed(juan, listPath(juan, '?since=3')))).json();
+  assert.equal(after.messages.length, 1, 'a cursor past the deleted one still lists the next delivery');
+  assert.equal(after.next, 4);
+
+  const other = deletePath(juan, first!);
+  assertUnauthorized(await call(api, other, {}, 'POST'), 'unsigned');
+  assertUnauthorized(await post(other, ana), 'signed by another address');
+  assertUnauthorized(await call(api, other, signed(juan, other), 'POST'), 'the signature names the method');
+  assert.equal(api.store.list(juan.addrKey, 0, 10).messages.length, 3, 'none of them deleted anything');
+  for (const method of ['GET', 'PUT', 'DELETE']) {
+    const answer = await call(api, other, signed(juan, other, { method }), method);
+    assert.equal(answer.status, 405, method);
+    assert.equal(answer.headers.allow, 'POST');
+  }
+  for (const bad of [deletePath(juan, ''), deletePath(juan, `${first}${first}`), deletePath(juan, 'ff'.repeat(16 * 61))]) {
+    assert.equal((await post(bad)).status, 404, 'any other shape is 404');
+  }
+  assert.equal(api.store.list(juan.addrKey, 0, 10).messages.length, 3);
+});
+
+test('POST delete counts against the per-address limit', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], { limits: { perAddress: { limit: 1, windowMs: 60_000 } } });
+  deliver(api, juan, 'uno');
+  deliver(api, juan, 'dos');
+  const [a, b] = api.store.list(juan.addrKey, 0, 10).messages.map((m) => m.id);
+  const ok = deletePath(juan, a!);
+  assert.equal((await call(api, ok, signed(juan, ok, { method: 'POST' }), 'POST')).status, 200);
+  const limited = deletePath(juan, b!);
+  const answer = await call(api, limited, signed(juan, limited, { method: 'POST' }), 'POST');
+  assert.equal(answer.status, 429);
+  assert.equal(answer.headers['retry-after'], '60');
+  assert.equal(api.store.list(juan.addrKey, 0, 10).messages.length, 1, 'the limited request deleted nothing');
 });

@@ -67,8 +67,8 @@ export default {
     deleteButton: (n: number): string => (n === 1 ? 'Borrar mensaje' : `Borrar ${mensajes(n)}`),
     deleteBody: (n: number): string =>
       n === 1
-        ? 'Dejará de verse en la bandeja y en el archivo. Esta decisión es irreversible.'
-        : 'Dejarán de verse en la bandeja y en el archivo. Esta decisión es irreversible.',
+        ? 'Se borrará de este dispositivo y del servidor. Esta decisión es irreversible.'
+        : 'Se borrarán de este dispositivo y del servidor. Esta decisión es irreversible.',
   },
   // pieces.ts
   copied: 'Copiada',

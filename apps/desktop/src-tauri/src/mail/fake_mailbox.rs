@@ -1,6 +1,6 @@
 //! Fake mailbox server for tests. Mirrors `apps/server/src/api/mailbox-api.ts` and `mailbox/store.ts` (routes, list
-//! format, `since`, read marks, 401 with `Date`, 429 with `Retry-After`, per-address rate limit) and verifies signatures
-//! for real (`encode_request` + `verify_strict`, ±60 s window and single-use nonces).
+//! format, `since`, read marks, deletes, 401 with `Date`, 429 with `Retry-After`, per-address rate limit) and verifies
+//! signatures for real (`encode_request` + `verify_strict`, ±60 s window and single-use nonces).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,6 +71,12 @@ pub struct State {
     pub read: HashMap<String, bool>,
     /// The read-marks requests received, as sent (path with its query).
     pub read_requests: Vec<String>,
+    /// Answer `POST …/delete` with 404, like a server older than deletions.
+    pub no_deletes: bool,
+    /// The delete requests received, as sent (path with its query).
+    pub delete_requests: Vec<String>,
+    /// Messages the owner deleted: no longer listed nor served, and their position (`seq`) never used again.
+    deleted: HashSet<String>,
     boxes: HashMap<String, (VerifyingKey, Vec<(String, i64)>)>,
     envelopes: HashMap<String, Vec<u8>>,
     nonces: HashSet<String>,
@@ -97,7 +103,8 @@ fn http_date(seconds: i64) -> String {
 /// `/v1/box/<addrKey>/…` → (hex addrKey, the rest after it).
 fn split_box(target: &str) -> Option<(&str, &str)> {
     let (addr, rest) = target.strip_prefix("/v1/box/")?.split_at_checked(64)?;
-    (rest.starts_with("/messages") || rest.starts_with("/flags?")).then_some((addr, rest))
+    let known = ["/messages", "/flags?", "/delete?"].iter().any(|route| rest.starts_with(route));
+    known.then_some((addr, rest))
 }
 
 /// Ids written one after the other (32 hex digits each).
@@ -161,6 +168,9 @@ impl FakeMailbox {
             listed_size: HashMap::new(),
             read: HashMap::new(),
             read_requests: Vec::new(),
+            no_deletes: false,
+            delete_requests: Vec::new(),
+            deleted: HashSet::new(),
             boxes: HashMap::new(),
             envelopes: HashMap::new(),
             nonces: HashSet::new(),
@@ -216,6 +226,16 @@ impl FakeMailbox {
         self.state.lock().unwrap().read.get(id).copied()
     }
 
+    /// The delete requests received so far (paths with their query).
+    pub fn delete_requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().delete_requests.clone()
+    }
+
+    /// Whether the owner deleted that message.
+    pub fn is_deleted(&self, id: &str) -> bool {
+        self.state.lock().unwrap().deleted.contains(id)
+    }
+
     pub fn envelope(&self, id: &str) -> Vec<u8> {
         self.state.lock().unwrap().envelopes[id].clone()
     }
@@ -244,6 +264,8 @@ impl FakeMailbox {
         let reply = match (request.method.as_str(), rest.strip_prefix("/flags?"), rest.strip_prefix("/messages")) {
             ("POST", Some(query), _) => mark_read(&mut state, addr, &request.target, query),
             ("GET", None, Some(rest)) => serve_box(&state, addr, rest),
+            ("POST", None, None) if !state.no_deletes => delete(&mut state, addr, &request.target, rest),
+            ("POST", None, None) => None,
             _ => return Reply::new(405),
         };
         reply.unwrap_or_else(|| Reply::new(404))
@@ -290,7 +312,7 @@ fn unauthorized(now: i64, omit_date: bool) -> Reply {
 }
 
 fn download(state: &State, messages: &[(String, i64)], id: &str) -> Option<Reply> {
-    messages.iter().any(|(m, _)| m == id).then_some(())?;
+    (messages.iter().any(|(m, _)| m == id) && !state.deleted.contains(id)).then_some(())?;
     Some(match state.broken.get(id) {
         Some(&status) => Reply::new(status),
         None => Reply::new(200).body(state.envelopes[id].clone()),
@@ -308,17 +330,32 @@ fn mark_read(state: &mut State, addr: &str, target: &str, query: &str) -> Option
     Some(json_reply(json!({ "status": "saved" })))
 }
 
-/// List from `since` (cursor = position 1, 2, 3… in the mailbox) or the envelope of an id.
+/// `/delete?ids=<ids>`: deletes this box's messages among them (others' and unknown ids are ignored), 1 to 60 ids and
+/// none twice, like the server.
+fn delete(state: &mut State, addr: &str, target: &str, rest: &str) -> Option<Reply> {
+    let ids = ids_in(rest.strip_prefix("/delete?ids=")?)?;
+    let distinct = ids.iter().collect::<HashSet<_>>().len() == ids.len();
+    (ids.len() <= 60 && distinct).then_some(())?;
+    let own: HashSet<String> = state.boxes.get(addr)?.1.iter().map(|(id, _)| id.clone()).collect();
+    state.deleted.extend(ids.into_iter().filter(|id| own.contains(id)));
+    state.delete_requests.push(target.to_owned());
+    Some(json_reply(json!({ "status": "deleted" })))
+}
+
+/// List from `since` (cursor = position 1, 2, 3… in the mailbox, never reused: a deleted message leaves a gap) or the
+/// envelope of an id.
 fn serve_box(state: &State, addr: &str, rest: &str) -> Option<Reply> {
     let messages = &state.boxes.get(addr)?.1;
     if let Some(id) = rest.strip_prefix('/') {
         return download(state, messages, id);
     }
     let since: usize = rest.strip_prefix("?since=")?.parse().ok()?;
-    let page: Vec<_> = messages.iter().skip(since).take(state.page_size).collect();
+    let live = messages.iter().enumerate().skip(since).filter(|(_, (id, _))| !state.deleted.contains(id));
+    let page: Vec<_> = live.take(state.page_size).collect();
+    let next = page.last().map_or(since, |(position, _)| position + 1);
     let listed: Vec<_> = page
         .iter()
-        .map(|(id, at)| {
+        .map(|(_, (id, at))| {
             let size = state.listed_size.get(id).copied().unwrap_or_else(|| bucket_of(&state.envelopes[id]));
             match state.read.get(id.as_str()) {
                 Some(read) => json!({ "id": id, "size": size, "receivedAt": at, "read": read }),
@@ -326,5 +363,5 @@ fn serve_box(state: &State, addr: &str, rest: &str) -> Option<Reply> {
             }
         })
         .collect();
-    Some(json_reply(json!({ "messages": listed, "next": since + page.len() })))
+    Some(json_reply(json!({ "messages": listed, "next": next })))
 }

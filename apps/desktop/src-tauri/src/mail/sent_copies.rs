@@ -1,21 +1,32 @@
-//! When the copies of sent mail go to the sender's own address. Each delivered mail queues a copy
-//! (`Outbox`, store `sent_copies`) that goes at a random moment between 5 minutes and 6 hours later,
-//! so the server does not see «Y receives» and «X receives» together. The opening and the lock add two more:
+//! When the copies of sent mail go to the sender's own address. Each delivered mail queues a copy (`Outbox`,
+//! store `sent_copies`) in its mailbox's batch: all the copies of one mailbox waiting to go share one moment,
+//! drawn when the first of them is queued in the privacy mode's window ([`super::privacy`]: 1 to 10 minutes in
+//! «Privado», 5 minutes to 6 hours in «Máxima privacidad»); a copy queued later takes that moment and never moves it.
+//! At the moment, every copy of that mailbox at least `min_delay` old leaves in one envelope (`Outbox::deliver_batch`,
+//! [`first_piece`]); younger ones stay and draw a moment of their own ([`SentCopyConfig::leftover_due`]). So the server
+//! sees one envelope per mailbox and moment, never one per mail. The opening and the lock add two more:
 //!
-//! - **Opening and unlocking**: up to `trigger_max` copies already `trigger_min_age` old (queued before, still
-//!   waiting; [`SentCopyConfig::trigger_picks`]) each draw a moment in `[0, open_max]` after the session loop starts,
-//!   instead of waiting for their own. The rest keep their own moment, and those whose moment has already passed draw a
-//!   new one, `[min_delay, max_delay]` from the opening, so an opening never sends more than `trigger_max`.
-//! - **Locking**: up to `trigger_max` such copies go behind the lock screen, a few random minutes apart, with the read
-//!   marks (`app`: the lock's work). The rest wait for their moment in a later session, or the next trigger.
-//! - **During the session**: each at its own moment, never two in a row closer than `[gap_min, gap_max]`.
+//! - **Opening and unlocking**: up to `trigger_max` mailboxes whose oldest copy is already `trigger_min_age` old
+//!   ([`SentCopyConfig::trigger_picks`]) each draw a moment in `[0, open_max]` after the session loop starts (once the
+//!   mailboxes were fetched), instead of waiting for their own. The rest keep their own moment, and those whose moment
+//!   has already passed draw a new one, `[min_delay, max_delay]` from the opening, kept in the store
+//!   ([`CopyClock::take_redraws`]), so an opening never sends more than `trigger_max` batches.
+//! - **Locking**: the batches already scheduled go behind the lock screen at their own
+//!   moment, never earlier (`app`: the lock's work, bounded by the mode); of those already overdue at the lock, at most
+//!   `trigger_max` ([`SentCopyConfig::lock_overdue_picks`]). The rest wait for the next opening.
+//! - **During the session**: each batch at its own moment, never two in a row closer than `[gap_min, gap_max]`,
+//!   whichever mailboxes they are of, so mailboxes never upload in a burst.
 //! - **After the computer slept** (the clock moved more than `clock_jump` since the loop last looked): as a new
-//!   opening, so the copies whose moment fell while it slept do not all go on waking up.
-//! - A copy that does not go is tried again later, waiting longer each time ([`SentCopyConfig::retry_wait`], up to
-//!   `max_delay` between tries) for as long as it takes; neither trigger takes it before its new moment. Only an answer
-//!   that will not change (a malformed request, the box does not exist, too large) gives it up.
+//!   opening, so the batches whose moment fell while it slept do not all go on waking up.
+//! - **The mode switched** ([`CopyClock::follow`]): the opening's draws held in memory are dropped (the store's
+//!   moments were drawn again under the new numbers), with no new picks.
+//! - A batch that does not go is tried again later, waiting longer each time ([`SentCopyConfig::retry_wait`], up to
+//!   `retry_max` between tries, and never before the server's `Retry-After`) for as long as it takes; neither trigger
+//!   takes it before its new moment. Only an answer that will not change (a malformed request, the box does not exist)
+//!   gives its copies up. A batch too large for the server (`413`) is packed again in pieces half the size; a single
+//!   mail too large alone is given up.
 //!
-//! Each copy is an ordinary anonymous delivery (`MailboxClient::deliver`) on a Tor circuit of its own, never at a
+//! Each batch is an ordinary anonymous delivery (`MailboxClient::deliver`) on a Tor circuit of its own, never at a
 //! mailbox's fetch, so its timing says nothing that an incoming mail's would not. The same timings on every network.
 
 use std::collections::HashMap;
@@ -23,21 +34,25 @@ use std::time::Duration;
 
 use super::random_between;
 use super::schedule::Draw;
-use crate::store::PendingCopy;
+use crate::store::{Bytes32, CopyBatch};
 
 /// Sent-copy timings (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SentCopyConfig {
+    /// The window of a mailbox's batch moment, from its oldest waiting copy. `min_delay` is also the age a copy must
+    /// have to leave in its mailbox's batch.
     pub min_delay: Duration,
     pub max_delay: Duration,
     pub open_max: Duration,
     pub gap_min: Duration,
     pub gap_max: Duration,
-    /// The first retry waits between this and twice this; each next one twice as long, up to `max_delay`.
+    /// The first retry waits between this and twice this; each next one twice as long, up to `retry_max`.
     pub retry_base: Duration,
-    /// How old a copy must be (since it was queued) to go at an opening or a lock instead of at its own moment.
+    pub retry_max: Duration,
+    /// How old a mailbox's oldest copy must be (since it was queued) for its batch to go at an opening instead of at
+    /// its own moment.
     pub trigger_min_age: Duration,
-    /// At most this many copies go at one opening or one lock.
+    /// At most this many mailboxes' batches go at one opening.
     pub trigger_max: usize,
     /// Longest sleep of the session loop before it looks at the queue again (a copy queued meanwhile).
     pub poll: Duration,
@@ -48,64 +63,143 @@ pub struct SentCopyConfig {
 
 const MINUTE: Duration = Duration::from_secs(60);
 
+/// Two pieces of one mailbox's batch (more than one envelope's worth waiting) go at least this many bytes per hour
+/// apart: half the 40 MiB an hour the server takes for a box, so a large batch never uses up the hour's room for its
+/// incoming mail.
+pub const PIECE_BYTES_PER_HOUR: u64 = 20 * 1024 * 1024;
+
 impl SentCopyConfig {
-    /// 5 minutes to 6 hours. Provisional: at an opening or a lock only copies
-    /// 30 minutes old, at most 3, those of an opening within its first 5 minutes; at least 30 seconds to 2 minutes
-    /// between two copies; retries from 5 minutes doubling up to 6 hours, with no limit of tries. The loop looks every
-    /// minute, so 6 minutes without a look means the computer slept.
-    pub const DEFAULT: Self = Self {
+    /// «Máxima privacidad», the timings of before the modes. 5 minutes to 6 hours. At an opening only
+    /// mailboxes whose oldest copy is 30 minutes old, at most 3, those of an opening within its first 5 minutes; at
+    /// least 30 seconds to 2 minutes between two batches; retries from 5 minutes doubling up to 6 hours, with no limit
+    /// of tries. The loop looks every minute, so 6 minutes without a look means the computer slept.
+    pub const MAXIMUM: Self = Self {
         min_delay: Duration::from_secs(5 * 60),
         max_delay: Duration::from_secs(6 * 3600),
         open_max: Duration::from_secs(5 * 60),
         gap_min: Duration::from_secs(30),
         gap_max: Duration::from_secs(2 * 60),
         retry_base: Duration::from_secs(5 * 60),
+        retry_max: Duration::from_secs(6 * 3600),
         trigger_min_age: Duration::from_secs(30 * 60),
         trigger_max: 3,
         poll: MINUTE,
         clock_jump: Duration::from_secs(6 * 60),
     };
 
-    /// When a copy queued `now` (local Unix seconds) goes: a random moment in `[min_delay, max_delay]`.
+    /// «Privado»: 1 to 10 minutes. Every floor at or below the 1-minute minimum, so a
+    /// batch can go after 1 minute: at an opening the mailboxes whose oldest copy is 1 minute old, within its first 2
+    /// minutes; 20 seconds to 1 minute between two batches. Retries, the cap of 3, the loop's look and the sleep rule
+    /// as in «Máxima privacidad» (the same in both modes on purpose).
+    pub const PRIVATE: Self = Self {
+        min_delay: MINUTE,
+        max_delay: Duration::from_secs(10 * 60),
+        open_max: Duration::from_secs(2 * 60),
+        gap_min: Duration::from_secs(20),
+        gap_max: MINUTE,
+        trigger_min_age: MINUTE,
+        ..Self::MAXIMUM
+    };
+
+    /// When the batch of a mailbox whose first copy is queued `now` (local Unix seconds) goes: a random moment in
+    /// `[min_delay, max_delay]`.
     pub fn due_at(&self, now: i64) -> i64 {
         now.saturating_add(seconds(random_between(self.min_delay, self.max_delay)))
     }
 
-    /// The copies (any order) that go at an opening or a lock at `now` (local Unix seconds): queued at least
-    /// `trigger_min_age` ago, not waiting after a failure for a moment still to come, the oldest first, at most
-    /// `trigger_max`.
-    pub fn trigger_picks(&self, copies: &[PendingCopy], now: i64) -> Vec<PendingCopy> {
+    /// The copies queued at this moment or before are old enough to leave in their mailbox's batch at `now`.
+    pub fn ripe_by(&self, now: i64) -> i64 {
+        now.saturating_sub(seconds(self.min_delay))
+    }
+
+    /// The new moment of the copies left behind by a batch at `now` (too young to go in it): their oldest's queuing
+    /// plus a moment in the window, as if it were the first, and never before the gap after this batch.
+    pub fn leftover_due(&self, oldest_queued_at: i64, now: i64) -> i64 {
+        let gap = now.saturating_add(seconds(random_between(self.gap_min, self.gap_max)));
+        self.due_at(oldest_queued_at).max(gap)
+    }
+
+    /// The mailboxes' batches (any order) that go at an opening at `now` (local Unix seconds): their oldest copy queued
+    /// at least `trigger_min_age` ago, not waiting after a failure for a moment still to come, the oldest first, at
+    /// most `trigger_max`.
+    pub fn trigger_picks(&self, batches: &[CopyBatch], now: i64) -> Vec<CopyBatch> {
         let queued_by = now.saturating_sub(seconds(self.trigger_min_age));
-        let mut picks: Vec<PendingCopy> = copies
+        let mut picks: Vec<CopyBatch> = batches
             .iter()
-            .filter(|copy| copy.queued_at <= queued_by && (copy.attempts == 0 || copy.due_at <= now))
+            .filter(|batch| batch.oldest_queued_at <= queued_by && (batch.attempts == 0 || batch.due_at <= now))
             .copied()
             .collect();
-        picks.sort_by_key(|copy| (copy.queued_at, copy.sent_id));
+        picks.sort_by_key(|batch| (batch.oldest_queued_at, batch.addr_key));
         picks.truncate(self.trigger_max);
         picks
     }
 
-    /// The wait before trying again a copy that has failed `attempts` times before this one.
+    /// Of the batches already overdue at the lock (`now`), the ones the lock's work may still send (their mailboxes):
+    /// the oldest, at most `trigger_max`, as an opening would take them. The others wait for the next opening.
+    pub fn lock_overdue_picks(&self, batches: &[CopyBatch], now: i64) -> Vec<Bytes32> {
+        let mut overdue: Vec<&CopyBatch> = batches.iter().filter(|batch| batch.due_at <= now).collect();
+        overdue.sort_by_key(|batch| (batch.oldest_queued_at, batch.addr_key));
+        overdue.iter().take(self.trigger_max).map(|batch| batch.addr_key).collect()
+    }
+
+    /// The wait before trying again a batch that has failed `attempts` times before this one.
     pub fn retry_wait(&self, attempts: u32) -> Duration {
-        let base = self.retry_base.saturating_mul(1 << attempts.min(16)).min(self.max_delay);
-        random_between(base, base.saturating_mul(2).min(self.max_delay))
+        let base = self.retry_base.saturating_mul(1 << attempts.min(16)).min(self.retry_max);
+        random_between(base, base.saturating_mul(2).min(self.retry_max))
+    }
+
+    /// The batch that failed `attempts` times before this one, refused at `now` with this `Retry-After` (seconds) if
+    /// any: when it goes again. Never before the server said.
+    pub fn retry_due(&self, attempts: u32, retry_after: Option<u64>, now: i64) -> i64 {
+        let wait = seconds(self.retry_wait(attempts));
+        let asked = retry_after.map_or(0, |after| i64::try_from(after).unwrap_or(i64::MAX));
+        now.saturating_add(wait.max(asked))
     }
 }
 
 impl Default for SentCopyConfig {
     fn default() -> Self {
-        Self::DEFAULT
+        Self::PRIVATE
     }
 }
 
-/// The longest a copy's read mark waits, set ahead, after the copy is downloaded.
+/// The wait after a piece of `bytes` before the next piece of the same mailbox ([`PIECE_BYTES_PER_HOUR`]). Under 1 MiB
+/// it is under 3 minutes, and the gap between batches is usually the longer wait.
+pub fn piece_spacing(bytes: usize) -> Duration {
+    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+    Duration::from_secs(bytes.saturating_mul(3600) / PIECE_BYTES_PER_HOUR)
+}
+
+/// The first piece of a mailbox's batch: of mails of these sizes (in age order, each as it was signed for its
+/// recipient), the ones that go now, first-fit in age order into one envelope of at most `limit` bytes
+/// ([`super::e2e::sent_batch_length`]) and [`super::e2e::MAX_SENT_BATCH_ENTRIES`] entries. The oldest always goes,
+/// alone if it is larger than `limit` (it is the server that decides: a single mail refused as too large is given up).
+/// The rest wait for the next piece. Their positions, in age order.
+pub fn first_piece(lengths: &[usize], limit: usize) -> Vec<usize> {
+    use super::e2e::{MAX_SENT_BATCH_ENTRIES, SENT_BATCH_ENTRY_OVERHEAD, sent_batch_length};
+    let mut piece = Vec::new();
+    let mut total = sent_batch_length([]);
+    for (index, &length) in lengths.iter().enumerate() {
+        if piece.len() == MAX_SENT_BATCH_ENTRIES {
+            break;
+        }
+        let with = total.saturating_add(SENT_BATCH_ENTRY_OVERHEAD).saturating_add(length);
+        if piece.is_empty() || with <= limit {
+            piece.push(index);
+            total = with;
+        }
+    }
+    piece
+}
+
+/// In «Máxima privacidad», the longest a copy's read mark waits, set ahead, after the copy is downloaded.
 pub const COPY_MARK_DELAY_MAX: Duration = Duration::from_secs(3 * 3600);
 
-/// How far ahead (seconds) a downloaded copy's read mark is set: a random moment in `[0, COPY_MARK_DELAY_MAX]`. With
-/// the read marks' own wait on top, the server does not see every copy read within the hour of its arrival.
-pub fn copy_mark_delay() -> i64 {
-    seconds(random_between(Duration::ZERO, COPY_MARK_DELAY_MAX))
+/// How far ahead (seconds) a downloaded copy's read mark is set: a random moment in `[0, max]` (the privacy mode's
+/// `copy_mark_delay_max`). With the read marks' own wait on top, the server does not see every copy read as it
+/// arrives.
+pub fn copy_mark_delay(max: Duration) -> i64 {
+    seconds(random_between(Duration::ZERO, max))
 }
 
 fn seconds(duration: Duration) -> i64 {
@@ -115,30 +209,55 @@ fn seconds(duration: Duration) -> i64 {
 /// What the session loop does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
-    /// Deliver this copy now.
-    Deliver(PendingCopy),
+    /// Deliver this mailbox's batch now.
+    Deliver(CopyBatch),
     /// Nothing due: look again after this long.
     Wait(Duration),
 }
 
-/// When each waiting copy goes, for one session loop (a new one at each opening and unlock).
+/// When each mailbox's batch goes, for one session loop (a new one at each opening and unlock).
 pub struct CopyClock {
     config: SentCopyConfig,
     draw: Draw,
     /// The opening's draw has been made.
     opened: bool,
-    /// Copies that were old enough at the opening: their moment in its window (local Unix seconds).
-    opening: HashMap<i64, i64>,
-    /// No copy goes before this (the gap after the last one).
+    /// Mailboxes whose batch was old enough at the opening: their moment in its window (local Unix seconds).
+    opening: HashMap<Bytes32, i64>,
+    /// No batch goes before this (the gap after the last one, of any mailbox).
     not_before: i64,
     /// When the loop last looked or finished a delivery (local Unix seconds), to tell that the computer slept.
     last_seen: Option<i64>,
+    /// Moments the opening drew again (mailbox, local Unix seconds), for the loop to keep in the store.
+    redraws: Vec<(Bytes32, i64)>,
 }
 
 impl CopyClock {
     pub fn new(config: SentCopyConfig) -> Self {
         let opening = HashMap::new();
-        Self { config, draw: random_between, opened: false, opening, not_before: i64::MIN, last_seen: None }
+        let (not_before, redraws) = (i64::MIN, Vec::new());
+        Self { config, draw: random_between, opened: false, opening, not_before, last_seen: None, redraws }
+    }
+
+    /// The moments the opening drew again since the last call (mailbox, local Unix seconds): the caller keeps them in
+    /// the store (`LocalStore::set_batch_due`), so a mode switch or the lock's work goes by the moment really drawn.
+    pub fn take_redraws(&mut self) -> Vec<(Bytes32, i64)> {
+        std::mem::take(&mut self.redraws)
+    }
+
+    /// No batch goes before this (local Unix seconds): the gap after the last delivery.
+    pub fn not_before(&self) -> i64 {
+        self.not_before
+    }
+
+    /// Starting with no batch before `at` (the gap after one the lock's work sent).
+    pub fn starting_after(mut self, at: i64) -> Self {
+        self.not_before = at;
+        self
+    }
+
+    /// No batch before `at` either (the gap after one sent elsewhere, such as by «Subir todo ahora»).
+    pub fn hold_until(&mut self, at: i64) {
+        self.not_before = self.not_before.max(at);
     }
 
     /// Tests: draws with `draw` instead of at random.
@@ -148,10 +267,30 @@ impl CopyClock {
         self
     }
 
-    /// With the copies waiting (any order) at `now` (local Unix seconds): the one to deliver now, or how long to wait.
-    pub fn next(&mut self, copies: &[PendingCopy], now: i64) -> Next {
+    /// The batch the lock's work sends next, and when (local Unix seconds): the one due
+    /// soonest, at its own moment and never before `not_before` (the gap after the last one), never earlier. `None`
+    /// once none is due by `horizon`: those wait for the next opening.
+    pub fn lock_next(batches: &[CopyBatch], not_before: i64, horizon: i64) -> Option<(CopyBatch, i64)> {
+        let first = batches.iter().min_by_key(|batch| (batch.due_at, batch.addr_key))?;
+        let at = first.due_at.max(not_before);
+        (at <= horizon).then_some((*first, at))
+    }
+
+    /// The privacy mode's timings now (read at every look of the loop). Changed (the mode switched): the opening's
+    /// draws held in memory are dropped, with no new picks, so each batch goes at its moment in the store, drawn again
+    /// under the new numbers by the switch.
+    pub fn follow(&mut self, config: SentCopyConfig) {
+        if config != self.config {
+            self.config = config;
+            self.opening.clear();
+        }
+    }
+
+    /// With the mailboxes' batches waiting (any order) at `now` (local Unix seconds): the one to deliver now, or how
+    /// long to wait.
+    pub fn next(&mut self, batches: &[CopyBatch], now: i64) -> Next {
         if self.last_seen.is_some_and(|seen| now.saturating_sub(seen) > seconds(self.config.clock_jump)) {
-            // The computer slept: a new opening, so at most `trigger_max` of the copies whose moment passed meanwhile
+            // The computer slept: a new opening, so at most `trigger_max` of the batches whose moment passed meanwhile
             // go now, and the rest draw a new moment.
             self.opened = false;
             self.opening.clear();
@@ -159,19 +298,20 @@ impl CopyClock {
         self.last_seen = Some(now);
         if !self.opened {
             self.opened = true;
-            let picks = self.config.trigger_picks(copies, now);
-            for copy in &picks {
+            let picks = self.config.trigger_picks(batches, now);
+            for batch in &picks {
                 let at = now.saturating_add(seconds((self.draw)(Duration::ZERO, self.config.open_max)));
-                self.opening.insert(copy.sent_id, at);
+                self.opening.insert(batch.addr_key, at);
             }
             // Overdue and not a pick: a new moment of its own, so the opening never sends more than the picks.
-            for copy in copies.iter().filter(|copy| copy.due_at <= now && !picks.contains(copy)) {
+            for batch in batches.iter().filter(|batch| batch.due_at <= now && !picks.contains(batch)) {
                 let at = now.saturating_add(seconds((self.draw)(self.config.min_delay, self.config.max_delay)));
-                self.opening.insert(copy.sent_id, at);
+                self.opening.insert(batch.addr_key, at);
+                self.redraws.push((batch.addr_key, at));
             }
         }
-        let at = |copy: &PendingCopy| self.opening.get(&copy.sent_id).copied().unwrap_or(copy.due_at);
-        let Some(first) = copies.iter().min_by_key(|copy| (at(copy), copy.sent_id)) else {
+        let at = |batch: &CopyBatch| self.opening.get(&batch.addr_key).copied().unwrap_or(batch.due_at);
+        let Some(first) = batches.iter().min_by_key(|batch| (at(batch), batch.addr_key)) else {
             return Next::Wait(self.config.poll);
         };
         let when = at(first).max(self.not_before);
@@ -182,9 +322,10 @@ impl CopyClock {
         Next::Wait(wait.min(self.config.poll))
     }
 
-    /// A delivery of `sent_id` was made at `now` (whatever came of it: a failure has its new moment in the store).
-    pub fn delivered(&mut self, sent_id: i64, now: i64) {
-        self.opening.remove(&sent_id);
+    /// A delivery of mailbox `addr_key`'s batch was made at `now` (whatever came of it: its next moment, a failure's
+    /// or the next piece's, is in the store).
+    pub fn delivered(&mut self, addr_key: Bytes32, now: i64) {
+        self.opening.remove(&addr_key);
         // A slow delivery (Tor) is not the computer sleeping.
         self.last_seen = Some(now);
         let gap = (self.draw)(self.config.gap_min, self.config.gap_max);
@@ -204,15 +345,16 @@ mod tests {
         max
     }
 
-    fn copy(sent_id: i64, queued_at: i64, due_at: i64) -> PendingCopy {
-        PendingCopy { sent_id, addr_key: [7; 32], to_addr_key: [9; 32], queued_at, due_at, attempts: 0 }
+    /// The batch of mailbox `key`, its oldest copy queued at `oldest`, due at `due_at`.
+    fn batch(key: u8, oldest: i64, due_at: i64) -> CopyBatch {
+        CopyBatch { addr_key: [key; 32], oldest_queued_at: oldest, due_at, attempts: 0, copies: 1 }
     }
 
     const NOW: i64 = 1_000_000;
 
     #[test]
-    fn a_copy_is_due_between_five_minutes_and_six_hours_later() {
-        let config = SentCopyConfig::DEFAULT;
+    fn a_batch_is_due_between_five_minutes_and_six_hours_later() {
+        let config = SentCopyConfig::MAXIMUM;
         for _ in 0..200 {
             let due = config.due_at(NOW);
             assert!((NOW + 300..=NOW + 6 * 3600).contains(&due), "{due}");
@@ -220,22 +362,37 @@ mod tests {
     }
 
     #[test]
-    fn a_trigger_takes_the_three_oldest_copies_half_an_hour_old_and_none_waiting_after_a_failure() {
-        let config = SentCopyConfig::DEFAULT;
-        let old = |id, age| copy(id, NOW - age, NOW + 3600);
-        let copies = [old(1, 1800), old(2, 1799), old(3, 7200), old(4, 3600), old(5, 2000)];
-        let picks: Vec<i64> = config.trigger_picks(&copies, NOW).iter().map(|c| c.sent_id).collect();
+    fn copies_too_young_stay_behind_and_draw_from_their_own_oldest_never_before_the_gap() {
+        for (config, floor) in [(SentCopyConfig::PRIVATE, 60), (SentCopyConfig::MAXIMUM, 300)] {
+            assert_eq!(config.ripe_by(NOW), NOW - floor, "the mode's floor: {floor} seconds");
+            for _ in 0..100 {
+                let due = config.leftover_due(NOW - 10, NOW);
+                let window = NOW - 10 + floor..=NOW - 10 + seconds(config.max_delay);
+                assert!(window.contains(&due), "from its own oldest, in the window: {}", due - NOW);
+                let due = config.leftover_due(NOW - 9 * 3600, NOW);
+                let gap = NOW + seconds(config.gap_min)..=NOW + seconds(config.gap_max);
+                assert!(gap.contains(&due), "long overdue: after the gap, not at once: {}", due - NOW);
+            }
+        }
+    }
+
+    #[test]
+    fn a_trigger_takes_the_three_mailboxes_with_the_oldest_copies_and_none_waiting_after_a_failure() {
+        let config = SentCopyConfig::MAXIMUM;
+        let old = |key, age| batch(key, NOW - age, NOW + 3600);
+        let batches = [old(1, 1800), old(2, 1799), old(3, 7200), old(4, 3600), old(5, 2000)];
+        let picks: Vec<u8> = config.trigger_picks(&batches, NOW).iter().map(|b| b.addr_key[0]).collect();
         assert_eq!(picks, [3, 4, 5], "the oldest three; the fourth waits, the one queued 29:59 ago too");
-        let failed = PendingCopy { attempts: 1, ..old(6, 9000) };
-        let retry_due = PendingCopy { attempts: 4, due_at: NOW, ..old(7, 9000) };
-        let picks: Vec<i64> = config.trigger_picks(&[failed, retry_due], NOW).iter().map(|c| c.sent_id).collect();
+        let failed = CopyBatch { attempts: 1, ..old(6, 9000) };
+        let retry_due = CopyBatch { attempts: 4, due_at: NOW, ..old(7, 9000) };
+        let picks: Vec<u8> = config.trigger_picks(&[failed, retry_due], NOW).iter().map(|b| b.addr_key[0]).collect();
         assert_eq!(picks, [7], "one that failed waits for its own new moment, unless that has come");
     }
 
     #[test]
-    fn during_the_session_each_copy_waits_for_its_own_moment() {
-        let mut clock = CopyClock::new(SentCopyConfig::DEFAULT).with_draw(least);
-        let fresh = copy(1, NOW, NOW + 1000);
+    fn during_the_session_each_batch_waits_for_its_own_moment() {
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(least);
+        let fresh = batch(1, NOW, NOW + 1000);
         assert_eq!(clock.next(&[fresh], NOW), Next::Wait(MINUTE), "not due: the loop looks again within a minute");
         assert_eq!(clock.next(&[fresh], NOW + 999), Next::Wait(Duration::from_secs(1)));
         assert_eq!(clock.next(&[fresh], NOW + 1000), Next::Deliver(fresh));
@@ -243,52 +400,57 @@ mod tests {
     }
 
     #[test]
-    fn at_the_opening_old_copies_draw_a_moment_in_its_window_and_fresh_ones_do_not() {
-        let mut clock = CopyClock::new(SentCopyConfig::DEFAULT).with_draw(most);
-        let old = copy(1, NOW - 1800, NOW + 5 * 3600);
-        let fresh = copy(2, NOW - 1799, NOW + 1);
+    fn at_the_opening_old_batches_draw_a_moment_in_its_window_and_fresh_ones_do_not() {
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(most);
+        let old = batch(1, NOW - 1800, NOW + 5 * 3600);
+        let fresh = batch(2, NOW - 1799, NOW + 1);
         assert_eq!(clock.next(&[old, fresh], NOW), Next::Wait(Duration::from_secs(1)));
         assert_eq!(clock.next(&[old, fresh], NOW + 1), Next::Deliver(fresh), "the fresh one keeps its own moment");
-        clock.delivered(2, NOW + 1);
+        clock.delivered([2; 32], NOW + 1);
         assert_eq!(clock.next(&[old], NOW + 299), Next::Wait(Duration::from_secs(1)), "the old one: 5 minutes at most");
         assert_eq!(clock.next(&[old], NOW + 300), Next::Deliver(old), "not 5 hours");
-        let overdue = copy(3, NOW - 7 * 3600, NOW - 3600);
-        let mut soon = CopyClock::new(SentCopyConfig::DEFAULT).with_draw(least);
+        let overdue = batch(3, NOW - 7 * 3600, NOW - 3600);
+        let mut soon = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(least);
         assert_eq!(soon.next(&[overdue], NOW), Next::Deliver(overdue), "drawn at 0: at once");
     }
 
     #[test]
-    fn at_the_opening_overdue_copies_beyond_the_three_picks_draw_a_moment_of_their_own() {
-        let mut clock = CopyClock::new(SentCopyConfig::DEFAULT).with_draw(least);
-        let overdue: Vec<PendingCopy> = (1..=5).map(|id| copy(id, NOW - 7200 - id, NOW - 60)).collect();
-        let young = copy(6, NOW - 600, NOW - 60);
+    fn at_the_opening_overdue_batches_beyond_the_three_picks_draw_a_moment_of_their_own() {
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(least);
+        let overdue: Vec<CopyBatch> = (1..=5).map(|key| batch(key, NOW - 7200 - i64::from(key), NOW - 60)).collect();
+        let young = batch(6, NOW - 600, NOW - 60);
         let mut all = overdue.clone();
         all.push(young);
         let mut sent = Vec::new();
         let mut now = NOW;
-        while let Next::Deliver(copy) = clock.next(&all, now) {
-            sent.push(copy.sent_id);
-            all.retain(|c| c.sent_id != copy.sent_id);
-            clock.delivered(copy.sent_id, now);
+        while let Next::Deliver(batch) = clock.next(&all, now) {
+            sent.push(batch.addr_key[0]);
+            all.retain(|b| b.addr_key != batch.addr_key);
+            clock.delivered(batch.addr_key, now);
             now += 30;
         }
         assert_eq!(sent, [3, 4, 5], "only the three oldest, never all the overdue ones");
+        let mut redrawn: Vec<(u8, i64)> = clock.take_redraws().iter().map(|&(key, at)| (key[0], at)).collect();
+        redrawn.sort_unstable();
+        assert_eq!(redrawn, [(1, NOW + 300), (2, NOW + 300), (6, NOW + 300)], "the others' new moments, to store");
+        assert!(clock.take_redraws().is_empty(), "taken once");
         assert_eq!(clock.next(&all, NOW + 299), Next::Wait(Duration::from_secs(1)), "the rest: 5 minutes at least");
     }
 
     #[test]
     fn after_a_jump_of_the_clock_only_three_go() {
-        let mut clock = CopyClock::new(SentCopyConfig::DEFAULT).with_draw(least);
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(least);
         assert_eq!(clock.next(&[], NOW), Next::Wait(MINUTE), "the opening, with nothing waiting yet");
-        // Five copies whose moments all fall while the computer sleeps for three hours.
-        let mut all: Vec<PendingCopy> = (1..=5).map(|id| copy(id, NOW - id, NOW + 600 * id)).collect();
+        // Five mailboxes whose moments all fall while the computer sleeps for three hours.
+        let mut all: Vec<CopyBatch> =
+            (1..=5).map(|key| batch(key, NOW - i64::from(key), NOW + 600 * i64::from(key))).collect();
         let woke = NOW + 3 * 3600;
         let mut sent = Vec::new();
         let mut now = woke;
-        while let Next::Deliver(copy) = clock.next(&all, now) {
-            sent.push(copy.sent_id);
-            all.retain(|c| c.sent_id != copy.sent_id);
-            clock.delivered(copy.sent_id, now);
+        while let Next::Deliver(batch) = clock.next(&all, now) {
+            sent.push(batch.addr_key[0]);
+            all.retain(|b| b.addr_key != batch.addr_key);
+            clock.delivered(batch.addr_key, now);
             now += 30;
         }
         assert_eq!(sent, [3, 4, 5], "only the three oldest, as at an opening");
@@ -297,21 +459,22 @@ mod tests {
 
     #[test]
     fn a_normal_minute_step_or_a_slow_delivery_is_not_a_jump() {
-        // Drawn at the most: a new opening would hold the fifth copy back for six hours.
-        let mut clock = CopyClock::new(SentCopyConfig::DEFAULT).with_draw(most);
+        // Drawn at the most: a new opening would hold the fifth batch back for six hours.
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(most);
         assert_eq!(clock.next(&[], NOW), Next::Wait(MINUTE), "the opening, with nothing waiting yet");
         // Queued after the opening, all due within the hour. The loop looks every minute, and each delivery takes ten
         // minutes.
-        let mut all: Vec<PendingCopy> = (1..=5).map(|id| copy(id, NOW + id, NOW + 1800 + id)).collect();
+        let mut all: Vec<CopyBatch> =
+            (1..=5).map(|key| batch(key, NOW + i64::from(key), NOW + 1800 + i64::from(key))).collect();
         let mut sent = Vec::new();
         let mut now = NOW;
         while now < NOW + 6 * 3600 && !all.is_empty() {
             match clock.next(&all, now) {
-                Next::Deliver(copy) => {
-                    sent.push(copy.sent_id);
-                    all.retain(|c| c.sent_id != copy.sent_id);
+                Next::Deliver(batch) => {
+                    sent.push(batch.addr_key[0]);
+                    all.retain(|b| b.addr_key != batch.addr_key);
                     now += 600;
-                    clock.delivered(copy.sent_id, now);
+                    clock.delivered(batch.addr_key, now);
                 }
                 Next::Wait(wait) => now += i64::try_from(wait.as_secs()).unwrap(),
             }
@@ -319,24 +482,118 @@ mod tests {
         assert_eq!(sent, [1, 2, 3, 4, 5], "each at its own moment, none held back as at an opening");
     }
 
+    /// No burst across mailboxes: batches of different mailboxes due at the same moment go one by one, the gap apart.
     #[test]
-    fn two_copies_never_go_one_right_after_the_other() {
-        let mut clock = CopyClock::new(SentCopyConfig::DEFAULT).with_draw(least);
-        let (a, b) = (copy(1, NOW, NOW), copy(2, NOW, NOW));
-        assert_eq!(clock.next(&[], NOW - 1), Next::Wait(MINUTE), "the opening, with nothing waiting yet");
-        assert_eq!(clock.next(&[a, b], NOW), Next::Deliver(a));
-        clock.delivered(1, NOW);
-        assert_eq!(clock.next(&[b], NOW), Next::Wait(Duration::from_secs(30)), "the gap after the last one");
-        assert_eq!(clock.next(&[b], NOW + 30), Next::Deliver(b));
+    fn two_mailboxes_batches_never_go_one_right_after_the_other() {
+        for (config, gap) in [(SentCopyConfig::PRIVATE, 20), (SentCopyConfig::MAXIMUM, 30)] {
+            let mut clock = CopyClock::new(config).with_draw(least);
+            let mut all: Vec<CopyBatch> = (1..=3).map(|key| batch(key, NOW, NOW)).collect();
+            assert_eq!(clock.next(&[], NOW - 1), Next::Wait(MINUTE), "the opening, with nothing waiting yet");
+            let mut times = Vec::new();
+            let mut now = NOW;
+            while !all.is_empty() {
+                match clock.next(&all, now) {
+                    Next::Deliver(batch) => {
+                        times.push(now);
+                        all.retain(|b| b.addr_key != batch.addr_key);
+                        clock.delivered(batch.addr_key, now);
+                    }
+                    Next::Wait(wait) => now += i64::try_from(wait.as_secs()).unwrap(),
+                }
+            }
+            assert_eq!(times, [NOW, NOW + gap, NOW + 2 * gap], "the gap after each, whatever the mailbox");
+        }
     }
 
     #[test]
-    fn a_failure_waits_longer_each_time_up_to_six_hours() {
-        let config = SentCopyConfig::DEFAULT;
+    fn a_failure_waits_longer_each_time_up_to_six_hours_and_never_before_the_retry_after() {
+        let config = SentCopyConfig::MAXIMUM;
         for _ in 0..50 {
             assert!((Duration::from_secs(300)..=Duration::from_secs(600)).contains(&config.retry_wait(0)));
             assert!((Duration::from_secs(1200)..=Duration::from_secs(2400)).contains(&config.retry_wait(2)));
-            assert_eq!(config.retry_wait(30), config.max_delay);
+            assert_eq!(config.retry_wait(30), config.retry_max);
+            assert!((NOW + 300..=NOW + 600).contains(&config.retry_due(0, None, NOW)));
+            assert!((NOW + 300..=NOW + 600).contains(&config.retry_due(0, Some(60), NOW)), "a shorter one: ours");
+            assert_eq!(config.retry_due(0, Some(3600), NOW), NOW + 3600, "the server's, when longer");
         }
+    }
+
+    #[test]
+    fn in_private_a_batch_is_due_between_one_and_ten_minutes_later_and_retries_still_reach_six_hours() {
+        let config = SentCopyConfig::PRIVATE;
+        for _ in 0..200 {
+            let due = config.due_at(NOW);
+            assert!((NOW + 60..=NOW + 600).contains(&due), "{due}");
+        }
+        assert!((Duration::from_secs(300)..=Duration::from_secs(600)).contains(&config.retry_wait(0)));
+        assert_eq!(config.retry_wait(30), Duration::from_secs(6 * 3600), "not capped by the 10-minute window");
+        assert_eq!(SentCopyConfig::default(), SentCopyConfig::PRIVATE);
+    }
+
+    #[test]
+    fn in_private_the_opening_takes_mailboxes_whose_oldest_copy_is_one_minute_old_within_two_minutes() {
+        let config = SentCopyConfig::PRIVATE;
+        let batches = [batch(1, NOW - 60, NOW + 500), batch(2, NOW - 59, NOW + 500)];
+        let picks: Vec<u8> = config.trigger_picks(&batches, NOW).iter().map(|b| b.addr_key[0]).collect();
+        assert_eq!(picks, [1], "a minute old, not 59 seconds");
+        let mut clock = CopyClock::new(config).with_draw(most);
+        assert_eq!(clock.next(&batches, NOW), Next::Wait(MINUTE));
+        assert_eq!(clock.next(&batches, NOW + 119), Next::Wait(Duration::from_secs(1)));
+        assert_eq!(clock.next(&batches, NOW + 120), Next::Deliver(batches[0]), "2 minutes at most");
+    }
+
+    #[test]
+    fn a_mode_switch_drops_the_opening_draws_without_new_picks() {
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(most);
+        let old = batch(1, NOW - 3600, NOW + 5 * 3600);
+        assert_eq!(clock.next(&[old], NOW), Next::Wait(MINUTE), "picked: due in the opening's 5 minutes");
+        clock.follow(SentCopyConfig::MAXIMUM);
+        assert_eq!(clock.next(&[old], NOW + 300), Next::Deliver(old), "the same mode: nothing changes");
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(most);
+        assert_eq!(clock.next(&[old], NOW), Next::Wait(MINUTE));
+        clock.follow(SentCopyConfig::PRIVATE);
+        // The switch redrew the store's moment (here 10 minutes from now): that is the one that counts now.
+        let redrawn = CopyBatch { due_at: NOW + 600, ..old };
+        assert_eq!(clock.next(&[redrawn], NOW + 300), Next::Wait(MINUTE), "the opening's moment is gone");
+        assert_eq!(clock.next(&[redrawn], NOW + 600), Next::Deliver(redrawn), "no new pick either");
+    }
+
+    #[test]
+    fn the_lock_takes_at_most_three_mailboxes_already_overdue_the_oldest() {
+        let config = SentCopyConfig::PRIVATE;
+        let batches: Vec<CopyBatch> = (1..=5).map(|key| batch(key, NOW - 100 * i64::from(key), NOW - 10)).collect();
+        let mut picks: Vec<u8> = config.lock_overdue_picks(&batches, NOW).iter().map(|key| key[0]).collect();
+        picks.sort_unstable();
+        assert_eq!(picks, [3, 4, 5]);
+        let later = batch(6, NOW - 9000, NOW + 10);
+        assert!(config.lock_overdue_picks(&[later], NOW).is_empty(), "not overdue: at its moment");
+    }
+
+    #[test]
+    fn the_lock_sends_each_batch_at_its_own_moment_never_earlier_and_only_within_its_horizon() {
+        let (a, b) = (batch(1, NOW - 10, NOW + 120), batch(2, NOW - 5, NOW + 3600));
+        assert_eq!(CopyClock::lock_next(&[b, a], NOW, NOW + 900), Some((a, NOW + 120)), "at its moment, not now");
+        assert_eq!(CopyClock::lock_next(&[a], NOW + 200, NOW + 900), Some((a, NOW + 200)), "after the gap");
+        assert_eq!(CopyClock::lock_next(&[b], NOW, NOW + 900), None, "due after the horizon: the next opening");
+        assert_eq!(CopyClock::lock_next(&[a], NOW + 901, NOW + 900), None, "the gap would pass the horizon");
+        assert_eq!(CopyClock::lock_next(&[], NOW, NOW + 900), None);
+    }
+
+    #[test]
+    fn packing_takes_the_mails_in_age_order_first_fit_and_the_oldest_always() {
+        use crate::mail::e2e::{MAX_SENT_BATCH_LENGTH, sent_batch_length};
+        assert_eq!(first_piece(&[300; 5], MAX_SENT_BATCH_LENGTH), [0, 1, 2, 3, 4], "5 small mails: one piece");
+        let mib = 1024 * 1024;
+        let two_big = [20 * mib, 20 * mib];
+        assert_eq!(first_piece(&two_big, MAX_SENT_BATCH_LENGTH), [0], "2 × 20 MiB: two pieces");
+        let limit = sent_batch_length([1000, 1000]);
+        assert_eq!(first_piece(&[1000, 5000, 1000, 1000], limit), [0, 2], "first fit: a large one waits, a later fits");
+        assert_eq!(first_piece(&[5000, 100], 4096), [0], "the oldest goes even alone above the limit");
+        assert!(first_piece(&[], 4096).is_empty());
+        let many = vec![1; 70_000];
+        assert_eq!(first_piece(&many, MAX_SENT_BATCH_LENGTH).len(), 65_535, "at most 65 535 entries");
+        assert_eq!(piece_spacing(20 * mib), Duration::from_secs(3600), "20 MiB an hour");
+        assert_eq!(piece_spacing(mib), Duration::from_secs(180));
+        assert_eq!(piece_spacing(4096), Duration::ZERO, "small: the gap is the longer wait");
     }
 }

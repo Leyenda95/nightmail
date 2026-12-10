@@ -535,5 +535,179 @@ fn a_sealed_sent_copy_opens_with_our_own_keys_only() {
     assert_eq!(open_sent_copy(&opened, &data.sender.0, &other_key).err(), Some(SentCopyError::Forged));
     assert_eq!(seal_sent_copy(&seed, &[0; 32], &data.mail()).err(), Some(MailBuildError::RecipientKey));
     assert!(!is_sent_copy(&sign_mail(&seed, &data.mail()).unwrap()));
-    assert_eq!(SentCopyError::Forged.to_string(), "forged sent copy");
+    assert_eq!(SentCopyError::Forged.to_string(), "forged sent copy or batch");
+}
+
+// ---------- Sent batches (`sent-batch.json`, README §4.8) ----------
+
+/// The sender's keys of `sent-batch.json`: auth seed and public key, enc secret and public key.
+fn batch_keys(vectors: &Value) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+    let sender = &vectors["sender"];
+    (
+        array(&sender["authSecretKey"]),
+        array(&sender["authPublicKey"]),
+        array(&sender["encSecretKey"]),
+        array(&sender["encPublicKey"]),
+    )
+}
+
+#[test]
+fn sent_batch_constants_match() {
+    let c = &load("sent-batch.json")["constants"];
+    assert_eq!(text(&c["magic"]).as_bytes(), MAGIC);
+    assert_eq!(number(&c["mark"]), usize::from(SENT_BATCH));
+    assert_eq!(number(&c["format"]), usize::from(SENT_BATCH_FORMAT));
+    assert_eq!(number(&c["mailKind"]), usize::from(SENT_BATCH_MAIL));
+    assert_eq!(text(&c["signatureDomain"]).as_bytes(), SENT_BATCH_SIGNATURE_DOMAIN);
+    assert_eq!(number(&c["overhead"]), SENT_BATCH_OVERHEAD);
+    assert_eq!(number(&c["entryOverhead"]), SENT_BATCH_ENTRY_OVERHEAD);
+    assert_eq!(number(&c["maxLength"]), MAX_SENT_BATCH_LENGTH);
+    assert_eq!(number(&c["maxEntries"]), MAX_SENT_BATCH_ENTRIES);
+    assert_eq!(SENT_BATCH_OVERHEAD + SENT_BATCH_ENTRY_OVERHEAD, 86);
+    assert!(sent_batch_length([MAX_MAIL_LENGTH]) <= MAX_SENT_BATCH_LENGTH, "the largest mail fits alone");
+    // A MIME reader would take these for a header line after the magic (F16).
+    assert!(![b'\t', b'\n', b'\r', VERSION, SENT_COPY].contains(&SENT_BATCH));
+}
+
+#[test]
+fn sent_batch_vectors_are_reproduced_and_open_whole_at_their_own_address() {
+    let vectors = load("sent-batch.json");
+    let (seed, auth_public, enc_secret, enc_public) = batch_keys(&vectors);
+    let valid = items(&vectors["valid"]);
+    assert!(valid.iter().any(|v| number(&v["plaintextLength"]) == MAX_MAIL_LENGTH + 86));
+    for v in valid {
+        let name = text(&v["name"]);
+        let mails: Vec<MailData> = items(&v["mails"]).iter().map(|m| MailData::from_json(m).unwrap()).collect();
+        let signed: Vec<_> = mails.iter().map(|m| sign_mail(&seed, &m.mail()).unwrap()).collect();
+        let plaintext = sign_sent_batch(&seed, &array(&v["me"]), &signed).unwrap();
+        assert_eq!(plaintext.len(), number(&v["plaintextLength"]), "{name}");
+        assert_eq!(plaintext.len(), sent_batch_length(signed.iter().map(|m| m.len())), "{name}");
+        assert_eq!(Sha256::digest(&plaintext).to_vec(), bytes(&v["plaintextSha256"]), "{name}");
+        if let Some(expected) = v.get("plaintext") {
+            assert_eq!(plaintext.as_slice(), bytes(expected), "{name}");
+        }
+        let (ephemeral, nonce) = (array(&v["ephemeralSecretKey"]), array(&v["nonce"]));
+        let envelope = seal_envelope_for_vectors(&enc_public, &plaintext, &ephemeral, &nonce).unwrap();
+        assert_eq!(envelope.len(), number(&v["envelopeLength"]), "{name}");
+        assert_eq!(Sha256::digest(&envelope).to_vec(), bytes(&v["envelopeSha256"]), "{name}: envelope");
+        if let [mail] = signed.as_slice() {
+            // Padded like any envelope (F1): a batch of one mail is in the mail's own bucket.
+            let alone = seal_envelope_for_vectors(&enc_public, mail, &ephemeral, &nonce).unwrap();
+            assert_eq!(envelope.len(), alone.len(), "{name}: bucket");
+        }
+        // Opened from TypeScript's own bytes when they are stored.
+        let stored = v.get("envelope").map_or(envelope, bytes);
+        let opened = open_envelope(&enc_secret, &stored).unwrap();
+        assert!(is_sent_batch(&opened) && !is_sent_copy(&opened) && is_e2e_mail(&opened), "{name}");
+        let batch = open_sent_batch(&opened, &array(&v["me"]), &auth_public).unwrap();
+        let expected = SentBatch { mails: mails.iter().map(|m| m.received(None)).collect(), opaque: false };
+        assert!(batch == expected, "{name}: mails");
+        // An app that only knows mails and single copies sets it aside as unparseable, and never as MIME.
+        assert_eq!(declared_sender(&opened).err(), Some(MailOpenError::Invalid), "{name}");
+        assert_eq!(open_sent_copy(&opened, &array(&v["me"]), &auth_public).err(), Some(SentCopyError::Invalid));
+        assert!(crate::mail::inbox::is_unreadable_e2e(&opened), "{name}");
+    }
+    // The smallest bucket holds a batch of one short mail: no floor.
+    let empty = seal_envelope_for_vectors(&enc_public, &[], &[1; 32], &[2; 12]).unwrap();
+    assert_eq!(number(&valid[0]["envelopeLength"]), empty.len());
+}
+
+#[test]
+fn a_bad_entry_costs_only_itself_and_marks_the_batch_opaque() {
+    let vectors = load("sent-batch.json");
+    let (_, auth_public, _, _) = batch_keys(&vectors);
+    let partial = items(&vectors["partial"]);
+    assert!(partial.len() >= 8);
+    for v in partial {
+        let name = text(&v["name"]);
+        let batch = open_sent_batch(&bytes(&v["plaintext"]), &array(&v["me"]), &auth_public).unwrap();
+        let taken: Vec<String> = batch.mails.iter().map(|mail| hex::encode(mail.message_id)).collect();
+        let expected: Vec<String> = items(&v["taken"]).iter().map(|id| text(id).to_owned()).collect();
+        assert_eq!(taken, expected, "{name}");
+        assert!(batch.opaque, "{name}");
+        assert!(batch.mails.iter().all(|mail| mail.sender_problem.is_none()), "{name}");
+    }
+}
+
+#[test]
+fn forged_and_invalid_sent_batches_are_refused_as_such() {
+    let vectors = load("sent-batch.json");
+    let (_, auth_public, _, _) = batch_keys(&vectors);
+    let forged = items(&vectors["forged"]);
+    assert!(forged.len() >= 7);
+    for v in forged {
+        let result = open_sent_batch(&bytes(&v["plaintext"]), &array(&v["me"]), &auth_public);
+        assert_eq!(result.err(), Some(SentCopyError::Forged), "{}", text(&v["name"]));
+    }
+    let me = array(&vectors["sender"]["addrKey"]);
+    let invalid = items(&vectors["invalid"]);
+    assert!(invalid.len() >= 15);
+    for v in invalid {
+        let result = open_sent_batch(&bytes(&v["plaintext"]), &me, &auth_public);
+        assert_eq!(result.err(), Some(SentCopyError::Invalid), "{}", text(&v["name"]));
+    }
+    let mut too_long = vec![0; MAX_SENT_BATCH_LENGTH + 1];
+    too_long[..MAGIC.len()].copy_from_slice(MAGIC);
+    too_long[MAGIC.len()] = SENT_BATCH;
+    assert_eq!(open_sent_batch(&too_long, &me, &auth_public).err(), Some(SentCopyError::Invalid));
+}
+
+#[test]
+fn five_hundred_mails_go_and_come_back_in_order_with_our_own_keys_only() {
+    let vectors = load("sent-batch.json");
+    let (seed, auth_public, enc_secret, enc_public) = batch_keys(&vectors);
+    let first = &items(&vectors["valid"])[0]["mails"][0];
+    let base = MailData::from_json(first).unwrap();
+    let mails: Vec<MailData> = (0..500u16)
+        .map(|i| {
+            let mut message_id = base.message_id;
+            message_id[14..].copy_from_slice(&i.to_be_bytes());
+            MailData { message_id, subject: format!("Correo {i}"), ..MailData::from_json(first).unwrap() }
+        })
+        .collect();
+    let signed: Vec<_> = mails.iter().map(|m| sign_mail(&seed, &m.mail()).unwrap()).collect();
+    let seal = || seal_sent_batch(&seed, &base.sender.0, &enc_public, &signed).unwrap();
+    let (a, b) = (seal(), seal());
+    assert_ne!(a, b, "fresh randomness");
+    let opened = open_envelope(&enc_secret, &a).unwrap();
+    let batch = open_sent_batch(&opened, &base.sender.0, &auth_public).unwrap();
+    assert!(!batch.opaque && batch.mails.len() == 500);
+    assert!(batch.mails.iter().zip(&mails).all(|(got, sent)| *got == sent.received(None)));
+    let other_key = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    assert_eq!(open_sent_batch(&opened, &base.sender.0, &other_key).err(), Some(SentCopyError::Forged));
+    assert!(!is_sent_batch(&sign_sent_copy(&seed, &base.mail()).unwrap()));
+}
+
+#[test]
+fn a_batch_is_built_only_from_our_own_mails_and_within_one_envelope() {
+    let vectors = load("sent-batch.json");
+    let (seed, _, _, enc_public) = batch_keys(&vectors);
+    let data = MailData::from_json(&items(&vectors["valid"])[0]["mails"][0]).unwrap();
+    let me = data.sender.0;
+    let mail = sign_mail(&seed, &data.mail()).unwrap();
+    let none: [&[u8]; 0] = [];
+    assert_eq!(sign_sent_batch(&seed, &me, &none).err(), Some(SentBatchBuildError::Size));
+    let too_many = vec![mail.as_slice(); MAX_SENT_BATCH_ENTRIES + 1];
+    assert_eq!(sign_sent_batch(&seed, &me, &too_many).err(), Some(SentBatchBuildError::Size));
+    // Sizes are checked before anything is decoded.
+    let half = vec![b'a'; MAX_SENT_BATCH_LENGTH / 2];
+    assert_eq!(sign_sent_batch(&seed, &me, &[half.as_slice(), &half]).err(), Some(SentBatchBuildError::Size));
+    // Anything our own app would open as opaque, and so never repack nor delete, is refused (a caller's bug).
+    let entry = |bytes: &[u8]| sign_sent_batch(&seed, &me, &[mail.as_slice(), bytes]).err();
+    assert_eq!(entry(b"no es un correo"), Some(SentBatchBuildError::Entry));
+    assert_eq!(entry(&sign_sent_copy(&seed, &data.mail()).unwrap()), Some(SentBatchBuildError::Entry));
+    let other_seed = [7; 32];
+    assert_eq!(entry(&sign_mail(&other_seed, &data.mail()).unwrap()), Some(SentBatchBuildError::Entry));
+    let mut altered = mail.to_vec();
+    *altered.last_mut().unwrap() ^= 1;
+    assert_eq!(entry(&altered), Some(SentBatchBuildError::Entry));
+    let other = Party { addr_key: [9; 32], address: data.sender.1.as_str() };
+    let from_other = sign_mail(&seed, &OutgoingMail { sender: other, ..data.mail() }).unwrap();
+    assert_eq!(entry(&from_other), Some(SentBatchBuildError::Entry));
+    assert_eq!(sign_sent_batch(&seed, &[9; 32], &[mail.as_slice()]).err(), Some(SentBatchBuildError::Entry));
+    assert!(entry(&mail).is_none(), "the same mail twice is still ours");
+    let own = [mail.as_slice()];
+    assert_eq!(seal_sent_batch(&seed, &me, &[0; 32], &own).err(), Some(SentBatchBuildError::OwnKey));
+    assert!(seal_sent_batch(&seed, &me, &enc_public, &own).is_ok());
+    assert_eq!(SentBatchBuildError::Entry.to_string(), "invalid sent batch entry");
 }

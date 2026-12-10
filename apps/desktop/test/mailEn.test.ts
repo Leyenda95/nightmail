@@ -24,8 +24,8 @@ test('en selection: plurals', () => {
   assert.equal(deleteTitle(12), 'Delete 12 messages?');
   assert.equal(deleteButton(1), 'Delete message');
   assert.equal(deleteButton(2), 'Delete 2 messages');
-  assert.match(deleteBody(1), /^It will no longer/);
-  assert.match(deleteBody(3), /^They will no longer/);
+  assert.match(deleteBody(1), /^It will be deleted from this device and from the server\./);
+  assert.match(deleteBody(3), /^They will be deleted from this device and from the server\./);
   assert.deepEqual(bulkFlags('borrar'), { deleted: true });
 });
 

@@ -592,6 +592,32 @@ pub async fn delete_sent(state: State<'_>, id: i64) -> Reply<()> {
     state.profile().await.app()?.session().await?.delete_sent(id).await
 }
 
+/// The open profile's privacy mode: «Privado» (`private`) or «Máxima privacidad» (`maximum`).
+#[tauri::command]
+pub async fn get_privacy_mode(state: State<'_>) -> Reply<crate::mail::privacy::PrivacyMode> {
+    state.profile().await.app()?.session().await?.privacy_mode()
+}
+
+/// Switches the open profile's privacy mode. What waits to go up is drawn again under the new numbers; nothing is sent
+/// because of the switch.
+#[tauri::command]
+pub async fn set_privacy_mode(state: State<'_>, mode: crate::mail::privacy::PrivacyMode) -> Reply<()> {
+    state.profile().await.app()?.session().await?.set_privacy_mode(mode).await
+}
+
+/// «Subir todo ahora»: each address with anything waiting to go up uploads it at its own moment of the next minute.
+/// Refused while the profile is locked; already running, nothing new starts. The card's state.
+#[tauri::command]
+pub async fn upload_all(state: State<'_>) -> Reply<crate::app::UploadStatus> {
+    state.profile().await.app()?.session().await?.upload_all().await
+}
+
+/// What is still waiting to go up to the server, and the «Subir todo ahora» under way.
+#[tauri::command]
+pub async fn upload_status(state: State<'_>) -> Reply<crate::app::UploadStatus> {
+    state.profile().await.app()?.session().await?.upload_status().await
+}
+
 /// How many sent messages there are, from one of our addresses (`addrKey` in hex) or from all.
 #[tauri::command]
 pub async fn count_sent(state: State<'_>, addr_key: Option<String>) -> Reply<u64> {
@@ -1157,6 +1183,10 @@ pub const COMMANDS: &[&str] = &[
     "get_sent",
     "delete_sent",
     "count_sent",
+    "get_privacy_mode",
+    "set_privacy_mode",
+    "upload_all",
+    "upload_status",
     "profile_restored",
     "sync_now",
     "retry_stale",

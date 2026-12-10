@@ -1,7 +1,7 @@
 // Confirms "Borrar": there is no trash, so it asks. Destructive action: literal verb, danger button and focus on
 // "Cancelar" (it comes first: `Dialogo` focuses the first control). On cancelling (button or Esc), `Dialogo` returns focus to "Borrar".
 // It serves for one message (the reader) and for several (the list selection): `count` says how many. "Enviados" gives
-// its own words (`words`): a sent message is only deleted from this device.
+// its own words (`words`). Both say the mail goes from the server too.
 import { Dialogo } from '../components/Dialogo.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { t } from '../i18n/index.ts';

@@ -8,9 +8,8 @@
 //! one), a missing contract or key means the deployment is not there: an error, as before.
 
 use std::path::{Path, PathBuf};
-use crate::mail::read_marks::ReadMarksConfig;
+use crate::mail::privacy::PrivacyPresets;
 use crate::mail::schedule::ScheduleConfig;
-use crate::mail::sent_copies::SentCopyConfig;
 use crate::mail::sync::SyncConfig;
 use crate::network::{NetworkSpec, Server, TokenSpec};
 use crate::orchestrator::Pacing;
@@ -56,10 +55,13 @@ pub struct AppConfig {
     pub sync: SyncConfig,
     /// When each address is fetched ([`crate::mail::schedule`]).
     pub polling: ScheduleConfig,
-    /// When read marks go up to the mail server ([`crate::mail::read_marks`]).
-    pub read_marks: ReadMarksConfig,
-    /// When the copies of sent mail go to the sender's own address ([`crate::mail::sent_copies`]).
-    pub sent_copies: SentCopyConfig,
+    /// The pace of each mailbox's requests in a round ([`crate::mail::client`]; tests shorten it).
+    pub mail_client: crate::mail::client::ClientConfig,
+    /// When read marks and the copies of sent mail go up to the mail server, in each privacy mode
+    /// ([`crate::mail::privacy`]; the profile's mode is in its store).
+    pub privacy: PrivacyPresets,
+    /// When each mailbox goes at a «Subir todo ahora» ([`super::backup`]): 10 seconds to 1 minute after the press.
+    pub upload_all: super::backup::UploadWindow,
     /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
     /// `None` means no faucet.
     pub test_token: Option<TestToken>,
@@ -185,10 +187,11 @@ impl AppConfig {
             // Each address at its own random moment: the same on every network, the local
             // devnet included.
             polling: ScheduleConfig::DEFAULT,
-            // Random moments, never as the user reads; the same on every network.
-            read_marks: ReadMarksConfig::DEFAULT,
-            // 5 minutes to 6 hours after the delivery; the same on every network.
-            sent_copies: SentCopyConfig::DEFAULT,
+            mail_client: crate::mail::client::ClientConfig::default(),
+            // Random moments, never as the user acts, in the windows of each privacy mode; the same on every
+            // network.
+            privacy: PrivacyPresets::DEFAULT,
+            upload_all: super::backup::UploadWindow::DEFAULT,
             test_token,
         })
     }

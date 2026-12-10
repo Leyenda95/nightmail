@@ -487,3 +487,27 @@ async fn the_shared_vectors_open_and_verify_through_sync() {
         assert_eq!(verdicts(&f), [(true, case["senderVerified"].as_bool().unwrap())], "{}", text(&case["name"]));
     }
 }
+
+/// Test 23: before v12 a second envelope of a verified mail was only set aside and stayed on the server. The relink
+/// downloads it once more and delete-marks it; a set-aside mail with no verified twin is left alone. Done once.
+#[tokio::test]
+async fn the_relink_delete_marks_a_duplicate_set_aside_before_v12() {
+    let f = fixture(QUICK).await;
+    let sender = ana();
+    sender.register(&f.directory);
+    let mail = sender.sign([1; 16], f.me(), "Hola", "x");
+    f.deliver(&mail);
+    assert_eq!(f.run().await.stored, 1);
+    let twice = f.deliver(&mail);
+    let alone = f.deliver(&sender.sign([2; 16], f.me(), "Otro", "x"));
+    for id in [&twice, &alone] {
+        f.store.set_aside_before_v12(&f.tb.addr_key, id).unwrap();
+    }
+    let downloads = f.downloads();
+    assert_eq!(f.run_new_session().await, SyncReport::default());
+    assert_eq!(f.downloads(), downloads + 2);
+    assert_eq!(f.store.pending_delete_marks(&f.tb.addr_key, i64::MAX, 10).unwrap(), [twice]);
+    assert_eq!(f.messages().len(), 1, "nothing stored");
+    f.run_new_session().await;
+    assert_eq!(f.downloads(), downloads + 2, "done once");
+}

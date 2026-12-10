@@ -65,8 +65,8 @@ export default {
     deleteButton: (n: number): string => (n === 1 ? 'Delete message' : `Delete ${messages(n)}`),
     deleteBody: (n: number): string =>
       n === 1
-        ? "It will no longer be shown in the inbox or the archive. This operation can't be undone."
-        : "They will no longer be shown in the inbox or the archive. This operation can't be undone.",
+        ? "It will be deleted from this device and from the server. This operation can't be undone."
+        : "They will be deleted from this device and from the server. This operation can't be undone.",
   },
   // pieces.ts
   copied: 'Copied',

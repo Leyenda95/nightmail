@@ -12,12 +12,19 @@
 //!   backlog) still goes alone. Never more than [`MAX_IN_FLIGHT`] at once, and never two of the same address. A fetch
 //!   that could not run because its address was busy is not lost: the address keeps its place in the round and is
 //!   tried again at the next gap, while the others of the round go on meanwhile.
-//! - **A round of all of them** (opening, unlocking and "Refresh"): every address once, one by
-//!   one, in a fresh random order; the first one after a random `[0, start_max]` (0 to 10 s), each next one the gap
-//!   above after the previous one. Then each goes on with its own period. Opening and unlocking start one (a new loop
-//!   meets all its addresses for the first time); an address that appears later (created, restored) joins it the same
-//!   way, so its first fetch is within some 10 s. A round never delays anything: an address whose own moment comes
-//!   before its turn is fetched then and leaves the round.
+//! - **At an opening or unlock** ([`OPENING_WINDOW`]): a new loop meets all its
+//!   addresses for the first time, and each one's first fetch is at its own random moment in
+//!   `[opening_min, opening_max]` (1 s to 1 min), drawn independently of the others: no shared order, and a moment
+//!   that comes after the last fetch ended does not wait for its gap. Still one at a time unless one is stuck, as
+//!   above: a moment that falls while another fetch runs waits for it to end (or to be stuck) and then for the usual
+//!   gap after it, so two mailboxes never go back to back. Then each goes on with its own period. The opening is the
+//!   first time the loop finds any address: one that found none (a list not read yet, or a profile with no mailbox
+//!   yet) gives the first ones it finds later the same window.
+//! - **A round of all of them** ("Refresh"): every address once, one by one, in a fresh random
+//!   order; the first one after a random `[0, start_max]` (0 to 10 s), each next one the gap above after the previous
+//!   one. Then each goes on with its own period. An address that appears later (created, restored) joins one the
+//!   same way, so its first fetch is within some 10 s. A round never delays anything: an address whose own moment
+//!   comes before its turn is fetched then and leaves the round.
 //!
 //! Each address keeps its own Tor circuit ([`crate::transport::Isolation`], one path per mailbox): what is spread here
 //! is the time; the paths were already apart.
@@ -44,6 +51,9 @@ pub const STUCK_AFTER: Duration = Duration::from_secs(30);
 const BUSY_RETRY: Duration = Duration::from_secs(1);
 /// Fetches at once, at most (only ever more than one while some are stuck).
 pub const MAX_IN_FLIGHT: usize = 3;
+/// At an opening or an unlock, each address's first fetch is at its own random moment
+/// in this window (from, to) after the loop met it, drawn independently of the others.
+pub const OPENING_WINDOW: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 
 /// Polling timings (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +61,9 @@ pub struct ScheduleConfig {
     /// Wait between two fetches of the same address, drawn again each time.
     pub period_min: Duration,
     pub period_max: Duration,
+    /// At an opening or unlock, each address's first fetch is at its own moment in `[opening_min, opening_max]`.
+    pub opening_min: Duration,
+    pub opening_max: Duration,
     /// The first fetch of a round of all the addresses is somewhere in `[0, start_max]`.
     pub start_max: Duration,
     /// Between the end of one fetch and the start of the next (any address).
@@ -63,11 +76,13 @@ pub struct ScheduleConfig {
 }
 
 impl ScheduleConfig {
-    /// Each address every 10 to 30 s; a round starts within 10 s; 0 to
-    /// 10 s between two fetches. One stuck for 30 s no longer holds the next one; 3 at once at most.
+    /// Each address every 10 to 30 s; at an opening or
+    /// unlock each one first within 1 s to 1 min; a round starts within 10 s; 0 to 10 s between two fetches. One stuck for 30 s no longer holds the next one; 3 at once at most.
     pub const DEFAULT: Self = Self {
         period_min: Duration::from_secs(10),
         period_max: Duration::from_secs(30),
+        opening_min: OPENING_WINDOW.0,
+        opening_max: OPENING_WINDOW.1,
         start_max: Duration::from_secs(10),
         gap_min: Duration::ZERO,
         gap_max: Duration::from_secs(10),
@@ -98,6 +113,8 @@ pub struct Schedule {
     round_from: Option<Instant>,
     /// No fetch starts before this (the gap after the last one).
     free_at: Instant,
+    /// When the last fetch ended: an opening's moment that fell before it waits for the gap after it.
+    last_end: Instant,
     /// The fetches in progress and when each last made progress (or started).
     in_flight: HashMap<[u8; 32], Instant>,
     /// Each address's place in the round's random order (kept while its fetch runs, so a busy one goes back there).
@@ -108,6 +125,11 @@ pub struct Schedule {
     from_round: HashSet<[u8; 32]>,
     /// Addresses found busy, and when they are tried again.
     retry_at: HashMap<[u8; 32], Instant>,
+    /// Whether the loop has met its addresses yet: the first time it finds any is the opening (or the unlock).
+    met: bool,
+    /// The addresses whose first fetch of the opening is still to come: their moment does not wait for the gap after
+    /// another's fetch ([`OPENING_WINDOW`]).
+    opening: HashSet<[u8; 32]>,
 }
 
 /// Fisher-Yates, with the system's randomness.
@@ -126,11 +148,14 @@ impl Schedule {
             round: VecDeque::new(),
             round_from: None,
             free_at: now,
+            last_end: now,
             in_flight: HashMap::new(),
             places: HashMap::new(),
             place: 0,
             from_round: HashSet::new(),
             retry_at: HashMap::new(),
+            met: false,
+            opening: HashSet::new(),
         }
     }
 
@@ -151,6 +176,13 @@ impl Schedule {
         self.round.extend(keys);
     }
 
+    /// Tests: the loop has already met its addresses, so new ones join a round (as one created later does).
+    #[cfg(test)]
+    pub(crate) fn already_met(mut self) -> Self {
+        self.met = true;
+        self
+    }
+
     /// Tests: draws with `draw` instead of at random (e.g. always the minimum, to make addresses collide).
     #[cfg(test)]
     pub(crate) fn with_draw(mut self, draw: Draw) -> Self {
@@ -158,14 +190,25 @@ impl Schedule {
         self
     }
 
-    /// Follows exactly `addresses`: new ones join the round (so at opening, all of them), one that is gone is
+    /// Follows exactly `addresses`: the first time (the opening or the unlock), each one gets its own random moment
+    /// in `[opening_min, opening_max]`, drawn independently; later, new ones join the round; one that is gone is
     /// forgotten.
     pub fn track(&mut self, addresses: &[[u8; 32]], now: Instant) {
         self.due.retain(|key, _| addresses.contains(key));
         self.round.retain(|key| addresses.contains(key));
         self.places.retain(|key, _| addresses.contains(key));
         self.retry_at.retain(|key, _| addresses.contains(key));
+        self.opening.retain(|key| addresses.contains(key));
         let new: Vec<[u8; 32]> = addresses.iter().filter(|key| !self.due.contains_key(*key)).copied().collect();
+        if !self.met && !new.is_empty() {
+            self.met = true;
+            for key in new {
+                let at = now + (self.draw)(self.config.opening_min, self.config.opening_max);
+                self.due.insert(key, Some(at));
+                self.opening.insert(key);
+            }
+            return;
+        }
         for key in &new {
             self.due.insert(*key, None);
         }
@@ -179,10 +222,11 @@ impl Schedule {
     }
 
     /// The next fetch and when it may start: the round's next address (the first at the round's start, the others
-    /// after the gap), or an address whose own moment (never before the gap) comes sooner. While fetches are in
-    /// progress, never before all of them have gone `stuck_after` without progress, and never one of their addresses.
-    /// An address found busy waits for its retry, and the round's next ones go before it meanwhile. `None` without
-    /// addresses, or with `max_in_flight` fetches in progress.
+    /// after the gap), or an address whose own moment (never before the gap, except an opening's first fetch whose
+    /// moment came after the last fetch ended) comes sooner. While fetches are in progress, never before all of them
+    /// have gone `stuck_after` without progress, and never one of their addresses. An address found busy waits for its
+    /// retry, and the round's next ones go before it meanwhile. `None` without addresses, or with `max_in_flight`
+    /// fetches in progress.
     pub fn next(&self) -> Option<([u8; 32], Instant)> {
         if self.in_flight.len() >= self.config.max_in_flight {
             return None;
@@ -205,8 +249,13 @@ impl Schedule {
             .iter()
             .filter(|(key, _)| idle(key))
             .filter_map(|(key, due)| due.map(|due| (retry(key, due), *key)))
+            .map(|(due, key)| {
+                let own_moment = self.opening.contains(&key) && due >= self.last_end;
+                // Those held by the same gap go in the order of their moments.
+                (if own_moment { due } else { due.max(self.free_at) }, due, key)
+            })
             .min()
-            .map(|(due, key)| (key, due.max(self.free_at)));
+            .map(|(at, _, key)| (key, at));
         let next = match (turn, own) {
             (Some(turn), Some(own)) if own.1 < turn.1 => Some(own),
             (Some(turn), _) => Some(turn),
@@ -257,6 +306,8 @@ impl Schedule {
     pub fn fetched(&mut self, addr_key: [u8; 32], now: Instant) {
         self.in_flight.remove(&addr_key);
         self.from_round.remove(&addr_key);
+        self.opening.remove(&addr_key);
+        self.last_end = self.last_end.max(now);
         if let Some(due) = self.due.get_mut(&addr_key) {
             *due = Some(now + (self.draw)(self.config.period_min, self.config.period_max));
         }

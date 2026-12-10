@@ -295,3 +295,28 @@ async fn bad_read_marks_never_reach_the_network() {
     let longest = read_marks_path(&tb.addr_key, &many[..30], &many[30..60]);
     assert!(longest.len() <= 2048, "the longest path can still be signed");
 }
+
+#[tokio::test]
+async fn deletes_go_signed_as_a_post_and_bad_ones_never_reach_the_network() {
+    let (fake, server, tb) = FakeMailbox::with_box(0).await;
+    let ids: Vec<String> = (0..3).map(|i| fake.deliver(&tb, format!("Subject: {i}\r\n\r\nx").as_bytes())).collect();
+    let client = client_for(&server);
+    let mut session = open(&client, &tb).await;
+    let id = "ab".repeat(16);
+    let many: Vec<String> = (0..=MAX_DELETES).map(|i| format!("{i:032x}")).collect();
+    for bad in [vec![], vec![id.clone(), id.clone()], vec![id.to_uppercase()], many.clone()] {
+        assert_eq!(client.delete(&mut session, &bad).await, Err(MailError::Protocol));
+    }
+    assert!(signed_targets(&server).is_empty());
+    assert_eq!(MAX_DELETES, 60);
+    assert!(delete_path(&tb.addr_key, &many[..60]).len() <= 2048, "the longest path can still be signed");
+    client.delete(&mut session, &[ids[0].clone(), id]).await.unwrap();
+    let path = format!("/v1/box/{}/delete?ids={}{}", hex::encode(tb.addr_key), ids[0], "ab".repeat(16));
+    let post = server.requests().into_iter().find(|r| r.target == path).unwrap();
+    assert_eq!(post.method, "POST");
+    let listed = client.list(&mut session, 0).await.unwrap();
+    assert_eq!(listed.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [&ids[1], &ids[2]]);
+    assert_eq!(listed.next, 3, "a deleted position is never used again");
+    fake.set(|s| s.no_deletes = true);
+    assert_eq!(client.delete(&mut session, &ids[1..2]).await, Err(MailError::NotFound), "a server without deletes");
+}

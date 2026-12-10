@@ -65,6 +65,58 @@ export default {
     failed: 'No se ha podido guardar el nombre del perfil. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer el nombre del perfil. Vuelve a abrir Ajustes.',
   },
+  // The "Privacidad" card (Settings.tsx, `get_privacy_mode` and `set_privacy_mode`): the open profile's mode, kept in
+  // its encrypted store. «Privado» waits a few minutes, «Máxima privacidad» up to 6 hours.
+  privacy: {
+    legend: 'Privacidad',
+    text:
+      'NightMail guarda en el servidor una copia cifrada de tus mensajes enviados y le indica qué correos has leído ' +
+      'o borrado. Así puedes restaurar tu perfil en otro equipo. Aquí eliges cuánto espera antes de hacerlo.',
+    private: {
+      title: 'Privado (recomendado)',
+      text: 'Sube tus cambios en pocos minutos, agrupados y nunca en el momento en que actúas.',
+    },
+    maximum: {
+      title: 'Máxima privacidad',
+      text:
+        'Espera hasta 6 horas, para que sea más difícil relacionar tus direcciones y tus envíos. Lo más reciente ' +
+        'tarda más en llegar al servidor.',
+    },
+    note: 'Solo afecta a este perfil. El cambio se aplica al momento, también a lo que estaba pendiente.',
+    failed: 'No se ha podido cambiar el modo de privacidad. Vuelve a intentarlo.',
+    loadFailed: 'No se ha podido leer el modo de privacidad. Vuelve a abrir Ajustes.',
+    // «Subir todo ahora» (`upload_all`, `upload_status`): each address uploads what it has waiting at its own moment
+    // of the next minute. The state line comes from `uploadLine` (screens/settings.ts).
+    upload: {
+      text:
+        'Antes de cambiar de equipo, puedes subir ya todo lo pendiente, sin las esperas de siempre. Tarda alrededor ' +
+        'de un minuto.',
+      button: 'Subir todo ahora',
+      nothing: 'Todo está en el servidor.',
+      /** "Faltan por subir 20 mensajes enviados y 35 avisos de leído o borrado, de 8 direcciones." Either count may be 0, never both. */
+      waiting: (sent: number, changes: number, addresses: number): string => {
+        const parts = [
+          sent > 0 ? (sent === 1 ? '1 mensaje enviado' : `${sent} mensajes enviados`) : '',
+          changes > 0 ? (changes === 1 ? '1 aviso de leído o borrado' : `${changes} avisos de leído o borrado`) : '',
+        ].filter(Boolean);
+        const where = addresses === 1 ? '1 dirección' : `${addresses} direcciones`;
+        const lead = sent + changes === 1 ? 'Falta por subir' : 'Faltan por subir';
+        return `${lead} ${parts.join(' y ')}, de ${where}.`;
+      },
+      /** While the first address's moment has not come yet. */
+      preparing: 'Preparando la subida…',
+      progress: (current: number, total: number): string => `Subiendo. Dirección ${current} de ${total}.`,
+      done: 'Copia completa. Ya puedes restaurar este perfil en otro equipo con tus 24 palabras.',
+      /** After an upload that could not take everything up. */
+      partial: (addresses: number): string =>
+        `No se ha podido subir todo. ${addresses === 1 ? 'Queda pendiente 1 dirección' : `Quedan pendientes ${addresses} direcciones`}. ` +
+        'Comprueba la conexión y vuelve a intentarlo.',
+      /** After an upload the server asked to slow down (`Retry-After`): what is left goes up later by itself. */
+      wait: 'El servidor está ocupado. NightMail subirá el resto más tarde.',
+      failed: 'No se ha podido empezar a subir. Vuelve a intentarlo.',
+      loadFailed: 'No se ha podido leer lo que falta por subir. Vuelve a abrir Ajustes.',
+    },
+  },
   // "Contraseña" card (the dialog belongs to onboarding).
   password: {
     title: 'Contraseña',

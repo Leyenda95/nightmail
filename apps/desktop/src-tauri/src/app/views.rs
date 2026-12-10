@@ -200,6 +200,29 @@ pub struct AppStatus {
     pub unlocked: bool,
 }
 
+/// What a restore on another computer would still miss, and the «Subir todo ahora» under way (the «Privacidad» card).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub struct UploadStatus {
+    /// Sent messages whose copy still waits to go up.
+    pub sent: u32,
+    /// Read and delete marks waiting (those set ahead too), and copy envelopes waiting to be packed again.
+    pub changes: u32,
+    /// Over how many of our addresses.
+    pub addresses: u32,
+    /// An «upload everything now» is under way: `done` of its `total` addresses have had their turn.
+    pub running: bool,
+    pub done: u32,
+    pub total: u32,
+    /// Under way, and its first turn has not come yet.
+    pub preparing: bool,
+    /// Of the last «upload everything now» (under way or over): addresses whose turn left something behind.
+    pub left: u32,
+    /// Of the last «upload everything now»: the server asked to wait before taking more.
+    pub server_wait: bool,
+}
+
 /// Whether the NightMail server services used by the app answer (Midnight health is separate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]

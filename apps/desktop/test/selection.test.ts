@@ -110,6 +110,6 @@ test('delete: the body says it is irreversible', () => {
     assert.doesNotMatch(body, /papelera|restauras/);
     assert.doesNotMatch(body, /no podrás recuperar/);
   }
-  assert.match(deleteBody(1), /Dejará de verse .* irreversible\.$/);
-  assert.match(deleteBody(3), /Dejarán de verse .* irreversible\.$/);
+  assert.match(deleteBody(1), /^Se borrará de este dispositivo y del servidor\. .* irreversible\.$/);
+  assert.match(deleteBody(3), /^Se borrarán de este dispositivo y del servidor\. .* irreversible\.$/);
 });

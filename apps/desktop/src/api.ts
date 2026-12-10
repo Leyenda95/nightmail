@@ -15,6 +15,7 @@ import type { MidnightHealth } from './bindings/MidnightHealth.ts';
 import type { NameCheck } from './bindings/NameCheck.ts';
 import type { PendingSlot } from './bindings/PendingSlot.ts';
 import type { PlanView } from './bindings/PlanView.ts';
+import type { PrivacyMode } from './bindings/PrivacyMode.ts';
 import type { RecoveryReport } from './bindings/RecoveryReport.ts';
 import type { SeedDraft } from './bindings/SeedDraft.ts';
 import type { SeedPhrase } from './bindings/SeedPhrase.ts';
@@ -26,6 +27,7 @@ import type { SidecarStatus } from './bindings/SidecarStatus.ts';
 import type { SlotId } from './bindings/SlotId.ts';
 import type { SwitchOutcome } from './bindings/SwitchOutcome.ts';
 import type { TorView } from './bindings/TorView.ts';
+import type { UploadStatus } from './bindings/UploadStatus.ts';
 import type { WalletView } from './bindings/WalletView.ts';
 
 let opCounter = 0;
@@ -85,6 +87,14 @@ export const api = {
   deleteSent: (id: number) => invoke<void>('delete_sent', { id }),
   // From one of our addresses (`addrKey` in hex) or, with `null`, from all.
   countSent: (addrKey: string | null) => invoke<number>('count_sent', { addrKey }),
+  // The open profile's privacy mode («Privado» or «Máxima privacidad»), kept in its store. Switching draws what waits
+  // to go up again under the new numbers; nothing is sent because of the switch.
+  getPrivacyMode: () => invoke<PrivacyMode>('get_privacy_mode'),
+  setPrivacyMode: (mode: PrivacyMode) => invoke<void>('set_privacy_mode', { mode }),
+  // «Subir todo ahora»: each address uploads what it has waiting at its own moment of the next minute (refused while
+  // locked, nothing new while one runs). Both answer what is still waiting and the run under way.
+  uploadAll: () => invoke<UploadStatus>('upload_all'),
+  uploadStatus: () => invoke<UploadStatus>('upload_status'),
   // Whether the open profile was restored with its 24 words (its sent mail from other devices is not here).
   profileRestored: () => invoke<boolean>('profile_restored'),
   // Actions after an error.

@@ -10,6 +10,14 @@
 //                                                 left out, at most 60 ids in all and none twice. Signed like the
 //                                                 reads (method POST), no body. 200 `{"status":"saved"}`; ids that are
 //                                                 not in the box are ignored. The listing then carries `read`.
+//   POST /v1/box/<addrKey>/delete?ids=<ids>       the owner deletes messages for good: ids one after the other (32 hex
+//                                                 digits each), 1 to 60, none twice. Signed like the reads (method
+//                                                 POST), no body. 200 `{"status":"deleted"}`; ids that are not in the
+//                                                 box are ignored, so a repeat after a lost answer is harmless. A
+//                                                 route of its own, not a list on /flags: a server without it answers
+//                                                 404 and the app does not take that as "no read marks". The freed
+//                                                 bytes count toward the quota no more, and a deleted `seq` is never
+//                                                 given again, so cursors past it stay valid.
 //   POST /v1/box/<addrKey>/deliver                stores an envelope sealed by the sender. Unsigned and anonymous:
 //                                                 body `application/octet-stream` with Content-Length, exactly
 //                                                 one envelope (see deliver.ts). 200 `{"status":"delivered"}`;
@@ -43,7 +51,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { authenticateRequest, MAILBOX_API_VERSION, type NonceStore, parseAuthHeaders } from '@nightmail/core-ts';
 import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import { errorKind, type Logger } from '../log.ts';
-import { MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
+import { MAX_DELETES, MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
 import { BUSY, INTERNAL_ERROR, json, NOT_FOUND, rateLimited, type Reply, send } from './reply.ts';
@@ -109,7 +117,7 @@ export type ApiDeps = {
    */
   hosts: () => readonly string[];
   directory: Pick<AddressDirectory, 'box'>;
-  store: Pick<MailboxStore, 'list' | 'get' | 'envelopeSize' | 'deliver' | 'hasRoomFor' | 'setRead'>;
+  store: Pick<MailboxStore, 'list' | 'get' | 'envelopeSize' | 'deliver' | 'hasRoomFor' | 'setRead' | 'delete'>;
   nonceStore: NonceStore;
   log: Logger;
   limits?: Partial<ApiLimits>;
@@ -126,6 +134,7 @@ export type Route =
   | { kind: 'list'; addrKey: string; since: number }
   | { kind: 'message'; addrKey: string; id: string }
   | { kind: 'flags'; addrKey: string; read: string[]; unread: string[] }
+  | { kind: 'delete'; addrKey: string; ids: string[] }
   | { kind: 'deliver'; addrKey: string };
 
 const TIME_PATH = '/v1/time';
@@ -133,6 +142,7 @@ const LIST_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages(?:\?since=(0|[1-9][0-9]{
 const MESSAGE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages\/([0-9a-f]{32})$/;
 const FLAGS_PATH =
   /^\/v1\/box\/([0-9a-f]{64})\/flags\?(?:read=((?:[0-9a-f]{32})+)(?:&unread=((?:[0-9a-f]{32})+))?|unread=((?:[0-9a-f]{32})+))$/;
+const DELETE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/delete\?ids=((?:[0-9a-f]{32})+)$/;
 const DELIVER_PATH = /^\/v1\/box\/([0-9a-f]{64})\/deliver$/;
 
 /** Message ids written one after the other. */
@@ -147,7 +157,14 @@ function flagsRoute(match: RegExpExecArray): Route | undefined {
   return { kind: 'flags', addrKey: match[1]!, read, unread };
 }
 
-/** Route of a request from its raw target; undefined unless it is exactly one of the five. */
+/** The ids of a delete path, or undefined if there are too many or one is repeated. */
+function deleteRoute(match: RegExpExecArray): Route | undefined {
+  const ids = idsIn(match[2]);
+  if (ids.length > MAX_DELETES || new Set(ids).size !== ids.length) return undefined;
+  return { kind: 'delete', addrKey: match[1]!, ids };
+}
+
+/** Route of a request from its raw target; undefined unless it is exactly one of the six. */
 export function parseRoute(url: string | undefined): Route | undefined {
   if (url === undefined) return undefined;
   if (url === TIME_PATH) return { kind: 'time' };
@@ -157,6 +174,8 @@ export function parseRoute(url: string | undefined): Route | undefined {
   if (message) return { kind: 'message', addrKey: message[1]!, id: message[2]! };
   const flags = FLAGS_PATH.exec(url);
   if (flags) return flagsRoute(flags);
+  const remove = DELETE_PATH.exec(url);
+  if (remove) return deleteRoute(remove);
   const deliver = DELIVER_PATH.exec(url);
   return deliver ? { kind: 'deliver', addrKey: deliver[1]! } : undefined;
 }
@@ -167,8 +186,9 @@ const methodNotAllowed = (allow: string) => json(405, { error: 'method_not_allow
 const GET_ONLY = methodNotAllowed('GET');
 const POST_ONLY = methodNotAllowed('POST');
 
-type BoxRoute = Extract<Route, { kind: 'list' | 'message' | 'flags' }>;
+type BoxRoute = Extract<Route, { kind: 'list' | 'message' | 'flags' | 'delete' }>;
 const SAVED: Reply = json(200, { status: 'saved' });
+const DELETED: Reply = json(200, { status: 'deleted' });
 type Credentials = NonNullable<ReturnType<typeof parseAuthHeaders>>;
 
 class MailboxApi {
@@ -276,6 +296,10 @@ class MailboxApi {
       this.deps.store.setRead(box.addrKey, route.read, route.unread);
       return SAVED;
     }
+    if (route.kind === 'delete') {
+      this.deps.store.delete(box.addrKey, route.ids);
+      return DELETED;
+    }
     return json(200, this.deps.store.list(box.addrKey, route.since, this.limits.pageSize));
   }
 
@@ -312,7 +336,7 @@ class MailboxApi {
     const route = parseRoute(req.url);
     if (!route) return NOT_FOUND;
     if (route.kind === 'deliver') return req.method === 'POST' ? this.deliveries.deliver(req, route.addrKey, time) : POST_ONLY;
-    if (route.kind === 'flags') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
+    if (route.kind === 'flags' || route.kind === 'delete') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
     if (req.method !== 'GET') return GET_ONLY;
     return route.kind === 'time' ? json(200, { time: Math.floor(time / 1000) }) : this.box(req, route, time);
   }

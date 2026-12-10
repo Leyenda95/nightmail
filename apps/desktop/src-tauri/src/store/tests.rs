@@ -1912,10 +1912,10 @@ fn sent_delete_removes_only_that_message() {
     let (_d, s) = with_senders();
     let first = s.insert_sent(&sent(1, 1, 10)).unwrap().id();
     let second = s.insert_sent(&sent(1, 2, 20)).unwrap().id();
-    s.delete_sent(first).unwrap();
+    s.delete_sent_with(first, 0, 0).unwrap();
     assert_eq!(s.get_sent(first).unwrap(), None);
     assert_eq!(s.find_sent(&[1; 16]).unwrap(), None);
-    assert_eq!(s.delete_sent(first), Err(StoreError::NotFound));
+    assert_eq!(s.delete_sent_with(first, 0, 0), Err(StoreError::NotFound));
     assert_eq!(s.set_sent_state(first, SentState::Sent), Err(StoreError::NotFound));
     assert_eq!(sent_ids(&s, SentFilter::default()), [2]);
     assert_eq!(s.count_sent(None).unwrap(), 1);
@@ -1937,7 +1937,7 @@ fn sent_of_an_abandoned_address_is_hidden_not_deleted() {
     assert_eq!(s.get_sent(hidden).unwrap(), None);
     assert_eq!(s.find_sent(&[1; 16]).unwrap(), None);
     assert_eq!(s.set_sent_state(hidden, SentState::Sent), Err(StoreError::NotFound));
-    assert_eq!(s.delete_sent(hidden), Err(StoreError::NotFound));
+    assert_eq!(s.delete_sent_with(hidden, 0, 0), Err(StoreError::NotFound));
     let rows: i64 = s.conn().query_row("SELECT count(*) FROM sent_messages", [], |r| r.get(0)).unwrap();
     assert_eq!(rows, 2, "kept in the file");
     // Removing the address row itself cascades, as for received mail.
@@ -2391,7 +2391,7 @@ fn a_sent_copy_waits_until_it_goes_and_leaves_with_its_message() {
     assert!(s.pending_sent_copies().unwrap().is_empty());
     let third = s.insert_sent(&sent(1, 3, 10)).unwrap().id();
     s.queue_sent_copy(third, &[9; 32], 100, 500).unwrap();
-    s.delete_sent(third).unwrap();
+    s.delete_sent_with(third, 0, 0).unwrap();
     assert_eq!(s.sent_copy(third).unwrap(), None, "deleting the message takes its copy with it");
 }
 

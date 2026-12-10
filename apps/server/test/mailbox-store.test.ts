@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { envelopeLengthFor } from '@nightmail/core-ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 import {
-  DEFAULT_MAILBOX_QUOTA_BYTES, MAX_READ_MARKS, MailboxStore, QuotaExceeded, RECEIVED_AT_GRANULARITY_SECONDS,
+  DEFAULT_MAILBOX_QUOTA_BYTES, MAX_DELETES, MAX_READ_MARKS, MailboxStore, QuotaExceeded, RECEIVED_AT_GRANULARITY_SECONDS,
 } from '../src/mailbox/store.ts';
 
 const SMALL = envelopeLengthFor(10); // 62 + 4096
@@ -236,4 +236,136 @@ test('a database made before read marks gets the column, with every message unse
   assert.equal(store.setRead(key(1), [message!.id], []), 1);
   assert.equal(store.list(key(1), 0, 10).messages[0]!.read, true);
   assert.doesNotThrow(() => new MailboxStore(db), 'opening it again adds nothing twice');
+});
+
+const ids = (store: MailboxStore, box: number) => store.list(key(box), 0, 100).messages.map((m) => m.id);
+const seqs = (db: ReturnType<typeof openDatabase>, box: number) =>
+  (db.prepare('SELECT seq FROM message WHERE addr_key = ? ORDER BY seq').all(key(box)) as { seq: number }[]).map((r) => r.seq);
+
+test('delete: only in its own box, unknown ids ignored, the bytes stop counting toward the quota', () => {
+  const store = storeWith({ quotaBytes: 2 * SMALL });
+  for (let i = 1; i <= 2; i++) store.deliver([{ addrKey: key(1), envelope: envelope(SMALL, i) }], NOW);
+  store.deliver([{ addrKey: key(2), envelope: envelope() }], NOW);
+  const [a, b] = ids(store, 1);
+  const [other] = ids(store, 2);
+  assert.throws(() => store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW), QuotaExceeded, 'full');
+  assert.equal(store.delete(key(1), [a!, other!, 'ff'.repeat(16)]), 1, 'the id from another box and an unknown id are ignored');
+  assert.deepEqual(ids(store, 1), [b]);
+  assert.equal(store.get(key(1), a!), undefined);
+  assert.deepEqual(ids(store, 2), [other], 'the other box is untouched');
+  assert.equal(store.usedBytes(key(1)), SMALL, 'quota freed at once');
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  assert.equal(store.delete(key(1), [a!]), 0, 'a repeat finds nothing');
+  assert.equal(store.delete(key(1), []), 0);
+});
+
+test('delete: at most MAX_DELETES ids, none twice, all hex; a bad call deletes nothing', () => {
+  const store = storeWith();
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  const [id] = ids(store, 1);
+  assert.equal(MAX_DELETES, 60);
+  const many = Array.from({ length: MAX_DELETES }, (_, i) => i.toString(16).padStart(32, '0'));
+  assert.equal(store.delete(key(1), many), 0);
+  assert.throws(() => store.delete(key(1), [...many, id!]), RangeError);
+  assert.throws(() => store.delete(key(1), [id!, id!]), RangeError);
+  assert.throws(() => store.delete(key(1), [id!, id!.toUpperCase()]), RangeError);
+  assert.throws(() => store.delete(new Uint8Array(31), [id!]), RangeError);
+  assert.deepEqual(ids(store, 1), [id]);
+});
+
+test('a deleted seq is never given again: the next message gets a higher one and a cursor past it lists it', () => {
+  const db = openDatabase(MEMORY);
+  const store = new MailboxStore(db);
+  for (let i = 0; i < 3; i++) store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  const [, , newest] = ids(store, 1);
+  store.delete(key(1), [newest!]);
+  store.deliver([{ addrKey: key(1), envelope: envelope(SMALL, 4) }], NOW);
+  assert.deepEqual(seqs(db, 1), [1, 2, 4]);
+  const page = store.list(key(1), 3, 10);
+  assert.equal(page.messages.length, 1, 'a client whose cursor was 3 still sees it');
+  assert.equal(store.get(key(1), page.messages[0]!.id)![0], 4);
+  assert.equal(page.next, 4);
+  for (const id of ids(store, 1)) store.delete(key(1), [id]);
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  assert.deepEqual(seqs(db, 1), [5], 'also when the box was emptied');
+  new MailboxStore(db).deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  assert.deepEqual(seqs(db, 1), [5, 6], 'and after opening the store again');
+});
+
+/** A database as the server before `mailbox_seq` left it: box 1 with seq 1..3, box 2 with seq 1..2. */
+function legacyDatabase() {
+  const db = openDatabase(MEMORY);
+  db.exec(`CREATE TABLE message (
+    addr_key BLOB NOT NULL CHECK (length(addr_key) = 32), seq INTEGER NOT NULL, id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
+    received_at INTEGER NOT NULL, size INTEGER NOT NULL, envelope BLOB NOT NULL, is_read INTEGER CHECK (is_read IN (0, 1)),
+    PRIMARY KEY (addr_key, seq)
+  ) WITHOUT ROWID, STRICT;`);
+  const insert = db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?, NULL)');
+  let n = 0;
+  for (const [box, count] of [[1, 3], [2, 2]] as const) {
+    for (let seq = 1; seq <= count; seq++) insert.run(key(box), seq, new Uint8Array(16).fill(++n), NOW, SMALL, envelope());
+  }
+  return db;
+}
+
+test('an old database: every box gets its last seq when the store opens, so deleting the newest before any delivery still never reuses it (F2)', () => {
+  const db = legacyDatabase();
+  const store = new MailboxStore(db);
+  const rows = db.prepare('SELECT addr_key, last FROM mailbox_seq ORDER BY addr_key').all() as { addr_key: Uint8Array; last: number }[];
+  assert.deepEqual(rows.map((r) => [r.addr_key[0], r.last]), [[1, 3], [2, 2]], 'every box, also those that receive nothing after');
+  const newest = '03'.repeat(16);
+  assert.equal(store.delete(key(1), [newest]), 1);
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  assert.deepEqual(seqs(db, 1), [1, 2, 4]);
+  assert.equal(store.list(key(1), 3, 10).messages.length, 1);
+  store.deliver([{ addrKey: key(2), envelope: envelope() }], NOW);
+  assert.deepEqual(seqs(db, 2), [1, 2, 3]);
+  assert.doesNotThrow(() => new MailboxStore(db), 'opening it again changes nothing');
+  assert.deepEqual((db.prepare('SELECT last FROM mailbox_seq ORDER BY addr_key').all() as { last: number }[]).map((r) => r.last), [4, 3]);
+});
+
+test('messages an older server stored after mailbox_seq existed: the next open catches up, never goes back', () => {
+  const db = openDatabase(MEMORY);
+  new MailboxStore(db).deliver([{ addrKey: key(1), envelope: envelope() }], NOW); // last = 1
+  db.prepare('INSERT INTO message VALUES (?, 7, ?, ?, ?, ?, NULL)').run(key(1), new Uint8Array(16).fill(9), NOW, SMALL, envelope());
+  const store = new MailboxStore(db);
+  store.delete(key(1), ['09'.repeat(16)]);
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  assert.deepEqual(seqs(db, 1), [1, 8]);
+  new MailboxStore(db);
+  assert.equal((db.prepare('SELECT last FROM mailbox_seq').get() as { last: number }).last, 8, 'a lower max(seq) does not lower it');
+});
+
+test('a failed delivery gives its seq back', () => {
+  const store = storeWith({ quotaBytes: SMALL });
+  store.deliver([{ addrKey: key(2), envelope: envelope() }], NOW);
+  assert.throws(() => store.deliver([{ addrKey: key(1), envelope: envelope() }, { addrKey: key(2), envelope: envelope() }], NOW), QuotaExceeded);
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  assert.equal(store.list(key(1), 0, 10).next, 1);
+});
+
+test('secure_delete is on, so deleted envelopes are overwritten in the file', () => {
+  const db = openDatabase(MEMORY);
+  new MailboxStore(db);
+  assert.deepEqual({ ...(db.prepare('PRAGMA secure_delete').get() as object) }, { secure_delete: 1 });
+});
+
+test('on disk: a deleted envelope is gone from the file after a checkpoint, without VACUUM', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nightmail-store-'));
+  try {
+    const file = path.join(dir, 'mail.sqlite');
+    const db = openDatabase(file);
+    const store = new MailboxStore(db);
+    store.deliver([{ addrKey: key(1), envelope: envelope(envelopeLengthFor(20_000), 0xa7) }], NOW);
+    store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW); // keeps the file from shrinking to nothing
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const marker = Buffer.alloc(256, 0xa7);
+    assert.ok(readFileSync(file).includes(marker), 'the envelope is in the file');
+    store.delete(key(1), [ids(store, 1)[0]!]);
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    assert.ok(!readFileSync(file).includes(marker), 'overwritten, not left in free pages');
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,8 @@
 // The options of the Settings page: text and drawing of each. Kept apart from `Settings.tsx` so it can be tested with
 // `node --test` that no option of `prefs.ts` is missing (oxlint: `only-export-components`).
 // They are functions and not constants: texts come from the language of that moment (no `t()` at load).
+import type { PrivacyMode } from '../bindings/PrivacyMode.ts';
+import type { UploadStatus } from '../bindings/UploadStatus.ts';
 import { isWindows } from '../dibujos.ts';
 import { formatPercent } from '../format.ts';
 import { t } from '../i18n/index.ts';
@@ -116,6 +118,41 @@ export function drawingChoices(): readonly Choice<Drawings>[] {
     { value: 'on', ...s.on, boxes: 0 },
     { value: 'off', ...s.off, boxes: 0 },
   ];
+}
+
+/** The open profile's privacy mode (`get_privacy_mode`): «Privado» first (the default and the recommended one), no
+ *  drawing (like the sound). */
+export function privacyChoices(): readonly Choice<PrivacyMode>[] {
+  const s = t().settings.privacy;
+  return [
+    { value: 'private', ...s.private, boxes: 0 },
+    { value: 'maximum', ...s.maximum, boxes: 0 },
+  ];
+}
+
+/** How the last «Subir todo ahora» seen by the card ended: `null` while none ended under its eyes. */
+export type UploadEnd = 'done' | 'partial' | 'wait' | null;
+
+/** How a run ended, from its own turns (not from what waits now): the server asked to wait, some address's turn left
+ *  something behind, or everything went up. */
+export const uploadEnd = (status: UploadStatus): UploadEnd =>
+  status.serverWait ? 'wait' : status.left > 0 ? 'partial' : 'done';
+
+/** Whether «Subir todo ahora» can be pressed: something waits and no run is under way (the core refuses it while the
+ *  profile is locked, and starts nothing new while one runs). */
+export const canUploadAll = (status: UploadStatus | null): boolean =>
+  status !== null && !status.running && status.sent + status.changes > 0;
+
+/** The «Subir todo ahora» line of the «Privacidad» card (`upload_status`): the address being uploaded while it runs,
+ *  how the run seen by the card ended, or else what is still waiting. */
+export function uploadLine(status: UploadStatus, ended: UploadEnd): string {
+  const s = t().settings.privacy.upload;
+  const waiting = status.sent + status.changes > 0;
+  const total = Math.max(status.total, 1);
+  if (status.running) return status.preparing ? s.preparing : s.progress(Math.min(status.done + 1, total), total);
+  if (!waiting) return ended === 'done' ? s.done : s.nothing;
+  if (ended === 'wait') return s.wait;
+  return ended === 'partial' ? s.partial(status.left) : s.waiting(status.sent, status.changes, status.addresses);
 }
 
 /** Whether the taskbar number setting is offered: only on Windows, where `set_taskbar_badge` does something (it is a no-op

@@ -12,6 +12,7 @@
 //!   address commands answer `recoveryPending`, so slots already used on chain are not spent again.
 //! - Events reach the UI through a single sink ([`AppEvent`]).
 
+mod backup;
 pub mod config;
 mod confirm;
 #[cfg(test)]
@@ -32,9 +33,10 @@ use crate::mail::client::{ClientConfig, MailError, MailboxClient, local_now};
 use crate::mail::directory::DirectoryError;
 use crate::mail::inbox::{BoxFuture, SenderAnswer, SenderDirectory};
 use crate::mail::parser::{Breaker, parse_once};
+use crate::mail::privacy::{Privacy, PrivacyMode};
 use crate::mail::read_marks::{ReadMarksTimer, mark_now};
 use crate::mail::schedule;
-use crate::mail::send::{CopyDelivery, Outbox, OutboxError};
+use crate::mail::send::{BatchDelivery, Outbox, OutboxError};
 use crate::mail::sent_copies::{self, CopyClock};
 use crate::mail::sync::{MailSync, SyncTarget};
 use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
@@ -117,6 +119,14 @@ const ISSUER_PING: &str = "/v1/bono/status";
 /// While our server is not serving, how often (in retry "seconds") to check whether it answers again; matches the
 /// sidebar's service status check (`health.ts`, every 30 s).
 const SERVER_POLL_S: u32 = 30;
+/// At an opening or an unlock the mailboxes are fetched first and the sent copies go
+/// after ([`sent_copies_loop`]); they wait at most this long for that (a mailbox stuck on its fetch does not hold them
+/// for its whole deadline). Well past the opening's first fetches, each drawn within a minute
+/// ([`schedule::OPENING_WINDOW`]).
+#[cfg(not(test))]
+const COPIES_WAIT_FOR_MAIL_MAX: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+#[cfg(test)]
+const COPIES_WAIT_FOR_MAIL_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct App {
     config: Arc<AppConfig>,
@@ -216,6 +226,14 @@ pub struct Session {
     sync: Arc<MailSync>,
     /// Sending mail and the sent messages' delivery states ([`send`]).
     outbox: Outbox,
+    /// The profile's privacy mode, read at every draw of the sent copies and the read marks ([`crate::mail::privacy`]).
+    privacy: Arc<Privacy>,
+    /// The opening (the count of comebacks, [`Session::opened`]) whose mailboxes have all been fetched once: its sent
+    /// copies may go ([`sent_copies_loop`]).
+    mail_first: watch::Sender<Option<u64>>,
+    /// No sent copy goes before this (local Unix seconds): the gap after the last one, kept across the session's loop
+    /// and the lock's work.
+    copies_not_before: std::sync::atomic::AtomicI64,
     config: Arc<AppConfig>,
     sidecar: Arc<SidecarSupervisor>,
     transport: Arc<Transport>,
@@ -256,6 +274,11 @@ pub struct Session {
     /// route answers `404` (a mailbox it does not know yet, such as one just created, gets `401`), so the others
     /// would only get the same answer.
     marks_refused: std::sync::atomic::AtomicBool,
+    /// A «Subir todo ahora» is running in this session ([`backup`]).
+    uploading: std::sync::atomic::AtomicBool,
+    /// When the user last locked (local Unix seconds): the lock's work, «Subir todo ahora» included, starts nothing
+    /// after the mode's limit from it.
+    locked_at: std::sync::atomic::AtomicI64,
 }
 
 /// `resume` loop state: whether it is alive, whether someone asked for another turn right now (`resume_now`), and
@@ -798,11 +821,14 @@ impl App {
         })
         .await?;
         let store = Arc::new(store);
+        let mode = store.with(|s| s.privacy_mode()).await?;
+        let privacy = Arc::new(Privacy::new(self.config.privacy, mode));
         if how == Opening::Restore {
             let now = self.restore_time().await;
             store.with(move |s| s.set_meta(RECOVERY_PENDING, b"1").and_then(|()| s.mark_restored(now))).await?;
         }
-        let client = MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), ClientConfig::default());
+        let client =
+            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client);
         let (events, mut received) = mpsc::unbounded_channel();
         let (stop, stopped) = watch::channel(false);
         let ui = Arc::clone(&self.sink);
@@ -813,12 +839,18 @@ impl App {
         });
         let session = Arc::new(Session {
             keys: Arc::new(keys),
-            sync: Arc::new(MailSync::new(client, Arc::clone(&store), self.config.sync, &self.config.mail_domain)),
+            sync: Arc::new(
+                MailSync::new(client, Arc::clone(&store), self.config.sync, &self.config.mail_domain)
+                    .with_privacy(Arc::clone(&privacy)),
+            ),
             outbox: Outbox::new(
-                MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), ClientConfig::default()),
+                MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client),
                 Arc::clone(&store),
             )
-            .with_copies(self.config.sent_copies),
+            .with_privacy(Arc::clone(&privacy)),
+            privacy,
+            mail_first: watch::channel(None).0,
+            copies_not_before: std::sync::atomic::AtomicI64::new(i64::MIN),
             store,
             config: Arc::clone(&self.config),
             sidecar: Arc::clone(&self.sidecar),
@@ -843,6 +875,8 @@ impl App {
             confirming: Default::default(),
             marks_at_lock: Default::default(),
             marks_refused: Default::default(),
+            uploading: Default::default(),
+            locked_at: Default::default(),
         });
         let sink = Arc::clone(&session.sink);
         session.spawn_kept(async move {
@@ -909,11 +943,41 @@ struct SessionMailboxes<'s> {
     opened: u64,
     /// When each mailbox's read marks go up, for this loop: a new one at each opening and unlock.
     marks: ReadMarksTimer,
+    /// The addresses fetched at least once in this loop.
+    fetched: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
 }
 
 impl<'s> SessionMailboxes<'s> {
     fn new(session: &'s Session, opened: u64) -> Self {
-        Self { session, opened, marks: ReadMarksTimer::new(session.config.read_marks) }
+        let marks = ReadMarksTimer::new(session.privacy.read_marks());
+        Self { session, opened, marks, fetched: Default::default() }
+    }
+
+    /// The fetch of `addr_key` in this loop has run: once every address has had one, the sent copies of this opening
+    /// may go ([`Session::mail_first`]).
+    async fn fetched(&self, addr_key: [u8; 32]) {
+        let all = {
+            let mut fetched = self.fetched.lock().unwrap_or_else(|e| e.into_inner());
+            if !fetched.insert(addr_key) {
+                return;
+            }
+            fetched.clone()
+        };
+        let Ok(targets) = self.session.targets().await else { return };
+        if targets.iter().all(|t| all.contains(&t.addr_key)) {
+            self.mail_done();
+        }
+    }
+
+    /// Every address of this opening has been fetched once (or there is none).
+    fn mail_done(&self) {
+        if self.live() {
+            self.session.mail_first.send_if_modified(|done| {
+                let changed = *done != Some(self.opened);
+                *done = Some(self.opened);
+                changed
+            });
+        }
     }
 
     fn live(&self) -> bool {
@@ -925,16 +989,26 @@ impl<'s> SessionMailboxes<'s> {
     /// that does not know read marks (`NotFound`) is not asked again until the next unlock or start, said once.
     async fn push_read_marks(&self, target: &SyncTarget, generation: u64) {
         let addr_key = target.addr_key;
+        // Those of a «Subir todo ahora» under way go in its turn ([`backup`]).
+        if self.session.uploading_mailboxes().await.contains(&addr_key) {
+            return;
+        }
         let now = mark_now();
-        let queued_by = self.session.config.read_marks.queued_by(now);
+        let config = self.session.privacy.read_marks();
+        self.marks.follow(config);
+        let queued_by = config.queued_by(now);
         // Waiting: set by now. A sent copy's mark set ahead does not count yet, so it never draws the moment.
-        let waiting =
-            move |s: &LocalStore| Ok((s.has_read_marks(&addr_key, now)?, s.has_read_marks(&addr_key, queued_by)?));
+        // Delete marks wait and go with the read marks, at the same moments (the privacy mode's marks windows),
+        // unless the server does not take them: then they never make a batch due.
+        let deletes = !self.session.sync.deletes_refused();
+        let waiting = move |s: &LocalStore| {
+            Ok((s.has_marks(&addr_key, now, deletes)?, s.has_marks(&addr_key, queued_by, deletes)?))
+        };
         let Ok((any, old)) = self.session.store.with(waiting).await else { return };
         if !self.marks.is_due(addr_key, any, old, tokio::time::Instant::now()) || !self.live() {
             return;
         }
-        match self.session.sync.push_read_marks(target, generation, queued_by).await {
+        match self.session.sync.push_marks(target, generation, queued_by).await {
             Ok(_) => self.marks.sent(addr_key),
             Err(MailError::NotFound) => {
                 self.session.marks_refused.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -952,7 +1026,13 @@ impl<'s> SessionMailboxes<'s> {
 
 impl schedule::Mailboxes for SessionMailboxes<'_> {
     fn addresses(&self) -> BoxFuture<'_, Option<Vec<[u8; 32]>>> {
-        Box::pin(async move { Some(self.session.targets().await.ok()?.iter().map(|t| t.addr_key).collect()) })
+        Box::pin(async move {
+            let addresses: Vec<[u8; 32]> = self.session.targets().await.ok()?.iter().map(|t| t.addr_key).collect();
+            if addresses.is_empty() {
+                self.mail_done();
+            }
+            Some(addresses)
+        })
     }
 
     fn fetch(&self, addr_key: [u8; 32]) -> BoxFuture<'_, bool> {
@@ -973,6 +1053,7 @@ impl schedule::Mailboxes for SessionMailboxes<'_> {
             if fetched.changed_anything() {
                 (self.session.sink)(AppEvent::Synced { report: fetched.report.into() });
             }
+            self.fetched(addr_key).await;
             self.push_read_marks(target, generation).await;
             true
         })
@@ -990,47 +1071,121 @@ fn orch_error(e: AppError) -> OrchError {
     }
 }
 
-/// [`Session::behind_lock`]: the mailboxes with read marks old enough ([`ReadMarksConfig::queued_by`] at the lock) or
-/// with some of the lock's sent copies ([`SentCopyConfig::trigger_picks`]: at most `trigger_max`, so the lock's work
-/// is bounded), in a random order. Each batch of marks and each copy go after their pause, so mailboxes and copies are
-/// a few random minutes apart. Nothing such: ends at once. Ends at the first stop after `generation` too. A server
-/// that does not know read marks (`NotFound`, now or already in this session) gets no more marks, but the copies still
-/// go. `_running` keeps a lock left alone from closing until then.
+/// [`Session::behind_lock`]: the work already allowed goes on behind the
+/// lock screen, the same in both privacy modes, with the mode's numbers at the lock, one item at a time:
+///
+/// - the read marks: the mailboxes with marks old enough ([`ReadMarksConfig::queued_by`] at the lock), in a random
+///   order, each batch after its pause ([`ReadMarksConfig::lock_pause`]);
+/// - between them, the mailboxes' batches of sent copies already scheduled, each at its own moment and never earlier,
+///   the gap apart ([`CopyClock::lock_next`]), as long as that moment is within the mode's horizon
+///   ([`ModeTimings::lock_horizon`]).
+///
+/// Of the batches already overdue at the lock, at most `trigger_max` go ([`SentCopyConfig::lock_overdue_picks`]), and
+/// the gap after the session's last copy counts. In «Máxima privacidad» nothing starts later than
+/// [`MAXIMUM_LOCK_WORK_MAX`] after the lock (a request in flight then finishes); the rest waits for the next opening or
+/// unlock. An unlock meanwhile ends the copies here: the session's loop sends them after the mail is fetched. Nothing
+/// such: ends at once. Ends at the first stop after `generation` too. A server that does not know read marks
+/// (`NotFound`, now or already in this session) gets no more marks, but the copies still go. `_running` keeps a lock
+/// left alone from closing until then.
 ///
 /// [`ReadMarksConfig::queued_by`]: crate::mail::read_marks::ReadMarksConfig::queued_by
-/// [`SentCopyConfig::trigger_picks`]: crate::mail::sent_copies::SentCopyConfig::trigger_picks
+/// [`ReadMarksConfig::lock_pause`]: crate::mail::read_marks::ReadMarksConfig::lock_pause
+/// [`ModeTimings::lock_horizon`]: crate::mail::privacy::ModeTimings::lock_horizon
+/// [`SentCopyConfig::lock_overdue_picks`]: crate::mail::sent_copies::SentCopyConfig::lock_overdue_picks
+/// [`MAXIMUM_LOCK_WORK_MAX`]: crate::mail::privacy::MAXIMUM_LOCK_WORK_MAX
 async fn lock_work(session: Arc<Session>, generation: u64, _running: LockMarks) {
+    let timings = session.privacy.timings();
+    let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
+    let deadline = timings.lock_work_max.map(|max| tokio::time::Instant::now() + max);
+    let start = local_now();
+    let horizon = start.saturating_add(seconds(timings.lock_horizon()));
+    let marks_config = timings.read_marks;
     let Ok(targets) = session.targets().await else { return };
     let mut marks_refused = session.marks_refused.load(std::sync::atomic::Ordering::SeqCst);
-    let (now, queued_by) = (local_now(), session.config.read_marks.queued_by(mark_now()));
-    let copies = session.store.with(|s| s.pending_sent_copies()).await.unwrap_or_default();
-    let copies = session.config.sent_copies.trigger_picks(&copies, now);
-    let mut waiting = Vec::new();
-    for target in targets {
+    let queued_by = marks_config.queued_by(mark_now());
+    let mut marks = Vec::new();
+    // Those of a «Subir todo ahora» under way go in its turn ([`backup`]).
+    let uploading = session.uploading_mailboxes().await;
+    for target in targets.into_iter().filter(|t| !uploading.contains(&t.addr_key)) {
         let addr_key = target.addr_key;
-        let marks = !marks_refused
-            && session.store.with(move |s| s.has_read_marks(&addr_key, queued_by)).await.unwrap_or(false);
-        let own: Vec<i64> = copies.iter().filter(|c| c.addr_key == addr_key).map(|c| c.sent_id).collect();
-        if marks || !own.is_empty() {
-            waiting.push((target, marks, own));
+        // Read and delete marks together, at the mode's marks moments (read marks only while deletes are refused).
+        let deletes = !session.sync.deletes_refused();
+        let waiting = move |s: &LocalStore| s.has_marks(&addr_key, queued_by, deletes);
+        if !marks_refused && session.store.with(waiting).await.unwrap_or(false) {
+            marks.push(target);
         }
     }
-    schedule::shuffle(&mut waiting);
-    let mut index = 0;
-    let mut pause = || {
-        let pause = session.config.read_marks.lock_pause(index);
-        index += 1;
-        session.sync.until_stopped(generation, async move {
-            tokio::time::sleep(pause).await;
+    schedule::shuffle(&mut marks);
+    let mut marks = marks.into_iter();
+    let mut mark_at = tokio::time::Instant::now() + marks_config.lock_pause(0);
+    let mut marks_sent = 0;
+    // Of the batches already overdue at the lock, at most `trigger_max` go, as the opening would take them.
+    let at_lock = session.store.with(|s| s.copy_batches()).await.unwrap_or_default();
+    let picks = timings.sent_copies.lock_overdue_picks(&at_lock, start);
+    let held: std::collections::HashSet<[u8; 32]> =
+        at_lock.iter().filter(|b| b.due_at <= start && !picks.contains(&b.addr_key)).map(|b| b.addr_key).collect();
+    // The gap after the session's last copy counts here too.
+    let mut copies_after = session.copies_not_before.load(std::sync::atomic::Ordering::SeqCst);
+    let mut copies_done = false;
+    let gap = || seconds(crate::mail::random_between(timings.sent_copies.gap_min, timings.sent_copies.gap_max));
+    loop {
+        let mut copy = None;
+        // The gap after a batch «Subir todo ahora» sent counts too.
+        copies_after = copies_after.max(session.copies_not_before.load(std::sync::atomic::Ordering::SeqCst));
+        if !copies_done {
+            let mut batches = session.store.with(|s| s.copy_batches()).await.unwrap_or_default();
+            // Neither the ones held for the next opening nor those of a «Subir todo ahora» under way ([`backup`]).
+            let uploading = session.uploading_mailboxes().await;
+            batches.retain(|b| !held.contains(&b.addr_key) && !uploading.contains(&b.addr_key));
+            copy = CopyClock::lock_next(&batches, copies_after, horizon).map(|(copy, at)| {
+                let wait = u64::try_from(at.saturating_sub(local_now())).unwrap_or(0);
+                (copy, tokio::time::Instant::now() + std::time::Duration::from_secs(wait))
+            });
+        }
+        let mark = marks.as_slice().first().filter(|_| !marks_refused).map(|_| mark_at);
+        let (when, copy) = match (mark, copy) {
+            (Some(mark), Some((copy, at))) if at < mark => (at, Some(copy)),
+            (Some(mark), _) => (mark, None),
+            (None, Some((copy, at))) => (at, Some(copy)),
+            (None, None) => return,
+        };
+        if deadline.is_some_and(|deadline| when > deadline) {
+            log::info!("mail: the lock's work stops here; the rest goes at the next opening");
+            return;
+        }
+        let waited = session.sync.until_stopped(generation, async move {
+            tokio::time::sleep_until(when).await;
             Ok(())
-        })
-    };
-    for (target, marks, own) in &waiting {
-        if *marks && !marks_refused {
-            if pause().await.is_err() {
-                return;
+        });
+        if waited.await.is_err() {
+            return;
+        }
+        if let Some(copy) = copy {
+            // Open again (an unlock): from here the session's own loop sends the copies, after the mail is fetched.
+            if !session.locked() || session.opened.load(std::sync::atomic::Ordering::SeqCst) != opened {
+                copies_done = true;
+                continue;
             }
-            match session.sync.push_read_marks(target, generation, queued_by).await {
+            let targets = session.targets().await.unwrap_or_default();
+            let done = match targets.iter().find(|t| t.addr_key == copy.addr_key) {
+                Some(target) => {
+                    let delivering = async { Ok::<_, MailError>(session.outbox.deliver_batch(target).await) };
+                    match session.sync.until_stopped(generation, delivering).await {
+                        Ok(done) => done,
+                        Err(_) => return,
+                    }
+                }
+                None => Err(OutboxError::NotFound),
+            };
+            if done.is_err() {
+                let _ = session.outbox.postpone_batch(copy.addr_key, copy.attempts).await;
+            }
+            log_copy(done);
+            copies_after = local_now().saturating_add(gap());
+            session.copies_not_before.store(copies_after, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let Some(target) = marks.next() else { continue };
+            match session.sync.push_marks(&target, generation, queued_by).await {
                 Ok(_) => {}
                 Err(_) if session.sync.generation() != generation => return,
                 Err(MailError::NotFound) => {
@@ -1041,47 +1196,76 @@ async fn lock_work(session: Arc<Session>, generation: u64, _running: LockMarks) 
                     log::warn!("mail: read marks not sent at the lock ({error}); they go at the next opening")
                 }
             }
+            marks_sent += 1;
+            copies_after = copies_after.max(local_now().saturating_add(gap()));
         }
-        for &sent_id in own {
-            if pause().await.is_err() {
-                return;
-            }
-            let delivering = async { Ok::<_, MailError>(session.outbox.deliver_copy(target, sent_id).await) };
-            match session.sync.until_stopped(generation, delivering).await {
-                Ok(done) => log_copy(done),
-                Err(_) => return,
-            }
-        }
+        // Whatever went, the next batch of marks waits its pause after it: a copy and a batch of marks (of different
+        // mailboxes) never go seconds apart.
+        mark_at = mark_at.max(tokio::time::Instant::now() + marks_config.lock_pause(marks_sent));
     }
 }
 
-/// The session's sent copies: each goes to its sender's own address at its own moment ([`CopyClock`]), never at a
-/// mailbox's fetch. It starts with the session and again at each unlock (the opening's draw); a lock
-/// aborts it, and [`lock_work`] sends what is old enough behind the lock screen.
+/// Whole seconds of `duration`, for local Unix seconds.
+fn seconds(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// The session's sent copies: each mailbox's copies go to its own address together, one batch at the mailbox's
+/// moment ([`CopyClock`], `Outbox::deliver_batch`), never at a mailbox's fetch, with the privacy mode's numbers read
+/// at every look ([`CopyClock::follow`]). It starts with the session and again at each unlock (the opening's
+/// draw), once the mailboxes were fetched ([`Session::mail_first`]: mail first, then the
+/// copies), or [`COPIES_WAIT_FOR_MAIL_MAX`] after it started; a lock aborts it, and [`lock_work`] sends what
+/// was scheduled behind the lock screen.
 async fn sent_copies_loop(session: Arc<Session>) {
-    let mut clock = CopyClock::new(session.config.sent_copies);
+    let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
     let mut stop = session.stop.subscribe();
+    let mut fetched = session.mail_first.subscribe();
+    tokio::select! {
+        _ = tokio::time::timeout(COPIES_WAIT_FOR_MAIL_MAX, fetched.wait_for(|done| *done == Some(opened))) => {}
+        _ = stop.wait_for(|stopped| *stopped) => return,
+    }
+    let after = session.copies_not_before.load(std::sync::atomic::Ordering::SeqCst);
+    let mut clock = CopyClock::new(session.privacy.sent_copies()).starting_after(after);
     loop {
         if *stop.borrow() {
             return;
         }
-        let next = match session.store.with(|s| s.pending_sent_copies()).await {
-            Ok(copies) => clock.next(&copies, local_now()),
-            Err(_) => sent_copies::Next::Wait(session.config.sent_copies.poll),
+        let config = session.privacy.sent_copies();
+        clock.follow(config);
+        // The gap after a batch sent elsewhere («Subir todo ahora», [`backup`]) counts too.
+        clock.hold_until(session.copies_not_before.load(std::sync::atomic::Ordering::SeqCst));
+        // The mailboxes of a «Subir todo ahora» under way are its own ([`backup`]).
+        let uploading = session.uploading_mailboxes().await;
+        let next = match session.store.with(|s| s.copy_batches()).await {
+            Ok(mut batches) => {
+                batches.retain(|b| !uploading.contains(&b.addr_key));
+                clock.next(&batches, local_now())
+            }
+            Err(_) => sent_copies::Next::Wait(config.poll),
         };
+        // The opening's new moments go to the store at once, one per mailbox: it always holds when each batch really
+        // goes.
+        let redraws = clock.take_redraws();
+        if !redraws.is_empty() {
+            let keeping = move |s: &LocalStore| redraws.iter().try_for_each(|(key, at)| s.set_batch_due(key, *at));
+            if session.store.with(keeping).await.is_err() {
+                log::warn!("mail: the new moments of some sent copies were not stored; they are drawn again later");
+            }
+        }
         match next {
-            sent_copies::Next::Deliver(copy) => {
+            sent_copies::Next::Deliver(batch) => {
                 let targets = session.targets().await.unwrap_or_default();
-                let done = match targets.iter().find(|t| t.addr_key == copy.addr_key) {
-                    Some(target) => session.outbox.deliver_copy(target, copy.sent_id).await,
+                let done = match targets.iter().find(|t| t.addr_key == batch.addr_key) {
+                    Some(target) => session.outbox.deliver_batch(target).await,
                     None => Err(OutboxError::NotFound),
                 };
                 if done.is_err() {
-                    // Its moment moves on, so it does not hold the other copies back nor come again at every gap.
-                    let _ = session.outbox.postpone_copy(copy.sent_id, copy.attempts).await;
+                    // Its moment moves on, so it does not hold the other batches back nor come again at every gap.
+                    let _ = session.outbox.postpone_batch(batch.addr_key, batch.attempts).await;
                 }
                 log_copy(done);
-                clock.delivered(copy.sent_id, local_now());
+                clock.delivered(batch.addr_key, local_now());
+                session.copies_not_before.store(clock.not_before(), std::sync::atomic::Ordering::SeqCst);
             }
             sent_copies::Next::Wait(wait) => {
                 tokio::select! {
@@ -1093,15 +1277,16 @@ async fn sent_copies_loop(session: Arc<Session>) {
     }
 }
 
-/// Logs what came of a copy's delivery, without saying which.
-fn log_copy(done: std::result::Result<CopyDelivery, OutboxError>) {
+/// Logs what came of a batch's delivery, without saying which.
+fn log_copy(done: std::result::Result<BatchDelivery, OutboxError>) {
     match done {
-        Ok(CopyDelivery::Delivered | CopyDelivery::Gone) => {}
-        Ok(CopyDelivery::Later) => log::warn!("mail: a sent copy did not go; it is tried again later"),
-        Ok(CopyDelivery::GaveUp) => {
-            log::warn!("mail: a sent copy was given up; a restore will not bring that message back")
+        Ok(BatchDelivery::Delivered | BatchDelivery::Gone) => {}
+        Ok(BatchDelivery::Later) => log::warn!("mail: a batch of sent copies did not go; it is tried again later"),
+        Ok(BatchDelivery::Split) => log::warn!("mail: a batch of sent copies was too large; it goes in smaller pieces"),
+        Ok(BatchDelivery::GaveUp) => {
+            log::warn!("mail: sent copies were given up; a restore will not bring those messages back")
         }
-        Err(_) => log::warn!("mail: a sent copy did not go (store, or no address); it waits"),
+        Err(_) => log::warn!("mail: a batch of sent copies did not go (store, or no address); it waits"),
     }
 }
 
@@ -1361,6 +1546,7 @@ impl Session {
             usage.closing = true;
             usage.active.clone()
         };
+        self.locked_at.store(local_now(), std::sync::atomic::Ordering::SeqCst);
         self.stop.send_replace(true);
         self.sync.interrupt();
         self.tasks.lock().unwrap_or_else(|e| e.into_inner()).retain(|(task, on_lock)| {
@@ -1378,16 +1564,14 @@ impl Session {
         running
     }
 
-    /// After [`Session::start_closing`]: the read marks and the sent copies waiting long enough
-    /// ([`ReadMarksConfig::min_age`], [`SentCopyConfig::min_delay`]) go up behind the lock screen, a few random minutes
-    /// apart ([`ReadMarksConfig::lock_pause`], [`lock_work`]), and a lock left alone waits for them before it closes.
-    /// With none such the task ends at once. Never an operation ([`LockMarks`]): deleting the profile, a profile switch
-    /// or exit closes the session at once, abort this task, and the marks and copies wait for the next opening. They
-    /// outlive that lock's stop; the close, or another lock after an unlock, stops them.
+    /// After [`Session::start_closing`]: the read marks old enough ([`ReadMarksConfig::min_age`]) and the
+    /// sent copies already scheduled, at their own moment, go up behind the lock screen ([`lock_work`], bounded by the
+    /// privacy mode), and a lock left alone waits for them before it closes. With none such the task ends at once.
+    /// Never an operation ([`LockMarks`]): deleting the profile, a profile switch or exit closes the session at once,
+    /// abort this task, and the marks and copies wait for the next opening. They outlive that lock's stop; the close,
+    /// or another lock after an unlock, stops them.
     ///
     /// [`ReadMarksConfig::min_age`]: crate::mail::read_marks::ReadMarksConfig::min_age
-    /// [`ReadMarksConfig::lock_pause`]: crate::mail::read_marks::ReadMarksConfig::lock_pause
-    /// [`SentCopyConfig::min_delay`]: crate::mail::sent_copies::SentCopyConfig::min_delay
     fn behind_lock(self: &Arc<Self>) {
         let generation = self.sync.generation();
         let held = LockMarks::new(self);
@@ -1447,6 +1631,7 @@ impl Session {
     fn revive(self: &Arc<Self>) {
         self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.marks_refused.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.sync.ask_deletes_again();
         self.stop.send_replace(false);
         self.start_background(true);
     }
@@ -1460,6 +1645,7 @@ impl Session {
             self.spawn(resume_in_background(Arc::clone(self)));
         }
         self.spawn(wallet_at_open(Arc::clone(self)));
+        self.spawn(Arc::clone(self).resume_upload());
     }
 
     /// Returns once exit or a profile switch asks to close now, with how to close the wallet.
@@ -1527,6 +1713,36 @@ impl Session {
     pub async fn restored(&self) -> Result<bool> {
         let _op = self.enter("restored")?;
         Ok(self.store.with(|s| s.restored_at()).await?.is_some())
+    }
+
+    /// The profile's privacy mode ([`crate::mail::privacy`]).
+    pub fn privacy_mode(&self) -> Result<PrivacyMode> {
+        let _op = self.enter("privacy_mode")?;
+        Ok(self.privacy.mode())
+    }
+
+    /// Switches the profile's privacy mode, in one store transaction: the mode is kept, what waits is drawn again under
+    /// the new numbers (`LocalStore::switch_privacy_mode`), and the session's draws follow ([`Privacy::set`]). All of
+    /// it under the mode's guard ([`Privacy::guard`]): two switches at once, or a copy's moment drawn meanwhile, never
+    /// leave the store and the session apart. Nothing is sent because of the switch. Already in `mode`: nothing
+    /// changes.
+    pub async fn set_privacy_mode(&self, mode: PrivacyMode) -> Result<()> {
+        use crate::mail::privacy::{pulled_mark_at, switched_copy_due};
+        use crate::mail::random_between;
+        let _op = self.enter("set_privacy_mode")?;
+        let _switching = self.privacy.guard().await;
+        let timings = self.privacy.timings_of(mode);
+        let (now, marks_now) = (local_now(), mark_now());
+        let switch = move |s: &LocalStore| {
+            let mut copy_due = |due| switched_copy_due(mode, &timings.sent_copies, due, now, random_between);
+            let mut pull = |at| pulled_mark_at(timings.copy_mark_delay_max, at, marks_now, random_between);
+            let mark_at: Option<&mut dyn FnMut(i64) -> i64> = (mode == PrivacyMode::Private).then_some(&mut pull);
+            let redraw = crate::store::Redraw { copy_due: &mut copy_due, now, mark_at, marks_now };
+            s.switch_privacy_mode(mode, redraw)
+        };
+        self.store.with(switch).await?;
+        self.privacy.set(mode);
+        Ok(())
     }
 
     async fn recovery_pending(&self) -> Result<bool> {

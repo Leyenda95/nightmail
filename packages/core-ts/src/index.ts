@@ -16,9 +16,12 @@ export {
   isMailAddress, openMail, openMailEnvelope, sealMail, senderResolverFor, signMail,
   MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN, SentCopyError, isSentCopy,
   openSentCopy, sealSentCopy, signSentCopy,
+  MAX_SENT_BATCH_ENTRIES, MAX_SENT_BATCH_LENGTH, SENT_BATCH_ENTRY_OVERHEAD, SENT_BATCH_FORMAT, SENT_BATCH_MAIL,
+  SENT_BATCH_MARK, SENT_BATCH_OVERHEAD, SENT_BATCH_SIGNATURE_DOMAIN, isSentBatch, openSentBatch, sealSentBatch,
+  sentBatchLength, signSentBatch,
 } from './mail.ts';
 export type {
-  MailField, MailOpenErrorCode, MailParty, OutgoingMail, ReceivedMail, SenderLookup, SenderResolver, SentCopy,
+  MailField, MailOpenErrorCode, MailParty, OutgoingMail, ReceivedMail, SenderLookup, SenderResolver, SentBatch, SentCopy,
   SentCopyErrorCode,
 } from './mail.ts';
 export {

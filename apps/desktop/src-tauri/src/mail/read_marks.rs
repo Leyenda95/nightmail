@@ -2,7 +2,12 @@
 //! app opens, never as the user reads, so the server cannot tell when someone reads. The lock adds one more: what
 //! is still waiting goes up behind the lock screen, the mailboxes a few random minutes apart.
 //!
-//! - **Never fresh**: only marks set at least `min_age` (5 minutes) ago ever go, at a lock and an opening too, so a read followed by a lock or an unlock does not reach the server within minutes of the read.
+//! The numbers depend on the privacy mode ([`super::privacy`]): [`ReadMarksConfig::PRIVATE`] or
+//! [`ReadMarksConfig::MAXIMUM`], read at every draw ([`ReadMarksTimer::follow`]).
+//!
+//! - **Never fresh**: only marks set at least `min_age` ago (30 seconds in «Privado», 5 minutes in «Máxima
+//!   privacidad») ever go, at a lock and an opening too, so a read followed by a lock or an unlock does
+//!   not reach the server at once.
 //! - **Opening and unlocking**: marks left from before go up at a random moment in `[0, open_max]` after the mailbox's
 //!   first fetch of the session, each mailbox drawing its own, so they do not arrive together.
 //! - **During the session**: a mailbox whose marks change waits a random time in `[later_min, later_max]`; whatever
@@ -41,10 +46,10 @@ pub struct ReadMarksConfig {
 const MINUTE: Duration = Duration::from_secs(60);
 
 impl ReadMarksConfig {
-    /// Provisional: never a mark less than 5 minutes old; within 5 minutes of opening; 5 to
-    /// 60 minutes after a change; at a lock, the first mailbox within a minute and 1 to 3 minutes between mailboxes; a
-    /// failure tried again in 1 to 5 minutes.
-    pub const DEFAULT: Self = Self {
+    /// «Máxima privacidad», the timings of before the modes: never a mark less than 5 minutes old; within 5 minutes of
+    /// opening; 5 to 60 minutes after a change; at a lock, the first mailbox within a minute and 1 to 3 minutes between
+    /// mailboxes; a failure tried again in 1 to 5 minutes.
+    pub const MAXIMUM: Self = Self {
         min_age: Duration::from_secs(5 * 60),
         open_max: Duration::from_secs(5 * 60),
         later_min: Duration::from_secs(5 * 60),
@@ -54,6 +59,20 @@ impl ReadMarksConfig {
         lock_first_max: MINUTE,
         lock_gap_min: MINUTE,
         lock_gap_max: Duration::from_secs(3 * 60),
+    };
+
+    /// «Privado»: 30 seconds to 3 minutes after a change, and never a mark less than
+    /// 30 seconds old; within 2 minutes of opening; at a lock, the first mailbox within 20 seconds and 10 to 30 seconds
+    /// between mailboxes. Retries as in «Máxima privacidad».
+    pub const PRIVATE: Self = Self {
+        min_age: Duration::from_secs(30),
+        open_max: Duration::from_secs(2 * 60),
+        later_min: Duration::from_secs(30),
+        later_max: Duration::from_secs(3 * 60),
+        lock_first_max: Duration::from_secs(20),
+        lock_gap_min: Duration::from_secs(10),
+        lock_gap_max: Duration::from_secs(30),
+        ..Self::MAXIMUM
     };
 
     /// The latest moment (local Unix seconds) a mark may have been set to go at `now`: `min_age` before.
@@ -73,7 +92,7 @@ impl ReadMarksConfig {
 
 impl Default for ReadMarksConfig {
     fn default() -> Self {
-        Self::DEFAULT
+        Self::PRIVATE
     }
 }
 
@@ -129,7 +148,7 @@ pub fn mark_set_now() -> i64 {
 
 /// When each mailbox's marks are due, for one mail loop (a new loop at each opening and unlock starts afresh).
 pub struct ReadMarksTimer {
-    config: ReadMarksConfig,
+    config: Mutex<ReadMarksConfig>,
     draw: Draw,
     /// Mailboxes already met in this loop: marks found at the first meeting are from before it opened.
     met: Mutex<HashSet<[u8; 32]>>,
@@ -137,6 +156,9 @@ pub struct ReadMarksTimer {
     due: Mutex<HashMap<[u8; 32], Instant>>,
     /// Mailboxes whose server does not know read marks: not asked again in this loop.
     refused: Mutex<HashSet<[u8; 32]>>,
+    /// Mailboxes whose moment in `due` is a retry after a failure: a mode switch keeps it (retries are the same in
+    /// both modes).
+    retrying: Mutex<HashSet<[u8; 32]>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -145,7 +167,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl ReadMarksTimer {
     pub fn new(config: ReadMarksConfig) -> Self {
-        Self { config, draw: random_between, met: Mutex::default(), due: Mutex::default(), refused: Mutex::default() }
+        let config = Mutex::new(config);
+        let (met, due, refused, retrying) = Default::default();
+        Self { config, draw: random_between, met, due, refused, retrying }
+    }
+
+    /// The privacy mode's timings now (read before every draw). Changed (the mode switched): the moments drawn under
+    /// the old numbers are dropped, and each mailbox draws again with the new ones at its next turn, from the session's
+    /// own window (it was met before), so nothing goes because of the switch itself. A retry after a failure keeps
+    /// its moment.
+    pub fn follow(&self, config: ReadMarksConfig) {
+        let mut current = lock(&self.config);
+        if *current != config {
+            *current = config;
+            let retrying = lock(&self.retrying);
+            lock(&self.due).retain(|addr_key, _| retrying.contains(addr_key));
+        }
     }
 
     /// Tests: draws with `draw` instead of at random.
@@ -159,16 +196,21 @@ impl ReadMarksTimer {
     /// least `min_age` old. Whether to send those now. Old marks found at the first meeting (from before the opening)
     /// take the opening window; anything else the session's own window.
     pub fn is_due(&self, addr_key: [u8; 32], waiting: bool, old: bool, now: Instant) -> bool {
+        // Read first: `follow` takes `config`, then `due`.
+        let config = *lock(&self.config);
         let first = lock(&self.met).insert(addr_key);
         let mut due = lock(&self.due);
         if !waiting || lock(&self.refused).contains(&addr_key) {
             due.remove(&addr_key);
+            // Not under `due`: `follow` takes `retrying`, then `due`.
+            drop(due);
+            lock(&self.retrying).remove(&addr_key);
             return false;
         }
         let (min, max) = if first && old {
-            (Duration::ZERO, self.config.open_max)
+            (Duration::ZERO, config.open_max)
         } else {
-            (self.config.later_min, self.config.later_max)
+            (config.later_min, config.later_max)
         };
         let at = *due.entry(addr_key).or_insert_with(|| now + (self.draw)(min, max));
         old && now >= at
@@ -186,12 +228,15 @@ impl ReadMarksTimer {
     /// The batch went up: the next marks of this mailbox wait for their own moment.
     pub fn sent(&self, addr_key: [u8; 32]) {
         lock(&self.due).remove(&addr_key);
+        lock(&self.retrying).remove(&addr_key);
     }
 
     /// The batch did not go up: tried again later.
     pub fn failed(&self, addr_key: [u8; 32], now: Instant) {
-        let wait = (self.draw)(self.config.retry_min, self.config.retry_max);
+        let config = *lock(&self.config);
+        let wait = (self.draw)(config.retry_min, config.retry_max);
         lock(&self.due).insert(addr_key, now + wait);
+        lock(&self.retrying).insert(addr_key);
     }
 }
 
@@ -211,19 +256,66 @@ mod tests {
     const B: [u8; 32] = [2; 32];
 
     #[test]
+    fn in_private_a_change_waits_thirty_seconds_to_three_minutes_and_marks_half_a_minute_old() {
+        let t0 = Instant::now();
+        let soon = ReadMarksTimer::new(ReadMarksConfig::PRIVATE).with_draw(least);
+        assert!(!soon.is_due(A, false, false, t0));
+        assert!(!soon.is_due(A, true, true, t0 + Duration::from_secs(10)), "a change: its moment is drawn");
+        assert!(!soon.is_due(A, true, true, t0 + Duration::from_secs(10 + 29)));
+        assert!(soon.is_due(A, true, true, t0 + Duration::from_secs(10 + 30)), "30 seconds at least");
+        let late = ReadMarksTimer::new(ReadMarksConfig::PRIVATE).with_draw(most);
+        assert!(!late.is_due(A, false, false, t0));
+        assert!(!late.is_due(A, true, true, t0 + Duration::from_secs(10)));
+        assert!(!late.is_due(A, true, true, t0 + Duration::from_secs(10 + 179)));
+        assert!(late.is_due(A, true, true, t0 + Duration::from_secs(10 + 180)), "3 minutes at most");
+        assert_eq!(ReadMarksConfig::PRIVATE.queued_by(1_000), 970, "30 seconds old");
+        assert_eq!(ReadMarksConfig::default(), ReadMarksConfig::PRIVATE);
+        for _ in 0..50 {
+            assert!(ReadMarksConfig::PRIVATE.lock_pause(0) <= Duration::from_secs(20));
+            let gap = ReadMarksConfig::PRIVATE.lock_pause(1);
+            assert!((Duration::from_secs(10)..=Duration::from_secs(30)).contains(&gap));
+        }
+    }
+
+    #[test]
+    fn a_mode_switch_draws_the_waiting_moments_again_under_the_new_numbers() {
+        let t0 = Instant::now();
+        let timer = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(most);
+        assert!(!timer.is_due(A, false, false, t0));
+        assert!(!timer.is_due(A, true, true, t0), "drawn: an hour away");
+        timer.follow(ReadMarksConfig::MAXIMUM);
+        assert!(!timer.is_due(A, true, true, t0 + Duration::from_secs(180)), "the same mode: still an hour away");
+        timer.follow(ReadMarksConfig::PRIVATE);
+        assert!(!timer.is_due(A, true, true, t0 + Duration::from_secs(200)), "drawn again now, not sent at once");
+        assert!(timer.is_due(A, true, true, t0 + Duration::from_secs(200 + 180)), "within the new 3 minutes");
+    }
+
+    /// A mode switch keeps a retry's moment (retries are the same in both modes).
+    #[test]
+    fn a_mode_switch_keeps_a_retry_wait() {
+        let t0 = Instant::now();
+        let timer = ReadMarksTimer::new(ReadMarksConfig::PRIVATE).with_draw(most);
+        assert!(!timer.is_due(A, false, false, t0));
+        timer.failed(A, t0);
+        timer.follow(ReadMarksConfig::MAXIMUM);
+        assert!(!timer.is_due(A, true, true, t0 + Duration::from_secs(299)));
+        assert!(timer.is_due(A, true, true, t0 + Duration::from_secs(300)), "the retry's 5 minutes, not an hour");
+    }
+
+    #[test]
     fn marks_from_before_the_opening_go_within_its_window_never_at_once_if_drawn_late() {
-        let timer = ReadMarksTimer::new(ReadMarksConfig::DEFAULT).with_draw(most);
+        let timer = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(most);
         let t0 = Instant::now();
         assert!(!timer.is_due(A, true, true, t0), "the first meeting draws a moment in the opening window");
         assert!(!timer.is_due(A, true, true, t0 + Duration::from_secs(299)));
         assert!(timer.is_due(A, true, true, t0 + Duration::from_secs(300)));
-        let soon = ReadMarksTimer::new(ReadMarksConfig::DEFAULT).with_draw(least);
+        let soon = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(least);
         assert!(soon.is_due(A, true, true, t0), "drawn at 0: at the first turn");
     }
 
     #[test]
     fn a_change_during_the_session_waits_its_own_random_time() {
-        let timer = ReadMarksTimer::new(ReadMarksConfig::DEFAULT).with_draw(least);
+        let timer = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(least);
         let t0 = Instant::now();
         assert!(!timer.is_due(A, false, false, t0), "nothing waiting: nothing to send");
         assert!(!timer.is_due(A, true, true, t0 + Duration::from_secs(10)), "a change after the first meeting waits");
@@ -235,7 +327,7 @@ mod tests {
 
     #[test]
     fn each_mailbox_draws_its_own_moment_and_a_failure_waits_to_retry() {
-        let timer = ReadMarksTimer::new(ReadMarksConfig::DEFAULT).with_draw(least);
+        let timer = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(least);
         let t0 = Instant::now();
         assert!(timer.is_due(A, true, true, t0));
         assert!(!timer.is_due(B, false, false, t0));
@@ -247,23 +339,23 @@ mod tests {
 
     #[test]
     fn fresh_marks_never_go_not_even_at_the_first_meeting() {
-        let timer = ReadMarksTimer::new(ReadMarksConfig::DEFAULT).with_draw(least);
+        let timer = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(least);
         let t0 = Instant::now();
         assert!(!timer.is_due(A, true, false, t0), "only fresh marks at the opening: the session's own window");
         assert!(!timer.is_due(A, true, false, t0 + Duration::from_secs(300)), "due, but still none old enough");
         assert!(timer.is_due(A, true, true, t0 + Duration::from_secs(301)), "once old enough");
-        assert_eq!(ReadMarksConfig::DEFAULT.queued_by(1_000), 700, "5 minutes");
+        assert_eq!(ReadMarksConfig::MAXIMUM.queued_by(1_000), 700, "5 minutes");
     }
 
     #[test]
     fn a_server_without_read_marks_is_not_asked_again_in_the_loop() {
-        let timer = ReadMarksTimer::new(ReadMarksConfig::DEFAULT).with_draw(least);
+        let timer = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(least);
         let t0 = Instant::now();
         assert!(timer.is_due(A, true, true, t0));
         assert!(timer.refused(A), "the first one is logged");
         assert!(!timer.refused(B), "the next ones are not");
         assert!(!timer.is_due(A, true, true, t0 + Duration::from_secs(3600)));
-        let next_loop = ReadMarksTimer::new(ReadMarksConfig::DEFAULT).with_draw(least);
+        let next_loop = ReadMarksTimer::new(ReadMarksConfig::MAXIMUM).with_draw(least);
         assert!(next_loop.is_due(A, true, true, t0), "a new loop (unlock, start) asks again");
     }
 
@@ -278,7 +370,7 @@ mod tests {
     /// that mark look old, and a mark set after the jump waits longer, never less.
     #[test]
     fn a_system_time_moved_ahead_never_makes_a_fresh_mark_old() {
-        let config = ReadMarksConfig::DEFAULT;
+        let config = ReadMarksConfig::MAXIMUM;
         let start = std::time::Instant::now();
         let clock = MarkClock { wall: T0, at: start };
         let read = clock.set_at(T0, start);
@@ -293,7 +385,7 @@ mod tests {
     /// R2: the system time moved back does not hold a mark back either.
     #[test]
     fn a_system_time_moved_back_never_holds_a_mark() {
-        let config = ReadMarksConfig::DEFAULT;
+        let config = ReadMarksConfig::MAXIMUM;
         let start = std::time::Instant::now();
         let clock = MarkClock { wall: T0, at: start };
         let read = clock.set_at(T0, start);
@@ -316,7 +408,7 @@ mod tests {
 
     #[test]
     fn the_lock_spreads_the_mailboxes_minutes_apart() {
-        let config = ReadMarksConfig::DEFAULT;
+        let config = ReadMarksConfig::MAXIMUM;
         for _ in 0..50 {
             assert!(config.lock_pause(0) <= MINUTE);
             let gap = config.lock_pause(1);

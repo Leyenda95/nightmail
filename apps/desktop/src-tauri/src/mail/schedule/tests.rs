@@ -131,6 +131,10 @@ struct Running {
 
 impl Running {
     fn start(boxes: Arc<FakeBoxes>, draw: Option<Draw>) -> Self {
+        Self::start_with(boxes, draw, false)
+    }
+
+    fn start_with(boxes: Arc<FakeBoxes>, draw: Option<Draw>, met: bool) -> Self {
         let (wake, refresh) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
         let (stop, stopped) = watch::channel(false);
         let started = Instant::now();
@@ -138,12 +142,20 @@ impl Running {
         if let Some(draw) = draw {
             schedule = schedule.with_draw(draw);
         }
+        if met {
+            schedule = schedule.already_met();
+        }
         let (b, w, r) = (Arc::clone(&boxes), Arc::clone(&wake), Arc::clone(&refresh));
         let task = tokio::spawn(async move {
             let signals = Signals { wake: &w, refresh: &r, stop: stopped };
             poll_with(b.as_ref(), schedule, signals, || true).await;
         });
         Self { boxes, wake, refresh, stop, task, started }
+    }
+
+    /// A loop whose addresses join a round (as ones created or restored later do), not the opening's moments.
+    fn start_round(boxes: Arc<FakeBoxes>, draw: Option<Draw>) -> Self {
+        Self::start_with(boxes, draw, true)
     }
 
     fn refresh(&self) {
@@ -193,6 +205,24 @@ fn assert_round(log: &[Fetch], from: Instant, keys: usize) -> Vec<[u8; 32]> {
     order
 }
 
+/// The opening of `keys` addresses from `from` in `log`: each one's first fetch at its own moment within
+/// `[opening_min, opening_max]` of `from` or, if another fetch was running then, the usual gap after that one's end
+/// (one at a time). Returns the order in which they had their first fetch.
+fn assert_opening(log: &[Fetch], from: Instant, keys: usize) -> Vec<[u8; 32]> {
+    let mut order: Vec<[u8; 32]> = Vec::new();
+    for fetch in log {
+        if order.contains(&fetch.key) {
+            continue;
+        }
+        order.push(fetch.key);
+        assert!(fetch.start >= from + C.opening_min, "not before 1 s: {fetch:?}");
+        let waited = log.iter().any(|o| (o.end + C.gap_min..=o.end + C.gap_max).contains(&fetch.start));
+        assert!(fetch.start <= from + C.opening_max || waited, "within 1 min, or after one in progress: {fetch:?}");
+    }
+    assert_eq!(order.len(), keys, "every address fetched: {log:?}");
+    order
+}
+
 /// The fetches in progress when `fetch` started.
 fn running_at<'a>(log: &'a [Fetch], fetch: &Fetch) -> Vec<&'a Fetch> {
     log.iter().filter(|other| other.start < fetch.start && other.end > fetch.start).collect()
@@ -213,6 +243,13 @@ fn assert_beside_only_stuck(log: &[Fetch]) {
 /// The most fetches in progress at once.
 fn most_at_once(log: &[Fetch]) -> usize {
     log.iter().map(|fetch| running_at(log, fetch).len() + 1).max().unwrap_or(0)
+}
+
+/// A schedule whose loop already met its addresses, so `keys` join a round (as addresses created later do).
+fn round_of(keys: &[[u8; 32]], now: Instant, draw: Draw) -> Schedule {
+    let mut schedule = Schedule::new(C, now).with_draw(draw).already_met();
+    schedule.track(keys, now);
+    schedule
 }
 
 /// `k` fetched at `at`, as the loop tells the schedule (its start, then its end).
@@ -252,14 +289,35 @@ fn addresses_do_not_share_a_moment() {
 }
 
 #[test]
+fn at_an_opening_each_address_draws_its_own_moment_within_1_s_to_1_min() {
+    let keys = [key(1), key(2)];
+    let mut moments = Vec::new();
+    for _ in 0..400 {
+        let now = Instant::now();
+        let mut schedule = Schedule::new(C, now);
+        schedule.track(&keys, now);
+        assert!(schedule.round.is_empty(), "no round at an opening");
+        let at = |k: [u8; 32]| schedule.due[&k].unwrap() - now;
+        moments.push((at(key(1)), at(key(2))));
+    }
+    let all: Vec<Duration> = moments.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    assert!(all.iter().all(|m| (C.opening_min..=C.opening_max).contains(m)), "outside 1 s to 1 min");
+    let (lo, hi) = (all.iter().min().unwrap(), all.iter().max().unwrap());
+    assert!(*lo < Duration::from_secs(5) && *hi > Duration::from_secs(55), "across the window: {lo:?}..{hi:?}");
+    // Independent: neither goes first more often, and they fall close together as well as far apart.
+    let first = moments.iter().filter(|(a, b)| a < b).count();
+    assert!((100..300).contains(&first), "address 1 first {first} times in 400");
+    let apart: Vec<Duration> = moments.iter().map(|(a, b)| if a > b { *a - *b } else { *b - *a }).collect();
+    assert!(apart.iter().any(|d| *d < Duration::from_secs(5)), "never close together");
+    assert!(apart.iter().any(|d| *d > Duration::from_secs(40)), "never far apart");
+}
+
+#[test]
 fn rounds_go_in_a_fresh_random_order() {
     let keys: Vec<_> = (1..=8).map(key).collect();
     let orders: HashSet<Vec<[u8; 32]>> = (0..10)
         .map(|_| {
-            let now = Instant::now();
-            let mut schedule = Schedule::new(C, now);
-            schedule.track(&keys, now);
-            schedule.round.iter().copied().collect()
+            round_of(&keys, Instant::now(), random_between).round.iter().copied().collect()
         })
         .collect();
     assert!(orders.len() > 1, "not always the same order");
@@ -273,7 +331,7 @@ fn new_addresses_join_the_round_and_gone_ones_are_forgotten() {
     let now = Instant::now();
     let mut schedule = Schedule::new(C, now).with_draw(highest);
     schedule.track(&[key(1), key(2)], now);
-    assert_eq!(schedule.next().unwrap().1, now + C.start_max, "the round starts within 0-10 s");
+    assert_eq!(schedule.next().unwrap().1, now + C.opening_max, "the opening: within 1 s to 1 min");
     let later = now + Duration::from_secs(60);
     done(&mut schedule, key(1), later);
     done(&mut schedule, key(2), later);
@@ -316,6 +374,87 @@ fn a_refresh_never_delays_an_address_due_sooner_than_its_turn() {
     assert_eq!(schedule.next(), Some((key(2), now + Duration::from_secs(1))), "its own moment, not its turn");
     done(&mut schedule, key(2), now + Duration::from_secs(4));
     assert_eq!(schedule.round.iter().copied().collect::<Vec<_>>(), [key(1)], "it left the round");
+}
+
+#[test]
+fn an_empty_first_read_does_not_use_up_the_opening() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    schedule.track(&[], now);
+    let later = now + Duration::from_secs(2);
+    schedule.track(&[key(1), key(2)], later);
+    assert!(schedule.round.is_empty(), "no round: the opening's moments");
+    assert_eq!(schedule.opening.len(), 2);
+    assert_eq!(schedule.next().unwrap().1, later + C.opening_max, "within 1 s to 1 min of finding them");
+}
+
+#[test]
+fn a_second_look_at_the_same_addresses_does_not_draw_again() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(C, now);
+    let keys: Vec<_> = (1..=4).map(key).collect();
+    schedule.track(&keys, now);
+    let drawn = schedule.due.clone();
+    schedule.track(&keys, now + Duration::from_secs(5));
+    assert_eq!(schedule.due, drawn, "the same moments");
+    assert!(schedule.round.is_empty(), "and no round");
+    assert_eq!(schedule.opening.len(), 4);
+}
+
+#[test]
+fn an_opening_address_found_busy_is_tried_again_keeps_its_rule_and_never_joins_a_round() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    schedule.track(&[key(1)], now);
+    let at = now + C.opening_max;
+    assert_eq!(schedule.next(), Some((key(1), at)));
+    schedule.started(key(1), at);
+    schedule.busy(key(1), at);
+    assert!(schedule.round.is_empty(), "not put in a round");
+    assert!(schedule.opening.contains(&key(1)), "still the opening's first fetch");
+    assert_eq!(schedule.next(), Some((key(1), at + C.gap_max)), "tried again at the next gap");
+    schedule.started(key(1), at + C.gap_max);
+    schedule.fetched(key(1), at + C.gap_max + FETCH);
+    assert!(schedule.round.is_empty() && schedule.opening.is_empty());
+    assert_eq!(schedule.next(), Some((key(1), at + C.gap_max + FETCH + C.period_max)), "then its own period");
+}
+
+#[test]
+fn a_refresh_during_the_opening_minute_fetches_nothing_twice() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    schedule.track(&[key(1), key(2)], now);
+    schedule.refresh(now);
+    // The round goes first (within 10 s); the opening's moments (at 1 min) are used up by it.
+    let mut ends: Vec<([u8; 32], Instant)> = Vec::new();
+    for _ in 0..2 {
+        let (k, at) = schedule.next().unwrap();
+        assert!(at < now + C.opening_max, "the round, not the opening's moment: {at:?}");
+        assert!(!ends.iter().any(|(done, _)| *done == k), "fetched twice");
+        schedule.started(k, at);
+        schedule.fetched(k, at + FETCH);
+        ends.push((k, at + FETCH));
+    }
+    assert!(schedule.round.is_empty() && schedule.opening.is_empty());
+    // Next: each one's own period after its fetch, not a second fetch at the opening's moment.
+    assert_eq!(schedule.next(), Some((ends[0].0, ends[0].1 + C.period_max)));
+    for (k, end) in &ends {
+        assert_eq!(schedule.due[k], Some(*end + C.period_max), "no fetch left at the opening's moment");
+    }
+}
+
+#[test]
+fn a_mailbox_added_during_the_opening_joins_a_round_and_leaves_the_moments_alone() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    schedule.track(&[key(1), key(2)], now);
+    let drawn = schedule.due.clone();
+    let added = now + Duration::from_secs(5);
+    schedule.track(&[key(1), key(2), key(3)], added);
+    assert_eq!(schedule.round.iter().copied().collect::<Vec<_>>(), [key(3)], "only the new one in a round");
+    assert_eq!((schedule.due[&key(1)], schedule.due[&key(2)]), (drawn[&key(1)], drawn[&key(2)]), "moments kept");
+    assert_eq!(schedule.opening.len(), 2);
+    assert_eq!(schedule.next(), Some((key(3), added + C.start_max)), "within 10 s");
 }
 
 // ---------- The loop, on the paused clock ----------
@@ -361,10 +500,24 @@ async fn addresses_forced_to_the_same_moment_still_go_one_by_one() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn opening_fetches_every_address_one_by_one_in_a_random_order() {
+async fn opening_fetches_each_address_at_its_own_moment_within_1_s_to_1_min_one_by_one() {
     let mut orders = HashSet::new();
     for _ in 0..8 {
         let running = Running::start(FakeBoxes::new(5), None);
+        let started = running.started;
+        run_for(Duration::from_secs(90)).await;
+        let log = running.stop().await.log();
+        assert_one_at_a_time(&log);
+        orders.insert(assert_opening(&log, started, 5));
+    }
+    assert!(orders.len() > 1, "a fresh order each time");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_fetches_every_address_one_by_one_in_a_random_order() {
+    let mut orders = HashSet::new();
+    for _ in 0..8 {
+        let running = Running::start_round(FakeBoxes::new(5), None);
         let started = running.started;
         run_for(Duration::from_secs(90)).await;
         let log = running.stop().await.log();
@@ -376,7 +529,7 @@ async fn opening_fetches_every_address_one_by_one_in_a_random_order() {
 
 #[tokio::test(start_paused = true)]
 async fn the_gaps_of_a_round_are_drawn_at_random_within_0_to_10_s() {
-    let running = Running::start(FakeBoxes::new(8), None);
+    let running = Running::start_round(FakeBoxes::new(8), None);
     let started = running.started;
     run_for(Duration::from_secs(150)).await;
     let log = running.stop().await.log();
@@ -386,9 +539,24 @@ async fn the_gaps_of_a_round_are_drawn_at_random_within_0_to_10_s() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn at_the_end_of_its_window_the_first_fetch_waits_exactly() {
-    // Draws at their maximum: the first fetch at exactly `start_max`, the next one `gap_max` after its end.
+async fn at_the_end_of_the_opening_window_the_first_fetches_wait_exactly() {
+    // Draws at their maximum: both at exactly `opening_max`; one goes, the other the usual gap after its end.
     let running = Running::start(FakeBoxes::new(2), Some(highest));
+    let started = running.started;
+    run_for(C.opening_max - Duration::from_secs(1)).await;
+    assert!(running.boxes.log().is_empty(), "nothing before its moment");
+    run_for(Duration::from_secs(30)).await;
+    let log = running.stop().await.log();
+    assert_eq!(log[0].start - started, C.opening_max);
+    assert!(log[1].start >= log[0].end + C.gap_min, "not back to back: {log:?}");
+    assert!(log[1].start <= log[0].end + C.gap_max, "within the gap: {log:?}");
+    assert_ne!(log[1].key, log[0].key);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_the_end_of_its_window_a_rounds_first_fetch_waits_exactly() {
+    // Draws at their maximum: the first fetch at exactly `start_max`, the next one `gap_max` after its end.
+    let running = Running::start_round(FakeBoxes::new(2), Some(highest));
     let started = running.started;
     run_for(C.start_max - Duration::from_secs(1)).await;
     assert!(running.boxes.log().is_empty(), "nothing before its moment");
@@ -432,7 +600,7 @@ async fn a_refresh_fetches_every_address_soon_one_by_one() {
 #[tokio::test(start_paused = true)]
 async fn a_new_address_is_fetched_within_10_s_and_a_gone_one_is_not_fetched_again() {
     let running = Running::start(FakeBoxes::new(1), Some(highest));
-    run_for(C.start_max + FETCH + Duration::from_secs(1)).await;
+    run_for(C.opening_max + FETCH + Duration::from_secs(1)).await;
     assert_eq!(running.boxes.log().len(), 1);
     *running.boxes.addresses.lock().unwrap() = vec![key(2)];
     let changed = Instant::now();
@@ -446,7 +614,7 @@ async fn a_new_address_is_fetched_within_10_s_and_a_gone_one_is_not_fetched_agai
 #[tokio::test(start_paused = true)]
 async fn stopping_ends_the_loop_and_nothing_more_is_fetched() {
     let running = Running::start(FakeBoxes::new(2), Some(lowest));
-    // Lowest draws: fetches at 0-3, 3-6, 13-16, 16-19 ... 52-55, 55-58 s; at 60 s it waits for 65 s.
+    // Lowest draws: fetches at 1-4, 4-7, 14-17, 17-20 ... 53-56, 56-59 s; at 60 s it waits for 66 s.
     run_for(Duration::from_secs(60)).await;
     let boxes = Arc::clone(&running.boxes);
     let before = boxes.log().len();
@@ -469,11 +637,24 @@ async fn a_loop_that_is_no_longer_live_does_not_start_its_fetch() {
     let looping = poll_with(boxes.as_ref(), schedule, signals, || live.load(Ordering::SeqCst));
     let ending = async {
         // The session comes back with a loop of its own while this one waits (`Session::revive`).
-        tokio::time::sleep(C.start_max - Duration::from_secs(1)).await;
+        tokio::time::sleep(C.opening_max - Duration::from_secs(1)).await;
         live.store(false, Ordering::SeqCst);
     };
     tokio::join!(looping, ending);
     assert!(boxes.log().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_opening_address_found_busy_is_fetched_once_soon_after() {
+    // Draws at their maximum: at 60 s it is busy, at 70 s busy again, at 80 s fetched; its period then is 30 s.
+    let boxes = FakeBoxes::new(1).busy(key(1), 2);
+    let running = Running::start(boxes, Some(highest));
+    let started = running.started;
+    run_for(C.opening_max + 2 * C.gap_max + FETCH + Duration::from_secs(20)).await;
+    let boxes = running.stop().await;
+    let log = boxes.of(key(1));
+    assert_eq!(log.len(), 1, "once: {log:?}");
+    assert_eq!(log[0].start - started, C.opening_max + 2 * C.gap_max);
 }
 
 // ---------- A stuck fetch ----------
@@ -521,10 +702,23 @@ async fn a_stuck_mailbox_no_longer_holds_the_others_after_30_s() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_opening_goes_on_30_s_after_a_stuck_fetch_started() {
+    // Draws at their maximum: both due at 60 s; the first one hangs, so the other goes at 90 s.
+    let boxes = FakeBoxes::new(2).slow(key(1), Duration::from_secs(400)).slow(key(2), Duration::from_secs(400));
+    let running = Running::start(boxes, Some(highest));
+    let started = running.started;
+    run_for(Duration::from_secs(100)).await;
+    let log = running.stop().await.log();
+    let mut starts: Vec<Duration> = log.iter().map(|f| f.start - started).collect();
+    starts.sort();
+    assert_eq!(starts, [C.opening_max, C.opening_max + C.stuck_after]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_round_goes_on_30_s_after_a_stuck_fetch_started() {
     // Draws at their maximum: the first fetch at 10 s; it hangs, so the next one of the round goes at 40 s.
     let boxes = FakeBoxes::new(2).slow(key(1), Duration::from_secs(400)).slow(key(2), Duration::from_secs(400));
-    let running = Running::start(boxes, Some(highest));
+    let running = Running::start_round(boxes, Some(highest));
     let started = running.started;
     run_for(Duration::from_secs(60)).await;
     let log = running.stop().await.log();
@@ -568,7 +762,7 @@ async fn a_stuck_address_is_never_fetched_twice_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn fetches_under_30_s_keep_the_opening_round_one_by_one() {
+async fn fetches_under_30_s_keep_the_opening_one_by_one() {
     // Just under the threshold: nothing ever starts beside another one.
     let mut orders = HashSet::new();
     for _ in 0..5 {
@@ -581,7 +775,7 @@ async fn fetches_under_30_s_keep_the_opening_round_one_by_one() {
         run_for(Duration::from_secs(10 * 60)).await;
         let log = running.stop().await.log();
         assert_one_at_a_time(&log);
-        orders.insert(assert_round(&log, started, 5));
+        orders.insert(assert_opening(&log, started, 5));
     }
     assert!(orders.len() > 1, "a fresh order each time");
 }
@@ -600,8 +794,7 @@ fn a_fetch_that_makes_progress_is_not_stuck() {
 #[test]
 fn an_address_found_busy_keeps_its_turn() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(lowest);
-    schedule.track(&[key(1), key(2)], now);
+    let mut schedule = round_of(&[key(1), key(2)], now, lowest);
     let (first, _) = schedule.next().unwrap();
     schedule.started(first, now);
     schedule.busy(first, now);
@@ -616,9 +809,8 @@ fn an_address_found_busy_keeps_its_turn() {
 #[test]
 fn a_busy_address_keeps_its_place_in_the_random_order_of_the_round() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(lowest);
     let keys: Vec<_> = (1..=5).map(key).collect();
-    schedule.track(&keys, now);
+    let mut schedule = round_of(&keys, now, lowest);
     let order: Vec<_> = schedule.round.iter().copied().collect();
     schedule.started(order[0], now);
     schedule.fetched(order[0], now);
@@ -633,7 +825,7 @@ async fn an_address_that_stays_busy_does_not_hold_up_the_round() {
     // Mailbox 1 stays busy (its read marks going up slowly, say): the others' opening round goes on as usual.
     for _ in 0..5 {
         let boxes = FakeBoxes::new(4).busy(key(1), 1000);
-        let running = Running::start(boxes, None);
+        let running = Running::start_round(boxes, None);
         let started = running.started;
         run_for(Duration::from_secs(90)).await;
         let boxes = running.stop().await;
@@ -676,7 +868,7 @@ async fn a_long_download_that_keeps_moving_still_goes_alone() {
 #[tokio::test(start_paused = true)]
 async fn an_address_found_busy_is_fetched_soon_after() {
     let boxes = FakeBoxes::new(2).busy(key(1), 3);
-    let running = Running::start(boxes, None);
+    let running = Running::start_round(boxes, None);
     run_for(Duration::from_secs(90)).await;
     let boxes = running.stop().await;
     assert_eq!(boxes.busy.lock().unwrap()[&key(1)], 0, "tried again each time");
@@ -686,7 +878,7 @@ async fn an_address_found_busy_is_fetched_soon_after() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stop_waits_for_the_fetches_in_progress_stuck_or_not() {
-    // At 100 s mailbox 1 hangs (started at most 10 s in) and the others go on beside it.
+    // At 100 s mailbox 1 hangs (started within the opening's minute) and the others go on beside it.
     let boxes = FakeBoxes::new(3).slow(key(1), Duration::from_secs(400));
     let running = Running::start(boxes, None);
     run_for(Duration::from_secs(100)).await;

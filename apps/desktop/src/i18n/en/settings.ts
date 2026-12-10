@@ -57,6 +57,50 @@ export default {
     failed: "Couldn't save the profile name. Try again.",
     loadFailed: "Couldn't read the profile name. Open Settings again.",
   },
+  privacy: {
+    legend: 'Privacy',
+    text:
+      'NightMail keeps an encrypted copy of your sent messages on the server and tells it which emails you have ' +
+      'read or deleted. That lets you restore your profile on another computer. Here you choose how long it waits ' +
+      'before doing so.',
+    private: {
+      title: 'Private (recommended)',
+      text: 'Uploads your changes within a few minutes, grouped together and never at the moment you act.',
+    },
+    maximum: {
+      title: 'Maximum privacy',
+      text:
+        'Waits up to 6 hours, so it is harder to link your addresses and what you send. The latest changes take ' +
+        'longer to reach the server.',
+    },
+    note: 'Only affects this profile. The change applies at once, also to what was still waiting.',
+    failed: "Couldn't change the privacy mode. Try again.",
+    loadFailed: "Couldn't read the privacy mode. Open Settings again.",
+    upload: {
+      text:
+        'Before moving to another computer, you can upload everything still waiting now, without the usual waits. ' +
+        'It takes about a minute.',
+      button: 'Upload everything now',
+      nothing: 'Everything is on the server.',
+      waiting: (sent: number, changes: number, addresses: number): string => {
+        const parts = [
+          sent > 0 ? (sent === 1 ? '1 sent message' : `${sent} sent messages`) : '',
+          changes > 0 ? (changes === 1 ? '1 read or delete notice' : `${changes} read or delete notices`) : '',
+        ].filter(Boolean);
+        const where = addresses === 1 ? '1 address' : `${addresses} addresses`;
+        return `${parts.join(' and ')} from ${where} still to upload.`;
+      },
+      preparing: 'Getting ready to upload…',
+      progress: (current: number, total: number): string => `Uploading. Address ${current} of ${total}.`,
+      done: 'Full copy done. You can now restore this profile on another computer with your 24 words.',
+      partial: (addresses: number): string =>
+        `Couldn't upload everything. ${addresses === 1 ? '1 address is' : `${addresses} addresses are`} still pending. ` +
+        'Check the connection and try again.',
+      wait: 'The server is busy. NightMail will upload the rest later.',
+      failed: "Couldn't start the upload. Try again.",
+      loadFailed: "Couldn't read what is still waiting to upload. Open Settings again.",
+    },
+  },
   password: {
     title: 'Password',
     text:

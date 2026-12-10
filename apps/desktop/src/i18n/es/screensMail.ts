@@ -197,7 +197,8 @@ export default {
     emptyRestoredTitle: 'Todavía no hay mensajes enviados.',
     emptyRestored:
       'Los mensajes enviados se recuperan poco a poco al recibir el correo. ' +
-      'Los más recientes pueden tardar un poco más.',
+      'Los más recientes pueden tardar un poco más. ' +
+      'Si no aparecen, abre NightMail en el otro equipo y usa «Subir todo ahora», en Ajustes.',
     refresh: 'Actualizar la lista',
     toSr: 'Para ',
     noSubject: '(sin asunto)',
@@ -227,7 +228,7 @@ export default {
     retried: 'Mensaje enviado.',
     delete: 'Borrar',
     deleteTitle: '¿Borrar este mensaje enviado?',
-    deleteText: 'Se borra de este dispositivo y no se puede recuperar.',
+    deleteText: 'Se borra de este dispositivo y del servidor, y no se puede recuperar.',
     readerLabel: 'Mensaje enviado',
     from: 'De',
     to: 'Para',

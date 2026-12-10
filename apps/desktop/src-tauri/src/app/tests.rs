@@ -1717,14 +1717,25 @@ async fn server_health_says_which_service_answers() {
 
 /// Polls `done` for up to ~2 s.
 async fn eventually(done: impl Fn() -> bool) -> bool {
-    for _ in 0..200 {
+    eventually_within(Duration::from_secs(2), done).await
+}
+
+/// [`eventually`] with a longer patience, for timing tests that the full suite's load can slow down.
+async fn eventually_within(patience: Duration, done: impl Fn() -> bool) -> bool {
+    let end = tokio::time::Instant::now() + patience;
+    loop {
         if done() {
             return true;
         }
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    false
 }
+
+/// How long the timing tests below wait for what must happen, under the full suite's load.
+const PATIENT: Duration = Duration::from_secs(30);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_address_waiting_for_the_chain_keeps_waiting_without_midnight_and_a_lost_one_is_listed_until_closed() {
@@ -1851,24 +1862,7 @@ async fn polling_app_with(
     server: &crate::mail::test_server::TestServer,
     change: impl FnOnce(&mut AppConfig),
 ) -> (App, Arc<Session>, Arc<StdMutex<Vec<AppEvent>>>) {
-    use crate::mail::schedule::ScheduleConfig;
-    let up = format!("http://{}", server.base.host());
-    let env = |name: &str| match name {
-        "NIGHTMAIL_REGISTRY_ADDRESS" => Some(R.to_string()),
-        "NIGHTMAIL_ISSUER_RECEIPT_KEY" => Some(KEY.to_string()),
-        "NIGHTMAIL_API_URL" | "NIGHTMAIL_RELAYER_URL" | "NIGHTMAIL_ISSUER_URL" => Some(up.clone()),
-        _ => None,
-    };
-    let mut config = AppConfig::new(Network::Undeployed, dir.to_path_buf(), env, None).unwrap();
-    let ms = Duration::from_millis;
-    config.polling = ScheduleConfig {
-        period_min: ms(100),
-        period_max: ms(200),
-        start_max: ms(100),
-        gap_min: ms(10),
-        gap_max: ms(30),
-        ..ScheduleConfig::DEFAULT
-    };
+    let mut config = polling_config(dir, server);
     change(&mut config);
     let events = Arc::new(StdMutex::new(Vec::new()));
     let seen = Arc::clone(&events);
@@ -1889,6 +1883,37 @@ async fn polling_app_with(
     }
     session.addresses_changed();
     (app, session, events)
+}
+
+/// The configuration of [`polling_app`]: short polling timings, on `server`.
+fn polling_config(dir: &std::path::Path, server: &crate::mail::test_server::TestServer) -> AppConfig {
+    use crate::mail::schedule::ScheduleConfig;
+    let up = format!("http://{}", server.base.host());
+    let env = |name: &str| match name {
+        "NIGHTMAIL_REGISTRY_ADDRESS" => Some(R.to_string()),
+        "NIGHTMAIL_ISSUER_RECEIPT_KEY" => Some(KEY.to_string()),
+        "NIGHTMAIL_API_URL" | "NIGHTMAIL_RELAYER_URL" | "NIGHTMAIL_ISSUER_URL" => Some(up.clone()),
+        _ => None,
+    };
+    let mut config = AppConfig::new(Network::Undeployed, dir.to_path_buf(), env, None).unwrap();
+    let ms = Duration::from_millis;
+    config.polling = ScheduleConfig {
+        period_min: ms(100),
+        period_max: ms(200),
+        opening_min: ms(10),
+        opening_max: ms(100),
+        start_max: ms(100),
+        gap_min: ms(10),
+        gap_max: ms(30),
+        ..ScheduleConfig::DEFAULT
+    };
+    // A short pace between a mailbox's requests, so a round over several mailboxes takes well under a second.
+    config.mail_client = crate::mail::client::ClientConfig {
+        pace: ms(50),
+        pace_jitter: ms(10),
+        ..crate::mail::client::ClientConfig::default()
+    };
+    config
 }
 
 /// List requests the server got for mailbox `key`.
@@ -1970,7 +1995,7 @@ async fn a_quick_lock_and_unlock_leaves_one_mail_loop() {
 /// still never go before they are 5 minutes old, as in the app.
 fn read_marks_timings(open: Duration, later: Duration) -> crate::mail::read_marks::ReadMarksConfig {
     crate::mail::read_marks::ReadMarksConfig {
-        min_age: crate::mail::read_marks::ReadMarksConfig::DEFAULT.min_age,
+        min_age: crate::mail::read_marks::ReadMarksConfig::MAXIMUM.min_age,
         open_max: open,
         later_min: later,
         later_max: later,
@@ -2016,9 +2041,10 @@ fn marks_waiting(session: &Session) -> bool {
 async fn a_read_mark_goes_up_at_its_mailboxs_turn() {
     let server = empty_mail_server().await;
     let dir = private_tempdir();
-    let (app, session, _) =
-        polling_app_with(dir.path(), &server, |c| c.read_marks = read_marks_timings(Duration::ZERO, Duration::ZERO))
-            .await;
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.read_marks = read_marks_timings(Duration::ZERO, Duration::ZERO);
+    })
+    .await;
     let id = read_one_message(&session).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(read_marks_sent(&server).is_empty(), "not yet: it is not 5 minutes old");
@@ -2036,8 +2062,10 @@ async fn a_copy_mark_set_ahead_does_not_draw_the_mailboxs_moment() {
     let server = empty_mail_server().await;
     let dir = private_tempdir();
     let later = Duration::from_millis(1500);
-    let (app, session, _) =
-        polling_app_with(dir.path(), &server, |c| c.read_marks = read_marks_timings(Duration::ZERO, later)).await;
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.read_marks = read_marks_timings(Duration::ZERO, later);
+    })
+    .await;
     let copy = crate::store::NewSentMessage {
         message_id: crate::crypto::random_bytes(),
         addr_key: [7; 32],
@@ -2068,8 +2096,10 @@ async fn a_lock_sends_the_read_marks_still_waiting_then_closes() {
     let server = empty_mail_server().await;
     let dir = private_tempdir();
     let hour = Duration::from_secs(3600);
-    let (app, session, _) =
-        polling_app_with(dir.path(), &server, |c| c.read_marks = read_marks_timings(hour, hour)).await;
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.read_marks = read_marks_timings(hour, hour);
+    })
+    .await;
     let id = read_one_message(&session).await;
     session.store.with(|s| s.age_read_marks(600)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2080,6 +2110,139 @@ async fn a_lock_sends_the_read_marks_still_waiting_then_closes() {
     assert!(read_marks_sent(&server)[0].ends_with(&format!("flags?read={id}")));
     let closed = tokio::time::timeout(Duration::from_secs(5), done.wait_for(|d| *d)).await;
     assert!(closed.is_ok(), "then the session closes");
+    app.shutdown().await;
+}
+
+/// Stores a message for mailbox 7 and deletes it, as the user would, its delete mark already old enough; returns its
+/// local id and its server id.
+async fn delete_one_message(session: &Session) -> (i64, String) {
+    let server_id = "ef".repeat(16);
+    let message = crate::store::NewMessage {
+        addr_key: [7; 32],
+        server_id: server_id.clone(),
+        received_at: 1,
+        size_bucket: 4096,
+        raw: b"Subject: adios\r\n\r\nx".to_vec(),
+        parsed: crate::store::ParsedFields { subject: Some("adios".into()), ..Default::default() },
+    };
+    let id = session.store.with(move |s| s.insert_message(&message)).await.unwrap().unwrap();
+    let deleted = crate::store::MessageFlags { deleted: Some(true), ..Default::default() };
+    session.store.with(move |s| s.set_flags(id, &deleted)).await.unwrap();
+    session.store.with(|s| s.age_delete_marks(600)).await.unwrap();
+    (id, server_id)
+}
+
+/// Delete requests the server got for mailbox 7.
+fn deletes_sent(server: &crate::mail::test_server::TestServer) -> Vec<String> {
+    let path = format!("/v1/box/{}/delete?ids=", hex::encode([7u8; 32]));
+    let posts = server.requests().into_iter().filter(|r| r.method == "POST" && r.target.starts_with(&path));
+    posts.map(|r| r.target).collect()
+}
+
+/// A deleted mail's delete mark goes up at its mailbox's turn like a read mark, on its own (no read mark waiting),
+/// and once the server confirms, the mail's content is wiped here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_mail_goes_from_the_server_at_its_mailboxs_turn_and_is_wiped_here() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.read_marks = read_marks_timings(Duration::ZERO, Duration::ZERO);
+    })
+    .await;
+    let (id, server_id) = delete_one_message(&session).await;
+    assert!(eventually(|| !deletes_sent(&server).is_empty()).await, "it goes up");
+    assert!(deletes_sent(&server)[0].ends_with(&format!("delete?ids={server_id}")));
+    let wiped = || session.store.get_message(id).unwrap().unwrap().raw.is_empty();
+    assert!(eventually(wiped).await, "wiped once the server confirmed");
+    assert!(!session.store.has_marks(&[7; 32], i64::MAX, true).unwrap());
+    app.shutdown().await;
+}
+
+/// A delete mark whose moment has not come yet goes up behind the lock screen, like a read mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_sends_the_delete_marks_still_waiting() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let hour = Duration::from_secs(3600);
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.read_marks = read_marks_timings(hour, hour);
+    })
+    .await;
+    let (_, server_id) = delete_one_message(&session).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(deletes_sent(&server).is_empty(), "not during the session: its moment is an hour away");
+    let mut done = session.done.subscribe();
+    app.lock().await.unwrap();
+    assert!(eventually(|| !deletes_sent(&server).is_empty()).await, "it goes up behind the lock screen");
+    assert!(deletes_sent(&server)[0].ends_with(&format!("delete?ids={server_id}")));
+    let closed = tokio::time::timeout(Duration::from_secs(5), done.wait_for(|d| *d)).await;
+    assert!(closed.is_ok(), "then the session closes");
+    app.shutdown().await;
+}
+
+/// A mail server that answers `/delete` with 404 (older than deletions) while `refuse` is set, and like
+/// [`empty_mail_server`] otherwise.
+async fn refusing_deletes_server(refuse: Arc<std::sync::atomic::AtomicBool>) -> crate::mail::test_server::TestServer {
+    use crate::mail::test_server::{Reply, TestServer};
+    TestServer::start(move |r| {
+        if r.target == "/v1/time" {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            Reply::new(200).body(format!("{{\"time\":{now}}}"))
+        } else if r.target.contains("/delete?") && refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            Reply::new(404)
+        } else {
+            Reply::new(200).body("{\"messages\":[],\"next\":0}")
+        }
+    })
+    .await
+}
+
+/// After a server refused deletions, the delete marks left do not make the lock's work wait for a batch
+/// of marks (here its first pause would be hours): with nothing else to do, the lock closes the session at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_after_deletes_were_refused_does_not_wait_for_them() {
+    let server = refusing_deletes_server(Arc::new(std::sync::atomic::AtomicBool::new(true))).await;
+    let dir = private_tempdir();
+    let hours = Duration::from_secs(10 * 3600);
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        let read_marks = read_marks_timings(Duration::ZERO, Duration::ZERO);
+        c.privacy.private.read_marks = crate::mail::read_marks::ReadMarksConfig { lock_first_max: hours, ..read_marks };
+    })
+    .await;
+    delete_one_message(&session).await;
+    assert!(eventually_within(PATIENT, || session.sync.deletes_refused()).await, "the server refused it");
+    assert!(session.store.has_delete_marks(&[7; 32], i64::MAX).unwrap(), "it stays here");
+    let mut done = session.done.subscribe();
+    app.lock().await.unwrap();
+    let closed = tokio::time::timeout(PATIENT, done.wait_for(|d| *d)).await;
+    assert!(closed.is_ok(), "nothing to wait for: the session closes");
+    assert_eq!(deletes_sent(&server).len(), 1, "not asked again");
+    app.shutdown().await;
+}
+
+/// An unlock asks again for the deletions a server refused in the session before the lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlock_asks_again_for_the_deletes_a_server_refused() {
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let server = refusing_deletes_server(Arc::clone(&refuse)).await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.read_marks = read_marks_timings(Duration::ZERO, Duration::ZERO);
+    })
+    .await;
+    let (id, server_id) = delete_one_message(&session).await;
+    assert!(eventually_within(PATIENT, || session.sync.deletes_refused()).await, "the server refused it");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(deletes_sent(&server).len(), 1, "not asked again in this session");
+    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    let held = session.enter("test").unwrap();
+    app.lock().await.unwrap();
+    app.unlock(secret("clave")).await.unwrap();
+    drop(held);
+    assert!(eventually_within(PATIENT, || deletes_sent(&server).len() == 2).await, "asked again after the unlock");
+    assert!(deletes_sent(&server)[1].ends_with(&format!("delete?ids={server_id}")));
+    let wiped = || session.store.get_message(id).unwrap().unwrap().raw.is_empty();
+    assert!(eventually_within(PATIENT, wiped).await, "and wiped once taken");
     app.shutdown().await;
 }
 
@@ -2103,7 +2266,7 @@ async fn a_lock_during_a_stuck_fetch_waits_for_it_and_still_sends_the_read_marks
     let dir = private_tempdir();
     let hour = Duration::from_secs(3600);
     let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
-        c.read_marks = read_marks_timings(hour, hour);
+        c.privacy.private.read_marks = read_marks_timings(hour, hour);
         c.polling.stuck_after = Duration::from_millis(200);
     })
     .await;
@@ -2128,9 +2291,10 @@ async fn a_lock_during_a_stuck_fetch_waits_for_it_and_still_sends_the_read_marks
 async fn a_read_then_a_lock_at_once_sends_nothing() {
     let server = empty_mail_server().await;
     let dir = private_tempdir();
-    let (app, session, _) =
-        polling_app_with(dir.path(), &server, |c| c.read_marks = read_marks_timings(Duration::ZERO, Duration::ZERO))
-            .await;
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.read_marks = read_marks_timings(Duration::ZERO, Duration::ZERO);
+    })
+    .await;
     read_one_message(&session).await;
     let mut done = session.done.subscribe();
     app.lock().await.unwrap();
@@ -2151,7 +2315,7 @@ async fn read_marks_behind_the_lock_never_hold_a_delete_or_a_switch() {
     let dir = private_tempdir();
     let hours = Duration::from_secs(10 * 3600);
     let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
-        c.read_marks = crate::mail::read_marks::ReadMarksConfig {
+        c.privacy.private.read_marks = crate::mail::read_marks::ReadMarksConfig {
             lock_first_max: hours,
             ..read_marks_timings(hours, hours)
         }
@@ -2180,7 +2344,7 @@ async fn read_marks_behind_the_lock_never_hold_a_create_or_a_restore() {
     let dir = private_tempdir();
     let hours = Duration::from_secs(10 * 3600);
     let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
-        c.read_marks = crate::mail::read_marks::ReadMarksConfig {
+        c.privacy.private.read_marks = crate::mail::read_marks::ReadMarksConfig {
             lock_first_max: hours,
             ..read_marks_timings(hours, hours)
         }
@@ -2205,24 +2369,56 @@ async fn read_marks_behind_the_lock_never_hold_a_create_or_a_restore() {
 
 // ---------- Sent copies ----------
 
-/// Sent-copy timings for tests: no wait at the opening, no gap, the loop looking again every 20 ms. Copies still go
-/// at a lock or an opening only once 30 minutes old, at most 3, as in the app.
+/// Sent-copy timings for tests («Privado»'s numbers, the mode a profile starts in): no wait at the opening, no gap,
+/// the loop looking again every 20 ms. Copies still go at an opening only once a minute old, at most 3, and a lock
+/// still sends only what is due within 10 minutes, as in the app.
 fn sent_copy_timings() -> crate::mail::sent_copies::SentCopyConfig {
     crate::mail::sent_copies::SentCopyConfig {
         open_max: Duration::ZERO,
         gap_min: Duration::ZERO,
         gap_max: Duration::ZERO,
         poll: Duration::from_millis(20),
-        ..crate::mail::sent_copies::SentCopyConfig::DEFAULT
+        ..crate::mail::sent_copies::SentCopyConfig::PRIVATE
     }
 }
 
 /// A mail sent from mailbox 7 and delivered, its copy queued `age` seconds ago and due `due_in` seconds from now.
 async fn sent_with_copy(session: &Session, age: i64, due_in: i64) -> i64 {
+    sent_with_copy_from(session, 7, age, due_in).await
+}
+
+/// One more mailbox of ours, `key`, besides 7 and 8.
+async fn add_mailbox(session: &Session, key: u8) {
+    let address = Address {
+        addr_key: [key; 32],
+        kind: SlotKind::Mailbox,
+        n: 0,
+        j: u32::from(key),
+        display: format!("a{key}@nightmail.local"),
+        name: Some(format!("a{key}")),
+        created_at: 1,
+    };
+    session.store.with(move |s| s.insert_address(&address)).await.unwrap();
+    session.addresses_changed();
+}
+
+/// Batches of sent copies the server got, of any mailbox (the tests here send no mail of their own).
+fn batches_delivered(server: &crate::mail::test_server::TestServer) -> usize {
+    server.requests().iter().filter(|r| r.method == "POST" && r.target.ends_with("/deliver")).count()
+}
+
+/// The moments of the copies waiting in mailbox `key`.
+fn mailbox_moments(session: &Session, key: u8) -> Vec<i64> {
+    session.store.batch_copies(&[key; 32], i64::MAX).unwrap().iter().map(|c| c.due_at).collect()
+}
+
+/// A mail sent from mailbox `key` and delivered, its copy queued `age` seconds ago and due `due_in` seconds from now
+/// (queued alone, as before batches: the tests set each copy's moment themselves).
+async fn sent_with_copy_from(session: &Session, key: u8, age: i64, due_in: i64) -> i64 {
     let sent = crate::store::NewSentMessage {
         message_id: crate::crypto::random_bytes(),
-        addr_key: [7; 32],
-        from_addr: "a7@nightmail.local".into(),
+        addr_key: [key; 32],
+        from_addr: format!("a{key}@nightmail.local"),
         to_addr: "bob@nightmail.local".into(),
         subject: "Hola".into(),
         body: zeroize::Zeroizing::new("Hola, Bob.".into()),
@@ -2247,84 +2443,367 @@ fn copies_delivered(server: &crate::mail::test_server::TestServer) -> usize {
     server.requests().iter().filter(|r| r.method == "POST" && r.target == path).count()
 }
 
-/// A copy goes to its own address once its moment comes, then is forgotten; one whose moment is hours away waits.
+/// A mailbox's copies go to its own address together, one envelope, once its moment comes, then are forgotten;
+/// another mailbox whose moment is hours away waits.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sent_copy_goes_to_its_own_address_when_its_moment_comes() {
+async fn a_mailboxs_copies_go_to_its_own_address_as_one_batch_when_its_moment_comes() {
     let server = empty_mail_server().await;
     let dir = private_tempdir();
     let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
         // An overdue copy the opening draws again gets a moment of 0 here, as one that is due.
         let none = Duration::ZERO;
         let timings = sent_copy_timings();
-        c.sent_copies = crate::mail::sent_copies::SentCopyConfig { min_delay: none, max_delay: none, ..timings };
+        let config = crate::mail::sent_copies::SentCopyConfig { min_delay: none, max_delay: none, ..timings };
+        c.privacy.private.sent_copies = config;
     })
     .await;
-    let later = sent_with_copy(&session, 0, 3600).await;
-    let due = sent_with_copy(&session, 0, 0).await;
-    assert!(eventually(|| copies_delivered(&server) == 1).await, "the due one goes");
-    assert!(eventually(|| session.store.sent_copy(due).unwrap().is_none()).await, "and is forgotten");
+    let later = sent_with_copy_from(&session, 8, 0, 3600).await;
+    let due = [sent_with_copy(&session, 0, 0).await, sent_with_copy(&session, 0, 3600).await];
+    assert!(eventually(|| copies_delivered(&server) == 1).await, "mailbox 7's batch goes");
+    let gone = || due.iter().all(|&id| session.store.sent_copy(id).unwrap().is_none());
+    assert!(eventually(gone).await, "both its copies in it, forgotten");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(copies_delivered(&server), 1, "the other one waits for its moment");
+    assert_eq!(batches_delivered(&server), 1, "one envelope for the two, and mailbox 8 waits for its moment");
     assert!(session.store.sent_copy(later).unwrap().is_some());
     app.shutdown().await;
 }
 
-/// A copy old enough whose moment is hours away goes behind the lock screen, and the session closes after;
-/// one queued a moment ago does not.
+/// Behind the lock screen a copy already scheduled goes at its own moment, never
+/// earlier, and the session closes after; one due beyond the mode's window (a retry hours away here) waits for the next
+/// opening.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lock_sends_the_old_enough_copies_then_closes() {
+async fn a_lock_sends_each_scheduled_copy_at_its_moment_never_earlier_then_closes() {
     let server = empty_mail_server().await;
     let dir = private_tempdir();
+    let hours = Duration::from_secs(10 * 3600);
     let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
-        c.sent_copies = crate::mail::sent_copies::SentCopyConfig {
-            open_max: Duration::from_secs(3600),
-            ..sent_copy_timings()
-        };
-        c.read_marks = read_marks_timings(Duration::from_secs(3600), Duration::from_secs(3600));
+        // The opening never picks them: only copies hours old.
+        let timings = sent_copy_timings();
+        c.privacy.private.sent_copies = crate::mail::sent_copies::SentCopyConfig { trigger_min_age: hours, ..timings };
+        c.privacy.private.read_marks = read_marks_timings(hours, hours);
     })
     .await;
-    let fresh = sent_with_copy(&session, 0, 3600).await;
-    let old = sent_with_copy(&session, 3600, 3600).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(copies_delivered(&server), 0, "not during the session: their moments are an hour away");
+    // Old enough to leave in their batch (a minute), each in a mailbox of its own.
+    let soon = sent_with_copy(&session, 120, 2).await;
+    let failed = sent_with_copy_from(&session, 8, 120, 3600).await;
+    session.store.retry_sent_copy(failed, crate::mail::client::local_now() + 3600).unwrap();
     let mut done = session.done.subscribe();
     app.lock().await.unwrap();
-    assert!(eventually(|| copies_delivered(&server) == 1).await, "the old one goes behind the lock screen");
-    let closed = tokio::time::timeout(Duration::from_secs(5), done.wait_for(|d| *d)).await;
-    assert!(closed.is_ok(), "then the session closes");
-    assert_eq!(copies_delivered(&server), 1, "the fresh one waits for the next opening");
-    assert!(session.store.sent_copy(old).unwrap().is_none() && session.store.sent_copy(fresh).unwrap().is_some());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(copies_delivered(&server), 0, "not early: its moment is still to come");
+    let closed = tokio::time::timeout(Duration::from_secs(10), done.wait_for(|d| *d)).await;
+    assert!(closed.is_ok(), "the session closes after the lock's work");
+    assert_eq!(copies_delivered(&server), 1, "the scheduled one went, at its moment");
+    assert!(session.store.sent_copy(soon).unwrap().is_none());
+    assert!(session.store.sent_copy(failed).unwrap().is_some(), "the one an hour away waits for the next opening");
     app.shutdown().await;
 }
 
-/// A lock sends at most 3 copies, the oldest, and never one waiting after a failure
-/// for a moment still to come; the rest stay for later.
+/// In «Máxima privacidad» the lock's work stops at its limit (15 minutes in the app, 2
+/// seconds here): read marks whose turn would come later and copies due later wait for the next opening, and the
+/// session closes at the limit instead of waiting for them.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lock_sends_at_most_three_copies_and_none_waiting_after_a_failure() {
+async fn in_maximum_privacy_the_lock_work_stops_at_its_limit() {
     let server = empty_mail_server().await;
     let dir = private_tempdir();
+    let hours = Duration::from_secs(10 * 3600);
     let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
-        c.sent_copies = crate::mail::sent_copies::SentCopyConfig {
-            open_max: Duration::from_secs(3600),
-            ..sent_copy_timings()
+        c.privacy.maximum = crate::mail::privacy::ModeTimings {
+            sent_copies: crate::mail::sent_copies::SentCopyConfig {
+                trigger_min_age: hours,
+                ..sent_copy_timings()
+            },
+            read_marks: crate::mail::read_marks::ReadMarksConfig {
+                lock_first_max: hours,
+                ..read_marks_timings(hours, hours)
+            },
+            lock_work_max: Some(Duration::from_secs(3)),
+            ..crate::mail::privacy::ModeTimings::MAXIMUM
         };
-        c.read_marks = read_marks_timings(Duration::from_secs(3600), Duration::from_secs(3600));
     })
     .await;
-    let failed = sent_with_copy(&session, 9000, 3600).await;
-    session.store.retry_sent_copy(failed, crate::mail::client::local_now() + 3600).unwrap();
-    let mut old = Vec::new();
-    for age in [3600, 4000, 5000, 6000, 7000] {
-        old.push(sent_with_copy(&session, age, 3600).await);
+    session.set_privacy_mode(crate::mail::privacy::PrivacyMode::Maximum).await.unwrap();
+    read_one_message(&session).await;
+    session.store.with(|s| s.age_read_marks(600)).await.unwrap();
+    // Old enough for «Máxima privacidad» (5 minutes), each in a mailbox of its own.
+    let within = sent_with_copy(&session, 600, 1).await;
+    let beyond = sent_with_copy_from(&session, 8, 600, 6).await;
+    let started = std::time::Instant::now();
+    let mut done = session.done.subscribe();
+    app.lock().await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(10), done.wait_for(|d| *d)).await;
+    assert!(closed.is_ok(), "the session closes");
+    assert!(started.elapsed() < Duration::from_secs(5), "at the limit, not when the later copy is due");
+    assert_eq!(copies_delivered(&server), 1, "the copy due within the limit went");
+    assert!(session.store.sent_copy(within).unwrap().is_none());
+    assert!(session.store.sent_copy(beyond).unwrap().is_some(), "the later one waits for the next opening");
+    assert!(read_marks_sent(&server).is_empty(), "its turn would have come after the limit");
+    assert!(marks_waiting(&session));
+    app.shutdown().await;
+}
+
+/// The mode is kept in the profile's store and comes back with it; a switch sends nothing by itself and draws the
+/// waiting copies again under the new numbers (into «Privado» a moment only comes closer).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_privacy_mode_switch_is_kept_and_redraws_what_waits_without_sending() {
+    use crate::mail::privacy::PrivacyMode;
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) =
+        polling_app_with(dir.path(), &server, |c| c.privacy.private.sent_copies = sent_copy_timings()).await;
+    assert_eq!(session.privacy_mode().unwrap(), PrivacyMode::Private, "a new profile is in «Privado»");
+    let far = sent_with_copy(&session, 0, 5 * 3600).await;
+    session.set_privacy_mode(PrivacyMode::Maximum).await.unwrap();
+    assert_eq!(session.privacy_mode().unwrap(), PrivacyMode::Maximum);
+    let now = crate::mail::client::local_now();
+    let due = session.store.sent_copy(far).unwrap().unwrap().due_at;
+    assert!((now + 300 - 5..=now + 6 * 3600).contains(&due), "drawn again in 5 minutes to 6 hours: {}", due - now);
+    session.set_privacy_mode(PrivacyMode::Private).await.unwrap();
+    let due = session.store.sent_copy(far).unwrap().unwrap().due_at;
+    assert!((now + 60 - 5..=now + 600 + 5).contains(&due), "brought within 1 to 10 minutes: {}", due - now);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(copies_delivered(&server), 0, "nothing sent because of the switch");
+    session.set_privacy_mode(PrivacyMode::Maximum).await.unwrap();
+    let held = session.enter("test").unwrap();
+    app.lock().await.unwrap();
+    app.unlock(secret("clave")).await.unwrap();
+    drop(held);
+    let session = app.session().await.unwrap();
+    assert_eq!(session.privacy_mode().unwrap(), PrivacyMode::Maximum, "kept across a lock");
+    assert_eq!(session.store.privacy_mode().unwrap(), PrivacyMode::Maximum, "in the profile's store");
+    app.shutdown().await;
+}
+
+/// Waits until the session's copies loop has made its opening look (after the first fetches) and gone to sleep, so a
+/// copy stored now is not seen by it before `poll`.
+async fn copies_loop_asleep(session: &Session) {
+    let mut fetched = session.mail_first.subscribe();
+    let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
+    let first = tokio::time::timeout(PATIENT, fetched.wait_for(|done| *done == Some(opened))).await;
+    assert!(first.is_ok(), "the mailboxes are fetched");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// The test timings of «Máxima privacidad»: no wait at the opening, no gap, marks hours away, and a lock that does
+/// nothing (its limit is 0), so only an opening can send.
+fn maximum_timings() -> crate::mail::privacy::ModeTimings {
+    let hours = Duration::from_secs(10 * 3600);
+    crate::mail::privacy::ModeTimings {
+        sent_copies: crate::mail::sent_copies::SentCopyConfig {
+            open_max: Duration::ZERO,
+            gap_min: Duration::ZERO,
+            gap_max: Duration::ZERO,
+            poll: Duration::from_millis(20),
+            ..crate::mail::sent_copies::SentCopyConfig::MAXIMUM
+        },
+        read_marks: crate::mail::read_marks::ReadMarksConfig {
+            lock_first_max: hours,
+            ..read_marks_timings(hours, hours)
+        },
+        lock_work_max: Some(Duration::ZERO),
+        ..crate::mail::privacy::ModeTimings::MAXIMUM
+    }
+}
+
+/// Five mailboxes: 7 and 8, and three more the tests add.
+const FIVE: [u8; 5] = [7, 8, 10, 11, 12];
+
+/// On batches: an opening with 5 mailboxes overdue sends the batches of the 3 with the oldest copies and
+/// keeps the others' new moments in the store, one per mailbox (all its copies share it, whatever they had), so a
+/// switch to «Privado» after it sends nothing before those moments.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opening_keeps_one_new_moment_per_mailbox_so_a_switch_after_it_sends_nothing_early() {
+    use crate::mail::privacy::PrivacyMode;
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| c.privacy.maximum = maximum_timings()).await;
+    for key in FIVE[2..].iter().copied() {
+        add_mailbox(&session, key).await;
+    }
+    session.set_privacy_mode(PrivacyMode::Maximum).await.unwrap();
+    let held = session.enter("test").unwrap();
+    app.lock().await.unwrap();
+    for key in FIVE {
+        sent_with_copy_from(&session, key, 9000 - i64::from(key), -60).await;
+    }
+    // The two youngest mailboxes hold a second copy each, with a moment of its own.
+    for key in [11, 12] {
+        sent_with_copy_from(&session, key, 3600, -30).await;
+    }
+    app.unlock(secret("clave")).await.unwrap();
+    drop(held);
+    let delivered = || batches_delivered(&server) == 3;
+    assert!(eventually_within(PATIENT, delivered).await, "the opening's 3 picks, one batch each");
+    let left = || session.store.copy_batches().unwrap().len();
+    assert!(eventually_within(PATIENT, || left() == 2).await, "and forgets them");
+    assert!(session.store.copy_batches().unwrap().iter().all(|b| b.addr_key[0] >= 11), "the two youngest wait");
+    let now = crate::mail::client::local_now();
+    for key in [11, 12] {
+        let moments = mailbox_moments(&session, key);
+        assert_eq!(moments.len(), 2);
+        assert_eq!(moments[0], moments[1], "one moment for the mailbox's batch: {moments:?}");
+        assert!(moments[0] >= now + 250, "its new moment is in the store: {}", moments[0] - now);
+    }
+    session.set_privacy_mode(PrivacyMode::Private).await.unwrap();
+    for key in [11, 12] {
+        let moments = mailbox_moments(&session, key);
+        assert_eq!(moments[0], moments[1], "the switch too: one moment per mailbox");
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(batches_delivered(&server), 3, "nothing before the new moments");
+    app.shutdown().await;
+}
+
+/// On batches: a lock with 5 mailboxes already overdue sends the batches of at most 3 of them, one by
+/// one; the rest wait for the next opening.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_sends_at_most_three_batches_already_overdue() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let hours = Duration::from_secs(10 * 3600);
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.sent_copies = crate::mail::sent_copies::SentCopyConfig { poll: hours, ..sent_copy_timings() };
+        c.privacy.private.read_marks = read_marks_timings(hours, hours);
+    })
+    .await;
+    for key in FIVE[2..].iter().copied() {
+        add_mailbox(&session, key).await;
+    }
+    copies_loop_asleep(&session).await;
+    for key in FIVE {
+        sent_with_copy_from(&session, key, 3600 + i64::from(key), -60).await;
+        sent_with_copy_from(&session, key, 3600, -60).await;
     }
     let mut done = session.done.subscribe();
     app.lock().await.unwrap();
-    let closed = tokio::time::timeout(Duration::from_secs(5), done.wait_for(|d| *d)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(10), done.wait_for(|d| *d)).await;
     assert!(closed.is_ok(), "the session closes after the lock's work");
-    assert_eq!(copies_delivered(&server), 3, "three at most");
-    let left: Vec<bool> = old.iter().map(|&id| session.store.sent_copy(id).unwrap().is_some()).collect();
-    assert_eq!(left, [true, true, false, false, false], "the oldest three went");
-    assert!(session.store.sent_copy(failed).unwrap().is_some(), "the failed one waits for its own new moment");
+    assert_eq!(batches_delivered(&server), 3, "three mailboxes at most, one envelope each");
+    assert_eq!(session.store.pending_sent_copies().unwrap().len(), 4, "the rest wait for the next opening");
+    app.shutdown().await;
+}
+
+/// A switch to «Máxima privacidad» while a copy waiting after a failure is already overdue draws it again
+/// (no copy is left due in the past), and sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_while_a_retry_is_overdue_draws_it_again() {
+    use crate::mail::privacy::PrivacyMode;
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let hours = Duration::from_secs(10 * 3600);
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.sent_copies = crate::mail::sent_copies::SentCopyConfig { poll: hours, ..sent_copy_timings() };
+    })
+    .await;
+    copies_loop_asleep(&session).await;
+    let retried = sent_with_copy(&session, 3600, 3600).await;
+    session.store.retry_sent_copy(retried, crate::mail::client::local_now() - 60).unwrap();
+    session.set_privacy_mode(PrivacyMode::Maximum).await.unwrap();
+    let copy = session.store.sent_copy(retried).unwrap().unwrap();
+    assert!(copy.due_at >= crate::mail::client::local_now() + 250, "drawn again in Máxima's window: {copy:?}");
+    assert_eq!(copy.attempts, 1, "still a retry");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(copies_delivered(&server), 0);
+    app.shutdown().await;
+}
+
+/// Two switches at once never leave the session and the store in different modes.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_switches_at_once_leave_the_session_and_the_store_in_the_same_mode() {
+    use crate::mail::privacy::PrivacyMode;
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app(dir.path(), &server).await;
+    for _ in 0..20 {
+        let (a, b) = tokio::join!(
+            session.set_privacy_mode(PrivacyMode::Maximum),
+            session.set_privacy_mode(PrivacyMode::Private)
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(session.privacy_mode().unwrap(), session.store.privacy_mode().unwrap());
+    }
+    app.shutdown().await;
+}
+
+/// An unlock while the lock's work waits for a copy's moment ends that work's copies: the copy goes from
+/// the session's own loop, only once the mailboxes were fetched (one of them takes 5 seconds here).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlock_within_the_lock_work_sends_the_copy_only_after_the_mail_is_fetched() {
+    use crate::mail::test_server::{Reply, TestServer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let slow = Arc::new(AtomicBool::new(false));
+    let slowly = Arc::clone(&slow);
+    let box8 = format!("/v1/box/{}/messages", hex::encode([8u8; 32]));
+    let server = TestServer::start(move |r| {
+        if r.target == "/v1/time" {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            return Reply::new(200).body(format!("{{\"time\":{now}}}"));
+        }
+        if slowly.load(Ordering::SeqCst) && r.target.starts_with(&box8) {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        Reply::new(200).body("{\"messages\":[],\"next\":0}")
+    })
+    .await;
+    let dir = private_tempdir();
+    let hours = Duration::from_secs(10 * 3600);
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        // Overdue at the opening, the copy draws a new moment: 0 here, so it goes as soon as the opening looks.
+        let none = Duration::ZERO;
+        let timings = crate::mail::sent_copies::SentCopyConfig { poll: hours, ..sent_copy_timings() };
+        c.privacy.private.sent_copies =
+            crate::mail::sent_copies::SentCopyConfig { min_delay: none, max_delay: none, ..timings };
+        c.privacy.private.read_marks = read_marks_timings(hours, hours);
+    })
+    .await;
+    copies_loop_asleep(&session).await;
+    // Due in 3 seconds: the lock's work waits for it, and the unlock comes first.
+    sent_with_copy(&session, 0, 3).await;
+    app.lock().await.unwrap();
+    slow.store(true, Ordering::SeqCst);
+    app.unlock(secret("clave")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(copies_delivered(&server), 0, "its moment came, but the mail is not fetched yet");
+    let delivered = async {
+        while copies_delivered(&server) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(tokio::time::timeout(PATIENT, delivered).await.is_ok(), "then it goes");
+    assert_eq!(copies_delivered(&server), 1);
+    app.shutdown().await;
+}
+
+/// At an unlock the mailboxes are fetched first, and the copies left from before go
+/// after.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_an_unlock_the_mail_is_fetched_before_the_copies_go() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let hours = Duration::from_secs(10 * 3600);
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.private.sent_copies = sent_copy_timings();
+        let read_marks = read_marks_timings(hours, hours);
+        c.privacy.private.read_marks = crate::mail::read_marks::ReadMarksConfig { lock_first_max: hours, ..read_marks };
+    })
+    .await;
+    let held = session.enter("test").unwrap();
+    app.lock().await.unwrap();
+    let old = sent_with_copy(&session, 3600, 3600).await;
+    let before = server.requests().len();
+    app.unlock(secret("clave")).await.unwrap();
+    drop(held);
+    assert!(eventually_within(PATIENT, || copies_delivered(&server) == 1).await);
+    assert!(eventually_within(PATIENT, || session.store.sent_copy(old).unwrap().is_none()).await);
+    let requests = server.requests();
+    let deliver = format!("/v1/box/{}/deliver", hex::encode([7u8; 32]));
+    let copy_at = requests.iter().skip(before).position(|r| r.method == "POST" && r.target == deliver).unwrap();
+    for key in [7u8, 8] {
+        let list = format!("/v1/box/{}/messages", hex::encode([key; 32]));
+        let fetched = requests.iter().skip(before).take(copy_at).any(|r| r.target.starts_with(&list));
+        assert!(fetched, "mailbox {key} was fetched before the copy went");
+    }
     app.shutdown().await;
 }
 
@@ -2336,9 +2815,9 @@ async fn an_unlock_sends_the_copies_left_from_before() {
     let dir = private_tempdir();
     let hours = Duration::from_secs(10 * 3600);
     let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
-        c.sent_copies = sent_copy_timings();
+        c.privacy.private.sent_copies = sent_copy_timings();
         let read_marks = read_marks_timings(hours, hours);
-        c.read_marks = crate::mail::read_marks::ReadMarksConfig { lock_first_max: hours, ..read_marks };
+        c.privacy.private.read_marks = crate::mail::read_marks::ReadMarksConfig { lock_first_max: hours, ..read_marks };
     })
     .await;
     let held = session.enter("test").unwrap();
@@ -2349,5 +2828,465 @@ async fn an_unlock_sends_the_copies_left_from_before() {
     drop(held);
     assert!(eventually(|| copies_delivered(&server) == 1).await, "drawn in the opening's window (0 here)");
     assert!(eventually(|| session.store.sent_copy(old).unwrap().is_none()).await);
+    app.shutdown().await;
+}
+
+// ---------- «Subir todo ahora» ----------
+
+/// A short window for «Subir todo ahora» in tests: `min` to `max` whole seconds after the press.
+fn upload_window(min: u64, max: u64) -> super::backup::UploadWindow {
+    super::backup::UploadWindow { min: Duration::from_secs(min), max: Duration::from_secs(max) }
+}
+
+/// Test timings where only «Subir todo ahora» sends: the copies loop and the marks wait for hours, and an opening never
+/// picks a copy.
+fn only_upload_all(c: &mut AppConfig, window: super::backup::UploadWindow) {
+    let hours = Duration::from_secs(10 * 3600);
+    let timings = sent_copy_timings();
+    c.privacy.private.sent_copies =
+        crate::mail::sent_copies::SentCopyConfig { poll: hours, trigger_min_age: hours, ..timings };
+    c.privacy.private.read_marks = read_marks_timings(hours, hours);
+    c.upload_all = window;
+}
+
+/// At the press each mailbox with anything waiting gets a moment of its own in the
+/// window, kept in the store, never two the same; nothing goes at the press; then each mailbox uploads all its copies,
+/// young ones too, and its marks; a second press meanwhile starts nothing new; at the end nothing is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_all_sends_each_mailbox_at_its_own_moment_young_copies_and_marks_too() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(1, 4))).await;
+    add_mailbox(&session, 10).await;
+    copies_loop_asleep(&session).await;
+    // Queued this very second and due in an hour: far too young for their own batch.
+    let mut copies = Vec::new();
+    for key in [7, 8, 10] {
+        copies.push(sent_with_copy_from(&session, key, 0, 3600).await);
+    }
+    read_one_message(&session).await;
+    let before = session.upload_status().await.unwrap();
+    assert_eq!(before, UploadStatus { sent: 3, changes: 1, addresses: 3, ..UploadStatus::default() });
+    let now = local_now();
+    let status = session.upload_all().await.unwrap();
+    assert!(status.running);
+    assert!(status.preparing, "its first turn has not come yet");
+    assert_eq!((status.done, status.total), (0, 3));
+    let plan = session.store.upload_plan().unwrap().expect("the moments are kept in the store");
+    let mut keys: Vec<u8> = plan.moments.iter().map(|(key, _)| key[0]).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [7, 8, 10], "every mailbox with anything waiting");
+    let mut moments: Vec<i64> = plan.moments.iter().map(|&(_, at)| at).collect();
+    assert!(moments.iter().all(|at| (now + 1..=now + 5).contains(at)), "in the window: {moments:?}");
+    moments.sort_unstable();
+    moments.dedup();
+    assert_eq!(moments.len(), 3, "never two at the same instant");
+    assert_eq!(session.upload_all().await.unwrap().total, 3, "pressed again: nothing new");
+    assert_eq!(session.store.upload_plan().unwrap(), Some(plan));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(batches_delivered(&server), 0, "nothing at the press itself");
+    assert!(eventually_within(PATIENT, || batches_delivered(&server) == 3).await, "one batch per mailbox");
+    assert!(eventually_within(PATIENT, || session.store.upload_plan().unwrap().is_none()).await);
+    assert!(copies.iter().all(|&id| session.store.sent_copy(id).unwrap().is_none()), "the young copies went too");
+    assert_eq!(read_marks_sent(&server).len(), 1, "and the read mark, young as it is");
+    wait_until_async(|| async { !session.upload_status().await.unwrap().running }).await;
+    let over = UploadStatus { done: 3, total: 3, ..UploadStatus::default() };
+    assert_eq!(session.upload_status().await.unwrap(), over, "nothing left, nothing left behind");
+    app.shutdown().await;
+}
+
+/// The button is refused while the profile is locked: nothing is planned and nothing goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_all_is_refused_while_the_profile_is_locked() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(1, 2))).await;
+    copies_loop_asleep(&session).await;
+    sent_with_copy(&session, 0, 3600).await;
+    let held = session.enter("test").unwrap();
+    app.lock().await.unwrap();
+    assert_eq!(session.upload_all().await, Err(AppError::Core(CoreError::NotUnlocked)));
+    assert_eq!(session.upload_status().await, Err(AppError::Core(CoreError::NotUnlocked)));
+    assert!(session.store.upload_plan().unwrap().is_none(), "nothing planned");
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(batches_delivered(&server), 0);
+    app.shutdown().await;
+}
+
+/// A lock right after the press does not lose it: the upload goes on behind the lock screen, each mailbox at its
+/// moment, and the session closes after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_after_upload_all_waits_for_it_then_closes() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(1, 3))).await;
+    copies_loop_asleep(&session).await;
+    sent_with_copy_from(&session, 7, 0, 3600).await;
+    sent_with_copy_from(&session, 8, 0, 3600).await;
+    session.upload_all().await.unwrap();
+    let mut done = session.done.subscribe();
+    app.lock().await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(20), done.wait_for(|d| *d)).await;
+    assert!(closed.is_ok(), "the session closes after it");
+    assert_eq!(batches_delivered(&server), 2, "both mailboxes went behind the lock screen");
+    assert!(session.store.upload_plan().unwrap().is_none());
+    assert!(session.store.pending_sent_copies().unwrap().is_empty());
+    app.shutdown().await;
+}
+
+/// An exit before the moments come does not lose them either: they stay in the store, and the next opening takes them
+/// up again once the mailboxes were fetched, with new moments in the window.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_all_left_by_an_exit_goes_on_at_the_next_opening() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(30, 40))).await;
+    copies_loop_asleep(&session).await;
+    sent_with_copy_from(&session, 7, 0, 3600).await;
+    sent_with_copy_from(&session, 8, 0, 3600).await;
+    session.upload_all().await.unwrap();
+    app.shutdown().await;
+    let plan = session.store.upload_plan().unwrap().expect("kept in the store");
+    assert_eq!(plan.moments.len(), 2);
+    assert_eq!(batches_delivered(&server), 0, "its moments had not come");
+    drop(session);
+
+    let mut config = polling_config(dir.path(), &server);
+    only_upload_all(&mut config, upload_window(1, 2));
+    let app = app_with(config, Arc::new(|_| {}));
+    app.unlock(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert!(session.upload_status().await.unwrap().running, "taken up again");
+    assert!(eventually_within(PATIENT, || batches_delivered(&server) == 2).await, "each mailbox, at its new moment");
+    assert!(eventually_within(PATIENT, || session.store.upload_plan().unwrap().is_none()).await);
+    assert!(session.store.pending_sent_copies().unwrap().is_empty());
+    app.shutdown().await;
+}
+
+use crate::mail::test_server::Request as TestRequest;
+
+/// A mail server like [`empty_mail_server`] whose answers `answer` may replace (`None`: the usual one).
+async fn mail_server_answering(
+    answer: impl Fn(&TestRequest) -> Option<crate::mail::test_server::Reply> + Send + Sync + 'static,
+) -> crate::mail::test_server::TestServer {
+    use crate::mail::test_server::{Reply, TestServer};
+    TestServer::start(move |r| {
+        if let Some(reply) = answer(r) {
+            return reply;
+        }
+        if r.target == "/v1/time" {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            Reply::new(200).body(format!("{{\"time\":{now}}}"))
+        } else {
+            Reply::new(200).body("{\"messages\":[],\"next\":0}")
+        }
+    })
+    .await
+}
+
+/// Whether `r` is a delivery to our mailbox `key`.
+fn delivery_to(r: &TestRequest, key: u8) -> bool {
+    r.method == "POST" && r.target == format!("/v1/box/{}/deliver", hex::encode([key; 32]))
+}
+
+/// Waits until no «Subir todo ahora» runs, and returns the card's state.
+async fn upload_over(session: &Session) -> UploadStatus {
+    wait_until_async(|| async { !session.upload_status().await.unwrap().running }).await;
+    session.upload_status().await.unwrap()
+}
+
+/// The plan's mailboxes are its own. The session's copies loop (awake, looking every 20 ms) does not send a
+/// plan mailbox's batch that falls due, nor does the lock's work: it goes at the plan's moment, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_copies_loop_and_the_lock_leave_the_plans_mailboxes_alone() {
+    let hours = Duration::from_secs(10 * 3600);
+    for lock in [false, true] {
+        let server = empty_mail_server().await;
+        let dir = private_tempdir();
+        let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+            c.privacy.private.sent_copies = sent_copy_timings();
+            c.privacy.private.read_marks = read_marks_timings(hours, hours);
+            c.upload_all = upload_window(3, 4);
+        })
+        .await;
+        copies_loop_asleep(&session).await;
+        sent_with_copy(&session, 120, 3600).await;
+        session.upload_all().await.unwrap();
+        // Due now: the loop, or the lock's work, would send it at once.
+        session.store.set_batch_due(&[7; 32], local_now() - 1).unwrap();
+        let mut done = session.done.subscribe();
+        if lock {
+            app.lock().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(copies_delivered(&server), 0, "not before the plan's moment (locked: {lock})");
+        if lock {
+            let closed = tokio::time::timeout(Duration::from_secs(20), done.wait_for(|d| *d)).await;
+            assert!(closed.is_ok(), "the session closes after the plan");
+        } else {
+            assert!(eventually_within(PATIENT, || copies_delivered(&server) == 1).await);
+            upload_over(&session).await;
+        }
+        assert_eq!(copies_delivered(&server), 1, "once, at the plan's moment");
+        assert!(session.store.pending_sent_copies().unwrap().is_empty());
+        app.shutdown().await;
+    }
+}
+
+/// A turn the server refuses counts as left behind, and only a `Retry-After` says the server asks to
+/// wait; what was refused waits for its retry, as any batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_in_the_plan_is_left_behind_and_a_retry_after_says_the_server_asks_to_wait() {
+    use crate::mail::test_server::Reply;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let busy = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&busy);
+    let server = mail_server_answering(move |r| {
+        (delivery_to(r, 8)).then(|| match asked.load(Ordering::SeqCst) {
+            true => Reply::new(429).header("Retry-After", "3600").body("{\"error\":\"rateLimited\"}"),
+            false => Reply::new(503),
+        })
+    })
+    .await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(1, 2))).await;
+    copies_loop_asleep(&session).await;
+    sent_with_copy_from(&session, 7, 0, 3600).await;
+    sent_with_copy_from(&session, 8, 0, 3600).await;
+    session.upload_all().await.unwrap();
+    let status = upload_over(&session).await;
+    assert_eq!((status.done, status.total, status.left, status.server_wait), (2, 2, 1, false), "a 5xx: left behind");
+    assert_eq!((status.sent, status.addresses), (1, 1), "mailbox 8's copy still waits");
+    let retry = session.store.copy_batches().unwrap();
+    assert!(retry[0].attempts == 1 && retry[0].due_at > local_now() + 60, "it waits for its retry: {retry:?}");
+    busy.store(true, Ordering::SeqCst);
+    session.upload_all().await.unwrap();
+    let status = upload_over(&session).await;
+    assert_eq!((status.total, status.left, status.server_wait), (1, 1, true), "a Retry-After: the server asks to wait");
+    let retry = session.store.copy_batches().unwrap();
+    assert!(retry[0].due_at >= local_now() + 3500, "never before the server said: {retry:?}");
+    app.shutdown().await;
+}
+
+/// A batch too large for the server is packed again and its pieces go in the same turn, and marks beyond
+/// one `push_marks` (here a request each) go too: the turn leaves nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_sends_the_whole_batch_piece_after_piece_and_all_its_marks() {
+    use crate::mail::test_server::Reply;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&tries);
+    let server = mail_server_answering(move |r| {
+        (delivery_to(r, 7) && counted.fetch_add(1, Ordering::SeqCst) == 0).then(|| Reply::new(413))
+    })
+    .await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        only_upload_all(c, upload_window(1, 1));
+        c.sync.max_mark_requests = 1;
+    })
+    .await;
+    copies_loop_asleep(&session).await;
+    let copies = [sent_with_copy(&session, 0, 3600).await, sent_with_copy(&session, 0, 3600).await];
+    read_one_message(&session).await;
+    delete_one_message(&session).await;
+    session.upload_all().await.unwrap();
+    let status = upload_over(&session).await;
+    assert_eq!(copies_delivered(&server), 3, "413 for both, then one piece each");
+    assert!(copies.iter().all(|&id| session.store.sent_copy(id).unwrap().is_none()));
+    assert_eq!((read_marks_sent(&server).len(), deletes_sent(&server).len()), (1, 1), "a request each, both went");
+    assert_eq!((status.left, status.sent, status.changes), (0, 0, 0), "nothing left behind");
+    app.shutdown().await;
+}
+
+/// A batch that releases a copy envelope (its live mail repacked) and the delete mark it frees go in the
+/// same turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repacked_batch_and_the_delete_mark_it_frees_go_in_the_same_turn() {
+    use crate::store::{CopyEntry, NewSentMessage, SeenEnvelope};
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(1, 1))).await;
+    copies_loop_asleep(&session).await;
+    let mail = |id: u8| NewSentMessage {
+        message_id: [id; 16],
+        addr_key: [7; 32],
+        from_addr: "a7@nightmail.local".into(),
+        to_addr: "bob@nightmail.local".into(),
+        subject: "Hola".into(),
+        body: zeroize::Zeroizing::new("Hola, Bob.".into()),
+        sent_at: 1_900_000_000,
+    };
+    let envelope = "cd".repeat(16);
+    let now = local_now();
+    let gone = session
+        .store
+        .with({
+            let envelope = envelope.clone();
+            move |s| {
+                let mut ids = Vec::new();
+                for id in [1, 2] {
+                    let sent = s.insert_sent(&mail(id))?.id();
+                    s.set_sent_state(sent, crate::store::SentState::Sent)?;
+                    ids.push(sent);
+                }
+                let entries = [1, 2].map(|id| CopyEntry { mail: mail(id), to_addr_key: [0xb0; 32] });
+                let seen = SeenEnvelope {
+                    addr_key: [7; 32],
+                    server_id: &envelope,
+                    entries: &entries,
+                    opaque: false,
+                    relink: false,
+                };
+                s.record_copy_envelope(&seen, None, now, now + 3600)?;
+                Ok(ids[0])
+            }
+        })
+        .await
+        .unwrap();
+    // The first mail deleted: the second is repacked, the envelope waits for it.
+    session.store.with(move |s| s.delete_sent_with(gone, now, now + 3600)).await.unwrap();
+    assert!(deletes_sent(&server).is_empty());
+    session.upload_all().await.unwrap();
+    let status = upload_over(&session).await;
+    assert_eq!(copies_delivered(&server), 1, "the repacked mail");
+    let deletes = deletes_sent(&server);
+    assert_eq!(deletes.len(), 1, "then the old envelope, in the same turn");
+    assert!(deletes[0].ends_with(&format!("delete?ids={envelope}")));
+    assert_eq!((status.left, status.changes), (0, 0));
+    app.shutdown().await;
+}
+
+/// «Subir todo ahora» in «Máxima privacidad» sends the young copies too.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_all_in_maximum_privacy_sends_the_young_copies_too() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.maximum = maximum_timings();
+        c.upload_all = upload_window(1, 2);
+    })
+    .await;
+    session.set_privacy_mode(crate::mail::privacy::PrivacyMode::Maximum).await.unwrap();
+    copies_loop_asleep(&session).await;
+    sent_with_copy_from(&session, 7, 0, 3 * 3600).await;
+    sent_with_copy_from(&session, 8, 0, 3 * 3600).await;
+    session.upload_all().await.unwrap();
+    let status = upload_over(&session).await;
+    assert_eq!(batches_delivered(&server), 2);
+    assert_eq!((status.left, status.sent), (0, 0));
+    app.shutdown().await;
+}
+
+/// Behind the lock in «Máxima privacidad» no turn starts after the lock's limit (1 second here): the
+/// session closes, the rest stays in the plan and the next unlock sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_maximum_privacy_no_turn_starts_after_the_locks_limit() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| {
+        c.privacy.maximum =
+            crate::mail::privacy::ModeTimings { lock_work_max: Some(Duration::from_secs(1)), ..maximum_timings() };
+        c.upload_all = upload_window(4, 5);
+    })
+    .await;
+    session.set_privacy_mode(crate::mail::privacy::PrivacyMode::Maximum).await.unwrap();
+    copies_loop_asleep(&session).await;
+    sent_with_copy(&session, 0, 3 * 3600).await;
+    session.upload_all().await.unwrap();
+    let mut done = session.done.subscribe();
+    app.lock().await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(10), done.wait_for(|d| *d)).await;
+    assert!(closed.is_ok(), "the session closes at the limit");
+    assert_eq!(copies_delivered(&server), 0, "its moment came after the limit");
+    assert!(session.store.upload_plan().unwrap().is_some(), "it stays in the plan");
+    drop(session);
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(eventually_within(PATIENT, || copies_delivered(&server) == 1).await, "the next unlock sends it");
+    app.shutdown().await;
+}
+
+/// An unlock while the upload goes on behind the lock leaves one runner: the plan is not drawn again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlock_during_the_upload_behind_the_lock_leaves_one_runner() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(3, 4))).await;
+    copies_loop_asleep(&session).await;
+    sent_with_copy_from(&session, 7, 0, 3600).await;
+    sent_with_copy_from(&session, 8, 0, 3600).await;
+    session.upload_all().await.unwrap();
+    let plan = session.store.upload_plan().unwrap();
+    app.lock().await.unwrap();
+    app.unlock(secret("clave")).await.unwrap();
+    let again = app.session().await.unwrap();
+    assert!(Arc::ptr_eq(&session, &again), "the same session came back");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(session.store.upload_plan().unwrap(), plan, "not taken up a second time");
+    let status = upload_over(&session).await;
+    assert_eq!(batches_delivered(&server), 2);
+    assert_eq!((status.done, status.total, status.left), (2, 2, 0));
+    app.shutdown().await;
+}
+
+/// A profile switch in the middle of a run (a lock, then the profile closed for good) stops it; the rest
+/// stays in the plan and the next opening sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_switch_in_the_middle_of_a_run_leaves_the_rest_for_the_next_opening() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(5, 6))).await;
+    copies_loop_asleep(&session).await;
+    sent_with_copy_from(&session, 7, 0, 3600).await;
+    sent_with_copy_from(&session, 8, 0, 3600).await;
+    session.upload_all().await.unwrap();
+    // Before the first turn, the moments set by hand: mailbox 7 at once, mailbox 8 half a minute later.
+    let now = local_now();
+    let plan = crate::store::UploadPlan {
+        total: 2,
+        moments: vec![([7; 32], now), ([8; 32], now + 30)],
+        ..Default::default()
+    };
+    session.store.set_upload_plan(&plan).unwrap();
+    assert!(eventually_within(PATIENT, || batches_delivered(&server) == 1).await, "mailbox 7's turn");
+    let recorded = || session.store.upload_plan().unwrap().is_some_and(|plan| plan.moments.len() == 1);
+    assert!(eventually_within(PATIENT, recorded).await, "and the plan knows it");
+    app.lock().await.unwrap();
+    let plan = session.store.upload_plan().unwrap().expect("the rest stays");
+    assert_eq!(plan.moments.iter().map(|(key, _)| key[0]).collect::<Vec<_>>(), [8]);
+    assert_eq!(plan.total, 2);
+    drop(session);
+    assert!(app.shutdown_released().await, "the profile is closed for the switch");
+    assert_eq!(batches_delivered(&server), 1, "the switch stopped the run");
+
+    let mut config = polling_config(dir.path(), &server);
+    only_upload_all(&mut config, upload_window(1, 2));
+    let app = app_with(config, Arc::new(|_| {}));
+    app.unlock(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert!(eventually_within(PATIENT, || batches_delivered(&server) == 2).await, "the next opening sends the rest");
+    let status = upload_over(&session).await;
+    assert_eq!((status.done, status.total, status.left), (2, 2, 0));
+    assert_eq!(batches_delivered(&server), 2, "mailbox 7 not sent again");
+    app.shutdown().await;
+}
+
+/// A plan in the store with nothing running it (a runner lost to a store error) is not «running», and a
+/// press takes it up again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_press_takes_up_a_plan_nothing_runs() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(1, 2))).await;
+    copies_loop_asleep(&session).await;
+    sent_with_copy(&session, 0, 3600).await;
+    let stuck = crate::store::UploadPlan { total: 1, moments: vec![([7; 32], local_now())], ..Default::default() };
+    session.store.set_upload_plan(&stuck).unwrap();
+    let status = session.upload_status().await.unwrap();
+    assert!(!status.running, "nothing runs it");
+    assert!(session.upload_all().await.unwrap().running, "the press takes it up");
+    assert!(eventually_within(PATIENT, || copies_delivered(&server) == 1).await);
+    assert_eq!(upload_over(&session).await.left, 0);
     app.shutdown().await;
 }

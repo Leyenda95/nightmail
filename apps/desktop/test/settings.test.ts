@@ -5,7 +5,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DICTIONARIES } from '../src/i18n/index.ts';
 import { BADGE_COUNTS, DEFAULT_PREFS, LAYOUTS, LOCALES, SIZES, THEMES, prefs, type Locale } from '../src/prefs.ts';
-import { badgeCountChoices, languageChoices, layoutChoices, offersTaskbarBadge, sizeChoices, themeChoices } from '../src/screens/settings.ts';
+import {
+  badgeCountChoices,
+  canUploadAll,
+  languageChoices,
+  layoutChoices,
+  offersTaskbarBadge,
+  privacyChoices,
+  sizeChoices,
+  themeChoices,
+  uploadEnd,
+  uploadLine,
+} from '../src/screens/settings.ts';
 import { failureText, failureWhat, type Failure } from '../src/screens/useAction.ts';
 import { midnightLine, serverLine, waitReason } from '../src/sidebar.ts';
 
@@ -23,6 +34,87 @@ test('every theme, layout and language in prefs.ts has its option, without repea
   assert.deepEqual(themeChoices().map((c) => c.value), [...THEMES]);
   assert.deepEqual(layoutChoices().map((c) => c.value), [...LAYOUTS]);
   assert.deepEqual(languageChoices().map((c) => c.value), [...LOCALES]);
+});
+
+test('the privacy modes: «Privado» first (the default), then «Máxima privacidad», with title and text and no drawing', () => {
+  assert.deepEqual(privacyChoices().map((c) => c.value), ['private', 'maximum']);
+  assert.equal(privacyChoices()[0].title, 'Privado (recomendado)');
+  for (const locale of LOCALES) {
+    inLocale(locale, () => {
+      const s = DICTIONARIES[locale].settings.privacy;
+      for (const text of [s.legend, s.text, s.note, s.failed, s.loadFailed]) assert.ok(text.trim(), locale);
+      for (const c of privacyChoices()) {
+        assert.ok(c.title.trim() && c.text?.trim(), `${locale} ${c.value}`);
+        assert.equal(c.art, undefined, `${locale} ${c.value}`);
+        assert.equal(c.boxes, 0, `${locale} ${c.value}`);
+      }
+    });
+  }
+});
+
+test('the «Subir todo ahora» line of the privacy card: what waits, the address going up, how the run ended', () => {
+  const idle = {
+    sent: 0,
+    changes: 0,
+    addresses: 0,
+    running: false,
+    done: 0,
+    total: 0,
+    preparing: false,
+    left: 0,
+    serverWait: false,
+  };
+  assert.equal(uploadLine(idle, null), 'Todo está en el servidor.');
+  assert.equal(canUploadAll(idle), false, 'nothing waits: nothing to press');
+  assert.equal(canUploadAll(null), false, 'not read yet');
+  const waiting = { ...idle, sent: 20, changes: 35, addresses: 8 };
+  assert.equal(uploadLine(waiting, null), 'Faltan por subir 20 mensajes enviados y 35 avisos de leído o borrado, de 8 direcciones.');
+  assert.equal(canUploadAll(waiting), true);
+  const one = { ...idle, sent: 1, changes: 1, addresses: 1 };
+  assert.equal(uploadLine(one, null), 'Faltan por subir 1 mensaje enviado y 1 aviso de leído o borrado, de 1 dirección.');
+  assert.equal(uploadLine({ ...idle, changes: 3, addresses: 2 }, null), 'Faltan por subir 3 avisos de leído o borrado, de 2 direcciones.');
+  assert.equal(uploadLine({ ...idle, sent: 2, addresses: 1 }, null), 'Faltan por subir 2 mensajes enviados, de 1 dirección.');
+  assert.equal(uploadLine({ ...idle, sent: 1, addresses: 1 }, null), 'Falta por subir 1 mensaje enviado, de 1 dirección.');
+  const running = { ...waiting, running: true, done: 2, total: 8 };
+  assert.equal(uploadLine(running, null), 'Subiendo. Dirección 3 de 8.');
+  assert.equal(canUploadAll(running), false, 'disabled while it runs');
+  assert.equal(uploadLine({ ...running, done: 8 }, null), 'Subiendo. Dirección 8 de 8.', 'never past the last');
+  const preparing = { ...running, done: 0, preparing: true };
+  assert.equal(uploadLine(preparing, null), 'Preparando la subida…', 'before the first moment');
+  assert.equal(canUploadAll(preparing), false);
+  assert.equal(uploadEnd(idle), 'done');
+  const done = 'Copia completa. Ya puedes restaurar este perfil en otro equipo con tus 24 palabras.';
+  assert.equal(uploadLine(idle, uploadEnd(idle)), done);
+  // The end is judged by the run's own turns, not by what waits now (something new may have come since).
+  assert.equal(uploadEnd({ ...waiting, done: 8, total: 8 }), 'done', 'every turn took everything');
+  const left = { ...waiting, done: 8, total: 8, left: 2 };
+  assert.equal(uploadEnd(left), 'partial');
+  assert.equal(
+    uploadLine(left, 'partial'),
+    'No se ha podido subir todo. Quedan pendientes 2 direcciones. Comprueba la conexión y vuelve a intentarlo.',
+  );
+  const asked = { ...left, serverWait: true };
+  assert.equal(uploadEnd(asked), 'wait', 'the server asked to wait');
+  const wait = 'El servidor está ocupado. NightMail subirá el resto más tarde.';
+  assert.equal(uploadLine(asked, 'wait'), wait);
+  const since = 'Faltan por subir 20 mensajes enviados y 35 avisos de leído o borrado, de 8 direcciones.';
+  assert.equal(uploadLine(waiting, 'done'), since, 'something new since the run ended');
+  inLocale('en', () => {
+    assert.equal(uploadLine(idle, null), 'Everything is on the server.');
+    assert.equal(uploadLine(one, null), '1 sent message and 1 read or delete notice from 1 address still to upload.');
+    assert.equal(uploadLine(running, null), 'Uploading. Address 3 of 8.');
+    assert.equal(uploadLine(preparing, null), 'Getting ready to upload…');
+    const partial = "Couldn't upload everything. 1 address is still pending. Check the connection and try again.";
+    assert.equal(uploadLine({ ...left, left: 1 }, 'partial'), partial);
+    const later = 'The server is busy. NightMail will upload the rest later.';
+    assert.equal(uploadLine(asked, 'wait'), later);
+  });
+  for (const locale of LOCALES) {
+    const s = DICTIONARIES[locale].settings.privacy.upload;
+    const texts = [s.text, s.button, s.nothing, s.preparing, s.done, s.wait, s.failed, s.loadFailed];
+    for (const text of texts) assert.ok(text.trim(), locale);
+  }
+  assert.equal(DICTIONARIES.es.settings.privacy.upload.button, 'Subir todo ahora');
 });
 
 test('the taskbar number: its two options (on first, the default), with title and text and no drawing', () => {

@@ -28,7 +28,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
-use super::engine::{ConnectFailure, Engine};
+use super::engine::{ConnectFailure, Engine, is_onion};
 use super::isolation::IsolationTable;
 
 /// Longest the greeting, authentication and request may take together.
@@ -163,9 +163,21 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         return reply(&mut socket, Reply::GeneralFailure).await;
     };
     let isolation = bridge.table.lock().unwrap_or_else(|e| e.into_inner()).token(&user, Instant::now());
-    let started = Instant::now();
-    let opened = engine.connect(&host, port, isolation).await;
-    log_opening(&host, started.elapsed(), opened.is_ok());
+    let first = Instant::now();
+    let mut attempt = 1;
+    let opened = loop {
+        let started = Instant::now();
+        let opened = engine.connect(&host, port, isolation).await;
+        let took = started.elapsed();
+        log_opening(&host, took, opened.is_ok());
+        match opened {
+            Err(failure) if retry_opening(&host, failure, took, first.elapsed(), attempt) => {
+                tokio::time::sleep(ONION_RETRY_PAUSE).await;
+                attempt += 1;
+            }
+            opened => break opened,
+        }
+    };
     match opened {
         Ok(mut tor) => {
             reply(&mut socket, Reply::Succeeded).await?;
@@ -176,6 +188,30 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Most tries of one onion opening (the first one included).
+const ONION_ATTEMPTS: u32 = 4;
+/// A timed out onion opening is tried again only if it failed faster than this. arti cuts an onion opening by itself
+/// on timeouts scaled from the circuit build timeout it learns (`super::engine::CBT_MIN_TIMEOUT_MS` keeps them from
+/// getting tiny): about 2 s for the introduction, about 10 s for the service to reach our rendezvous point. Both are
+/// well before ours (`crate::deadlines::TOR_CONNECT`), and the next try on fresh circuits nearly always opens. A
+/// failure slower than this is a real one: its caller hears it at once.
+const ONION_FAST_FAILURE: Duration = Duration::from_secs(15);
+/// No new try once this long has gone by since the first one (up to 4 tries of about 10 s), far inside `TOR_CONNECT`.
+const ONION_RETRY_WINDOW: Duration = Duration::from_secs(40);
+/// Pause before the next try.
+const ONION_RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+/// Whether a failed opening (try number `attempt`, which took `took`, `since_first` after the first try began) is tried
+/// again: only an onion service that timed out fast. A clearnet timeout means our own network is gone
+/// (`ConnectFailure::NoNetwork`), and the other failures are answers.
+fn retry_opening(host: &str, failure: ConnectFailure, took: Duration, since_first: Duration, attempt: u32) -> bool {
+    is_onion(host)
+        && failure == ConnectFailure::TimedOut
+        && took < ONION_FAST_FAILURE
+        && since_first < ONION_RETRY_WINDOW
+        && attempt < ONION_ATTEMPTS
+}
+
 /// Openings at least this slow are logged (with every failure): what the deadlines through Tor must allow for
 /// (`crate::deadlines`), measured on real use. The fast ones (a circuit already built) are not, to keep the log short.
 const SLOW_OPENING: Duration = Duration::from_secs(2);
@@ -183,7 +219,7 @@ const SLOW_OPENING: Duration = Duration::from_secs(2);
 /// One log line for a slow or failed opening: how long Tor took and whether it was an onion service (its proof of work
 /// falls inside), never the host, the port or the isolation.
 fn log_opening(host: &str, took: Duration, ok: bool) {
-    let kind = if host.to_ascii_lowercase().trim_end_matches('.').ends_with(".onion") { "onion" } else { "clearnet" };
+    let kind = if is_onion(host) { "onion" } else { "clearnet" };
     let ms = took.as_millis();
     if !ok {
         log::warn!("[tor] {kind} connection failed after {ms} ms");
@@ -343,6 +379,8 @@ pub(crate) mod tests {
     pub struct FakeEngine {
         pub connections: Mutex<Vec<(String, u16, IsolationToken)>>,
         pub fail_with: Mutex<Option<ConnectFailure>>,
+        /// Failures given first, one per connection and in order, before `fail_with`.
+        pub fail_first: Mutex<std::collections::VecDeque<ConnectFailure>>,
     }
 
     impl Engine for FakeEngine {
@@ -358,6 +396,9 @@ pub(crate) mod tests {
         ) -> BoxFuture<'a, Result<Box<dyn TorStream>, ConnectFailure>> {
             Box::pin(async move {
                 self.connections.lock().unwrap().push((host.to_owned(), port, isolation));
+                if let Some(failure) = self.fail_first.lock().unwrap().pop_front() {
+                    return Err(failure);
+                }
                 if let Some(failure) = *self.fail_with.lock().unwrap() {
                     return Err(failure);
                 }
@@ -525,6 +566,58 @@ pub(crate) mod tests {
             let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("x.example", 1)).await;
             assert_eq!(reply_code(&answers), code as u8, "{failure:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_onion_that_times_out_fast_is_tried_again_on_the_same_isolation() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.fail_first.lock().unwrap().extend([ConnectFailure::TimedOut, ConnectFailure::TimedOut]);
+        let (port, _server) = bridge(Arc::clone(&engine), true).await;
+        let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("abc.onion", 80)).await;
+        assert_eq!(reply_code(&answers), Reply::Succeeded as u8);
+        let connections = engine.connections.lock().unwrap();
+        assert_eq!(connections.len(), 3);
+        assert!(connections.iter().all(|c| c.0 == "abc.onion" && c.2 == connections[0].2));
+    }
+
+    #[tokio::test]
+    async fn an_onion_that_keeps_timing_out_fails_after_the_last_try() {
+        let engine = Arc::new(FakeEngine::default());
+        *engine.fail_with.lock().unwrap() = Some(ConnectFailure::TimedOut);
+        let (port, _server) = bridge(Arc::clone(&engine), true).await;
+        let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("abc.onion", 80)).await;
+        assert_eq!(reply_code(&answers), Reply::TtlExpired as u8);
+        assert_eq!(engine.connections.lock().unwrap().len(), ONION_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn only_an_onion_timeout_is_tried_again() {
+        for (host, failure) in [
+            ("x.example", ConnectFailure::TimedOut),
+            ("x.example", ConnectFailure::NoNetwork),
+            ("abc.onion", ConnectFailure::Unreachable),
+            ("abc.onion", ConnectFailure::Refused),
+            ("abc.onion", ConnectFailure::NotFound),
+        ] {
+            let engine = Arc::new(FakeEngine::default());
+            engine.fail_first.lock().unwrap().push_back(failure);
+            let (port, _server) = bridge(Arc::clone(&engine), true).await;
+            let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to(host, 80)).await;
+            assert_eq!(reply_code(&answers), Reply::from(failure) as u8, "{host} {failure:?}");
+            assert_eq!(engine.connections.lock().unwrap().len(), 1, "{host} {failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_slow_failure_or_one_late_in_the_window_is_not_tried_again() {
+        let (fast, rendezvous, slow) = (Duration::from_secs(2), Duration::from_secs(10), ONION_FAST_FAILURE);
+        let timed_out = ConnectFailure::TimedOut;
+        assert!(retry_opening("abc.onion", timed_out, fast, Duration::ZERO, 1));
+        assert!(retry_opening("ABC.onion.", timed_out, fast, Duration::ZERO, 1));
+        assert!(retry_opening("abc.onion", timed_out, rendezvous, Duration::from_secs(21), 3));
+        assert!(!retry_opening("abc.onion", timed_out, slow, slow, 1));
+        assert!(!retry_opening("abc.onion", timed_out, fast, ONION_RETRY_WINDOW, 2));
+        assert!(!retry_opening("abc.onion", timed_out, fast, Duration::ZERO, ONION_ATTEMPTS));
     }
 
     #[tokio::test]

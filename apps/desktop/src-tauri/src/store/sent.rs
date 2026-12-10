@@ -6,7 +6,8 @@
 //! the command layer). The body is returned in a `Zeroizing` buffer, wiped on drop.
 //!
 //! Like received mail, messages of an abandoned address are hidden (not deleted): never listed, counted, opened,
-//! changed or deleted. Deleting one is a real `DELETE` (`secure_delete` overwrites the freed pages).
+//! changed or deleted. Deleting one is a real `DELETE` (`secure_delete` overwrites the freed pages); one that was sent
+//! leaves only a tombstone of its Message-ID, so its copies never bring it back (`store::deletions`).
 
 use rusqlite::{Row, params};
 use zeroize::Zeroizing;
@@ -238,6 +239,7 @@ impl LocalStore {
     pub fn mark_sent_with_copy(&self, id: i64, to_addr_key: &Bytes32, queued_at: i64, due_at: i64) -> Result<()> {
         self.write(|tx| {
             set_state(tx, id, SentState::Sent)?;
+            tx.execute("UPDATE sent_messages SET to_addr_key = ?2 WHERE id = ?1", params![id, to_addr_key])?;
             tx.execute(
                 "INSERT INTO sent_copies (sent_id, to_addr_key, queued_at, due_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(sent_id) DO NOTHING",
@@ -247,13 +249,19 @@ impl LocalStore {
         })
     }
 
-    /// Deletes the message from this device for good. Missing or hidden: `NotFound`.
-    pub fn delete_sent(&self, id: i64) -> Result<()> {
-        self.run_found(&format!("DELETE FROM sent_messages WHERE id = ?1 AND {VISIBLE}"), [id])
+    /// Deletes the message from this device for good, and from the server: if it was ever sent it leaves a tombstone
+    /// (it never comes back to «Sent»), and each copy envelope holding it is delete-marked or repacked
+    /// (`store::deletions`). Missing or hidden: `NotFound`. `now` is local Unix seconds; a repack copy queued in a
+    /// mailbox with no batch moment goes at `due_if_first`, which the caller draws with the privacy mode's window.
+    pub fn delete_sent_with(&self, id: i64, now: i64, due_if_first: i64) -> Result<()> {
+        self.write(|tx| match super::deletions::delete_sent_in(tx, id, now, due_if_first)? {
+            true => Ok(()),
+            false => Err(StoreError::NotFound),
+        })
     }
 }
 
-fn set_state(tx: &rusqlite::Transaction<'_>, id: i64, to: SentState) -> Result<()> {
+pub(super) fn set_state(tx: &rusqlite::Transaction<'_>, id: i64, to: SentState) -> Result<()> {
     let sql = format!("SELECT {SUMMARY_COLUMNS} FROM sent_messages WHERE id = ?1 AND {VISIBLE}");
     let current = super::first(tx, &sql, [id], map_summary)?.ok_or(StoreError::NotFound)?;
     if !current.state.can_become(to) {

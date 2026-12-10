@@ -2,7 +2,8 @@
 //! personal data: their `Debug` hides it and they are not `Serialize` (the UI gets its own DTO from the command
 //! layer).
 //!
-//! "Delete" is a mark (`deleted`), not a real deletion; purging is not implemented.
+//! "Delete" is a mark (`deleted`): the row stays as this device's tombstone (the same mail delivered again is
+//! dropped), and the envelope gets a delete mark so the server deletes it too (`store::deletions`).
 
 use std::collections::HashSet;
 
@@ -10,6 +11,7 @@ use rusqlite::{OptionalExtension, Row, params};
 
 use super::{Bytes32, LocalStore, Result, SkipReason, StoreError, first};
 use crate::mail::e2e::SenderProblem;
+use crate::mail::read_marks::mark_set_now;
 
 /// Fields filled in by the MIME parser (another module). All optional.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -224,23 +226,37 @@ impl LocalStore {
 
     /// Applies the same flags to several messages in one transaction, all or none. If any is missing (or belongs to
     /// an abandoned address), `NotFound` and nothing changes. Repeated ids are fine. Like [`Self::set_flags`], each
-    /// read state that changes waits to reach the server.
+    /// read state that changes waits to reach the server. A mail wiped once the server deleted it stays deleted.
     pub fn set_flags_many(&self, ids: &[i64], f: &MessageFlags) -> Result<()> {
         self.write(|tx| {
             let mut update = tx.prepare_cached(SET_FLAGS)?;
-            let mut was_read = tx.prepare_cached("SELECT is_read FROM messages WHERE id = ?1")?;
+            let mut before = tx.prepare_cached(
+                "SELECT is_read, deleted, addr_key, server_id, deleted = 1 AND length(raw) = 0
+                 FROM messages WHERE id = ?1",
+            )?;
             for id in ids {
-                let before: Option<bool> = match f.is_read {
-                    Some(_) => was_read.query_row([id], |r| r.get(0)).optional()?,
-                    None => None,
-                };
-                if update.execute(params![id, f.is_read, f.starred, f.archived, f.deleted])? == 0 {
+                let was: Option<(bool, bool, Bytes32, String, bool)> = before
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                    .optional()?;
+                // A row wiped after the server deleted it stays deleted: an undelete is skipped, it has nothing left.
+                let wiped = was.as_ref().is_some_and(|was| was.4);
+                let deleted = f.deleted.filter(|&deleted| deleted || !wiped);
+                if update.execute(params![id, f.is_read, f.starred, f.archived, deleted])? == 0 {
                     return Err(StoreError::NotFound);
                 }
-                if let (Some(now), Some(before)) = (f.is_read, before)
-                    && now != before
+                let Some((was_read, was_deleted, addr_key, server_id, _)) = was else { continue };
+                if let Some(now) = f.is_read
+                    && now != was_read
                 {
                     super::read_marks::queue_read_mark(tx, *id, now)?;
+                }
+                // Deleted: the server deletes it too (and is not told it was read first); undeleted before that: not.
+                match deleted {
+                    Some(true) if !was_deleted => {
+                        super::deletions::queue_delete_mark(tx, &addr_key, &server_id, mark_set_now())?;
+                    }
+                    Some(false) if was_deleted => super::deletions::unqueue_delete_mark(tx, &addr_key, &server_id)?,
+                    _ => {}
                 }
             }
             Ok(())
