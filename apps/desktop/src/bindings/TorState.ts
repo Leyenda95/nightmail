@@ -3,4 +3,4 @@
 /**
  * Where Tor is.
  */
-export type TorState = { "state": "connecting", percent: number, problem: string | null, } | { "state": "ready" } | { "state": "failed", error: string, retryInSecs: number, } | { "state": "stopped" };
+export type TorState = { "state": "connecting", percent: number, problem: string | null, } | { "state": "ready" } | { "state": "failed", error: string, retryInSecs: number, } | { "state": "stopped" } | { "state": "unavailable", error: string, };

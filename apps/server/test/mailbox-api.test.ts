@@ -471,7 +471,7 @@ test('an internal failure answers 500 with a fixed body, the detail does not lea
       ...deps,
       store: {
         list: () => { throw new Error('disk on fire: /secreto'); }, get: () => undefined, envelopeSize: () => undefined,
-        deliver: () => {}, hasRoomFor: () => true,
+        deliver: () => {}, hasRoomFor: () => true, setRead: () => 0,
       },
     }),
   });
@@ -620,4 +620,68 @@ test('a request chained after another on the same connection (pipelining) is nei
   }
   await new Promise((resolve) => setTimeout(resolve, 300)); // past the deadline of any response
   assert.equal((await call(api, bigPath, signed(juan, bigPath))).status, 200, 'the slot is still free');
+});
+
+const flagsPath = (address: TestAddress, query: string) => `/v1/box/${address.entry.addrKey}/flags?${query}`;
+
+test('parseRoute: read marks, written exactly like this, at most 60 ids and none twice', () => {
+  const key = 'ab'.repeat(32);
+  const [a, b, c] = ['0a'.repeat(16), '0b'.repeat(16), '0c'.repeat(16)];
+  const flags = (query: string) => parseRoute(`/v1/box/${key}/flags?${query}`);
+  assert.deepEqual(flags(`read=${a}${b}`), { kind: 'flags', addrKey: key, read: [a, b], unread: [] });
+  assert.deepEqual(flags(`unread=${c}`), { kind: 'flags', addrKey: key, read: [], unread: [c] });
+  assert.deepEqual(flags(`read=${a}&unread=${b}${c}`), { kind: 'flags', addrKey: key, read: [a], unread: [b, c] });
+  const sixty = Array.from({ length: 60 }, (_, i) => i.toString(16).padStart(32, '0'));
+  assert.equal(flags(`read=${sixty.slice(0, 30).join('')}&unread=${sixty.slice(30).join('')}`)?.kind, 'flags');
+  const notRoutes = [
+    `/v1/box/${key}/flags`, `/v1/box/${key}/flags?`, `/v1/box/${key}/flags?read=`, `/v1/box/${key}/flags?read=${a}&unread=`,
+    `/v1/box/${key}/flags?unread=${a}&read=${b}`, `/v1/box/${key}/flags?read=${a}&read=${b}`, `/v1/box/${key}/flags?read=${a}0`,
+    `/v1/box/${key}/flags?read=${a.toUpperCase()}`, `/v1/box/${key}/flags?read=${a}&x=1`, `/v1/box/${key}/flags/?read=${a}`,
+    `/v1/box/${key}/flags?read=${a}${a}`, `/v1/box/${key}/flags?read=${a}&unread=${a}`,
+    `/v1/box/${key}/flags?read=${sixty.join('')}${'ff'.repeat(16)}`,
+  ];
+  for (const url of notRoutes) assert.equal(parseRoute(url), undefined, url);
+});
+
+test('POST flags: the owner marks its messages read or unread and the listing then says so; nobody else can', async () => {
+  const juan = mailbox('juan.perez');
+  const ana = mailbox('ana.garcia');
+  const api = await apiWith([juan, ana]);
+  deliver(api, juan, 'uno');
+  deliver(api, juan, 'dos');
+  deliver(api, ana, 'de ana');
+  const [first, second] = api.store.list(juan.addrKey, 0, 10).messages.map((m) => m.id);
+  const [anas] = api.store.list(ana.addrKey, 0, 10).messages.map((m) => m.id);
+  const post = (address: TestAddress, path: string, signer = address) =>
+    call(api, path, signed(signer, path, { method: 'POST' }), 'POST');
+
+  const path = flagsPath(juan, `read=${first}${anas}&unread=${second}`);
+  const saved = await post(juan, path);
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.json(), { status: 'saved' });
+  assert.equal(saved.headers['cache-control'], 'no-store');
+  const list = (await call(api, listPath(juan), signed(juan, listPath(juan)))).json();
+  assert.deepEqual(list.messages.map((m: any) => m.read), [true, false]);
+  assert.equal(api.store.list(ana.addrKey, 0, 10).messages[0]!.read, undefined, 'an id of another box is ignored');
+
+  const other = flagsPath(juan, `unread=${first}`);
+  assertUnauthorized(await call(api, other, {}, 'POST'), 'unsigned');
+  assertUnauthorized(await post(juan, other, ana), 'signed by another address');
+  assertUnauthorized(await call(api, other, signed(juan, other), 'POST'), 'the signature names the method');
+  assert.equal(api.store.list(juan.addrKey, 0, 10).messages[0]!.read, true, 'none of them changed anything');
+  for (const method of ['GET', 'PUT', 'DELETE']) {
+    const answer = await call(api, other, signed(juan, other, { method }), method);
+    assert.equal(answer.status, 405, method);
+    assert.equal(answer.headers.allow, 'POST');
+  }
+});
+
+test('POST flags counts against the per-address limit', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], { limits: { perAddress: { limit: 1, windowMs: 60_000 } } });
+  deliver(api, juan, 'uno');
+  const [id] = api.store.list(juan.addrKey, 0, 10).messages.map((m) => m.id);
+  const path = flagsPath(juan, `read=${id}`);
+  assert.equal((await call(api, path, signed(juan, path, { method: 'POST' }), 'POST')).status, 200);
+  assert.equal((await call(api, path, signed(juan, path, { method: 'POST' }), 'POST')).status, 429);
 });

@@ -8,7 +8,9 @@
 # up elsewhere, README "Watch and backups"). Neither are the onion service keys (exported once, README step 5): only
 # the three .onion addresses and the SHA-256 of each key. Once tor has been deployed (its container exists, or an
 # earlier backup has the onion folder), a missing onion volume or service is an ERROR, and so is a key whose hash
-# differs from the previous backup's (the copy is kept: the next day compares against it).
+# differs from the previous backup's. The copy is kept, and so are the hashes it should have had (in
+# onion-keys-expected.sha256 in the backup folder): every later day is an ERROR as well, until the keys are back (README
+# W8) or that file is deleted (the new keys were wanted).
 #
 # Result: <backup folder>\<yyyy-MM-dd>\ with server\<registry>.sqlite, operator\issuer.sqlite (both from the snapshots), operator\
 # payer-issues.json, operator\contracts.json, onion\<correo|emisor|direcciones>\hostname, onion\secret-keys.sha256 and
@@ -86,8 +88,12 @@ try {
   $previousKeys = $null
   if ($previous) {
     $file = Join-Path $previous.FullName 'onion\secret-keys.sha256'
-    if (Test-Path -LiteralPath $file) { $previousKeys = (Get-Content -LiteralPath $file -Raw).Trim() }
+    if (Test-Path -LiteralPath $file) { $previousKeys = Read-KeyHashes $file }
   }
+  # The hashes the keys should have, kept since a day they differed ($OnionKeysExpectedFile, common.ps1).
+  $expectedFile = Join-Path $Destination $OnionKeysExpectedFile
+  $expectedKeys = $null
+  if (Test-Path -LiteralPath $expectedFile) { $expectedKeys = Read-KeyHashes $expectedFile }
   # The onion volume exists once tor has started. Before tor is deployed (an update that added it, not started yet)
   # its absence is only noted; afterwards it is an error.
   $onionMount = @()
@@ -97,7 +103,7 @@ try {
     $onionMount = @('-v', "${OnionVolume}:/onion:ro"); $onionRoot = '/onion'
   } else {
     $t = Invoke-Native -Exe $docker -Arguments @('container', 'inspect', $TorContainer) -TimeoutSec 60
-    if ($t.Code -eq 0 -or $null -ne $previousKeys) {
+    if ($t.Code -eq 0 -or $null -ne $previousKeys -or $null -ne $expectedKeys) {
       throw "the onion volume $OnionVolume is missing although tor has been deployed: the .onion keys may be lost (README W8)"
     }
   }
@@ -125,15 +131,22 @@ try {
   $ageHours = [int]((Get-Date).ToUniversalTime() - $oldest).TotalHours
   $text = "$day files=$($result.files.Count) snapshot-age=${ageHours}h"
   if ($result.notes.Count -gt 0) { $text += " notes=$($result.notes -join '; ')" }
-  # Onion keys that changed since the previous copy: lost and recreated by tor, or restored from another export. The
-  # copy stays (tomorrow compares against it), but the day is an ERROR so that the watch shows it once.
+  # Onion keys that differ from the ones the .onion addresses had: lost and recreated by tor, or restored from another
+  # export. The copy stays, and the hashes they should have are kept, so that the day is an ERROR (and the watch
+  # alerts) for as long as it lasts, not only once. Once they match again, the kept hashes go.
   $keysFile = Join-Path $final 'onion\secret-keys.sha256'
-  if ($null -ne $previousKeys -and (Test-Path -LiteralPath $keysFile) -and (Get-Content -LiteralPath $keysFile -Raw).Trim() -ne $previousKeys) {
-    $message = "${text}: the onion keys differ from the backup of $($previous.Name). If they were not restored on purpose (README W8), the .onion addresses changed and the app no longer reaches them."
+  $todayKeys = $null
+  if (Test-Path -LiteralPath $keysFile) { $todayKeys = Read-KeyHashes $keysFile }
+  $check = Get-OnionKeyCheck $todayKeys $expectedKeys $previousKeys
+  if ($check.Changed) {
+    if ($null -eq $expectedKeys) { Set-Content -LiteralPath $expectedFile -Value $check.Reference -Encoding ASCII }
+    $since = if ($null -ne $expectedKeys) { "the ones kept in $OnionKeysExpectedFile" } else { "the backup of $($previous.Name)" }
+    $message = "${text}: the onion keys differ from $since. If they were not restored on purpose (README W8), the .onion addresses changed and the app no longer reaches them. This repeats every day until the keys are back. If the new keys are wanted, accept them on purpose with watch\aceptar-llaves-onion.ps1 (README W8)."
     Write-BackupLog 'ERROR' $message
     [Console]::Error.WriteLine("Backup done with an error: $message")
     exit 1
   }
+  if ($null -ne $expectedKeys -and $null -ne $todayKeys) { Remove-Item -LiteralPath $expectedFile -Force }
   if ($ageHours -gt $SnapshotMaxAgeHours) { Write-BackupLog 'STALE' $text } else { Write-BackupLog 'OK' $text }
   Write-Output "Backup done: $final ($text)"
 } catch {

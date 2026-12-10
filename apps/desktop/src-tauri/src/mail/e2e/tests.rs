@@ -453,3 +453,87 @@ fn errors_and_debug_reveal_no_content() {
     let debug = format!("{:?}", data.received(None));
     assert!(!debug.contains(&data.subject) && !debug.contains("Hola"), "{debug}");
 }
+
+// ---------- Sent copies (`sent-copy.json`, README §4.7) ----------
+
+#[test]
+fn sent_copy_constants_match() {
+    let c = &load("sent-copy.json")["constants"];
+    assert_eq!(text(&c["magic"]).as_bytes(), MAGIC);
+    assert_eq!(number(&c["mark"]), usize::from(SENT_COPY));
+    assert_eq!(text(&c["signatureDomain"]).as_bytes(), SENT_COPY_SIGNATURE_DOMAIN);
+    assert_eq!(number(&c["overhead"]), SENT_COPY_OVERHEAD);
+    assert_eq!(number(&c["maxLength"]), MAX_SENT_COPY_LENGTH);
+    const { assert!(MAX_SENT_COPY_LENGTH <= crate::crypto::MAX_PLAINTEXT_LENGTH, "the largest copy fits an envelope") };
+}
+
+#[test]
+fn sent_copy_vectors_are_reproduced_and_open_at_their_own_address() {
+    let vectors = load("sent-copy.json");
+    let sender = &vectors["sender"];
+    let (seed, auth_public) = (array(&sender["authSecretKey"]), array(&sender["authPublicKey"]));
+    let (enc_secret, enc_public) = (array(&sender["encSecretKey"]), array(&sender["encPublicKey"]));
+    let valid = items(&vectors["valid"]);
+    assert!(valid.iter().any(|v| number(&v["plaintextLength"]) == MAX_SENT_COPY_LENGTH));
+    for v in valid {
+        let name = text(&v["name"]);
+        let data = MailData::from_json(&v["mail"]).unwrap();
+        let plaintext = sign_sent_copy(&seed, &data.mail()).unwrap();
+        assert_eq!(plaintext.len(), number(&v["plaintextLength"]), "{name}");
+        assert_eq!(Sha256::digest(&plaintext).to_vec(), bytes(&v["plaintextSha256"]), "{name}");
+        if let Some(expected) = v.get("plaintext") {
+            assert_eq!(plaintext.as_slice(), bytes(expected), "{name}");
+        }
+        let envelope =
+            seal_envelope_for_vectors(&enc_public, &plaintext, &array(&v["ephemeralSecretKey"]), &array(&v["nonce"]))
+                .unwrap();
+        assert_eq!(envelope.len(), number(&v["envelopeLength"]), "{name}");
+        assert_eq!(Sha256::digest(&envelope).to_vec(), bytes(&v["envelopeSha256"]), "{name}: envelope");
+        // Opened from TypeScript's own bytes when they are stored.
+        let stored = v.get("envelope").map_or(envelope, bytes);
+        let opened = open_envelope(&enc_secret, &stored).unwrap();
+        assert!(is_sent_copy(&opened) && is_e2e_mail(&opened), "{name}");
+        let copy = open_sent_copy(&opened, &array(&v["me"]), &auth_public).unwrap();
+        assert!(copy == data.received(None), "{name}: fields");
+        // A reader of mail alone takes it for a mail of an unknown version.
+        assert_eq!(declared_sender(&opened).err(), Some(MailOpenError::Invalid), "{name}");
+    }
+}
+
+#[test]
+fn forged_and_invalid_sent_copies_are_refused_as_such() {
+    let vectors = load("sent-copy.json");
+    let auth_public = array(&vectors["sender"]["authPublicKey"]);
+    let forged = items(&vectors["forged"]);
+    assert!(forged.len() >= 8);
+    for v in forged {
+        let result = open_sent_copy(&bytes(&v["plaintext"]), &array(&v["me"]), &auth_public);
+        assert_eq!(result.err(), Some(SentCopyError::Forged), "{}", text(&v["name"]));
+    }
+    let me = array(&vectors["sender"]["addrKey"]);
+    let invalid = items(&vectors["invalid"]);
+    assert!(invalid.len() >= 10);
+    for v in invalid {
+        let result = open_sent_copy(&bytes(&v["plaintext"]), &me, &auth_public);
+        assert_eq!(result.err(), Some(SentCopyError::Invalid), "{}", text(&v["name"]));
+    }
+}
+
+#[test]
+fn a_sealed_sent_copy_opens_with_our_own_keys_only() {
+    let vectors = load("sent-copy.json");
+    let sender = &vectors["sender"];
+    let (seed, auth_public) = (array(&sender["authSecretKey"]), array(&sender["authPublicKey"]));
+    let (enc_secret, enc_public) = (array(&sender["encSecretKey"]), array(&sender["encPublicKey"]));
+    let data = MailData::from_json(&items(&vectors["valid"])[0]["mail"]).unwrap();
+    let seal = || seal_sent_copy(&seed, &enc_public, &data.mail()).unwrap();
+    let (a, b) = (seal(), seal());
+    assert_ne!(a, b, "fresh randomness");
+    let opened = open_envelope(&enc_secret, &a).unwrap();
+    assert!(open_sent_copy(&opened, &data.sender.0, &auth_public).unwrap() == data.received(None));
+    let other_key = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    assert_eq!(open_sent_copy(&opened, &data.sender.0, &other_key).err(), Some(SentCopyError::Forged));
+    assert_eq!(seal_sent_copy(&seed, &[0; 32], &data.mail()).err(), Some(MailBuildError::RecipientKey));
+    assert!(!is_sent_copy(&sign_mail(&seed, &data.mail()).unwrap()));
+    assert_eq!(SentCopyError::Forged.to_string(), "forged sent copy");
+}

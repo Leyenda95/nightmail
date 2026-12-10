@@ -179,11 +179,81 @@ try {
   Remove-Item -Recurse -Force $tmp
 }
 
+# ---- backup.ps1: the onion key check stays an ERROR while the keys differ, not only the first day ----
+$k = Get-OnionKeyCheck 'aaa  correo' $null $null
+Check 'onion keys: first copy, nothing to compare' (-not $k.Changed)
+$k = Get-OnionKeyCheck 'aaa  correo' $null 'aaa  correo'
+Check 'onion keys: same as yesterday' (-not $k.Changed)
+$k = Get-OnionKeyCheck 'bbb  correo' $null 'aaa  correo'
+Check 'onion keys: changed today, yesterday is the reference' ($k.Changed -and $k.Reference -eq 'aaa  correo')
+# The next day: yesterday's copy has the new keys, but the kept reference still has the old ones.
+$k = Get-OnionKeyCheck 'bbb  correo' 'aaa  correo' 'bbb  correo'
+Check 'onion keys: still an error the next day' ($k.Changed -and $k.Reference -eq 'aaa  correo')
+$k = Get-OnionKeyCheck 'aaa  correo' 'aaa  correo' 'bbb  correo'
+Check 'onion keys: restored (W8), no error' (-not $k.Changed)
+$k = Get-OnionKeyCheck $null 'aaa  correo' 'aaa  correo'
+Check 'onion keys: no onion folder today is not this check' (-not $k.Changed)
+
+# An empty or blank hash file reads as no hashes, without an error.
+$hashTmp = Join-Path ([IO.Path]::GetTempPath()) ("nm-keys-" + [Guid]::NewGuid())
+try {
+  New-Item -ItemType File -Path $hashTmp | Out-Null
+  Check 'onion keys: empty file is no hashes' ($null -eq (Read-KeyHashes $hashTmp))
+  Set-Content -LiteralPath $hashTmp -Value "  " -Encoding ASCII
+  Check 'onion keys: blank file is no hashes' ($null -eq (Read-KeyHashes $hashTmp))
+  Set-Content -LiteralPath $hashTmp -Value "aaa  correo" -Encoding ASCII
+  Check 'onion keys: file read and trimmed' ((Read-KeyHashes $hashTmp) -eq 'aaa  correo')
+} finally {
+  Remove-Item -LiteralPath $hashTmp -Force -ErrorAction SilentlyContinue
+}
+
+# ---- aceptar-llaves-onion.ps1: addresses and fingerprints it shows ----
+$bk = Join-Path ([IO.Path]::GetTempPath()) ("nm-bk-" + [Guid]::NewGuid())
+try {
+  foreach ($case in @(@('2026-12-08', 'aaa1111111111111111  correo', 'old.onion'), @('2026-12-09', 'bbb2222222222222222  correo', 'new.onion'))) {
+    $dir = Join-Path $bk "$($case[0])\onion\correo"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Set-Content -LiteralPath (Join-Path $dir 'hostname') -Value $case[2] -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $bk "$($case[0])\onion\secret-keys.sha256") -Value $case[1] -Encoding ASCII
+  }
+  Check 'accept: old addresses found by their hashes' ((Get-OnionAddressesOf $bk 'aaa1111111111111111  correo')['correo'] -eq 'old.onion')
+  Check 'accept: new addresses found by their hashes' ((Get-OnionAddressesOf $bk 'bbb2222222222222222  correo')['correo'] -eq 'new.onion')
+  Check 'accept: no copy has those hashes' ($null -eq (Get-OnionAddressesOf $bk 'ccc  correo'))
+  Check 'accept: fingerprint is the first 16 characters' ((Get-KeyFingerprints 'aaa1111111111111111  correo')['correo'] -eq 'aaa1111111111111')
+
+  # Invoke-AcceptOnionKeys (the script's logic): the s/n answer is injected.
+  $expFile = Join-Path $bk $OnionKeysExpectedFile
+  $logFile = Join-Path $bk 'backup.log'
+  Set-Content -LiteralPath $expFile -Value 'aaa1111111111111111  correo' -Encoding ASCII
+  $r = Invoke-AcceptOnionKeys $bk { 'n' } 6>$null
+  Check 'accept: n changes nothing' ($r -eq 'declined' -and (Read-KeyHashes $expFile) -eq 'aaa1111111111111111  correo' -and -not (Test-Path -LiteralPath $logFile))
+  $r = Invoke-AcceptOnionKeys $bk { '' } 6>$null
+  Check 'accept: an empty answer is no' ($r -eq 'declined' -and (Read-KeyHashes $expFile) -eq 'aaa1111111111111111  correo')
+  $r = Invoke-AcceptOnionKeys $bk { 's' } 6>$null
+  Check 'accept: s rewrites the expected file' ($r -eq 'accepted' -and (Read-KeyHashes $expFile) -eq 'bbb2222222222222222  correo')
+  Check 'accept: s logs ACEPTADAS' ((Test-Path -LiteralPath $logFile) -and ((Get-Content -LiteralPath $logFile -Raw) -match ' ACEPTADAS '))
+  $k = Get-OnionKeyCheck (Read-KeyHashes (Join-Path $bk '2026-12-09\onion\secret-keys.sha256')) (Read-KeyHashes $expFile) 'aaa1111111111111111  correo'
+  Check 'accept: after accepting, the next backup check is not changed' (-not $k.Changed)
+  $before = Get-Content -LiteralPath $expFile -Raw
+  $r = Invoke-AcceptOnionKeys $bk { throw 'must not ask' } 6>$null
+  Check 'accept: already equal exits without changes' ($r -eq 'equal' -and (Get-Content -LiteralPath $expFile -Raw) -eq $before)
+  Remove-Item -LiteralPath $expFile
+  $r = Invoke-AcceptOnionKeys $bk { throw 'must not ask' } 6>$null
+  Check 'accept: no expected file, nothing to accept' ($r -eq 'nothing')
+  $threw = $false
+  try { Invoke-AcceptOnionKeys (Join-Path $bk 'no-existe') { 's' } 6>$null | Out-Null } catch { $threw = $_.Exception.Message -match 'no existe' }
+  Check 'accept: a missing backup folder throws a clear error' $threw
+} finally {
+  Remove-Item -Recurse -Force $bk -ErrorAction SilentlyContinue
+}
+
 # ---- Text style: formal Spanish, never ';', '//' or the long dash ----
 $texts = @($all | ForEach-Object Text) + @(
   (New-Alert 'x' 'La vigilancia de NightMail está en pausa porque existe el archivo PAUSA. Bórrelo cuando vuelva a arrancar el servidor.').Text)
 $watchSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\watch.ps1') -Raw -Encoding UTF8
 foreach ($m in [regex]::Matches($watchSource, "New-Alert\s+\S+\s+(['`"])(.*?)\1")) { $texts += $m.Groups[2].Value }
+$commonSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\common.ps1') -Raw -Encoding UTF8
+foreach ($m in [regex]::Matches($commonSource, "Write-Host\s+'([^']*)'")) { $texts += $m.Groups[1].Value }
 $bad = @($texts | Where-Object { $_ -match ';|//|—' })
 Check "alert texts without ; // or long dash ($($bad -join ' | '))" ($bad.Count -eq 0)
 Check 'alert texts found' ($texts.Count -gt 30)

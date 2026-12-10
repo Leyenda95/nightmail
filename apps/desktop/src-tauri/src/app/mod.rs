@@ -28,12 +28,14 @@ use tokio::task::JoinHandle;
 
 use crate::fsutil;
 use crate::keys::{self, KeyManager};
-use crate::mail::client::{ClientConfig, MailboxClient};
+use crate::mail::client::{ClientConfig, MailError, MailboxClient, local_now};
 use crate::mail::directory::DirectoryError;
 use crate::mail::inbox::{BoxFuture, SenderAnswer, SenderDirectory};
 use crate::mail::parser::{Breaker, parse_once};
+use crate::mail::read_marks::{ReadMarksTimer, mark_now};
 use crate::mail::schedule;
-use crate::mail::send::Outbox;
+use crate::mail::send::{CopyDelivery, Outbox, OutboxError};
+use crate::mail::sent_copies::{self, CopyClock};
 use crate::mail::sync::{MailSync, SyncTarget};
 use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
 use crate::orchestrator::ports::SystemEnv;
@@ -86,7 +88,7 @@ const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 /// Deadline for asking the mail server's time when a profile is restored ([`App::restore_time`]). Through Tor, with
 /// room for Tor to finish connecting and for a first contact with the onion service (up to ~20 s seen).
-const RESTORE_TIME_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const RESTORE_TIME_WAIT: std::time::Duration = crate::deadlines::RESTORE_TIME_WAIT;
 /// `meta` mark: the seed was restored and `recover` has not yet completed successfully.
 const RECOVERY_PENDING: &str = "app.recovery-pending";
 
@@ -107,7 +109,7 @@ const FAUCET_AMOUNT: &str = "1000";
 /// Messages per `set_flags_many` call: what fits in one list page (`MAX_PAGE`), the most the UI can have selected.
 pub const MAX_BULK_IDS: usize = MAX_PAGE as usize;
 /// Deadline for each NightMail server check ([`App::server_health`]).
-const SERVER_PING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const SERVER_PING_WAIT: std::time::Duration = crate::deadlines::SERVER_PING_WAIT;
 /// Paths requested to see whether each part of the server answers (a data-free `GET` to an existing route).
 const MAIL_API_PING: &str = "/v1/time";
 const RELAYER_PING: &str = "/v1/relay";
@@ -173,6 +175,24 @@ impl Drop for OpGuard<'_> {
     }
 }
 
+/// A lock's read marks and sent copies still going up ([`Session::behind_lock`]), counted from the moment it is made
+/// until dropped (also when its task is aborted). Not an operation: it never makes the session busy (deleting the
+/// profile) nor keeps a profile switch or an exit waiting; only a lock that is left alone waits for it before closing.
+struct LockMarks(Arc<Session>);
+
+impl LockMarks {
+    fn new(session: &Arc<Session>) -> Self {
+        session.marks_at_lock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(session))
+    }
+}
+
+impl Drop for LockMarks {
+    fn drop(&mut self) {
+        self.0.marks_at_lock.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// What a session task does when the user locks ([`Session::start_closing`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OnLock {
@@ -229,6 +249,13 @@ pub struct Session {
     server_wake: Notify,
     /// The confirm loop is alive ([`confirm`]).
     confirming: std::sync::atomic::AtomicBool,
+    /// Lock read-mark and sent-copy tasks alive ([`LockMarks`]): a lock left alone waits for them before closing.
+    marks_at_lock: std::sync::atomic::AtomicUsize,
+    /// The server answered that it does not know read marks: none more is sent until an unlock ([`Session::revive`])
+    /// or a new session. For every mailbox at once, rightly: they all use the same server, and only one without the
+    /// route answers `404` (a mailbox it does not know yet, such as one just created, gets `401`), so the others
+    /// would only get the same answer.
+    marks_refused: std::sync::atomic::AtomicBool,
 }
 
 /// `resume` loop state: whether it is alive, whether someone asked for another turn right now (`resume_now`), and
@@ -387,10 +414,7 @@ impl App {
     /// before that (or before [`App::discard_seed_draft`]) it answers the same words and `id`, so a screen that asks
     /// twice can never show words other than the ones that will be saved.
     pub async fn draft_seed(&self) -> Result<SeedDraft> {
-        let _slot = self.unlocked_slot().await?;
-        if self.has_seed_file() {
-            return Err(AppError::Core(CoreError::SeedExists));
-        }
+        let _slot = self.new_seed_slot(|| self.seed_exists()).await?;
         let mut held = self.draft();
         let (id, draft) = held.get_or_insert_with(|| {
             let id = self.draft_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
@@ -406,7 +430,8 @@ impl App {
     /// so the same words can be saved on the next try. Once saved the draft is dropped: the words live on only in
     /// `seed.v1`, encrypted. The session may fail to open afterwards: the seed is saved and the app stays locked.
     pub async fn create_seed(&self, draft: u32, password: Secret) -> Result<()> {
-        let mut slot = self.unlocked_slot().await?;
+        let other = || self.draft().as_ref().is_none_or(|(id, _)| *id != draft).then_some(CoreError::NotFound);
+        let mut slot = self.new_seed_slot(other).await?;
         let chosen = match &*self.draft() {
             Some((id, held)) if *id == draft => held.duplicate(),
             _ => return Err(AppError::Core(CoreError::NotFound)),
@@ -440,6 +465,10 @@ impl App {
 
     fn has_seed_file(&self) -> bool {
         self.config.seed_dir().join(keys::SEED_FILE_NAME).exists()
+    }
+
+    fn seed_exists(&self) -> Option<CoreError> {
+        self.has_seed_file().then_some(CoreError::SeedExists)
     }
 
     /// Opens the seed with the password and resumes unfinished work (or the restore) in the background.
@@ -485,7 +514,7 @@ impl App {
     /// other actions that need the contract, before anything is written. Otherwise the "restore pending" mark would
     /// stay in the database of `networks/<network>/none`, which the profile leaves once the contract is published.
     pub async fn restore_seed(&self, phrase: Secret, password: Secret) -> Result<()> {
-        let mut slot = self.unlocked_slot().await?;
+        let mut slot = self.new_seed_slot(|| self.seed_exists()).await?;
         if self.config.contract.is_none() {
             return Err(AppError::Orch(OrchError::ServerUnreachable));
         }
@@ -545,6 +574,7 @@ impl App {
             let (count, names) = (running.len(), running.join(", "));
             log::info!("[app] locked, {count} still running ({names}): the session closes when they end");
         }
+        session.behind_lock();
         let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(session.wind_down(started, opened));
         Ok(())
@@ -560,9 +590,11 @@ impl App {
     }
 
     /// Is a session locked a moment ago still finishing what it was doing? Opening another profile then leaves this one
-    /// finishing in the background (`commands::Parked`) instead of closing it.
+    /// finishing in the background (`commands::Parked`) instead of closing it. A session that only has read marks left
+    /// to send ([`LockMarks`]) is not: it closes at once like at exit, its marks stay for the next opening and its keys
+    /// leave memory.
     pub fn previous_closing(&self) -> bool {
-        self.closing_session().is_some()
+        self.closing_session().is_some_and(|s| s.user_work_running())
     }
 
     /// Is the app exiting, or this profile closing for good? Then nothing opens any more.
@@ -588,9 +620,8 @@ impl App {
     /// An operation or payment in flight, in the open session or in one still closing after a lock? Then deleting the
     /// open profile answers `sessionBusy`. Non-blocking: during an unlock in progress, only the closing one counts.
     pub fn session_busy(&self) -> bool {
-        let busy = |s: &Session| !lock_usage(&s.usage).active.is_empty() || s.wallet_busy();
-        let open = self.session.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(|s| busy(s)));
-        open || self.closing_session().is_some_and(|s| busy(&s))
+        let open = self.session.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(|s| s.user_work_running()));
+        open || self.closing_session().is_some_and(|s| s.user_work_running())
     }
 
     /// What keeps the wallet busy (a payment or a sync), if anything: in the open session, or in one still closing
@@ -707,6 +738,27 @@ impl App {
         }
     }
 
+    /// [`App::unlocked_slot`] to create or restore a profile, unless `refused` (checked with the slot held, before any
+    /// wait) says why not. A session still closing after a lock belongs to a profile that has its seed, so creating or
+    /// restoring is refused at once instead of after its lock's read marks and copies have gone, minutes later,
+    /// and those are left alone.
+    async fn new_seed_slot(
+        &self,
+        refused: impl Fn() -> Option<CoreError>,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Arc<Session>>>> {
+        loop {
+            let slot = self.empty_slot().await?;
+            if let Some(error) = refused() {
+                return Err(AppError::Core(error));
+            }
+            if self.closing_session().is_none() {
+                return Ok(slot);
+            }
+            drop(slot);
+            self.wait_closed().await;
+        }
+    }
+
     /// The empty session slot, held, without waiting for a closing session: `AlreadyUnlocked` if a session is open,
     /// `NotUnlocked` once the app is exiting or the profile closing for good ([`App::close_for_good`]).
     async fn empty_slot(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Arc<Session>>>> {
@@ -765,7 +817,8 @@ impl App {
             outbox: Outbox::new(
                 MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), ClientConfig::default()),
                 Arc::clone(&store),
-            ),
+            )
+            .with_copies(self.config.sent_copies),
             store,
             config: Arc::clone(&self.config),
             sidecar: Arc::clone(&self.sidecar),
@@ -788,6 +841,8 @@ impl App {
             resume_wake: Notify::new(),
             server_wake: Notify::new(),
             confirming: Default::default(),
+            marks_at_lock: Default::default(),
+            marks_refused: Default::default(),
         });
         let sink = Arc::clone(&session.sink);
         session.spawn_kept(async move {
@@ -815,15 +870,15 @@ impl SenderDirectory for SessionSenders<'_> {
     }
 }
 
-/// The mail loop: each address fetched at its own random moment, one by one ([`schedule::poll`]), until a lock. The
-/// loop starts with the session and again at each unlock, so both spread the first fetches ([`schedule`]). A lock
-/// ends it and cuts the fetch in progress ([`Session::start_closing`]).
+/// The mail loop: each address fetched at its own random moment, one by one unless one is stuck ([`schedule::poll`]),
+/// until a lock. The loop starts with the session and again at each unlock, so both spread the first fetches
+/// ([`schedule`]). A lock ends it and cuts the fetches in progress ([`Session::start_closing`]).
 async fn sync_loop(session: Arc<Session>) {
     // A loop left over from before a lock ends once the session comes back with a loop of its own.
     let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
     #[cfg(test)]
     let _counted = MailLoopCount::new(&session);
-    let mailboxes = SessionMailboxes { session: &session, opened };
+    let mailboxes = SessionMailboxes::new(&session, opened);
     let signals = schedule::Signals { wake: &session.wake, refresh: &session.refresh, stop: session.stop.subscribe() };
     schedule::poll(&mailboxes, session.config.polling, signals, || mailboxes.live()).await;
 }
@@ -852,11 +907,46 @@ struct SessionMailboxes<'s> {
     session: &'s Session,
     /// The session's count of comebacks when the loop started (see [`sync_loop`]).
     opened: u64,
+    /// When each mailbox's read marks go up, for this loop: a new one at each opening and unlock.
+    marks: ReadMarksTimer,
 }
 
-impl SessionMailboxes<'_> {
+impl<'s> SessionMailboxes<'s> {
+    fn new(session: &'s Session, opened: u64) -> Self {
+        Self { session, opened, marks: ReadMarksTimer::new(session.config.read_marks) }
+    }
+
     fn live(&self) -> bool {
         !*self.session.stop.borrow() && self.session.opened.load(std::sync::atomic::Ordering::SeqCst) == self.opened
+    }
+
+    /// Right after a fetch of `target`: its read marks go up too if their moment has come ([`ReadMarksTimer`]), in the
+    /// same turn and on the same circuit, never as the user reads: only those set `min_age` ago or before. A server
+    /// that does not know read marks (`NotFound`) is not asked again until the next unlock or start, said once.
+    async fn push_read_marks(&self, target: &SyncTarget, generation: u64) {
+        let addr_key = target.addr_key;
+        let now = mark_now();
+        let queued_by = self.session.config.read_marks.queued_by(now);
+        // Waiting: set by now. A sent copy's mark set ahead does not count yet, so it never draws the moment.
+        let waiting =
+            move |s: &LocalStore| Ok((s.has_read_marks(&addr_key, now)?, s.has_read_marks(&addr_key, queued_by)?));
+        let Ok((any, old)) = self.session.store.with(waiting).await else { return };
+        if !self.marks.is_due(addr_key, any, old, tokio::time::Instant::now()) || !self.live() {
+            return;
+        }
+        match self.session.sync.push_read_marks(target, generation, queued_by).await {
+            Ok(_) => self.marks.sent(addr_key),
+            Err(MailError::NotFound) => {
+                self.session.marks_refused.store(true, std::sync::atomic::Ordering::SeqCst);
+                if self.marks.refused(addr_key) {
+                    log::warn!("mail: the server does not take read marks yet; not asked again until the next unlock");
+                }
+            }
+            Err(error) => {
+                log::warn!("mail: read marks not sent ({error}); trying again later");
+                self.marks.failed(addr_key, tokio::time::Instant::now());
+            }
+        }
     }
 }
 
@@ -865,23 +955,31 @@ impl schedule::Mailboxes for SessionMailboxes<'_> {
         Box::pin(async move { Some(self.session.targets().await.ok()?.iter().map(|t| t.addr_key).collect()) })
     }
 
-    fn fetch(&self, addr_key: [u8; 32]) -> BoxFuture<'_, ()> {
+    fn fetch(&self, addr_key: [u8; 32]) -> BoxFuture<'_, bool> {
         Box::pin(async move {
-            let Ok(targets) = self.session.targets().await else { return };
-            let Some(target) = targets.iter().find(|t| t.addr_key == addr_key) else { return };
+            let Ok(targets) = self.session.targets().await else { return true };
+            let Some(target) = targets.iter().find(|t| t.addr_key == addr_key) else { return true };
             // The stop generation first, then the check: a lock between the two bumps the generation
             // (`start_closing`: `stop`, then `interrupt`), so the round stops before sending anything.
             let generation = self.session.sync.generation();
             if !self.live() {
-                return;
+                return true;
             }
             let senders = SessionSenders(self.session);
-            if let Some(fetched) = self.session.sync.sync_one_since(target, &senders, generation).await
-                && fetched.changed_anything()
-            {
+            // `None`: the address is busy (its read marks going up, or a round left over from before a lock).
+            let Some(fetched) = self.session.sync.sync_one_since(target, &senders, generation).await else {
+                return false;
+            };
+            if fetched.changed_anything() {
                 (self.session.sink)(AppEvent::Synced { report: fetched.report.into() });
             }
+            self.push_read_marks(target, generation).await;
+            true
         })
+    }
+
+    fn progress(&self, addr_key: [u8; 32]) -> Option<tokio::time::Instant> {
+        self.session.sync.progress(&addr_key).map(tokio::time::Instant::from_std)
     }
 }
 
@@ -889,6 +987,121 @@ fn orch_error(e: AppError) -> OrchError {
     match e {
         AppError::Orch(error) => error,
         AppError::Core(_) | AppError::Link(_) | AppError::Send(_) => OrchError::Internal,
+    }
+}
+
+/// [`Session::behind_lock`]: the mailboxes with read marks old enough ([`ReadMarksConfig::queued_by`] at the lock) or
+/// with some of the lock's sent copies ([`SentCopyConfig::trigger_picks`]: at most `trigger_max`, so the lock's work
+/// is bounded), in a random order. Each batch of marks and each copy go after their pause, so mailboxes and copies are
+/// a few random minutes apart. Nothing such: ends at once. Ends at the first stop after `generation` too. A server
+/// that does not know read marks (`NotFound`, now or already in this session) gets no more marks, but the copies still
+/// go. `_running` keeps a lock left alone from closing until then.
+///
+/// [`ReadMarksConfig::queued_by`]: crate::mail::read_marks::ReadMarksConfig::queued_by
+/// [`SentCopyConfig::trigger_picks`]: crate::mail::sent_copies::SentCopyConfig::trigger_picks
+async fn lock_work(session: Arc<Session>, generation: u64, _running: LockMarks) {
+    let Ok(targets) = session.targets().await else { return };
+    let mut marks_refused = session.marks_refused.load(std::sync::atomic::Ordering::SeqCst);
+    let (now, queued_by) = (local_now(), session.config.read_marks.queued_by(mark_now()));
+    let copies = session.store.with(|s| s.pending_sent_copies()).await.unwrap_or_default();
+    let copies = session.config.sent_copies.trigger_picks(&copies, now);
+    let mut waiting = Vec::new();
+    for target in targets {
+        let addr_key = target.addr_key;
+        let marks = !marks_refused
+            && session.store.with(move |s| s.has_read_marks(&addr_key, queued_by)).await.unwrap_or(false);
+        let own: Vec<i64> = copies.iter().filter(|c| c.addr_key == addr_key).map(|c| c.sent_id).collect();
+        if marks || !own.is_empty() {
+            waiting.push((target, marks, own));
+        }
+    }
+    schedule::shuffle(&mut waiting);
+    let mut index = 0;
+    let mut pause = || {
+        let pause = session.config.read_marks.lock_pause(index);
+        index += 1;
+        session.sync.until_stopped(generation, async move {
+            tokio::time::sleep(pause).await;
+            Ok(())
+        })
+    };
+    for (target, marks, own) in &waiting {
+        if *marks && !marks_refused {
+            if pause().await.is_err() {
+                return;
+            }
+            match session.sync.push_read_marks(target, generation, queued_by).await {
+                Ok(_) => {}
+                Err(_) if session.sync.generation() != generation => return,
+                Err(MailError::NotFound) => {
+                    log::warn!("mail: the server does not take read marks yet; they stay on this device");
+                    marks_refused = true;
+                }
+                Err(error) => {
+                    log::warn!("mail: read marks not sent at the lock ({error}); they go at the next opening")
+                }
+            }
+        }
+        for &sent_id in own {
+            if pause().await.is_err() {
+                return;
+            }
+            let delivering = async { Ok::<_, MailError>(session.outbox.deliver_copy(target, sent_id).await) };
+            match session.sync.until_stopped(generation, delivering).await {
+                Ok(done) => log_copy(done),
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// The session's sent copies: each goes to its sender's own address at its own moment ([`CopyClock`]), never at a
+/// mailbox's fetch. It starts with the session and again at each unlock (the opening's draw); a lock
+/// aborts it, and [`lock_work`] sends what is old enough behind the lock screen.
+async fn sent_copies_loop(session: Arc<Session>) {
+    let mut clock = CopyClock::new(session.config.sent_copies);
+    let mut stop = session.stop.subscribe();
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let next = match session.store.with(|s| s.pending_sent_copies()).await {
+            Ok(copies) => clock.next(&copies, local_now()),
+            Err(_) => sent_copies::Next::Wait(session.config.sent_copies.poll),
+        };
+        match next {
+            sent_copies::Next::Deliver(copy) => {
+                let targets = session.targets().await.unwrap_or_default();
+                let done = match targets.iter().find(|t| t.addr_key == copy.addr_key) {
+                    Some(target) => session.outbox.deliver_copy(target, copy.sent_id).await,
+                    None => Err(OutboxError::NotFound),
+                };
+                if done.is_err() {
+                    // Its moment moves on, so it does not hold the other copies back nor come again at every gap.
+                    let _ = session.outbox.postpone_copy(copy.sent_id, copy.attempts).await;
+                }
+                log_copy(done);
+                clock.delivered(copy.sent_id, local_now());
+            }
+            sent_copies::Next::Wait(wait) => {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = stop.wait_for(|stopped| *stopped) => return,
+                }
+            }
+        }
+    }
+}
+
+/// Logs what came of a copy's delivery, without saying which.
+fn log_copy(done: std::result::Result<CopyDelivery, OutboxError>) {
+    match done {
+        Ok(CopyDelivery::Delivered | CopyDelivery::Gone) => {}
+        Ok(CopyDelivery::Later) => log::warn!("mail: a sent copy did not go; it is tried again later"),
+        Ok(CopyDelivery::GaveUp) => {
+            log::warn!("mail: a sent copy was given up; a restore will not bring that message back")
+        }
+        Err(_) => log::warn!("mail: a sent copy did not go (store, or no address); it waits"),
     }
 }
 
@@ -1123,6 +1336,12 @@ impl Session {
         self.orch.get().is_some_and(|orch| orch.wallet_busy())
     }
 
+    /// What the user started still running: an operation in flight or a busy wallet. A lock's read marks
+    /// ([`LockMarks`]) are not that.
+    fn user_work_running(&self) -> bool {
+        !lock_usage(&self.usage).active.is_empty() || self.wallet_busy()
+    }
+
     /// Runs `work` (a read, or work that is repeated at the next unlock) unless the user locks first: then it is
     /// dropped and answers `NotUnlocked`, so the session does not wait for it to close.
     async fn unless_locked<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -1159,6 +1378,29 @@ impl Session {
         running
     }
 
+    /// After [`Session::start_closing`]: the read marks and the sent copies waiting long enough
+    /// ([`ReadMarksConfig::min_age`], [`SentCopyConfig::min_delay`]) go up behind the lock screen, a few random minutes
+    /// apart ([`ReadMarksConfig::lock_pause`], [`lock_work`]), and a lock left alone waits for them before it closes.
+    /// With none such the task ends at once. Never an operation ([`LockMarks`]): deleting the profile, a profile switch
+    /// or exit closes the session at once, abort this task, and the marks and copies wait for the next opening. They
+    /// outlive that lock's stop; the close, or another lock after an unlock, stops them.
+    ///
+    /// [`ReadMarksConfig::min_age`]: crate::mail::read_marks::ReadMarksConfig::min_age
+    /// [`ReadMarksConfig::lock_pause`]: crate::mail::read_marks::ReadMarksConfig::lock_pause
+    /// [`SentCopyConfig::min_delay`]: crate::mail::sent_copies::SentCopyConfig::min_delay
+    fn behind_lock(self: &Arc<Self>) {
+        let generation = self.sync.generation();
+        let held = LockMarks::new(self);
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        // `close` marks the session closed before it takes the tasks to abort them: checked while holding them, so
+        // this task is either aborted with the rest or not started at all.
+        if lock_usage(&self.usage).closed {
+            return;
+        }
+        tasks.retain(|(t, _)| !t.is_finished());
+        tasks.push((tokio::spawn(lock_work(Arc::clone(self), generation, held)), OnLock::Keep));
+    }
+
     /// The rest of a lock, in the background: once no operation is in flight and the wallet is not busy (what the user
     /// started has finished; background work was stopped by [`Session::start_closing`]), or right away if exit or a
     /// profile switch asks for it (`hurry`), the session closes as it always did ([`Session::close`]). If an unlock
@@ -1177,7 +1419,8 @@ impl Session {
                 log::info!("[app] unlocked again {} ms after locking: nothing closed", started.elapsed().as_millis());
                 return;
             }
-            if hurried.is_some() || (usage.active.is_empty() && !self.wallet_busy()) {
+            let marks_left = self.marks_at_lock.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            if hurried.is_some() || (usage.active.is_empty() && !self.wallet_busy() && !marks_left) {
                 usage.closed = true;
                 break hurried.unwrap_or(WalletClose::Orderly);
             }
@@ -1203,6 +1446,7 @@ impl Session {
     /// wallet sync of an opening, and unfinished work (or the pending restore).
     fn revive(self: &Arc<Self>) {
         self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.marks_refused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.stop.send_replace(false);
         self.start_background(true);
     }
@@ -1211,6 +1455,7 @@ impl Session {
     /// an unlock (`resume`), unfinished work.
     fn start_background(self: &Arc<Self>, resume: bool) {
         self.spawn_kept(sync_loop(Arc::clone(self)));
+        self.spawn(sent_copies_loop(Arc::clone(self)));
         if resume {
             self.spawn(resume_in_background(Arc::clone(self)));
         }

@@ -110,6 +110,12 @@ export_keys() {
     echo "Ya existe $to con otras claves. Muévala a otro sitio (no la borre) y vuelva a ejecutar esta orden." >&2
     exit 1
   fi
+  # A run that failed halfway leaves its copy here. It is only an incomplete copy of keys that are safe in the volume,
+  # but it is the operator who removes it: this script never deletes inside the secrets folder.
+  if [ -e "$to.partial" ]; then
+    echo "Queda $to.partial de una exportación que no terminó. Es una copia incompleta (las claves siguen en el volumen). Bórrela y vuelva a ejecutar esta orden." >&2
+    exit 1
+  fi
   mkdir "$to.partial"
   for name in $NAMES; do
     mkdir "$to.partial/$name"

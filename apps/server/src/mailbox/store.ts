@@ -1,16 +1,18 @@
 // MailboxStore: sealed envelopes per addrKey; no user table, nothing links two mailboxes.
 // Per message: a random `id` (a counter would leak volume and order), a per-mailbox `seq` cursor (no
 // rowid, so no global arrival order), `received_at` set by the server, not the sender, and rounded down to the
-// minute (owner decision 2026-11-26: the exact minute is shown; the hour rounding is dropped), and `size` for the
-// quota (only its bucket is exposed).
+// minute (the exact minute is shown; the hour rounding is dropped), `size` for the
+// quota (only its bucket is exposed), and `is_read`: read or not as the owner last said (NULL until it says), so a
+// restore on another device shows the same mail as read. The app sends these marks in batches at random moments,
+// never as it reads, so the server learns little about when someone reads.
 import { randomBytes } from 'node:crypto';
 import { bucketOfEnvelope } from '@nightmail/core-ts';
 import { type Database, inTransaction } from '../storage/db.ts';
 
 /** Per-mailbox quota, in envelope bytes. Provisional default. */
 export const DEFAULT_MAILBOX_QUOTA_BYTES = 300 * 1024 * 1024;
-/** Granularity of the stored receipt time: the minute, which is what the interface shows. Decided by the owner on
- *  2026-11-26; the earlier hour rounding is dropped. */
+/** Granularity of the stored receipt time: the minute, which is what the interface shows.
+ *  The earlier hour rounding is dropped. */
 export const RECEIVED_AT_GRANULARITY_SECONDS = 60;
 
 const ADDR_KEY_BYTES = 32;
@@ -25,15 +27,23 @@ CREATE TABLE IF NOT EXISTS message (
   received_at INTEGER NOT NULL,
   size INTEGER NOT NULL,
   envelope BLOB NOT NULL,
+  is_read INTEGER CHECK (is_read IN (0, 1)),
   PRIMARY KEY (addr_key, seq)
 ) WITHOUT ROWID, STRICT;`;
+
+/** Added after the first deployments: a database made before it gets the column, NULL (never said) everywhere. */
+const ADD_IS_READ = 'ALTER TABLE message ADD COLUMN is_read INTEGER CHECK (is_read IN (0, 1))';
+
+/** Most ids one request may mark (`setRead`): with them the signed path stays within its 2048 characters. */
+export const MAX_READ_MARKS = 60;
 
 /** The envelope does not fit in the mailbox quota. */
 export class QuotaExceeded extends Error {}
 
 export type Delivery = { addrKey: Uint8Array; envelope: Uint8Array };
-/** What a listing shows of a message: id, size bucket and rounded date (Unix seconds). */
-export type MessageSummary = { id: string; size: number; receivedAt: number };
+/** What a listing shows of a message: id, size bucket, rounded date (Unix seconds) and, once the owner has said it,
+ *  whether it is read. */
+export type MessageSummary = { id: string; size: number; receivedAt: number; read?: boolean };
 export type MessagePage = { messages: MessageSummary[]; /** Cursor for the next request. */ next: number };
 
 export type MailboxStoreOptions = { quotaBytes?: number; randomId?: () => Uint8Array };
@@ -46,7 +56,7 @@ function requireAddrKey(addrKey: Uint8Array): Uint8Array {
 const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
 
 type Usage = { used: number; last: number };
-type Row = { seq: number; id: Uint8Array; received_at: number; size: number };
+type Row = { seq: number; id: Uint8Array; received_at: number; size: number; is_read: number | null };
 
 export class MailboxStore {
   private readonly db: Database;
@@ -58,6 +68,8 @@ export class MailboxStore {
     this.quotaBytes = options.quotaBytes ?? DEFAULT_MAILBOX_QUOTA_BYTES;
     this.randomId = options.randomId ?? (() => randomBytes(ID_BYTES));
     db.exec(SCHEMA);
+    const columns = db.prepare("SELECT name FROM pragma_table_info('message')").all() as { name: string }[];
+    if (!columns.some((column) => column.name === 'is_read')) db.exec(ADD_IS_READ);
   }
 
   private usage(addrKey: Uint8Array): Usage {
@@ -102,12 +114,33 @@ export class MailboxStore {
   list(addrKey: Uint8Array, since: number, limit: number): MessagePage {
     if (!isCount(since) || !isCount(limit) || limit === 0) throw new RangeError('list: invalid cursor or limit');
     const rows = this.db
-      .prepare('SELECT seq, id, received_at, size FROM message WHERE addr_key = ? AND seq > ? ORDER BY seq LIMIT ?')
+      .prepare('SELECT seq, id, received_at, size, is_read FROM message WHERE addr_key = ? AND seq > ? ORDER BY seq LIMIT ?')
       .all(requireAddrKey(addrKey), since, limit) as Row[];
     const messages = rows.map((row) => ({
       id: Buffer.from(row.id).toString('hex'), size: bucketOfEnvelope(row.size), receivedAt: row.received_at,
+      ...(row.is_read !== null && { read: row.is_read === 1 }),
     }));
     return { messages, next: rows.at(-1)?.seq ?? since };
+  }
+
+  /**
+   * Marks messages of this mailbox (hex ids) as read and others as unread, all or none: at most `MAX_READ_MARKS` in
+   * all, none twice. Ids that are not in this mailbox are ignored. Returns how many it found.
+   */
+  setRead(addrKey: Uint8Array, read: readonly string[], unread: readonly string[]): number {
+    requireAddrKey(addrKey);
+    const ids = [...read, ...unread];
+    if (ids.length > MAX_READ_MARKS || !ids.every((id) => ID_HEX.test(id)) || new Set(ids).size !== ids.length) {
+      throw new RangeError('setRead: invalid ids');
+    }
+    const update = this.db.prepare('UPDATE message SET is_read = ? WHERE id = ? AND addr_key = ?');
+    return inTransaction(this.db, () => {
+      let found = 0;
+      for (const [value, list] of [[1, read], [0, unread]] as const) {
+        for (const id of list) found += Number(update.run(value, Buffer.from(id, 'hex'), addrKey).changes);
+      }
+      return found;
+    });
   }
 
   /** Envelope length of a message in this mailbox (hex id), without reading it; or undefined. */

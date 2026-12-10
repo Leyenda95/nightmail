@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 use super::{Bytes32, LocalStore, Result, SkipReason, StoreError, first};
 use crate::mail::e2e::SenderProblem;
@@ -216,19 +216,31 @@ impl LocalStore {
         self.query_opt(&sql, [id], map_message)
     }
 
-    /// Changes the given flags. Missing message or one of an abandoned address: `NotFound`.
+    /// Changes the given flags. Missing message or one of an abandoned address: `NotFound`. A change of read state
+    /// waits to reach the server ([`super::ReadMark`]).
     pub fn set_flags(&self, id: i64, f: &MessageFlags) -> Result<()> {
-        self.run_found(SET_FLAGS, params![id, f.is_read, f.starred, f.archived, f.deleted])
+        self.set_flags_many(&[id], f)
     }
 
     /// Applies the same flags to several messages in one transaction, all or none. If any is missing (or belongs to
-    /// an abandoned address), `NotFound` and nothing changes. Repeated ids are fine.
+    /// an abandoned address), `NotFound` and nothing changes. Repeated ids are fine. Like [`Self::set_flags`], each
+    /// read state that changes waits to reach the server.
     pub fn set_flags_many(&self, ids: &[i64], f: &MessageFlags) -> Result<()> {
         self.write(|tx| {
             let mut update = tx.prepare_cached(SET_FLAGS)?;
+            let mut was_read = tx.prepare_cached("SELECT is_read FROM messages WHERE id = ?1")?;
             for id in ids {
+                let before: Option<bool> = match f.is_read {
+                    Some(_) => was_read.query_row([id], |r| r.get(0)).optional()?,
+                    None => None,
+                };
                 if update.execute(params![id, f.is_read, f.starred, f.archived, f.deleted])? == 0 {
                     return Err(StoreError::NotFound);
+                }
+                if let (Some(now), Some(before)) = (f.is_read, before)
+                    && now != before
+                {
+                    super::read_marks::queue_read_mark(tx, *id, now)?;
                 }
             }
             Ok(())

@@ -198,7 +198,7 @@ test('nothing about the sender is stored or logged: no IP, no request headers', 
   await deliver(api, mailbox('no.existe'), envelopeFor(juan, 'tres')); // a rejection is not logged with details either
 
   const columns = (api.db.prepare('PRAGMA table_info(message)').all() as { name: string }[]).map((c) => c.name);
-  assert.deepEqual(columns, ['addr_key', 'seq', 'id', 'received_at', 'size', 'envelope']);
+  assert.deepEqual(columns, ['addr_key', 'seq', 'id', 'received_at', 'size', 'envelope', 'is_read']);
   const tables = (api.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   const everything = tables.flatMap((t) => api.db.prepare(`SELECT * FROM "${t}"`).all()).map((row) =>
     Object.values(row as Record<string, unknown>).map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString('latin1') : String(v))).join('|')).join('\n');
@@ -643,7 +643,7 @@ test('an internal failure while storing answers 500 with a fixed body, the detai
     override: (deps) => ({
       ...deps,
       store: {
-        list: () => ({ messages: [], next: 0 }), get: () => undefined, envelopeSize: () => undefined, hasRoomFor: () => true,
+        list: () => ({ messages: [], next: 0 }), get: () => undefined, envelopeSize: () => undefined, hasRoomFor: () => true, setRead: () => 0,
         deliver: () => { throw new Error('disk on fire: /secreto'); },
       },
     }),

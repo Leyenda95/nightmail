@@ -13,4 +13,9 @@ localDirect: boolean,
 /**
  * The user chose to connect the open profile without Tor this time: until Tor is ready.
  */
-withoutTor: boolean, };
+withoutTor: boolean, 
+/**
+ * Tor is ready but every connection through it has failed for want of network for longer than
+ * [`NO_INTERNET_AFTER`], with none opened since: what the UI shows only, Tor stays ready for everything else.
+ */
+noInternet: boolean, };

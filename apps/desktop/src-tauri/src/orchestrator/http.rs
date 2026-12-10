@@ -25,7 +25,7 @@ const DEFAULT_RETRY_S: u64 = 60;
 /// Cap on a server `retryAfterS` (an absurd value must not leave the app waiting for days).
 const MAX_RETRY_S: u64 = 3600;
 /// Deadline for [`Relayer::reachable`]: a `GET /v1/relay` (answers 405) that only checks a response arrives.
-const REACH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const REACH_WAIT: std::time::Duration = crate::deadlines::REACH_WAIT;
 
 /// Why there is no complete response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

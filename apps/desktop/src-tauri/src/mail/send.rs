@@ -14,6 +14,9 @@
 //!    HTTP path (`Transport`: fixed `User-Agent`, no cookies, no redirects, deadlines, one connection per request).
 //! 7. The answer becomes the stored state ([`outcome`]). Only a `200` makes it `sent`.
 //!
+//! Once a mail is `sent`, a copy of it is queued for the sender's own address ([`super::sent_copies`]), so a
+//! restore brings «Sent» back; [`Outbox::deliver_copy`] sends it when its moment comes.
+//!
 //! [`Outbox::retry`] signs and seals the same Message-ID and date again (a new envelope: fresh ephemeral key and
 //! nonce) and delivers it; the recipient keeps one mail per sender and Message-ID, so a mail delivered twice shows
 //! once. A message is delivered by one call at a time.
@@ -30,12 +33,14 @@ use zeroize::Zeroizing;
 
 use super::client::{MailboxClient, local_now};
 use super::directory::{DirectoryError, Recipient};
+use super::sent_copies::SentCopyConfig;
+use super::sync::SyncTarget;
 use super::e2e::{
     self, FIXED_LENGTH, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
 };
 use crate::crypto::random_bytes;
 use crate::store::{
-    Address, LocalStore, NewSentMessage, SendFailure, SentInsert, SentMessage, SentState, StoreError,
+    Address, LocalStore, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage, SentState, StoreError,
 };
 use crate::transport::{HttpResponse, TransportError};
 
@@ -242,11 +247,33 @@ pub struct Outbox {
     /// When a refused message may go out again (local Unix seconds), from the refusal's `Retry-After`. In memory
     /// only: the sent store has no column for it, so it does not outlive the session.
     retry_at: Mutex<HashMap<i64, i64>>,
+    /// When the copies of sent mail go ([`super::sent_copies`]).
+    copies: SentCopyConfig,
+}
+
+/// What came of a copy's delivery ([`Outbox::deliver_copy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyDelivery {
+    /// The server took it: forgotten.
+    Delivered,
+    /// Not taken this time: it goes again later.
+    Later,
+    /// Not taken, and it would never be: given up (its row stays as a trace, `gave_up_at`).
+    GaveUp,
+    /// Its sent message is gone (deleted), or the copy already went: nothing went out.
+    Gone,
 }
 
 impl Outbox {
     pub fn new(client: MailboxClient, store: Arc<LocalStore>) -> Self {
-        Self { client, store, in_flight: MessageLocks::default(), retry_at: Mutex::default() }
+        let copies = SentCopyConfig::DEFAULT;
+        Self { client, store, in_flight: MessageLocks::default(), retry_at: Mutex::default(), copies }
+    }
+
+    /// With these sent-copy timings.
+    pub fn with_copies(mut self, copies: SentCopyConfig) -> Self {
+        self.copies = copies;
+        self
     }
 
     fn retry_map(&self) -> std::sync::MutexGuard<'_, HashMap<i64, i64>> {
@@ -390,10 +417,17 @@ impl Outbox {
         Ok(self.store.with(move |s| s.set_sent_state(id, state)).await?)
     }
 
-    /// Hands the envelope to the server and stores what it answered.
+    /// Hands the envelope to the server and stores what it answered. Once `sent`, its copy is queued in the same
+    /// store transaction.
     async fn deliver(&self, id: i64, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<()> {
         let (state, retry_after) = outcome(self.client.deliver(recipient, envelope).await);
-        self.set_state(id, state).await?;
+        if state == SentState::Sent {
+            let (to, now) = (*recipient, local_now());
+            let due_at = self.copies.due_at(now);
+            self.store.with(move |s| s.mark_sent_with_copy(id, &to, now, due_at)).await?;
+        } else {
+            self.set_state(id, state).await?;
+        }
         let mut retry = self.retry_map();
         match retry_after {
             Some(seconds) => retry.insert(id, local_now().saturating_add_unsigned(seconds)),
@@ -401,6 +435,67 @@ impl Outbox {
         };
         Ok(())
     }
+}
+
+impl Outbox {
+    /// Delivers the copy of a sent message to its sender's own address `from`: the very mail that was signed for
+    /// its recipient, signed again as a copy and sealed to our own `encPk` (`e2e::seal_sent_copy`), anonymously like
+    /// any delivery. Delivered: the copy is forgotten. Not taken for a reason that may pass (no network, Tor not ready,
+    /// busy, the box full, a server error): tried again later ([`Self::postpone_copy`]), for as long as it takes.
+    /// Refused for good (`400`, `404`, `413`, or a copy that cannot be built): given up, its row kept as a trace. One
+    /// delivery per message at a time, and a copy that already went is not sent again.
+    pub async fn deliver_copy(&self, from: &SyncTarget, sent_id: i64) -> Result<CopyDelivery> {
+        let Ok(message_id) = self.message_id(sent_id).await else { return Ok(CopyDelivery::Gone) };
+        let _delivering = self.in_flight.lock(message_id).await;
+        let Some(copy) = self.store.with(move |s| s.sent_copy(sent_id)).await? else { return Ok(CopyDelivery::Gone) };
+        let Some(sent) = self.store.with(move |s| s.get_sent(sent_id)).await? else { return Ok(CopyDelivery::Gone) };
+        if copy.addr_key != from.addr_key {
+            return Ok(CopyDelivery::Gone);
+        }
+        let Some(envelope) = seal_copy(&sent, &copy, from) else {
+            log::warn!("mail: a sent copy cannot be built; it is given up");
+            return self.copy_done(sent_id, CopyDelivery::GaveUp).await;
+        };
+        match self.client.deliver(&from.addr_key, envelope).await {
+            Ok(HttpResponse { status: 200, .. }) => self.copy_done(sent_id, CopyDelivery::Delivered).await,
+            Ok(HttpResponse { status: 400 | 404 | 413, .. }) => self.copy_done(sent_id, CopyDelivery::GaveUp).await,
+            _ => {
+                self.postpone_copy(sent_id, copy.attempts).await?;
+                Ok(CopyDelivery::Later)
+            }
+        }
+    }
+
+    /// The copy of `sent_id`, after `attempts` failed tries, did not go now: it waits longer
+    /// ([`SentCopyConfig::retry_wait`]) before the next.
+    pub async fn postpone_copy(&self, sent_id: i64, attempts: u32) -> Result<()> {
+        let wait = self.copies.retry_wait(attempts);
+        let due_at = local_now().saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX));
+        Ok(self.store.with(move |s| s.retry_sent_copy(sent_id, due_at)).await?)
+    }
+
+    async fn copy_done(&self, sent_id: i64, done: CopyDelivery) -> Result<CopyDelivery> {
+        if done == CopyDelivery::GaveUp {
+            self.store.with(move |s| s.give_up_sent_copy(sent_id, local_now())).await?;
+        } else {
+            self.store.with(move |s| s.forget_sent_copy(sent_id)).await?;
+        }
+        Ok(done)
+    }
+}
+
+/// The copy of a sent message, sealed to our own key: `None` if the format refuses it now.
+fn seal_copy(sent: &SentMessage, copy: &PendingCopy, from: &SyncTarget) -> Option<Vec<u8>> {
+    let summary = &sent.summary;
+    let mail = OutgoingMail {
+        message_id: summary.message_id,
+        date: u64::try_from(summary.sent_at).ok()?,
+        sender: Party { addr_key: summary.addr_key, address: &summary.from_addr },
+        recipient: Party { addr_key: copy.to_addr_key, address: &summary.to_addr },
+        subject: &summary.subject,
+        body: &sent.body,
+    };
+    e2e::seal_sent_copy(&from.keys.auth_seed, &from.keys.enc_public, &mail).ok()
 }
 
 /// The stored message as the same mail again (Message-ID, date, sender text as first sent), sealed to `recipient`;

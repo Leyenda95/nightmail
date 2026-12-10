@@ -33,7 +33,7 @@ async fn open<'a>(client: &MailboxClient, tb: &'a TestBox) -> Session<'a> {
 }
 
 fn listed(id: &str) -> ListedMessage {
-    ListedMessage { id: id.to_owned(), size: 4096, received_at: 0 }
+    ListedMessage { id: id.to_owned(), size: 4096, received_at: 0, read: None }
 }
 
 #[tokio::test]
@@ -254,4 +254,44 @@ fn errors_have_fixed_messages() {
     for (error, text) in all {
         assert_eq!(error.to_string(), text);
     }
+}
+
+#[tokio::test]
+async fn read_marks_go_signed_as_a_post_and_the_list_then_carries_them() {
+    let (fake, server, tb) = FakeMailbox::with_box(0).await;
+    let ids: Vec<String> = (0..3).map(|i| fake.deliver(&tb, format!("Subject: {i}\r\n\r\nx").as_bytes())).collect();
+    let client = client_for(&server);
+    let mut session = open(&client, &tb).await;
+    let before = client.list(&mut session, 0).await.unwrap();
+    assert!(before.messages.iter().all(|m| m.read.is_none()), "never marked: nothing said");
+    client.set_read(&mut session, &ids[..2], &ids[2..]).await.unwrap();
+    let path = read_marks_path(&tb.addr_key, &ids[..2], &ids[2..]);
+    assert_eq!(path, format!("/v1/box/{}/flags?read={}{}&unread={}", hex::encode(tb.addr_key), ids[0], ids[1], ids[2]));
+    let post = server.requests().into_iter().find(|r| r.target == path).unwrap();
+    assert_eq!(post.method, "POST");
+    let after = client.list(&mut session, 0).await.unwrap();
+    assert_eq!(after.messages.iter().map(|m| m.read).collect::<Vec<_>>(), [Some(true), Some(true), Some(false)]);
+    client.set_read(&mut session, &[], &ids[..1]).await.unwrap();
+    assert_eq!(fake.read_requests().last().unwrap(), &format!("/v1/box/{}/flags?unread={}", hex::encode(tb.addr_key), ids[0]));
+}
+
+#[tokio::test]
+async fn bad_read_marks_never_reach_the_network() {
+    let (_fake, server, tb) = FakeMailbox::with_box(0).await;
+    let client = client_for(&server);
+    let mut session = open(&client, &tb).await;
+    let id = "ab".repeat(16);
+    let many: Vec<String> = (0..=MAX_READ_MARKS).map(|i| format!("{i:032x}")).collect();
+    for (read, unread) in [
+        (vec![], vec![]),
+        (vec![id.clone()], vec![id.clone()]),
+        (vec![id.to_uppercase()], vec![]),
+        (many.clone(), vec![]),
+    ] {
+        assert_eq!(client.set_read(&mut session, &read, &unread).await, Err(MailError::Protocol));
+    }
+    assert!(signed_targets(&server).is_empty());
+    assert_eq!(MAX_READ_MARKS, 60);
+    let longest = read_marks_path(&tb.addr_key, &many[..30], &many[30..60]);
+    assert!(longest.len() <= 2048, "the longest path can still be signed");
 }

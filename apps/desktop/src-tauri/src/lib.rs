@@ -19,6 +19,7 @@ mod chime;
 mod clipboard_wipe;
 mod commands;
 mod crypto;
+mod deadlines;
 // Some helpers are only used by tests.
 #[allow(dead_code)]
 mod fsutil;
@@ -341,6 +342,8 @@ fn log_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 /// Sends every change of Tor's state to the UI (`AppEvent::Tor`), with what concerns the profile open at that moment.
+/// Ends only once Tor is stopped (the app is closing). A Tor that could not start (`Unavailable`) keeps it running: the
+/// user may still choose to go without Tor, and the UI hears of it here.
 fn forward_tor_states(handle: &AppHandle, tor: &Arc<Tor>) {
     let (handle, tor) = (handle.clone(), Arc::clone(tor));
     let mut states = tor.subscribe();
@@ -348,6 +351,7 @@ fn forward_tor_states(handle: &AppHandle, tor: &Arc<Tor>) {
         loop {
             states.borrow_and_update();
             let view = handle.state::<AppState>().tor_view(&tor).await;
+            // Not `is_final`: after `Unavailable` the user's choice still has to reach the UI.
             let stopped = view.status == tor::TorState::Stopped;
             let _ = handle.emit(EVENT, AppEvent::Tor { tor: view });
             if stopped || states.changed().await.is_err() {
@@ -465,6 +469,7 @@ pub fn run() {
             commands::confirm_exit,
             commands::tor_status,
             commands::connect_without_tor,
+            commands::tor_retry,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NightMail");

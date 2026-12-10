@@ -20,12 +20,12 @@ use crate::rpc::{RpcClient, RpcError};
 use crate::supervisor::{SidecarError, SidecarSupervisor};
 
 /// Per-method deadlines. `wallet.buyBono` can take 30 min or more (waiting for an earlier purchase of the same `id` to
-/// land or expire).
-const SHORT: Duration = Duration::from_secs(60);
+/// land or expire). The values that depend on Tor live in [`crate::deadlines`].
+const SHORT: Duration = crate::deadlines::SIDECAR_SHORT;
 /// `chain.head` is polled every second while a proof waits to be sent: a slow answer is not waited for long (the core
 /// falls back to the indexer).
-const HEAD: Duration = Duration::from_secs(10);
-const FIND: Duration = Duration::from_secs(180);
+const HEAD: Duration = crate::deadlines::SIDECAR_HEAD;
+const FIND: Duration = crate::deadlines::SIDECAR_FIND;
 const PROVE: Duration = Duration::from_secs(600);
 const WALLET_LONG: Duration = Duration::from_secs(45 * 60);
 /// `wallet.open` on preprod searches for the ledger-v9 fork (up to 30 s), reads the chain and the saved state (up to

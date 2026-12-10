@@ -2,7 +2,7 @@
 //!
 //! - Only to base URLs set by the core configuration ([`BaseUrl`]); callers supply just the path.
 //! - Through Tor ([`crate::tor`]), by the local SOCKS bridge, and never straight out without it: while Tor is not
-//!   ready a request waits for it up to the connect deadline and then fails with [`TransportError::NoTor`], having
+//!   ready a request waits for it (up to its `tor_wait`) and then fails with [`TransportError::NoTor`], having
 //!   sent nothing. The only exceptions: servers on this machine (a literal loopback address: the local test network),
 //!   which are always reached directly, and the user's explicit choice to connect this profile without Tor this time
 //!   ([`Transport::connect_without_tor_this_time`]), which lasts only until Tor is ready.
@@ -41,7 +41,7 @@ pub const USER_AGENT: &str = "Mozilla/5.0";
 pub const MAX_RETRY_AFTER: u64 = 3600;
 /// Through Tor, the shortest wait for [`Transport::answers`]: the first contact with an onion service takes up to
 /// ~20 s, far more than a direct check.
-pub const TOR_ANSWER_WAIT: Duration = Duration::from_secs(30);
+pub const TOR_ANSWER_WAIT: Duration = crate::deadlines::TOR_ANSWER_WAIT;
 /// Most HTTP clients kept for scoped isolation keys (one per mailbox and function); the least recently used goes first.
 const MAX_CLIENTS: usize = 256;
 
@@ -252,26 +252,37 @@ impl BaseUrl {
     }
 }
 
-/// Per-request deadlines.
+/// Per-request deadlines (the values: [`crate::deadlines`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportConfig {
-    /// From sending until the last byte is read. The server gives up at 120 s.
+    /// From sending until the last byte is read; through Tor, counted from the start of the wait for Tor.
     pub total_timeout: Duration,
-    /// Until the connection is open. Through Tor it also bounds the wait for Tor to be ready.
+    /// Until the connection is open. Through Tor that is the whole SOCKS exchange: the bridge answers once Tor has the
+    /// stream, so it covers the circuits, the onion service and its proof of work when it is under attack.
     pub connect_timeout: Duration,
+    /// Through Tor only: longest wait for Tor to be ready before failing with nothing sent.
+    pub tor_wait: Duration,
 }
 
 impl TransportConfig {
     /// Through Tor: building a circuit and the first contact with an onion service take far longer than a direct
-    /// connection (up to ~20 s seen).
-    pub const TOR: TransportConfig =
-        TransportConfig { total_timeout: Duration::from_secs(150), connect_timeout: Duration::from_secs(60) };
+    /// connection (up to ~20 s seen), and an onion service under attack asks for a proof
+    /// of work first (up to ~90 s).
+    pub const TOR: TransportConfig = TransportConfig {
+        total_timeout: crate::deadlines::TOR_TOTAL,
+        connect_timeout: crate::deadlines::TOR_CONNECT,
+        tor_wait: crate::deadlines::TOR_WAIT,
+    };
 }
 
 /// Direct connections.
 impl Default for TransportConfig {
     fn default() -> Self {
-        Self { total_timeout: Duration::from_secs(150), connect_timeout: Duration::from_secs(15) }
+        Self {
+            total_timeout: crate::deadlines::DIRECT_TOTAL,
+            connect_timeout: crate::deadlines::DIRECT_CONNECT,
+            tor_wait: Duration::ZERO,
+        }
     }
 }
 
@@ -448,9 +459,9 @@ impl Transport {
         }
     }
 
-    /// How long a request may wait for Tor: its connect deadline.
+    /// How long a request may wait for Tor to be ready.
     fn tor_wait(&self) -> Duration {
-        self.tor.as_ref().map_or(Duration::ZERO, |paths| paths.config.connect_timeout)
+        self.tor.as_ref().map_or(Duration::ZERO, |paths| paths.config.tor_wait)
     }
 
     /// Everything a request to `base ‖ path` needs: the client, the URL on the address chosen, that address's host,
@@ -494,9 +505,33 @@ impl Transport {
         max_body: usize,
         isolation: Isolation<'_>,
     ) -> Result<HttpResponse, E> {
+        self.signed(reqwest::Method::GET, base, path, sign, max_body, isolation).await
+    }
+
+    /// [`Self::get_signed`] as a `POST` without a body: the signed path carries all of it (a mailbox's read marks).
+    pub async fn post_signed<E: From<TransportError>>(
+        &self,
+        base: &BaseUrl,
+        path: &str,
+        sign: impl FnOnce(&str) -> Result<Vec<(&'static str, String)>, E>,
+        max_body: usize,
+        isolation: Isolation<'_>,
+    ) -> Result<HttpResponse, E> {
+        self.signed(reqwest::Method::POST, base, path, sign, max_body, isolation).await
+    }
+
+    async fn signed<E: From<TransportError>>(
+        &self,
+        method: reqwest::Method,
+        base: &BaseUrl,
+        path: &str,
+        sign: impl FnOnce(&str) -> Result<Vec<(&'static str, String)>, E>,
+        max_body: usize,
+        isolation: Isolation<'_>,
+    ) -> Result<HttpResponse, E> {
         let Prepared { client, url, host, left } = self.prepare(base, path, isolation).await?;
         let headers = sign(host)?;
-        let request = headers.into_iter().fold(client.get(url), |r, (k, v)| r.header(k, v));
+        let request = headers.into_iter().fold(client.request(method, url), |r, (k, v)| r.header(k, v));
         send(request, left, max_body).await.map_err(E::from)
     }
 

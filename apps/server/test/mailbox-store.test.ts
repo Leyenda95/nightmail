@@ -6,7 +6,7 @@ import path from 'node:path';
 import { envelopeLengthFor } from '@nightmail/core-ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 import {
-  DEFAULT_MAILBOX_QUOTA_BYTES, MailboxStore, QuotaExceeded, RECEIVED_AT_GRANULARITY_SECONDS,
+  DEFAULT_MAILBOX_QUOTA_BYTES, MAX_READ_MARKS, MailboxStore, QuotaExceeded, RECEIVED_AT_GRANULARITY_SECONDS,
 } from '../src/mailbox/store.ts';
 
 const SMALL = envelopeLengthFor(10); // 62 + 4096
@@ -193,4 +193,47 @@ test('on disk: file 0600 in directory 0700, and a 32 MiB envelope survives close
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('read marks: unset until the owner says, then read or unread, only in its own box', () => {
+  const store = storeWith();
+  for (let i = 0; i < 3; i++) store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  store.deliver([{ addrKey: key(2), envelope: envelope() }], NOW);
+  const [a, b, c] = store.list(key(1), 0, 10).messages.map((m) => m.id);
+  const [other] = store.list(key(2), 0, 10).messages.map((m) => m.id);
+  assert.equal(store.setRead(key(1), [a!, b!, other!], [c!]), 3, 'the id from another box is not found');
+  assert.deepEqual(store.list(key(1), 0, 10).messages.map((m) => m.read), [true, true, false]);
+  assert.deepEqual(Object.keys(store.list(key(2), 0, 10).messages[0]!).sort(), ['id', 'receivedAt', 'size'], 'still unset');
+  assert.equal(store.setRead(key(1), [], [a!]), 1);
+  assert.deepEqual(store.list(key(1), 0, 10).messages.map((m) => m.read), [false, true, false]);
+  assert.equal(store.setRead(key(1), ['ff'.repeat(16)], []), 0);
+});
+
+test('read marks: at most MAX_READ_MARKS ids, none twice, all hex; a bad call changes nothing', () => {
+  const store = storeWith();
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  const [id] = store.list(key(1), 0, 10).messages.map((m) => m.id);
+  assert.equal(MAX_READ_MARKS, 60);
+  const many = Array.from({ length: MAX_READ_MARKS }, (_, i) => i.toString(16).padStart(32, '0'));
+  assert.equal(store.setRead(key(1), many, []), 0);
+  assert.throws(() => store.setRead(key(1), [...many, id!], []), RangeError);
+  assert.throws(() => store.setRead(key(1), [id!], [id!]), RangeError);
+  assert.throws(() => store.setRead(key(1), [id!.toUpperCase()], []), RangeError);
+  assert.throws(() => store.setRead(new Uint8Array(31), [id!], []), RangeError);
+  assert.equal(store.list(key(1), 0, 10).messages[0]!.read, undefined);
+});
+
+test('a database made before read marks gets the column, with every message unset', () => {
+  const db = openDatabase(MEMORY);
+  db.exec(`CREATE TABLE message (
+    addr_key BLOB NOT NULL CHECK (length(addr_key) = 32), seq INTEGER NOT NULL, id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
+    received_at INTEGER NOT NULL, size INTEGER NOT NULL, envelope BLOB NOT NULL, PRIMARY KEY (addr_key, seq)
+  ) WITHOUT ROWID, STRICT;`);
+  db.prepare('INSERT INTO message VALUES (?, 1, ?, ?, ?, ?)').run(key(1), new Uint8Array(16).fill(9), NOW, SMALL, envelope());
+  const store = new MailboxStore(db);
+  const [message] = store.list(key(1), 0, 10).messages;
+  assert.equal(message!.read, undefined);
+  assert.equal(store.setRead(key(1), [message!.id], []), 1);
+  assert.equal(store.list(key(1), 0, 10).messages[0]!.read, true);
+  assert.doesNotThrow(() => new MailboxStore(db), 'opening it again adds nothing twice');
 });

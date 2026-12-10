@@ -107,6 +107,10 @@ pub struct ListedMessage {
     pub size: u32,
     /// Receipt time, rounded by the server.
     pub received_at: i64,
+    /// Read or not, as this address's owner last told the server ([`MailboxClient::set_read`]); `None` if it never did
+    /// (or the server is older than these marks).
+    #[serde(default)]
+    pub read: Option<bool>,
 }
 
 impl ListedMessage {
@@ -183,6 +187,25 @@ fn message_path(addr_key: &[u8; 32], id: &str) -> String {
     format!("/v1/box/{}/messages/{id}", hex::encode(addr_key))
 }
 
+/// Most ids one read-marks request carries (the server's limit): its signed path stays within 2048 characters.
+pub const MAX_READ_MARKS: usize = 60;
+/// The answer to read marks is a short fixed JSON body.
+const READ_MARKS_BODY_LIMIT: usize = 1024;
+
+/// `?read=<ids>&unread=<ids>`, each list the ids one after the other; an empty one is left out.
+fn read_marks_path(addr_key: &[u8; 32], read: &[String], unread: &[String]) -> String {
+    let mut path = format!("/v1/box/{}/flags?", hex::encode(addr_key));
+    if !read.is_empty() {
+        path.push_str("read=");
+        path.extend(read.iter().map(String::as_str));
+    }
+    if !unread.is_empty() {
+        path.push_str(if read.is_empty() { "unread=" } else { "&unread=" });
+        path.extend(unread.iter().map(String::as_str));
+    }
+    path
+}
+
 pub(crate) fn deliver_path(addr_key: &[u8; 32]) -> String {
     format!("/v1/box/{}/deliver", hex::encode(addr_key))
 }
@@ -220,6 +243,22 @@ fn into_body(response: HttpResponse) -> Result<Vec<u8>, MailError> {
 /// shared with another mailbox, so the server cannot tell two mailboxes belong to the same person by their circuit.
 pub fn mailbox_circuit(addr_hex: &str) -> Isolation<'_> {
     Isolation::Path("mailbox", addr_hex)
+}
+
+/// The method of a signed request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Get,
+    Post,
+}
+
+impl Verb {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+        }
+    }
 }
 
 pub struct MailboxClient {
@@ -265,7 +304,7 @@ impl MailboxClient {
         if since > MAX_CURSOR {
             return Err(MailError::Protocol);
         }
-        let body = self.signed_get(session, &list_path(session.addr_key, since), LIST_BODY_LIMIT).await?;
+        let body = self.signed(session, Verb::Get, &list_path(session.addr_key, since), LIST_BODY_LIMIT).await?;
         parse_page(&body, since)
     }
 
@@ -275,13 +314,25 @@ impl MailboxClient {
             return Err(MailError::Protocol);
         }
         let path = message_path(session.addr_key, &listed.id);
-        self.signed_get(session, &path, listed.envelope_length()).await
+        self.signed(session, Verb::Get, &path, listed.envelope_length()).await
     }
 
-    async fn signed_get(&self, session: &mut Session<'_>, path: &str, limit: usize) -> Result<Vec<u8>, MailError> {
+    /// `POST /v1/box/<addrKey>/flags`: tells the server which of this address's messages are read and which are not
+    /// (at most [`MAX_READ_MARKS`] ids in all, none twice), so a restore shows them the same. Signed like the reads.
+    pub async fn set_read(&self, session: &mut Session<'_>, read: &[String], unread: &[String]) -> Result<(), MailError> {
+        let count = read.len() + unread.len();
+        let distinct = read.iter().chain(unread).collect::<std::collections::HashSet<_>>().len() == count;
+        if count == 0 || count > MAX_READ_MARKS || !distinct || !read.iter().chain(unread).all(|id| is_message_id(id)) {
+            return Err(MailError::Protocol);
+        }
+        let path = read_marks_path(session.addr_key, read, unread);
+        self.signed(session, Verb::Post, &path, READ_MARKS_BODY_LIMIT).await.map(drop)
+    }
+
+    async fn signed(&self, session: &mut Session<'_>, verb: Verb, path: &str, limit: usize) -> Result<Vec<u8>, MailError> {
         let mut retries = 0;
         loop {
-            match self.authorized_get(session, path, limit).await {
+            match self.authorized(session, verb, path, limit).await {
                 Err(MailError::Busy { retry_after }) if self.waits_for(retries, retry_after) => {
                     retries += 1;
                     tokio::time::sleep(Duration::from_secs(retry_after)).await;
@@ -296,8 +347,14 @@ impl MailboxClient {
     }
 
     /// Signed request; on `401`, a single retry with corrected time and a fresh nonce.
-    async fn authorized_get(&self, session: &mut Session<'_>, path: &str, limit: usize) -> Result<Vec<u8>, MailError> {
-        let first = self.send_signed(session, path, limit).await?;
+    async fn authorized(
+        &self,
+        session: &mut Session<'_>,
+        verb: Verb,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>, MailError> {
+        let first = self.send_signed(session, verb, path, limit).await?;
         if first.status != 401 {
             return into_body(first);
         }
@@ -306,7 +363,7 @@ impl MailboxClient {
             None => self.server_time(mailbox_circuit(&hex::encode(session.addr_key))).await?,
         };
         session.clock = Clock::at(corrected);
-        into_body(self.send_signed(session, path, limit).await?)
+        into_body(self.send_signed(session, verb, path, limit).await?)
     }
 
     /// Waits as long as needed to respect the session's pace.
@@ -321,6 +378,7 @@ impl MailboxClient {
     async fn send_signed(
         &self,
         session: &mut Session<'_>,
+        verb: Verb,
         path: &str,
         limit: usize,
     ) -> Result<HttpResponse, MailError> {
@@ -333,7 +391,7 @@ impl MailboxClient {
             let request = MailboxRequest {
                 host,
                 version: API_VERSION,
-                method: "GET",
+                method: verb.method(),
                 path,
                 addr_key: *session.addr_key,
                 timestamp: session.clock.now(),
@@ -342,7 +400,11 @@ impl MailboxClient {
             let auth = sign_request(session.auth_seed, &request).map_err(|_| MailError::Protocol)?;
             Ok(auth.pairs().map(|(name, value)| (name, value.to_owned())).to_vec())
         };
-        self.transport.get_signed(&self.base, path, sign, limit, mailbox_circuit(&circuit)).await
+        let circuit = mailbox_circuit(&circuit);
+        match verb {
+            Verb::Get => self.transport.get_signed(&self.base, path, sign, limit, circuit).await,
+            Verb::Post => self.transport.post_signed(&self.base, path, sign, limit, circuit).await,
+        }
     }
 }
 

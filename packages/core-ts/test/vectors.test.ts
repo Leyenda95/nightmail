@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
-  MAILBOX_VECTORS_FILE, MAIL_VECTORS_FILE, REQUEST_AUTH_VECTORS_FILE, computeMailVectors, computeMailboxVectors,
-  computeRequestAuthVectors, mailBodyPattern, patternBytes,
+  MAILBOX_VECTORS_FILE, MAIL_VECTORS_FILE, REQUEST_AUTH_VECTORS_FILE, SENT_COPY_VECTORS_FILE, computeMailVectors,
+  computeMailboxVectors, computeRequestAuthVectors, computeSentCopyVectors, mailBodyPattern, patternBytes,
 } from '../scripts/vectors.ts';
 import {
   bucketFor, bucketOfEnvelope, canonicalHost, encodeRequest, envelopeLengthFor, fromHex, isUsableMailboxPublicKey,
@@ -15,10 +15,10 @@ import {
 import type { MailboxRequest } from '../src/index.ts';
 import {
   MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, declaredSender, encodeMailPayload, isE2eMail, openMail,
-  openMailEnvelope, signMail,
+  openMailEnvelope, SentCopyError, isSentCopy, openSentCopy, sealSentCopy, signMail, signSentCopy,
 } from '../src/mail.ts';
 import type { MailParty, OutgoingMail, ReceivedMail, SenderResolver } from '../src/mail.ts';
-import { sealMailDeterministic } from '../src/testing.ts';
+import { sealMailDeterministic, sealSentCopyDeterministic } from '../src/testing.ts';
 import { ed25519Sign } from '../src/request-auth.ts';
 import { concatBytes, uintBE } from '../src/bytes.ts';
 
@@ -305,4 +305,63 @@ test('e2e mail: subject and body accept a code point exactly as the stored rules
   // A byte order mark only as the first character of the body.
   assert.equal(encodes({ body: '﻿a' }), true);
   assert.equal(encodes({ subject: '﻿a' }), false);
+});
+
+// ---------- Sent copies (README §4.7) ----------
+
+type SentCopyVectors = ReturnType<typeof computeSentCopyVectors>;
+const sentCopy: SentCopyVectors = JSON.parse(readFileSync(SENT_COPY_VECTORS_FILE, 'utf8'));
+const copyError = (code: string) => (e: unknown) => e instanceof SentCopyError && e.code === code;
+
+test('the current code reproduces the stored sent-copy vectors exactly', () => {
+  assert.deepEqual(computeSentCopyVectors(), sentCopy);
+});
+
+test('sent copy: every valid vector is reproduced, opens at its own address and is no mail to anyone', () => {
+  const encSecretKey = fromHex(sentCopy.sender.encSecretKey);
+  const authSecretKey = fromHex(sentCopy.sender.authSecretKey);
+  const authPublicKey = fromHex(sentCopy.sender.authPublicKey);
+  assert.equal(sentCopy.constants.overhead, 78);
+  assert.ok(sentCopy.valid.some((v) => v.plaintextLength === MAX_MAIL_LENGTH + 78), 'there is a copy of the largest mail');
+  for (const v of sentCopy.valid) {
+    const outgoing = toMail(v.mail);
+    const plaintext = signSentCopy(authSecretKey, outgoing);
+    assert.equal(plaintext.length, v.plaintextLength, v.name);
+    assert.equal(sha256(plaintext), v.plaintextSha256, v.name);
+    if (v.plaintext !== undefined) assert.equal(toHex(plaintext), v.plaintext, v.name);
+    const randomness = { ephemeralSecretKey: fromHex(v.ephemeralSecretKey), nonce: fromHex(v.nonce) };
+    const envelope = sealSentCopyDeterministic(authSecretKey, x25519PublicKey(encSecretKey), outgoing, randomness);
+    assert.equal(envelope.length, v.envelopeLength, v.name);
+    assert.equal(sha256(envelope), v.envelopeSha256, v.name);
+    if (v.envelope !== undefined) assert.equal(toHex(envelope), v.envelope, v.name);
+    const opened = openMailbox(encSecretKey, envelope);
+    assert.equal(isSentCopy(opened), true, v.name);
+    const { senderVerified: _, ...expected } = expectedReceived(v.mail, true);
+    assert.deepEqual(openSentCopy(opened, fromHex(v.me), authPublicKey), expected, v.name);
+    // A reader of mail alone takes it for a mail of an unknown version.
+    assert.throws(() => openMail(opened, outgoing.sender, directory), isOpenError, v.name);
+  }
+});
+
+test('sent copy: the forged ones are refused as forged and the invalid ones as invalid', () => {
+  const authPublicKey = fromHex(sentCopy.sender.authPublicKey);
+  assert.ok(sentCopy.forged.length >= 8 && sentCopy.invalid.length >= 10);
+  for (const v of sentCopy.forged) {
+    assert.throws(() => openSentCopy(fromHex(v.plaintext), fromHex(v.me), authPublicKey), copyError('forged'), v.name);
+  }
+  const me = fromHex(sentCopy.sender.addrKey);
+  for (const v of sentCopy.invalid) {
+    assert.throws(() => openSentCopy(fromHex(v.plaintext), me, authPublicKey), copyError('invalid'), v.name);
+  }
+});
+
+test('sent copy: sealing uses fresh randomness and a mail is never a copy', () => {
+  const v = sentCopy.valid[0]!;
+  const outgoing = toMail(v.mail);
+  const encSecretKey = fromHex(sentCopy.sender.encSecretKey);
+  const authSecretKey = fromHex(sentCopy.sender.authSecretKey);
+  const [a, b] = [0, 1].map(() => sealSentCopy(authSecretKey, x25519PublicKey(encSecretKey), outgoing));
+  assert.notEqual(toHex(a!), toHex(b!));
+  assert.equal(toHex(openMailbox(encSecretKey, a!)), v.plaintext);
+  assert.equal(isSentCopy(signMail(authSecretKey, outgoing)), false);
 });

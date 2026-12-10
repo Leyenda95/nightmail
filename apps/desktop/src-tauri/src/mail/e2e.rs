@@ -6,6 +6,10 @@
 //! Anyone can seal to a public `encPk`, the server included, so only the signature inside says who wrote the mail.
 //! It covers the recipient too: a mail signed for one address does not verify after being re-sealed to another.
 //!
+//! A sent copy (version `0x02`, §4.7) wraps a sent mail, whole, in a second signature and goes to the sender's own
+//! address, so that a restored profile gets its sent mail back: [`seal_sent_copy`], [`open_sent_copy`]
+//! (`sent-copy.json`).
+//!
 //! Receiving, with the sender looked up in the registry (asynchronous) between decrypting and verifying:
 //!
 //! ```text
@@ -457,11 +461,16 @@ fn decode(plaintext: &[u8]) -> Option<Decoded<'_>> {
 /// TypeScript side adds the low-order checks to OpenSSL's (also without the cofactor), so both give the same verdicts,
 /// also for a key with a small-order component (`mixedOrderKey` vectors).
 fn verify(auth_public: &[u8; 32], payload: &[u8], signature: &[u8; SIGNATURE_LENGTH]) -> bool {
+    verify_in(SIGNATURE_DOMAIN, auth_public, payload, signature)
+}
+
+/// [`verify`] under another signing domain.
+fn verify_in(domain: &[u8], auth_public: &[u8; 32], payload: &[u8], signature: &[u8; SIGNATURE_LENGTH]) -> bool {
     if !is_usable_auth_public_key(auth_public) {
         return false;
     }
     let Ok(key) = VerifyingKey::from_bytes(auth_public) else { return false };
-    let message = Zeroizing::new([SIGNATURE_DOMAIN, payload].concat());
+    let message = Zeroizing::new([domain, payload].concat());
     key.verify_strict(&message, &Signature::from_bytes(signature)).is_ok()
 }
 
@@ -509,6 +518,106 @@ pub fn open_mail(
         date: mail.date,
         sender: mail.sender.into(),
         sender_problem,
+        recipient: mail.recipient.into(),
+        subject: Zeroizing::new(mail.subject.to_owned()),
+        body: Zeroizing::new(mail.body.to_owned()),
+    })
+}
+
+// ---------- Sent copies (README §4.7) ----------
+
+/// The byte after the magic of a sent copy, where a mail has its version (`0x01`): a sender's own copy of a mail it
+/// sent, delivered to its own address so that a restore brings its «Sent» back. No mail version will take it.
+pub const SENT_COPY: u8 = 0x02;
+/// Distinct from the mail and request signing domains, which use the same key.
+const SENT_COPY_SIGNATURE_DOMAIN: &[u8] = b"nightmail:sent-copy-sig:v1";
+/// Magic, the [`SENT_COPY`] byte and the copy's own signature around the mail.
+pub const SENT_COPY_OVERHEAD: usize = MAGIC.len() + 1 + SIGNATURE_LENGTH;
+/// Largest sent copy: the largest mail and [`SENT_COPY_OVERHEAD`]. It fits in the largest envelope bucket, like the
+/// mail.
+pub const MAX_SENT_COPY_LENGTH: usize = MAX_MAIL_LENGTH + SENT_COPY_OVERHEAD;
+
+/// Why a sent copy is not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentCopyError {
+    /// It does not decode (or the mail inside does not). It never says which check failed.
+    Invalid,
+    /// It decodes, but it is not ours: the mail inside was not sent by this address, or a signature does not check out
+    /// against this address's own auth key. Anyone can seal to our `encPk`, so this is a forgery.
+    Forged,
+}
+
+impl fmt::Display for SentCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid sent copy",
+            Self::Forged => "forged sent copy",
+        })
+    }
+}
+
+impl std::error::Error for SentCopyError {}
+
+/// Does this decrypted envelope hold a sent copy rather than a mail? To check before [`is_e2e_mail`] readers, which
+/// take it for a mail of an unknown version.
+pub fn is_sent_copy(plaintext: &[u8]) -> bool {
+    plaintext.starts_with(MAGIC) && plaintext.get(MAGIC.len()) == Some(&SENT_COPY)
+}
+
+/// `"nightmail:e2e" ‖ 0x02 ‖ mail ‖ signature`: the mail exactly as [`sign_mail`] signs it for its recipient, and a
+/// signature by the same key over `"nightmail:sent-copy-sig:v1" ‖ "nightmail:e2e" ‖ 0x02 ‖ mail`. The plaintext of the
+/// envelope that goes to the sender's own `encPk`.
+pub fn sign_sent_copy(auth_seed: &[u8; 32], mail: &OutgoingMail<'_>) -> Result<Zeroizing<Vec<u8>>, MailBuildError> {
+    let signed = sign_mail(auth_seed, mail)?;
+    let mut buffer =
+        Zeroizing::new(Vec::with_capacity(SENT_COPY_SIGNATURE_DOMAIN.len() + SENT_COPY_OVERHEAD + signed.len()));
+    buffer.extend_from_slice(SENT_COPY_SIGNATURE_DOMAIN);
+    buffer.extend_from_slice(MAGIC);
+    buffer.push(SENT_COPY);
+    buffer.extend_from_slice(&signed);
+    let signature = SigningKey::from_bytes(auth_seed).sign(&buffer);
+    buffer.drain(..SENT_COPY_SIGNATURE_DOMAIN.len());
+    buffer.extend_from_slice(&signature.to_bytes());
+    Ok(buffer)
+}
+
+/// [`sign_sent_copy`] sealed to the sender's own `encPk` with a fresh ephemeral key and nonce. The server sees one more
+/// envelope delivered to that address, like any mail.
+pub fn seal_sent_copy(
+    auth_seed: &[u8; 32],
+    own_enc_public: &[u8; 32],
+    mail: &OutgoingMail<'_>,
+) -> Result<Vec<u8>, MailBuildError> {
+    check(mail)?;
+    if !is_usable_mailbox_public_key(own_enc_public) {
+        return Err(MailBuildError::RecipientKey);
+    }
+    let plaintext = sign_sent_copy(auth_seed, mail)?;
+    seal_envelope(own_enc_public, &plaintext).map_err(|_| MailBuildError::RecipientKey)
+}
+
+/// Opens a sent copy ([`is_sent_copy`]) that arrived at our address `me` (its `addrKey`), whose own auth public key is
+/// `auth_public`: the mail inside must have been sent from `me`, and both signatures (the mail's and the copy's) must
+/// check out against `auth_public`. No registry lookup: the key is our own. The mail comes back with no
+/// [`SenderProblem`].
+pub fn open_sent_copy(plaintext: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) -> Result<ReceivedMail, SentCopyError> {
+    if plaintext.len() > MAX_SENT_COPY_LENGTH || plaintext.len() < SENT_COPY_OVERHEAD || !is_sent_copy(plaintext) {
+        return Err(SentCopyError::Invalid);
+    }
+    let (signed, signature) = plaintext.split_at(plaintext.len() - SIGNATURE_LENGTH);
+    let signature: [u8; SIGNATURE_LENGTH] = signature.try_into().map_err(|_| SentCopyError::Invalid)?;
+    let mail = decode(&signed[MAGIC.len() + 1..]).ok_or(SentCopyError::Invalid)?;
+    let genuine = mail.sender.addr_key == *me
+        && verify_in(SENT_COPY_SIGNATURE_DOMAIN, auth_public, signed, &signature)
+        && verify(auth_public, mail.payload, &mail.signature);
+    if !genuine {
+        return Err(SentCopyError::Forged);
+    }
+    Ok(ReceivedMail {
+        message_id: mail.message_id,
+        date: mail.date,
+        sender: mail.sender.into(),
+        sender_problem: None,
         recipient: mail.recipient.into(),
         subject: Zeroizing::new(mail.subject.to_owned()),
         body: Zeroizing::new(mail.body.to_owned()),

@@ -10,9 +10,11 @@ import {
   backOnTor,
   goesWithoutTor,
   nextNotReadySince,
+  offersTorRetry,
   offersWithoutTor,
   showsTorConfirm,
   slowWaitLeft,
+  slowWaitRanOut,
   TOR_SLOW_MS,
   TOR_UI_IDLE,
   torAnnounce,
@@ -27,7 +29,8 @@ import {
 
 const CONNECTING: TorState = { state: 'connecting', percent: 45, problem: null };
 const FAILED: TorState = { state: 'failed', error: 'x', retryInSecs: 30 };
-const view = (status: TorState, over: Partial<TorView> = {}): TorView => ({ status, localDirect: false, withoutTor: false, ...over });
+const UNAVAILABLE: TorState = { state: 'unavailable', error: 'local bridge: denied' };
+const view = (status: TorState, over: Partial<TorView> = {}): TorView => ({ status, localDirect: false, withoutTor: false, noInternet: false, ...over });
 const OK: StatusLineView = { tone: 'ok', text: '' };
 
 test('torNotice: nothing once Tor is ready or before anything is known', () => {
@@ -42,7 +45,7 @@ test('torNotice: connecting first, and the way out only once it takes long or fa
   assert.deepEqual(torNotice(view({ state: 'stopped' }), false), { kind: 'stuck', reason: 'stopped', local: false });
   assert.equal(offersWithoutTor(torNotice(view(CONNECTING), true)), true);
   assert.equal(offersWithoutTor(torNotice(view(FAILED), false)), true);
-  // Stopped: the app is closing (or Tor could not start), no button even for a frame.
+  // Stopped: the app is closing, no button even for a frame (Tor that could not start is `unavailable`, below).
   assert.equal(offersWithoutTor(torNotice(view({ state: 'stopped' }), false)), false);
   assert.equal(offersWithoutTor(torNotice(view(CONNECTING), false)), false);
   assert.equal(offersWithoutTor(null), false);
@@ -50,7 +53,7 @@ test('torNotice: connecting first, and the way out only once it takes long or fa
 
 test('torNotice: a profile without Tor by its choice says so while Tor is not ready, whatever Tor does', () => {
   for (const status of [CONNECTING, FAILED]) {
-    assert.deepEqual(torNotice(view(status, { withoutTor: true }), true), { kind: 'withoutTor' });
+    assert.deepEqual(torNotice(view(status, { withoutTor: true }), true), { kind: 'withoutTor', untilReopen: false });
   }
 });
 
@@ -103,6 +106,17 @@ test('slowWaitLeft: what is left of the TOR_SLOW_MS wait, never below zero', () 
   assert.equal(slowWaitLeft(1000, 1000 + TOR_SLOW_MS + 5), 0);
 });
 
+test('slowWaitRanOut: a screen mounting after the wait ran out is stuck from its first frame', () => {
+  assert.equal(slowWaitRanOut(null, 99_999), false);
+  assert.equal(slowWaitRanOut(1000, 1000 + TOR_SLOW_MS - 1), false);
+  assert.equal(slowWaitRanOut(1000, 1000 + TOR_SLOW_MS), true);
+});
+
+test('torLine past the wait: red, worded as slow, consistent with the row that still says connecting', () => {
+  assert.deepEqual(torLine(view(CONNECTING), true), { tone: 'caido', text: 'tarda demasiado' });
+  assert.equal(torRows(view(CONNECTING))[0]?.line.text, 'conectando (45 %)');
+});
+
 test('torLine: the panel title and what the summary hears', () => {
   assert.deepEqual(torLine(view({ state: 'ready' })), { tone: 'ok', text: 'conectado' });
   assert.deepEqual(torLine(view(CONNECTING)), { tone: 'espera', text: 'conectando (45 %)' });
@@ -112,6 +126,21 @@ test('torLine: the panel title and what the summary hears', () => {
   // The local network's traffic never goes through Tor: neither red nor green, it does not depend on Tor.
   assert.deepEqual(torLine(view(FAILED, { localDirect: true })), { tone: 'sin', text: 'red local, sin Tor' });
   assert.equal(torLine(null).tone, 'espera');
+});
+
+test('torLine: ready but nothing gets through for a while says «sin internet», in red, and offers nothing', () => {
+  const offline = view({ state: 'ready' }, { noInternet: true });
+  assert.deepEqual(torLine(offline), { tone: 'caido', text: 'sin internet' });
+  assert.equal(torRows(offline)[0]?.line.text, 'sin internet');
+  assert.equal(serviceLine(OK, OK, torLine(offline)).text, 'no disponible');
+  // Only what is shown: no notice, so neither «Conectar sin Tor esta vez» nor «Reintentar ahora».
+  assert.equal(torNotice(offline, true), null);
+  assert.equal(offersWithoutTor(torNotice(offline, true)), false);
+  assert.equal(offersTorRetry(torNotice(offline, true)), false);
+  // The local network does not depend on Tor.
+  assert.equal(torLine(view({ state: 'ready' }, { noInternet: true, localDirect: true })).tone, 'sin');
+  // Back to «conectado» as soon as a connection goes through.
+  assert.deepEqual(torLine(view({ state: 'ready' })), { tone: 'ok', text: 'conectado' });
 });
 
 test('torRows: the Tor connection as it is, and how this profile goes out', () => {
@@ -149,17 +178,65 @@ test('serviceLine: Tor turns the summary red when nothing can go out, yellow wit
   assert.equal(serviceLine(OK, OK).text, 'operativo');
 });
 
+test('Tor could not start: told apart from stopped, stuck at once (it is final) and it offers the way out', () => {
+  // No 30 s wait: nothing will change by itself until the app opens again.
+  const stuck = torNotice(view(UNAVAILABLE), false);
+  assert.deepEqual(stuck, { kind: 'stuck', reason: 'unavailable', local: false });
+  assert.equal(offersWithoutTor(stuck), true);
+  assert.equal(showsTorConfirm({ kind: 'stuck', asking: true, failure: null }, stuck), true);
+  // Stopped is the app closing: no button.
+  assert.equal(offersWithoutTor(torNotice(view({ state: 'stopped' }), false)), false);
+  // The local network needs nothing, and once chosen the profile shows it goes without Tor.
+  assert.equal(offersWithoutTor(torNotice(view(UNAVAILABLE, { localDirect: true }), false)), false);
+  const without = torNotice(view(UNAVAILABLE, { withoutTor: true }), false);
+  assert.deepEqual(without, { kind: 'withoutTor', untilReopen: true });
+  // It does not promise going back to Tor once Tor connects: that is the next time NightMail opens.
+  assert.match(torNoticeTexts(without!).text ?? '', /La próxima vez que se abra NightMail/);
+  assert.doesNotMatch(torNoticeTexts(without!).text ?? '', /Cuando Tor conecte/);
+  // The summary goes red, and yellow once the user chose to go without Tor.
+  assert.deepEqual(torLine(view(UNAVAILABLE)), { tone: 'caido', text: 'no puede iniciarse' });
+  assert.equal(serviceLine(OK, OK, torLine(view(UNAVAILABLE))).text, 'no disponible');
+  assert.equal(serviceLine(OK, OK, torLine(view(UNAVAILABLE, { withoutTor: true }))).text, 'con incidencias');
+  assert.deepEqual(torRows(view(UNAVAILABLE)).map((r) => r.line.text), ['no puede iniciarse', 'sin conexión']);
+  assert.equal(torRows(view(UNAVAILABLE))[1].line.tone, 'caido');
+  const texts = torNoticeTexts(stuck!);
+  assert.equal(texts.title, 'No se puede iniciar Tor.');
+  assert.match(texts.text ?? '', /^Cierra y vuelve a abrir NightMail para intentarlo de nuevo\./);
+  assert.match(texts.text ?? '', /ningún servidor/);
+  assert.notEqual(texts.title, torNoticeTexts({ kind: 'stuck', reason: 'stopped', local: false }).title);
+});
+
 test('notice and confirmation texts: the warning says what going without Tor means, for this profile only', () => {
   assert.equal(torNoticeTexts({ kind: 'connecting', percent: 7 }).title, 'Conectando a Tor… (7 %)');
   const failed = torNoticeTexts({ kind: 'stuck', reason: 'failed', local: false });
   assert.equal(failed.title, 'No se puede conectar a Tor.');
   assert.match(failed.text ?? '', /ningún servidor/);
   assert.equal(torNoticeTexts({ kind: 'stuck', reason: 'slow', local: false }).title, 'Tor está tardando en conectar.');
-  assert.match(torNoticeTexts({ kind: 'withoutTor' }).text ?? '', /volverá a usarlo/);
-  const confirm = torConfirmTexts();
+  assert.match(torNoticeTexts({ kind: 'withoutTor', untilReopen: false }).text ?? '', /volverá a usarlo/);
+  const confirm = torConfirmTexts({ kind: 'stuck', reason: 'failed', local: false });
   assert.equal(confirm.title, '¿Conectar sin Tor esta vez?');
   assert.match(confirm.body.join(' '), /desde dónde te conectas/);
   assert.match(confirm.body.join(' '), /Solo afecta a este perfil/);
+  assert.match(confirm.body.join(' '), /hasta que Tor conecte/);
+});
+
+test('the warning when Tor cannot start: until NightMail closes, never "until Tor connects"', () => {
+  const confirm = torConfirmTexts(torNotice(view(UNAVAILABLE), false));
+  assert.equal(confirm.title, '¿Conectar sin Tor esta vez?');
+  assert.match(confirm.body.join(' '), /^Hasta que se cierre NightMail/);
+  assert.match(confirm.body.join(' '), /La próxima vez que se abra NightMail/);
+  assert.doesNotMatch(confirm.body.join(' '), /Tor conecte/);
+  assert.equal(confirm.yes, torConfirmTexts(torNotice(view(FAILED), false)).yes);
+});
+
+test('"Reintentar ahora" only when the last attempt failed: not while connecting, not when Tor cannot start', () => {
+  assert.equal(offersTorRetry(torNotice(view(FAILED), false)), true);
+  assert.equal(offersTorRetry(torNotice(view(CONNECTING), true)), false);
+  assert.equal(offersTorRetry(torNotice(view(UNAVAILABLE), false)), false);
+  assert.equal(offersTorRetry(torNotice(view({ state: 'stopped' }), false)), false);
+  assert.equal(offersTorRetry(torNotice(view(FAILED, { localDirect: true }), false)), false);
+  assert.equal(offersTorRetry(torNotice(view(FAILED, { withoutTor: true }), false)), false);
+  assert.equal(offersTorRetry(null), false);
 });
 
 test('en: the same states in English', () => {
@@ -167,7 +244,14 @@ test('en: the same states in English', () => {
   try {
     assert.equal(torNoticeTexts({ kind: 'connecting', percent: 7 }).title, 'Connecting to Tor… (7%)');
     assert.equal(torNoticeTexts({ kind: 'stuck', reason: 'failed', local: false }).title, 'Cannot connect to Tor.');
-    assert.equal(torConfirmTexts().yes, 'Connect without Tor');
+    assert.equal(torConfirmTexts(null).yes, 'Connect without Tor');
+    assert.match(torConfirmTexts(torNotice(view(UNAVAILABLE), false)).body[0], /^Until NightMail is closed/);
+    assert.equal(torConfirmTexts(null).body[0].startsWith('Until Tor connects'), true);
+    assert.equal(torNoticeTexts({ kind: 'stuck', reason: 'unavailable', local: false }).title, 'Tor cannot start.');
+    assert.equal(torLine(view(UNAVAILABLE)).text, 'cannot start');
+    assert.deepEqual(torLine(view({ state: 'ready' }, { noInternet: true })), { tone: 'caido', text: 'no internet' });
+    assert.match(torNoticeTexts({ kind: 'withoutTor', untilReopen: true }).text ?? '', /next time NightMail is opened/);
+    assert.equal(torRows(view(UNAVAILABLE))[1].line.text, 'not connected');
     assert.equal(torLine(view(FAILED, { localDirect: true })).text, 'local network, no Tor');
     assert.deepEqual(
       torRows(view({ state: 'ready' })).map((r) => r.label),

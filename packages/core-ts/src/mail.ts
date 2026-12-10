@@ -295,11 +295,13 @@ function decodeMail(plaintext: Uint8Array): DecodedMail {
  * Neither side uses the cofactor, so they also agree on a key with a small-order component
  * (`mixedOrderKey` vectors).
  */
-function verifyMailSignature(authPublicKey: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean {
+function verifyMailSignature(
+  authPublicKey: Uint8Array, payload: Uint8Array, signature: Uint8Array, domain: Uint8Array = DOMAIN_BYTES,
+): boolean {
   try {
     if (!isUsableAuthPublicKey(authPublicKey) || signature.length !== SIGNATURE_LENGTH) return false;
     if (isLowOrderEd25519PublicKey(signature.subarray(0, KEY_LENGTH))) return false;
-    return verify(null, concatBytes(DOMAIN_BYTES, payload), publicKeyObject('ed25519', authPublicKey), signature);
+    return verify(null, concatBytes(domain, payload), publicKeyObject('ed25519', authPublicKey), signature);
   } catch {
     return false;
   }
@@ -367,4 +369,98 @@ export function openMailEnvelope(
     throw new MailOpenError();
   }
   return withWiped(plaintext, () => openMail(plaintext, me, resolveSender));
+}
+
+// ---------- Sent copies (README §4.7) ----------
+//
+//   copy      = "nightmail:e2e" (13) ‖ 0x02 ‖ mail ‖ signature (64)
+//   mail      = the version 1 mail (payload ‖ signature) exactly as signed for its recipient
+//   signature = Ed25519(sender auth key, "nightmail:sent-copy-sig:v1" ‖ "nightmail:e2e" ‖ 0x02 ‖ mail)
+//
+// Sealed to the sender's own encPk and delivered to its own address, so that a restore with the 24
+// words brings «Sent» back. The byte after the magic is where a mail has its version: readers of
+// mail alone refuse a copy as a mail of an unknown version.
+
+/** The byte after the magic of a sent copy. No mail version will take it. */
+export const SENT_COPY_MARK = 0x02;
+/** Signing domain of a sent copy, distinct from the mail and request ones (same key). */
+export const SENT_COPY_SIGNATURE_DOMAIN = 'nightmail:sent-copy-sig:v1';
+/** Magic, mark and the copy's own signature around the mail. */
+export const SENT_COPY_OVERHEAD = MAGIC_BYTES.length + 1 + SIGNATURE_LENGTH;
+/** Largest sent copy: the largest mail and `SENT_COPY_OVERHEAD`. */
+export const MAX_SENT_COPY_LENGTH = MAX_MAIL_LENGTH + SENT_COPY_OVERHEAD;
+
+const SENT_COPY_DOMAIN_BYTES = new TextEncoder().encode(SENT_COPY_SIGNATURE_DOMAIN);
+
+/** A sent copy as opened: the mail inside, sent by this very address (both signatures checked). */
+export type SentCopy = Omit<ReceivedMail, 'senderVerified'>;
+
+/**
+ * Why a sent copy is not taken: `invalid` (it does not decode, nor the mail inside; it never says
+ * which check failed) or `forged` (it decodes, but the mail was not sent from this address or a
+ * signature does not check out against its own auth key).
+ */
+export type SentCopyErrorCode = 'invalid' | 'forged';
+
+export class SentCopyError extends Error {
+  readonly code: SentCopyErrorCode;
+
+  constructor(code: SentCopyErrorCode) {
+    super(code === 'invalid' ? 'invalid sent copy' : 'forged sent copy');
+    this.name = 'SentCopyError';
+    this.code = code;
+  }
+}
+
+/** Does this decrypted envelope hold a sent copy rather than a mail? */
+export function isSentCopy(plaintext: Uint8Array): boolean {
+  return isE2eMail(plaintext) && plaintext[MAGIC_BYTES.length] === SENT_COPY_MARK;
+}
+
+/** The plaintext of a sent copy of `mail`. Throws `MailEncodingError` like `signMail`. */
+export function signSentCopy(authSecretKey: Uint8Array, mail: OutgoingMail): Uint8Array {
+  const signed = concatBytes(MAGIC_BYTES, Uint8Array.of(SENT_COPY_MARK), signMail(authSecretKey, mail));
+  return concatBytes(signed, ed25519Sign(authSecretKey, concatBytes(SENT_COPY_DOMAIN_BYTES, signed)));
+}
+
+/** Deterministic variant of `sealSentCopy` for test vectors. Not the default API. */
+export function sealSentCopyDeterministic(
+  authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mail: OutgoingMail, randomness: SealRandomness,
+): Uint8Array {
+  const copy = signSentCopy(authSecretKey, mail);
+  return withWiped(copy, () => sealMailboxDeterministic(ownEncPublicKey, copy, randomness));
+}
+
+/** A sent copy of `mail`, sealed to the sender's own encPk. Throws like `sealMail`. */
+export function sealSentCopy(authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mail: OutgoingMail): Uint8Array {
+  const randomness = { ephemeralSecretKey: randomBytes(KEY_LENGTH), nonce: randomBytes(NONCE_LENGTH) };
+  return withWiped(
+    randomness.ephemeralSecretKey, () => sealSentCopyDeterministic(authSecretKey, ownEncPublicKey, mail, randomness),
+  );
+}
+
+/**
+ * Opens a sent copy that arrived at our address `me` (its addrKey), whose own auth public key is
+ * `authPublicKey`: the mail inside must have been sent from `me`, and both signatures must check out
+ * against that key. No registry lookup. Throws `SentCopyError`.
+ */
+export function openSentCopy(plaintext: Uint8Array, me: Uint8Array, authPublicKey: Uint8Array): SentCopy {
+  if (plaintext.length > MAX_SENT_COPY_LENGTH || plaintext.length < SENT_COPY_OVERHEAD || !isSentCopy(plaintext)) {
+    throw new SentCopyError('invalid');
+  }
+  const signed = plaintext.subarray(0, plaintext.length - SIGNATURE_LENGTH);
+  const signature = plaintext.subarray(plaintext.length - SIGNATURE_LENGTH);
+  let decoded: DecodedMail;
+  try {
+    decoded = decodeMail(signed.subarray(MAGIC_BYTES.length + 1));
+  } catch {
+    throw new SentCopyError('invalid');
+  }
+  const { payload, signature: mailSignature, ...mail } = decoded;
+  const fromMe = mail.sender.addrKey.length === me.length && mail.sender.addrKey.every((byte, i) => byte === me[i]);
+  const genuine = fromMe
+    && verifyMailSignature(authPublicKey, signed, signature, SENT_COPY_DOMAIN_BYTES)
+    && verifyMailSignature(authPublicKey, payload, mailSignature);
+  if (!genuine) throw new SentCopyError('forged');
+  return mail;
 }

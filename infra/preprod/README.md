@@ -302,7 +302,10 @@ Two scheduled tasks of Windows, for your user, in the folder `C:\nightmail-prepr
   keys, the onion keys or the wallet state (those are backed up elsewhere, step 4 and step 5). Of the onion services it
   keeps only the three addresses and a fingerprint (SHA-256) of each key: once tor runs, the day is an ERROR (and the
   watch alerts) if the onion volume is missing or a key differs from the previous day's (keys lost and recreated, so
-  the app no longer reaches the server by Tor; W8 brings them back).
+  the app no longer reaches the server by Tor; W8 brings them back). A changed key stays an ERROR every day until W8
+  brings the old keys back (or `watch\aceptar-llaves-onion.ps1` accepts the new ones on purpose, W8): the fingerprints
+  they should have are kept in `onion-keys-expected.sha256` in the backup folder, and removed by the first backup that
+  matches them again.
 
 ### W1. Keep the PC awake (PowerShell as administrator, plugged in)
 
@@ -494,7 +497,23 @@ docker compose up -d tor
 The `restore` command checks the export against its `SHA256SUMS` (every line must end with `OK`), sets aside the keys
 that were there (never deleted, in `aside-<date and time>` inside the volume) and prints the three addresses, which
 must be the usual ones (the daily backups have them in `onion\<name>\hostname`). The server takes the address again
-by itself within a minute.
+by itself within a minute. The next backup finds the usual keys again and is OK.
+
+Only if the new keys were wanted (new .onion addresses, with an app update that has them), accept them with the script
+(never delete the file by hand). It shows the addresses before and now, warns that an unwanted change must be restored
+with the steps above instead, asks s/n and, on `s`, rewrites `onion-keys-expected.sha256` with the current fingerprints
+and writes an `ACEPTADAS` line to `backup.log`: from the next backup on, the new keys are the usual ones.
+`actualizar.ps1` only prints this hint when the keys differ; it never accepts them.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\aceptar-llaves-onion.ps1
+```
+
+Then export the new keys to the USB again (step 5):
+
+```powershell
+docker run --rm --network none --user root -v nightmail-preprod-onion:/var/lib/tor:ro -v "C:\nightmail-secrets:/dst" --entrypoint onion nightmail-tor:preprod export /dst
+```
 
 ## Limits
 

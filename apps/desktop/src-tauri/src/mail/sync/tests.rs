@@ -28,6 +28,7 @@ pub(super) const QUICK: SyncConfig = SyncConfig {
     sender_check_base: Duration::ZERO,
     sender_checks: 3,
     sender_checks_per_round: 10,
+    max_read_mark_requests: 20,
 };
 
 pub(super) const NO_PACE: ClientConfig = ClientConfig {
@@ -353,6 +354,77 @@ async fn rounds_do_not_overlap() {
     assert!(f.sync.sync_one(&targets[1], &NoRegistry).await.is_some());
 }
 
+/// A round stuck on one address holds only that address.
+#[tokio::test]
+async fn a_round_stuck_on_one_address_holds_only_that_address() {
+    let f = fixture(2, QUICK).await;
+    f.fake.deliver(&f.boxes[0], b"Subject: a\r\n\r\nx");
+    f.fake.deliver(&f.boxes[1], b"Subject: b\r\n\r\ny");
+    let targets = f.targets();
+    let stuck = f.sync.hold_mailbox(targets[0].addr_key).await;
+    assert!(f.sync.sync_one(&targets[0], &NoRegistry).await.is_none(), "never two rounds of the same address");
+    assert_eq!(f.sync.sync_one(&targets[1], &NoRegistry).await.unwrap().report.stored, 1, "the other goes on");
+    drop(stuck);
+    assert_eq!(f.sync.sync_one(&targets[0], &NoRegistry).await.unwrap().report.stored, 1);
+}
+
+/// A round tells when it last received something (a listing page, a message), per address.
+#[tokio::test]
+async fn a_round_records_its_progress_per_address() {
+    let f = fixture(2, QUICK).await;
+    f.deliver_many(2);
+    let targets = f.targets();
+    assert_eq!(f.sync.progress(&targets[0].addr_key), None, "nothing yet");
+    let before = Instant::now();
+    f.sync.sync_one(&targets[0], &NoRegistry).await.unwrap();
+    let after = Instant::now();
+    let moved = f.sync.progress(&targets[0].addr_key).expect("pages and messages received");
+    assert!(moved >= before && moved <= after);
+    assert_eq!(f.sync.progress(&targets[1].addr_key), None, "the other address did not move");
+}
+
+/// Rounds of two addresses at the same time share the store: each stores all its mail and keeps its own cursor.
+#[tokio::test(flavor = "multi_thread")]
+async fn rounds_of_two_addresses_at_once_store_all_their_mail() {
+    let f = fixture(2, QUICK).await;
+    for i in 0..15 {
+        f.fake.deliver(&f.boxes[0], plain(&format!("a{i:02}"), "x").as_bytes());
+        f.fake.deliver(&f.boxes[1], plain(&format!("b{i:02}"), "y").as_bytes());
+    }
+    let targets = f.targets();
+    let (a, b) = tokio::join!(f.sync.sync_one(&targets[0], &NoRegistry), f.sync.sync_one(&targets[1], &NoRegistry));
+    assert_eq!((a.unwrap().report.stored, b.unwrap().report.stored), (15, 15));
+    assert_eq!(f.subjects(&f.boxes[0]), (0..15).map(|i| format!("a{i:02}")).collect::<Vec<_>>());
+    assert_eq!(f.subjects(&f.boxes[1]), (0..15).map(|i| format!("b{i:02}")).collect::<Vec<_>>());
+    assert_eq!(f.cursor(&f.boxes[0]).as_deref(), Some("15"));
+    assert_eq!(f.cursor(&f.boxes[1]).as_deref(), Some("15"));
+}
+
+/// An address's read marks wait for a round of that address only.
+#[tokio::test]
+async fn read_marks_wait_only_for_a_round_of_their_own_address() {
+    let f = fixture(2, QUICK).await;
+    let targets = f.targets();
+    let stuck = f.sync.hold_mailbox(targets[0].addr_key).await;
+    let pushing = |target| f.sync.push_read_marks(target, f.sync.generation(), i64::MAX);
+    let other = tokio::time::timeout(Duration::from_secs(5), pushing(&targets[1])).await;
+    assert_eq!(other, Ok(Ok(0)), "not held by the other address's round");
+    let own = tokio::time::timeout(Duration::from_millis(300), pushing(&targets[0])).await;
+    assert!(own.is_err(), "it waits for its own address's round");
+    drop(stuck);
+    assert_eq!(pushing(&targets[0]).await, Ok(0));
+}
+
+#[tokio::test]
+async fn stop_waits_for_every_round_in_progress() {
+    let f = fixture(2, QUICK).await;
+    let stuck = f.sync.hold_mailbox(f.boxes[1].addr_key).await;
+    let waiting = tokio::time::timeout(Duration::from_millis(300), f.sync.stop()).await;
+    assert!(waiting.is_err(), "a round still uses the store");
+    drop(stuck);
+    tokio::time::timeout(Duration::from_secs(5), f.sync.stop()).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_round_fetches_only_its_own_address() {
     let f = fixture(2, QUICK).await;
@@ -400,7 +472,7 @@ async fn the_round_deadline_is_respected() {
 
 #[test]
 fn cursor_after_a_partial_page() {
-    let entry = |i: u8| ListedMessage { id: format!("{i:032}"), size: 4096, received_at: 0 };
+    let entry = |i: u8| ListedMessage { id: format!("{i:032}"), size: 4096, received_at: 0, read: None };
     let page = |next| MessagePage { messages: (0..3).map(entry).collect(), next };
     assert_eq!(cursor_after(10, &page(13), 3), 13);
     assert_eq!(cursor_after(10, &page(13), 1), 11);
@@ -672,4 +744,170 @@ async fn our_domain_is_the_one_sync_was_given() {
     f.fake.deliver(a, from("From: ana@nightmail-test.com", "falso").as_bytes());
     assert_eq!(other.sync_all(&f.targets(), &NoRegistry).await.unwrap().skipped, 1);
     assert_eq!(f.subjects(a), ["otra red"]);
+}
+
+/// Read state of each message of the first address, by server id.
+fn read_states(f: &Fixture) -> Vec<(String, bool)> {
+    let filter = MessageFilter { addr_key: Some(f.boxes[0].addr_key), ..MessageFilter::default() };
+    let mut states: Vec<_> = f.store.list_messages(&filter).unwrap().into_iter().map(|m| (m.server_id, m.is_read)).collect();
+    states.sort();
+    states
+}
+
+/// A restore takes the read state the server keeps for each message; where it keeps none, mail from before the
+/// restore is read (L1).
+#[tokio::test]
+async fn a_restore_takes_the_servers_read_marks_and_falls_back_to_the_restore_moment() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(3); // received at 0, 7200 and 14400
+    f.fake.set(|s| {
+        s.read.insert(ids[0].clone(), false);
+        s.read.insert(ids[1].clone(), true);
+    });
+    f.store.mark_restored(20_000).unwrap();
+    f.run().await;
+    let mut expected = vec![(ids[0].clone(), false), (ids[1].clone(), true), (ids[2].clone(), true)];
+    expected.sort();
+    assert_eq!(read_states(&f), expected);
+    assert!(!f.store.has_read_marks(&f.boxes[0].addr_key, i64::MAX).unwrap(), "what the server said is not sent back");
+}
+
+/// The marks waiting go up in one session, signed, and are forgotten; with none, not one request.
+#[tokio::test]
+async fn waiting_read_marks_go_up_and_are_forgotten() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(2);
+    f.run().await;
+    let target = &f.targets()[0];
+    let before = f.server.requests().len();
+    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), i64::MAX).await, Ok(0));
+    assert_eq!(f.server.requests().len(), before, "nothing waiting: nothing sent");
+    let filter = MessageFilter { addr_key: Some(target.addr_key), ..MessageFilter::default() };
+    let local: Vec<i64> = f.store.list_messages(&filter).unwrap().iter().map(|m| m.id).collect();
+    f.store.set_flags_many(&local, &crate::store::MessageFlags { is_read: Some(true), ..Default::default() }).unwrap();
+    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), i64::MAX).await, Ok(2));
+    assert_eq!((f.fake.read_mark(&ids[0]), f.fake.read_mark(&ids[1])), (Some(true), Some(true)));
+    assert_eq!(f.fake.read_requests().len(), 1, "one request for both");
+    assert!(!f.store.has_read_marks(&target.addr_key, i64::MAX).unwrap());
+}
+
+/// Marks that do not go up (a stop, a failure) stay for a later try.
+#[tokio::test]
+async fn read_marks_that_do_not_go_up_stay() {
+    let f = fixture(1, QUICK).await;
+    f.deliver_many(1);
+    f.run().await;
+    let target = &f.targets()[0];
+    let filter = MessageFilter { addr_key: Some(target.addr_key), ..MessageFilter::default() };
+    let id = f.store.list_messages(&filter).unwrap()[0].id;
+    f.store.set_flags(id, &crate::store::MessageFlags { is_read: Some(true), ..Default::default() }).unwrap();
+    let generation = f.sync.generation();
+    f.sync.interrupt();
+    assert_eq!(
+        f.sync.push_read_marks(target, generation, i64::MAX).await,
+        Err(MailError::Transport(TransportError::Interrupted))
+    );
+    f.fake.set(|s| s.fail_next = 1);
+    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), i64::MAX).await, Err(MailError::Protocol));
+    assert!(f.fake.read_requests().is_empty());
+    assert!(f.store.has_read_marks(&target.addr_key, i64::MAX).unwrap());
+}
+
+/// Only marks old enough go; a mark whose id the server could never take is dropped and does not hold the rest.
+#[tokio::test]
+async fn only_old_enough_marks_go_and_a_bad_id_does_not_block_the_queue() {
+    let f = fixture(1, QUICK).await;
+    let ids = f.deliver_many(2);
+    f.run().await;
+    let target = &f.targets()[0];
+    let filter = MessageFilter { addr_key: Some(target.addr_key), ..MessageFilter::default() };
+    let local: Vec<i64> = f.store.list_messages(&filter).unwrap().iter().map(|m| m.id).collect();
+    f.store.set_flags_many(&local, &crate::store::MessageFlags { is_read: Some(true), ..Default::default() }).unwrap();
+    let five_minutes_ago = local_now() - 300;
+    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(0), "too young");
+    assert!(f.fake.read_requests().is_empty());
+    f.store.rename_server_id(&target.addr_key, &ids[0], "no-hex").unwrap();
+    f.store.age_read_marks(300).unwrap();
+    assert_eq!(f.sync.push_read_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(1));
+    assert_eq!(f.fake.read_mark(&ids[1]), Some(true));
+    assert!(!f.store.has_read_marks(&target.addr_key, i64::MAX).unwrap(), "the bad one is gone too");
+}
+
+// ---------- Sent copies ----------
+
+/// A mail from `tb` to Bob, as a copy signed with `signer`'s key and sealed to `to`.
+fn sent_copy((tb, signer, to): (&TestBox, &TestBox, &TestBox), id: u8, subject: &str) -> Vec<u8> {
+    let sender = address(tb).display;
+    let mail = crate::mail::e2e::OutgoingMail {
+        message_id: [id; 16],
+        date: 1_900_000_000,
+        sender: Party { addr_key: tb.addr_key, address: &sender },
+        recipient: Party { addr_key: [0xb0; 32], address: "bob@nightmail.local" },
+        subject,
+        body: "Hola, Bob.",
+    };
+    crate::mail::e2e::seal_sent_copy(&signer.auth_seed, &to.enc_public(), &mail).unwrap()
+}
+
+fn sent_subjects(f: &Fixture) -> Vec<(String, String, crate::store::SentState)> {
+    let list = f.store.list_sent(&crate::store::SentFilter::default()).unwrap();
+    list.into_iter().map(|m| (m.subject, m.to_addr, m.state)).collect()
+}
+
+#[tokio::test]
+async fn a_copy_of_our_own_sent_mail_goes_back_to_sent_never_to_the_inbox() {
+    let f = fixture(1, QUICK).await;
+    let tb = &f.boxes[0];
+    let id = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado"));
+    let report = f.run().await;
+    assert_eq!((report.stored, report.skipped, report.fresh), (0, 0, 0), "no new mail to tell");
+    let sent = crate::store::SentState::Sent;
+    assert_eq!(sent_subjects(&f), [("Enviado".into(), "bob@nightmail.local".into(), sent)]);
+    assert!(f.subjects(tb).is_empty() && f.store.list_messages(&MessageFilter::default()).unwrap().is_empty());
+    let stored = f.store.list_sent(&crate::store::SentFilter::default()).unwrap().remove(0);
+    assert_eq!((stored.message_id, stored.sent_at, stored.addr_key), ([1; 16], 1_900_000_000, tb.addr_key));
+
+    // A second copy of the same mail (a retry that reached the server twice) and the same envelope again.
+    f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado"));
+    let downloads = f.downloads();
+    f.run().await;
+    f.sync_for(&f.server.base, QUICK).sync_all(&f.targets(), &NoRegistry).await.unwrap();
+    assert_eq!(f.downloads(), downloads + 1, "each envelope downloaded once, even by a new session's relisting");
+    assert_eq!(sent_subjects(&f).len(), 1, "deduplicated by Message-ID");
+    assert_eq!(f.skip_reason(tb, &id), None);
+    let marks = f.store.pending_read_marks(&tb.addr_key, i64::MAX, 10).unwrap();
+    assert_eq!(marks.len(), 2, "each copy gets a read mark for the server, like a mail read");
+    assert!(marks.iter().any(|mark| mark.server_id == id && mark.is_read));
+}
+
+/// A copy that puts a sent mail back in «Sent» is a change for the screen («Enviados» reads it again), but not new
+/// mail (no notice). The same copy seen again changes nothing.
+#[tokio::test]
+async fn a_restored_copy_makes_the_round_report_a_change() {
+    let f = fixture(1, QUICK).await;
+    let tb = &f.boxes[0];
+    f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado"));
+    let target = &f.targets()[0];
+    let fetched = f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert_eq!(fetched.sent_restored, 1);
+    assert!(fetched.changed_anything(), "«Enviados» has to read again");
+    assert_eq!((fetched.report.stored, fetched.report.fresh), (0, 0), "not new mail: {fetched:?}");
+    f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado"));
+    let again = f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert_eq!(again.sent_restored, 0);
+    assert!(!again.changed_anything(), "already in «Sent»: {again:?}");
+}
+
+#[tokio::test]
+async fn a_copy_not_signed_by_our_own_key_is_dropped_unseen() {
+    let f = fixture(2, QUICK).await;
+    let (mine, other) = (&f.boxes[0], &f.boxes[1]);
+    let forged = f.fake.deliver_envelope(mine, sent_copy((mine, other, mine), 1, "Falso"));
+    // A genuine copy of another address's mail, re-sealed to us.
+    let foreign = f.fake.deliver_envelope(mine, sent_copy((other, other, mine), 2, "Ajeno"));
+    let report = f.run().await;
+    assert_eq!(report.skipped, 2);
+    assert_eq!(f.skip_reason(mine, &forged), Some(SkipReason::ForgedSender));
+    assert_eq!(f.skip_reason(mine, &foreign), Some(SkipReason::ForgedSender));
+    assert!(sent_subjects(&f).is_empty() && f.subjects(mine).is_empty());
 }

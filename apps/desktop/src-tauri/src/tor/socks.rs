@@ -39,7 +39,8 @@ pub const MAX_CONNECTIONS: usize = 512;
 /// clients authenticate at once, so only a stuck or hostile local program ever fills it.
 pub const MAX_NEGOTIATING: usize = 64;
 /// A connection that carries no byte in either direction for this long is closed. Longer than any request the core
-/// waits for (150 s) and than the gaps of a live subscription; arti closes idle circuits after 9-22 minutes anyway.
+/// waits for (`deadlines::TOR_TOTAL`) and than the gaps of a live subscription; arti closes idle circuits after 9-22
+/// minutes anyway.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 const VERSION: u8 = 5;
@@ -57,6 +58,7 @@ const ATYP_IPV6: u8 = 4;
 pub enum Reply {
     Succeeded = 0,
     GeneralFailure = 1,
+    NetworkUnreachable = 3,
     HostUnreachable = 4,
     ConnectionRefused = 5,
     TtlExpired = 6,
@@ -70,6 +72,7 @@ impl From<ConnectFailure> for Reply {
             ConnectFailure::Refused => Reply::ConnectionRefused,
             ConnectFailure::NotFound | ConnectFailure::Unreachable => Reply::HostUnreachable,
             ConnectFailure::TimedOut => Reply::TtlExpired,
+            ConnectFailure::NoNetwork => Reply::NetworkUnreachable,
         }
     }
 }
@@ -160,13 +163,32 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         return reply(&mut socket, Reply::GeneralFailure).await;
     };
     let isolation = bridge.table.lock().unwrap_or_else(|e| e.into_inner()).token(&user, Instant::now());
-    match engine.connect(&host, port, isolation).await {
+    let started = Instant::now();
+    let opened = engine.connect(&host, port, isolation).await;
+    log_opening(&host, started.elapsed(), opened.is_ok());
+    match opened {
         Ok(mut tor) => {
             reply(&mut socket, Reply::Succeeded).await?;
             copy_until_idle(&mut socket, &mut tor, bridge.idle_limit).await;
             Ok(())
         }
         Err(failure) => reply(&mut socket, failure.into()).await,
+    }
+}
+
+/// Openings at least this slow are logged (with every failure): what the deadlines through Tor must allow for
+/// (`crate::deadlines`), measured on real use. The fast ones (a circuit already built) are not, to keep the log short.
+const SLOW_OPENING: Duration = Duration::from_secs(2);
+
+/// One log line for a slow or failed opening: how long Tor took and whether it was an onion service (its proof of work
+/// falls inside), never the host, the port or the isolation.
+fn log_opening(host: &str, took: Duration, ok: bool) {
+    let kind = if host.to_ascii_lowercase().trim_end_matches('.').ends_with(".onion") { "onion" } else { "clearnet" };
+    let ms = took.as_millis();
+    if !ok {
+        log::warn!("[tor] {kind} connection failed after {ms} ms");
+    } else if took >= SLOW_OPENING {
+        log::info!("[tor] {kind} connection opened in {ms} ms");
     }
 }
 
@@ -496,6 +518,7 @@ pub(crate) mod tests {
             (ConnectFailure::Refused, Reply::ConnectionRefused),
             (ConnectFailure::NotFound, Reply::HostUnreachable),
             (ConnectFailure::TimedOut, Reply::TtlExpired),
+            (ConnectFailure::NoNetwork, Reply::NetworkUnreachable),
             (ConnectFailure::Unreachable, Reply::HostUnreachable),
         ] {
             *engine.fail_with.lock().unwrap() = Some(failure);

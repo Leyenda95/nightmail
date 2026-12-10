@@ -42,6 +42,9 @@ export const api = {
   // "Conectar sin Tor esta vez", after its warning: the open profile only, until Tor is ready (`false`: Tor got ready
   // meanwhile, nothing changes). The new state arrives as the `tor` event.
   connectWithoutTor: () => invoke<boolean>('connect_without_tor'),
+  // "Reintentar ahora" while Tor's last attempt failed: the next one starts now (`false`: Tor is not failed any more,
+  // nothing changes). The new state arrives as the `tor` event.
+  torRetry: () => invoke<boolean>('tor_retry'),
   // Creating a profile: the words first (kept only in the core's memory), then the password saves them.
   draftSeed: () => invoke<SeedDraft>('draft_seed'),
   createSeed: (draft: number, password: string) => invoke<void>('create_seed', { draft, password }),

@@ -14,9 +14,12 @@ export {
   MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAX_MAIL_DATE, MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH,
   MESSAGE_ID_LENGTH, MailEncodingError, MailOpenError, SENDER_UNAVAILABLE, declaredSender, encodeMailPayload, isE2eMail,
   isMailAddress, openMail, openMailEnvelope, sealMail, senderResolverFor, signMail,
+  MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN, SentCopyError, isSentCopy,
+  openSentCopy, sealSentCopy, signSentCopy,
 } from './mail.ts';
 export type {
-  MailField, MailOpenErrorCode, MailParty, OutgoingMail, ReceivedMail, SenderLookup, SenderResolver,
+  MailField, MailOpenErrorCode, MailParty, OutgoingMail, ReceivedMail, SenderLookup, SenderResolver, SentCopy,
+  SentCopyErrorCode,
 } from './mail.ts';
 export {
   ADDR_KEY_LENGTH, MAILBOX_API_VERSION, MAX_CLOCK_SKEW_SECONDS, REQUEST_AUTH_DOMAIN, REQUEST_NONCE_LENGTH,

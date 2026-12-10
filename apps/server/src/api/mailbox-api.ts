@@ -2,8 +2,14 @@
 // Ed25519 key. No username or password, and nothing that links two addresses.
 //
 //   GET /v1/time                                  server time (Unix seconds). Unsigned.
-//   GET /v1/box/<addrKey>/messages[?since=<n>]    ids, size buckets and dates after cursor `since`
+//   GET /v1/box/<addrKey>/messages[?since=<n>]    ids, size buckets, dates and read marks (once set) after cursor `since`
 //   GET /v1/box/<addrKey>/messages/<id>           the encrypted envelope, as is
+//   POST /v1/box/<addrKey>/flags?read=<ids>&unread=<ids>
+//                                                 the owner marks messages read or unread: each list is message
+//                                                 ids written one after the other (32 hex digits each), either may be
+//                                                 left out, at most 60 ids in all and none twice. Signed like the
+//                                                 reads (method POST), no body. 200 `{"status":"saved"}`; ids that are
+//                                                 not in the box are ignored. The listing then carries `read`.
 //   POST /v1/box/<addrKey>/deliver                stores an envelope sealed by the sender. Unsigned and anonymous:
 //                                                 body `application/octet-stream` with Content-Length, exactly
 //                                                 one envelope (see deliver.ts). 200 `{"status":"delivered"}`;
@@ -37,7 +43,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { authenticateRequest, MAILBOX_API_VERSION, type NonceStore, parseAuthHeaders } from '@nightmail/core-ts';
 import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import { errorKind, type Logger } from '../log.ts';
-import type { MailboxStore } from '../mailbox/store.ts';
+import { MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
 import { BUSY, INTERNAL_ERROR, json, NOT_FOUND, rateLimited, type Reply, send } from './reply.ts';
@@ -103,7 +109,7 @@ export type ApiDeps = {
    */
   hosts: () => readonly string[];
   directory: Pick<AddressDirectory, 'box'>;
-  store: Pick<MailboxStore, 'list' | 'get' | 'envelopeSize' | 'deliver' | 'hasRoomFor'>;
+  store: Pick<MailboxStore, 'list' | 'get' | 'envelopeSize' | 'deliver' | 'hasRoomFor' | 'setRead'>;
   nonceStore: NonceStore;
   log: Logger;
   limits?: Partial<ApiLimits>;
@@ -119,14 +125,29 @@ export type Route =
   | { kind: 'time' }
   | { kind: 'list'; addrKey: string; since: number }
   | { kind: 'message'; addrKey: string; id: string }
+  | { kind: 'flags'; addrKey: string; read: string[]; unread: string[] }
   | { kind: 'deliver'; addrKey: string };
 
 const TIME_PATH = '/v1/time';
 const LIST_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages(?:\?since=(0|[1-9][0-9]{0,14}))?$/;
 const MESSAGE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages\/([0-9a-f]{32})$/;
+const FLAGS_PATH =
+  /^\/v1\/box\/([0-9a-f]{64})\/flags\?(?:read=((?:[0-9a-f]{32})+)(?:&unread=((?:[0-9a-f]{32})+))?|unread=((?:[0-9a-f]{32})+))$/;
 const DELIVER_PATH = /^\/v1\/box\/([0-9a-f]{64})\/deliver$/;
 
-/** Route of a request from its raw target; undefined unless it is exactly one of the four. */
+/** Message ids written one after the other. */
+const idsIn = (text: string | undefined) => text?.match(/.{32}/g) ?? [];
+
+/** The read marks of a flags path, or undefined if there are too many or one is repeated. */
+function flagsRoute(match: RegExpExecArray): Route | undefined {
+  const read = idsIn(match[2]);
+  const unread = idsIn(match[3] ?? match[4]);
+  const ids = [...read, ...unread];
+  if (ids.length > MAX_READ_MARKS || new Set(ids).size !== ids.length) return undefined;
+  return { kind: 'flags', addrKey: match[1]!, read, unread };
+}
+
+/** Route of a request from its raw target; undefined unless it is exactly one of the five. */
 export function parseRoute(url: string | undefined): Route | undefined {
   if (url === undefined) return undefined;
   if (url === TIME_PATH) return { kind: 'time' };
@@ -134,6 +155,8 @@ export function parseRoute(url: string | undefined): Route | undefined {
   if (list) return { kind: 'list', addrKey: list[1]!, since: Number(list[2] ?? 0) };
   const message = MESSAGE_PATH.exec(url);
   if (message) return { kind: 'message', addrKey: message[1]!, id: message[2]! };
+  const flags = FLAGS_PATH.exec(url);
+  if (flags) return flagsRoute(flags);
   const deliver = DELIVER_PATH.exec(url);
   return deliver ? { kind: 'deliver', addrKey: deliver[1]! } : undefined;
 }
@@ -144,7 +167,8 @@ const methodNotAllowed = (allow: string) => json(405, { error: 'method_not_allow
 const GET_ONLY = methodNotAllowed('GET');
 const POST_ONLY = methodNotAllowed('POST');
 
-type BoxRoute = Extract<Route, { kind: 'list' | 'message' }>;
+type BoxRoute = Extract<Route, { kind: 'list' | 'message' | 'flags' }>;
+const SAVED: Reply = json(200, { status: 'saved' });
 type Credentials = NonNullable<ReturnType<typeof parseAuthHeaders>>;
 
 class MailboxApi {
@@ -248,6 +272,10 @@ class MailboxApi {
 
   private serve(box: DirectoryEntry, route: BoxRoute): Reply {
     if (route.kind === 'message') return this.message(box, route.id);
+    if (route.kind === 'flags') {
+      this.deps.store.setRead(box.addrKey, route.read, route.unread);
+      return SAVED;
+    }
     return json(200, this.deps.store.list(box.addrKey, route.since, this.limits.pageSize));
   }
 
@@ -284,6 +312,7 @@ class MailboxApi {
     const route = parseRoute(req.url);
     if (!route) return NOT_FOUND;
     if (route.kind === 'deliver') return req.method === 'POST' ? this.deliveries.deliver(req, route.addrKey, time) : POST_ONLY;
+    if (route.kind === 'flags') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
     if (req.method !== 'GET') return GET_ONLY;
     return route.kind === 'time' ? json(200, { time: Math.floor(time / 1000) }) : this.box(req, route, time);
   }

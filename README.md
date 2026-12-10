@@ -58,7 +58,7 @@ Private providers protect what your mail says. Midnight lets NightMail also prot
 ### In progress
 
 - **Preprod deployment.** The server, the payer and the desktop app already run on preprod (in the app, a profile on the Preprod network). We are measuring the real fees and times there before calling it finished.
-- **Built-in Tor.** We are integrating [Arti](https://arti.torproject.org), the Tor Project's Rust implementation, into the NightMail Rust core, with a separate circuit for each address.
+- **Built-in Tor.** [Arti](https://arti.torproject.org), the Tor Project's Rust implementation, runs inside the NightMail Rust core. The app connects to Tor by itself, reaches the NightMail servers at their onion addresses and gives each address a separate circuit. We are measuring the real times over Tor on preprod to tune the waits before calling it finished.
 
 ### Planned
 

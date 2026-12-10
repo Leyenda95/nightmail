@@ -118,7 +118,8 @@ export default {
     nameLabel: (what: string): string => `${what}`.replace(/^./, (c) => c.toUpperCase()) + ' name',
     later: 'You can also add the name later, in “Addresses”.',
     doneTitle: 'Restore complete',
-    sentNote: "Sent messages aren't recovered with the 24 words. They're only kept on the device they were sent from.",
+    sentNote:
+      'Sent messages come back little by little as the mail is fetched. The latest ones can take a little longer.',
     continue: 'Continue',
     retry: 'Retry the restore',
     retrying: RETRYING,

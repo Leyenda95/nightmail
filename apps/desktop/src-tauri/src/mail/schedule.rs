@@ -3,9 +3,15 @@
 //!
 //! - **Its own period**: after each fetch, an address waits a random time in `[period_min, period_max]` (10 to 30 s),
 //!   drawn again every time. Addresses do not share a cycle: each one has its own clock.
-//! - **One at a time**: a fetch never starts while another runs, and after one ends the next one (of any address)
-//!   waits a random gap in `[gap_min, gap_max]` (0 to 10 s). Two addresses due at the same moment are fetched one
-//!   after the other, that gap apart.
+//! - **One at a time, unless one is stuck**: a fetch does not start while another runs, and after one
+//!   ends the next one (of any address) waits a random gap in `[gap_min, gap_max]` (0 to 10 s). Two addresses due at
+//!   the same moment are fetched one after the other, that gap apart. But once every fetch in progress has gone
+//!   [`STUCK_AFTER`] without progress (30 s without a listing page or a message: [`Mailboxes::progress`]), the next
+//!   one starts at its own moment anyway, so one stalled mailbox (its deadline is 400 s,
+//!   [`crate::deadlines::SYNC_ROUND`]) does not hold the others back, while a long download that keeps moving (a big
+//!   backlog) still goes alone. Never more than [`MAX_IN_FLIGHT`] at once, and never two of the same address. A fetch
+//!   that could not run because its address was busy is not lost: the address keeps its place in the round and is
+//!   tried again at the next gap, while the others of the round go on meanwhile.
 //! - **A round of all of them** (opening, unlocking and "Refresh"): every address once, one by
 //!   one, in a fresh random order; the first one after a random `[0, start_max]` (0 to 10 s), each next one the gap
 //!   above after the previous one. Then each goes on with its own period. Opening and unlocking start one (a new loop
@@ -17,18 +23,27 @@
 //! is the time; the paths were already apart.
 //!
 //! The same timings on every network (the local devnet included): what the server sees does not depend on where it
-//! runs. [`poll`] is the loop; it ends when the session stops (a lock), which also cuts a fetch in progress
+//! runs. [`poll`] is the loop; it ends when the session stops (a lock), which also cuts the fetches in progress
 //! ([`super::sync::MailSync::interrupt`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use super::inbox::BoxFuture;
 use super::{random_below, random_between};
+
+/// A fetch that has gone this long without progress counts as stuck, and the next one may start beside it.
+pub const STUCK_AFTER: Duration = Duration::from_secs(30);
+/// An address found busy is tried again at the next gap, but never sooner than this.
+const BUSY_RETRY: Duration = Duration::from_secs(1);
+/// Fetches at once, at most (only ever more than one while some are stuck).
+pub const MAX_IN_FLIGHT: usize = 3;
 
 /// Polling timings (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,17 +56,23 @@ pub struct ScheduleConfig {
     /// Between the end of one fetch and the start of the next (any address).
     pub gap_min: Duration,
     pub gap_max: Duration,
+    /// Once every fetch in progress has gone this long without progress, the next one no longer waits for them.
+    pub stuck_after: Duration,
+    /// Fetches at once, at most.
+    pub max_in_flight: usize,
 }
 
 impl ScheduleConfig {
     /// Each address every 10 to 30 s; a round starts within 10 s; 0 to
-    /// 10 s between two fetches.
+    /// 10 s between two fetches. One stuck for 30 s no longer holds the next one; 3 at once at most.
     pub const DEFAULT: Self = Self {
         period_min: Duration::from_secs(10),
         period_max: Duration::from_secs(30),
         start_max: Duration::from_secs(10),
         gap_min: Duration::ZERO,
         gap_max: Duration::from_secs(10),
+        stuck_after: STUCK_AFTER,
+        max_in_flight: MAX_IN_FLIGHT,
     };
 }
 
@@ -77,10 +98,20 @@ pub struct Schedule {
     round_from: Option<Instant>,
     /// No fetch starts before this (the gap after the last one).
     free_at: Instant,
+    /// The fetches in progress and when each last made progress (or started).
+    in_flight: HashMap<[u8; 32], Instant>,
+    /// Each address's place in the round's random order (kept while its fetch runs, so a busy one goes back there).
+    places: HashMap<[u8; 32], u64>,
+    /// The next place given out.
+    place: u64,
+    /// Fetches in progress that left the round when they started.
+    from_round: HashSet<[u8; 32]>,
+    /// Addresses found busy, and when they are tried again.
+    retry_at: HashMap<[u8; 32], Instant>,
 }
 
 /// Fisher-Yates, with the system's randomness.
-fn shuffle(keys: &mut [[u8; 32]]) {
+pub(crate) fn shuffle<T>(keys: &mut [T]) {
     for i in (1..keys.len()).rev() {
         keys.swap(i, random_below(i as u64 + 1) as usize);
     }
@@ -95,6 +126,11 @@ impl Schedule {
             round: VecDeque::new(),
             round_from: None,
             free_at: now,
+            in_flight: HashMap::new(),
+            places: HashMap::new(),
+            place: 0,
+            from_round: HashSet::new(),
+            retry_at: HashMap::new(),
         }
     }
 
@@ -108,6 +144,10 @@ impl Schedule {
             self.round_from = Some(now + (self.draw)(Duration::ZERO, self.config.start_max));
         }
         shuffle(&mut keys);
+        for key in &keys {
+            self.places.insert(*key, self.place);
+            self.place += 1;
+        }
         self.round.extend(keys);
     }
 
@@ -123,6 +163,8 @@ impl Schedule {
     pub fn track(&mut self, addresses: &[[u8; 32]], now: Instant) {
         self.due.retain(|key, _| addresses.contains(key));
         self.round.retain(|key| addresses.contains(key));
+        self.places.retain(|key, _| addresses.contains(key));
+        self.retry_at.retain(|key, _| addresses.contains(key));
         let new: Vec<[u8; 32]> = addresses.iter().filter(|key| !self.due.contains_key(*key)).copied().collect();
         for key in &new {
             self.due.insert(*key, None);
@@ -137,33 +179,88 @@ impl Schedule {
     }
 
     /// The next fetch and when it may start: the round's next address (the first at the round's start, the others
-    /// after the gap), or an address whose own moment (never before the gap) comes sooner. `None` without addresses.
+    /// after the gap), or an address whose own moment (never before the gap) comes sooner. While fetches are in
+    /// progress, never before all of them have gone `stuck_after` without progress, and never one of their addresses.
+    /// An address found busy waits for its retry, and the round's next ones go before it meanwhile. `None` without
+    /// addresses, or with `max_in_flight` fetches in progress.
     pub fn next(&self) -> Option<([u8; 32], Instant)> {
-        let turn = self.round.front().map(|key| (*key, self.round_from.unwrap_or(self.free_at)));
+        if self.in_flight.len() >= self.config.max_in_flight {
+            return None;
+        }
+        let stuck = self.in_flight.values().max().map(|moved| *moved + self.config.stuck_after);
+        let not_before = |at: Instant| stuck.map_or(at, |stuck| at.max(stuck));
+        let idle = |key: &[u8; 32]| !self.in_flight.contains_key(key);
+        let retry = |key: &[u8; 32], at: Instant| self.retry_at.get(key).map_or(at, |retry| at.max(*retry));
+        let base = self.round_from.unwrap_or(self.free_at);
+        let turn = self
+            .round
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| idle(key))
+            .map(|(order, key)| (retry(key, base), order, *key))
+            .min()
+            .map(|(at, _, key)| (key, at));
         let own = self
             .due
             .iter()
-            .filter_map(|(key, due)| due.map(|due| (due, *key)))
+            .filter(|(key, _)| idle(key))
+            .filter_map(|(key, due)| due.map(|due| (retry(key, due), *key)))
             .min()
             .map(|(due, key)| (key, due.max(self.free_at)));
-        match (turn, own) {
+        let next = match (turn, own) {
             (Some(turn), Some(own)) if own.1 < turn.1 => Some(own),
             (Some(turn), _) => Some(turn),
             (None, own) => own,
+        };
+        next.map(|(key, at)| (key, not_before(at)))
+    }
+
+    /// A fetch of `addr_key` starts now: it leaves the round (and the round's start is used up).
+    pub fn started(&mut self, addr_key: [u8; 32], now: Instant) {
+        if self.round.contains(&addr_key) {
+            self.round_from = None;
+            self.from_round.insert(addr_key);
+        }
+        self.round.retain(|key| *key != addr_key);
+        self.retry_at.remove(&addr_key);
+        self.in_flight.insert(addr_key, now);
+    }
+
+    /// The fetch of `addr_key` in progress made progress at `at`.
+    pub fn progressed(&mut self, addr_key: [u8; 32], at: Instant) {
+        if let Some(moved) = self.in_flight.get_mut(&addr_key) {
+            *moved = (*moved).max(at);
         }
     }
 
-    /// `addr_key` was fetched (the fetch ended at `now`): it leaves the round, its next one is in a new random period,
-    /// and a gap before any other.
-    pub fn fetched(&mut self, addr_key: [u8; 32], now: Instant) {
-        if self.round.contains(&addr_key) {
-            self.round_from = None;
+    /// The addresses being fetched.
+    fn in_flight(&self) -> Vec<[u8; 32]> {
+        self.in_flight.keys().copied().collect()
+    }
+
+    /// The fetch of `addr_key` could not run (its address was busy, `now`): if it came from the round it goes back to
+    /// its place there, so a refresh's turn is not lost, and it is tried again at the next gap (at least
+    /// [`BUSY_RETRY`] away). Nothing was sent, so the others do not wait for a gap.
+    pub fn busy(&mut self, addr_key: [u8; 32], now: Instant) {
+        self.in_flight.remove(&addr_key);
+        if self.from_round.remove(&addr_key) && self.due.contains_key(&addr_key) && !self.round.contains(&addr_key) {
+            let place = self.places.get(&addr_key).copied().unwrap_or(u64::MAX);
+            let at = self.round.iter().position(|key| self.places.get(key).is_some_and(|p| *p > place));
+            self.round.insert(at.unwrap_or(self.round.len()), addr_key);
         }
-        self.round.retain(|key| *key != addr_key);
+        let gap = (self.draw)(self.config.gap_min, self.config.gap_max).max(BUSY_RETRY);
+        self.retry_at.insert(addr_key, now + gap);
+    }
+
+    /// `addr_key` was fetched (the fetch ended at `now`): its next one is in a new random period, and a gap before
+    /// any other. A refresh asked during the fetch has put it back in the round: it stays there.
+    pub fn fetched(&mut self, addr_key: [u8; 32], now: Instant) {
+        self.in_flight.remove(&addr_key);
+        self.from_round.remove(&addr_key);
         if let Some(due) = self.due.get_mut(&addr_key) {
             *due = Some(now + (self.draw)(self.config.period_min, self.config.period_max));
         }
-        self.free_at = now + (self.draw)(self.config.gap_min, self.config.gap_max);
+        self.free_at = self.free_at.max(now + (self.draw)(self.config.gap_min, self.config.gap_max));
     }
 }
 
@@ -171,8 +268,15 @@ impl Schedule {
 pub trait Mailboxes: Send + Sync {
     /// The addresses to fetch now; `None` if they could not be read (the schedule stays as it was).
     fn addresses(&self) -> BoxFuture<'_, Option<Vec<[u8; 32]>>>;
-    /// Fetches one address (not called once the session has stopped).
-    fn fetch(&self, addr_key: [u8; 32]) -> BoxFuture<'_, ()>;
+    /// Fetches one address (not called once the session has stopped). Fetches of other addresses may run meanwhile,
+    /// never another one of the same address. `false` if it could not run because the address was busy (its read
+    /// marks going up, or a fetch left over from before a lock): it is tried again soon.
+    fn fetch(&self, addr_key: [u8; 32]) -> BoxFuture<'_, bool>;
+    /// When the fetch of `addr_key` in progress last received something (a listing page or a message); `None` if it
+    /// cannot tell (then only its start counts).
+    fn progress(&self, _addr_key: [u8; 32]) -> Option<Instant> {
+        None
+    }
 }
 
 /// How the session talks to [`poll`].
@@ -186,7 +290,8 @@ pub struct Signals<'a> {
 }
 
 /// Fetches each address at its own moment ([`Schedule`]) until the session stops or `live` says no (checked again right
-/// before each fetch, so a lock during a wait starts nothing).
+/// before each fetch, so a lock during a wait starts nothing). The fetches in progress then end first (a stop cuts
+/// them short), so the loop never leaves one behind.
 pub async fn poll(mailboxes: &dyn Mailboxes, config: ScheduleConfig, signals: Signals<'_>, live: impl Fn() -> bool) {
     poll_with(mailboxes, Schedule::new(config, Instant::now()), signals, live).await;
 }
@@ -199,6 +304,7 @@ pub(crate) async fn poll_with(
     live: impl Fn() -> bool,
 ) {
     let running = |stop: &watch::Receiver<bool>| !*stop.borrow() && live();
+    let mut fetches = FuturesUnordered::new();
     while running(&signals.stop) {
         if let Some(addresses) = mailboxes.addresses().await {
             schedule.track(&addresses, Instant::now());
@@ -206,23 +312,50 @@ pub(crate) async fn poll_with(
         if signals.refresh.swap(false, Ordering::SeqCst) {
             schedule.refresh(Instant::now());
         }
+        note_progress(mailboxes, &mut schedule);
         let next = schedule.next();
         let due = tokio::select! {
-            () = sleep_until(next.map(|(_, at)| at)) => next.map(|(key, _)| key),
+            () = sleep_until(next.map(|(_, at)| at)) => Some(()),
+            Some((key, fetched)) = fetches.next(), if !fetches.is_empty() => {
+                if fetched {
+                    schedule.fetched(key, Instant::now());
+                } else {
+                    schedule.busy(key, Instant::now());
+                }
+                None
+            }
             () = signals.wake.notified() => None,
             changed = signals.stop.changed() => {
                 if changed.is_err() {
-                    return;
+                    break;
                 }
                 None
             }
         };
-        let Some(key) = due else { continue };
-        if !running(&signals.stop) {
-            return;
+        if due.is_none() {
+            continue;
         }
-        mailboxes.fetch(key).await;
-        schedule.fetched(key, Instant::now());
+        // A fetch in progress may have moved on while this one waited: then it is not stuck yet.
+        note_progress(mailboxes, &mut schedule);
+        let Some((key, at)) = schedule.next() else { continue };
+        if at > Instant::now() {
+            continue;
+        }
+        if !running(&signals.stop) {
+            break;
+        }
+        schedule.started(key, Instant::now());
+        fetches.push(async move { (key, mailboxes.fetch(key).await) });
+    }
+    while fetches.next().await.is_some() {}
+}
+
+/// Tells `schedule` how far each fetch in progress has got.
+fn note_progress(mailboxes: &dyn Mailboxes, schedule: &mut Schedule) {
+    for key in schedule.in_flight() {
+        if let Some(at) = mailboxes.progress(key) {
+            schedule.progressed(key, at);
+        }
     }
 }
 

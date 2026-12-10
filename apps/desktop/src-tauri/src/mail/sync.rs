@@ -1,8 +1,10 @@
 //! MailSync: downloads each address's mail separately.
 //!
 //! A round ([`MailSync::sync_one`]) fetches one address, with its own [`Session`] (its own server time and pace).
-//! Rounds never overlap; when each address is fetched is decided by [`super::schedule`] (one by one, each at its own
-//! random moment). Per address:
+//! Two rounds of the same address never overlap; when each address is fetched is decided by [`super::schedule`] (one by
+//! one, each at its own random moment, beside one that is stuck). Rounds of different addresses may run together: all
+//! they share in memory is per address, and in the store each write is one transaction on the single connection, with
+//! each address's rows its own (see the locks on [`MailSync`]). Per address:
 //! 1. **Pass from the stored cursor**, so new mail arrives first.
 //! 2. **Relist from 0**, once per app session: recovers what the cursor may have skipped, retries `failed` messages
 //!    and, if the server is behind the stored cursor, moves back to it. It may span several rounds and only advances
@@ -19,6 +21,10 @@
 //! `sender_checks` times, `sender_check_base` after it arrived and doubling, also at the start of later rounds, and
 //! only then is it unverified for good ("sender not found", softer than the other reasons, which are proof of a
 //! forgery: `e2e::SenderProblem`). These lookups are kept in the store, so they go on after a restart.
+//!
+//! A sent copy (our own sent mail, delivered to our own address: [`super::send`]) needs no lookup: it is checked
+//! against the address's own key and stored in Sent, marked read, once per `messageId`, and its envelope gets a read
+//! mark for the server like any mail read (`push_read_marks`). A forged one is skipped as `forged-sender`.
 //!
 //! In each pass:
 //! - anything already stored or skipped is not requested again (when relisting, `failed` ones are);
@@ -47,14 +53,21 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::client::{ListedMessage, MAX_CURSOR, MailError, MailboxClient, MessagePage, Session, local_now};
+use super::client::{
+    ListedMessage, MAX_CURSOR, MAX_READ_MARKS, MailError, MailboxClient, MessagePage, Session, is_message_id,
+    local_now,
+};
 use super::directory::DirectoryError;
-use super::e2e::{Address, Party, SenderProblem, is_e2e_mail};
+use super::e2e::{Address, Party, SenderProblem, SentCopyError, is_e2e_mail, is_sent_copy, open_sent_copy};
 use super::inbox::{self, Arrival, SenderAnswer, SenderDirectory, Settled};
 use super::parser::{self, Breaker};
+use super::read_marks::mark_set_now;
+use super::sent_copies::copy_mark_delay;
 use crate::crypto::open_envelope;
 use crate::keys::AddressKeys;
-use crate::store::{E2eInsert, LocalStore, NewMessage, PendingE2e, SkipReason, StoreError};
+use crate::store::{
+    CopyInsert, E2eInsert, LocalStore, NewMessage, NewSentMessage, PendingE2e, ReadMark, SkipReason, StoreError,
+};
 use crate::transport::TransportError;
 
 /// Provisional defaults.
@@ -91,6 +104,8 @@ pub struct SyncConfig {
     /// Such lookups per address and round, so a backlog of them never holds up downloading new mail; the rest wait
     /// for the next round.
     pub sender_checks_per_round: u32,
+    /// Read-marks requests per address in one go ([`MailSync::push_read_marks`]); what is left waits for the next.
+    pub max_read_mark_requests: u32,
 }
 
 impl Default for SyncConfig {
@@ -103,16 +118,20 @@ impl Default for SyncConfig {
             attempt_spacing: Duration::from_secs(10 * 60),
             max_pending_in_a_row: 3,
             round_budget: 256 << 20,
-            // Per address (a round is one address: `sync_one`). Two whole requests at Tor's 150 s limit, so one slow
-            // request does not cut every turn; and one stalled address holds the others back 5 minutes at most. What
-            // it leaves (a long backlog) goes on from its cursor at its next turn.
-            round_timeout: Duration::from_secs(5 * 60),
+            // Per address (a round is one address: `sync_one`). Two whole requests at Tor's limit
+            // (`deadlines::SYNC_ROUND`), so one slow request does not cut every turn. A stalled address holds the
+            // others back `schedule::STUCK_AFTER` (30 s without progress), but with `schedule::MAX_IN_FLIGHT` stalled
+            // at once the others wait until one of them ends, up to this deadline. What it leaves (a long backlog)
+            // goes on from its cursor at its next turn.
+            round_timeout: crate::deadlines::SYNC_ROUND,
             sender_retry_base: Duration::from_secs(60),
             sender_retry_cap: Duration::from_secs(60 * 60),
             sender_max_attempts: 8,
             sender_check_base: Duration::from_secs(10),
             sender_checks: 6,
             sender_checks_per_round: 10,
+            // 20 × 60 marks: a whole "mark all as read" of a big mailbox in one go, still a bounded burst.
+            max_read_mark_requests: 20,
         }
     }
 }
@@ -142,18 +161,21 @@ pub struct SyncReport {
 }
 
 /// What a round ([`MailSync::sync_one`]) did: its report, and how many stored mails got their final sender verdict
-/// (shown in the reader as "checking sender" until then; not in the report, which the UI gets as it is).
+/// (shown in the reader as "checking sender" until then; not in the report, which the UI gets as it is), and how many
+/// copies of our own sent mail went back to «Sent» (a restore: never new mail, so never in `stored`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Fetched {
     pub report: SyncReport,
     pub verdicts: usize,
+    pub sent_restored: usize,
 }
 
 impl Fetched {
-    /// Whether the UI has anything new to read: mail stored or skipped, or a sender verdict. A round that only found
-    /// nothing new (or an address still waiting after a failure) changes nothing on screen.
+    /// Whether the UI has anything new to read: mail stored or skipped, a sender verdict, or a sent mail back in
+    /// «Sent». A round that only found nothing new (or an address still waiting after a failure) changes nothing on
+    /// screen.
     pub fn changed_anything(&self) -> bool {
-        self.report.stored > 0 || self.report.skipped > 0 || self.verdicts > 0
+        self.report.stored > 0 || self.report.skipped > 0 || self.verdicts > 0 || self.sent_restored > 0
     }
 }
 
@@ -210,6 +232,8 @@ struct Round<'a> {
     registry_down: AtomicBool,
     /// Stored mail whose sender check got its final verdict in this round ([`Fetched::verdicts`]).
     verdicts: AtomicUsize,
+    /// Sent mail back in «Sent» from its copy in this round ([`Fetched::sent_restored`]).
+    sent_restored: AtomicUsize,
 }
 
 /// One address in one round.
@@ -256,7 +280,13 @@ pub struct MailSync {
     attempts: Mutex<HashMap<([u8; 32], String), Instant>>,
     /// Addresses whose end-to-end mail waiting for a sender lookup got its tries back in this session.
     rearmed: Mutex<HashSet<[u8; 32]>>,
-    round: tokio::sync::Mutex<()>,
+    /// Held shared by every round and read-marks push; [`MailSync::stop`] takes it alone, so it returns once none of
+    /// them uses the store.
+    rounds: tokio::sync::RwLock<()>,
+    /// One lock per address: never two rounds of the same address, and its read marks wait for its own round only.
+    mailboxes: Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+    /// When each address's round last received something (a listing page or a message): [`MailSync::progress`].
+    progress: Mutex<HashMap<[u8; 32], Instant>>,
     /// Bumped by every `stop()`; a round stops once it is no longer its own.
     stop_generation: AtomicU64,
     stop_notify: Notify,
@@ -288,6 +318,8 @@ enum Kept {
     Undecryptable,
     /// Stored; `true` if it is new.
     Stored(bool),
+    /// A copy of our own sent mail ([`keep_sent_copy`]); `restored`: it put a sent mail back in «Sent». Never new mail.
+    SentCopy { restored: bool },
     /// Marked as an end-to-end mail, but neither that nor a MIME message the parser can read ([`inbox`]).
     Unparseable,
     /// Not end-to-end mail, yet it claims to come from our mail domain ([`claims_our_domain`]): dropped unseen.
@@ -298,17 +330,20 @@ enum Kept {
     Pending,
 }
 
-/// Opens the envelope and stores it as a MIME message ([`keep_mime`]), unless it holds an end-to-end mail, readable or
-/// not ([`inbox`]). On a blocking thread.
+/// Opens the envelope and stores it as a MIME message ([`keep_mime`]), unless it holds a copy of our own sent mail
+/// ([`keep_sent_copy`]) or an end-to-end mail, readable or not ([`inbox`]). On a blocking thread.
 fn keep_envelope(
     store: &LocalStore,
-    secret: &[u8; 32],
+    (secret, auth_public): (&[u8; 32], &[u8; 32]),
     (addr_key, domain): ([u8; 32], &str),
     listed: &ListedMessage,
     envelope: Vec<u8>,
 ) -> crate::store::Result<Kept> {
     let Ok(raw) = open_envelope(secret, &envelope) else { return Ok(Kept::Undecryptable) };
     drop(envelope);
+    if is_sent_copy(&raw) {
+        return keep_sent_copy(store, (addr_key, auth_public), listed, &raw);
+    }
     if let Some(declared) = inbox::declared_sender(&raw) {
         return Ok(Kept::E2e { plaintext: raw, declared });
     }
@@ -316,6 +351,39 @@ fn keep_envelope(
         return Ok(Kept::Unparseable);
     }
     keep_mime(store, (addr_key, domain), listed, raw)
+}
+
+/// A copy of a mail sent from this address: back in «Sent» on a restored device, only seen on the one that sent it
+/// (deduplicated by Message-ID), never in the inbox. Only a copy signed with this address's own key is taken; anything
+/// else is dropped unseen, as forged if it decodes ([`Kept::Forged`]), as unparseable if it does not.
+fn keep_sent_copy(
+    store: &LocalStore,
+    (addr_key, auth_public): ([u8; 32], &[u8; 32]),
+    listed: &ListedMessage,
+    raw: &[u8],
+) -> crate::store::Result<Kept> {
+    let mail = match open_sent_copy(raw, &addr_key, auth_public) {
+        Ok(mail) => mail,
+        Err(SentCopyError::Forged) => return Ok(Kept::Forged),
+        Err(SentCopyError::Invalid) => return Ok(Kept::Unparseable),
+    };
+    let Ok(sent_at) = i64::try_from(mail.date) else { return Ok(Kept::Unparseable) };
+    let sent = NewSentMessage {
+        message_id: mail.message_id,
+        addr_key,
+        from_addr: mail.sender.address.clone(),
+        to_addr: mail.recipient.address.clone(),
+        subject: mail.subject.to_string(),
+        body: Zeroizing::new(mail.body.to_string()),
+        sent_at,
+    };
+    // Its read mark is set at a random moment up to some hours ahead, so it is not always read within the hour.
+    let mark_at = (listed.read != Some(true)).then(|| mark_set_now().saturating_add(copy_mark_delay()));
+    let inserted = store.insert_sent_from_copy(&addr_key, &listed.id, &sent, mark_at)?;
+    if inserted == CopyInsert::Dropped {
+        log::warn!("mail: a sent copy was not kept (address abandoned, or its Message-ID taken)");
+    }
+    Ok(Kept::SentCopy { restored: matches!(inserted, CopyInsert::New(_)) })
 }
 
 /// Whether a message that is not end-to-end mail names a sender at our mail `domain` or a subdomain of it. NightMail
@@ -451,7 +519,9 @@ impl MailSync {
             caught_up: Mutex::default(),
             attempts: Mutex::default(),
             rearmed: Mutex::default(),
-            round: tokio::sync::Mutex::new(()),
+            rounds: tokio::sync::RwLock::new(()),
+            mailboxes: Mutex::default(),
+            progress: Mutex::default(),
             stop_generation: AtomicU64::new(0),
             stop_notify: Notify::new(),
             now: Arc::new(local_now),
@@ -470,11 +540,11 @@ impl MailSync {
         (self.now)()
     }
 
-    /// Stops the current round as soon as possible and returns once it has released the store (stored data is kept).
-    /// With no round running it returns at once and does not affect the next one.
+    /// Stops the current rounds as soon as possible and returns once all have released the store (stored data is
+    /// kept). With no round running it returns at once and does not affect the next one.
     pub async fn stop(&self) {
         self.interrupt();
-        drop(self.round.lock().await);
+        drop(self.rounds.write().await);
     }
 
     /// Like [`MailSync::stop`] without waiting: the current round stops at its next safe point on its own.
@@ -483,10 +553,34 @@ impl MailSync {
         self.stop_notify.notify_waiters();
     }
 
-    /// Tests: takes the round, like one stuck on a blocking thread (which cannot be interrupted).
+    /// Tests: waits for every round to end and holds the next ones, like a stop that cannot finish.
     #[cfg(test)]
-    pub(crate) async fn hold_round(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.round.lock().await
+    pub(crate) async fn hold_round(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.rounds.write().await
+    }
+
+    /// Tests: holds `addr_key` like a round of it stuck on a blocking thread (which cannot be interrupted).
+    #[cfg(test)]
+    pub(crate) async fn hold_mailbox(
+        &self,
+        addr_key: [u8; 32],
+    ) -> (tokio::sync::RwLockReadGuard<'_, ()>, tokio::sync::OwnedMutexGuard<()>) {
+        (self.rounds.read().await, self.mailbox(addr_key).lock_owned().await)
+    }
+
+    /// When a round of `addr_key` last received a listing page or a message (the schedule's sign that it is not
+    /// stuck).
+    pub fn progress(&self, addr_key: &[u8; 32]) -> Option<Instant> {
+        lock(&self.progress).get(addr_key).copied()
+    }
+
+    fn progressed(&self, addr_key: [u8; 32]) {
+        lock(&self.progress).insert(addr_key, Instant::now());
+    }
+
+    /// The lock of `addr_key`'s rounds.
+    fn mailbox(&self, addr_key: [u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.mailboxes).entry(addr_key).or_default())
     }
 
     /// The current stop generation. Read it BEFORE checking that the caller may still fetch (not locked) and hand it
@@ -495,8 +589,8 @@ impl MailSync {
         self.stop_generation.load(Ordering::SeqCst)
     }
 
-    /// One round for one address, looking up the senders of end-to-end mail in `senders`; `None` if another one is
-    /// already running.
+    /// One round for one address, looking up the senders of end-to-end mail in `senders`; `None` if one of the same
+    /// address is already running (or a stop is waiting for the rounds to end).
     pub async fn sync_one(&self, target: &SyncTarget, senders: &dyn SenderDirectory) -> Option<Fetched> {
         self.sync_one_since(target, senders, self.generation()).await
     }
@@ -519,16 +613,99 @@ impl MailSync {
         Some(self.round_over(targets, senders, self.generation()).await?.report)
     }
 
+    /// Sends `target`'s read marks still waiting for the server ([`crate::store::ReadMark`]), up to
+    /// [`MAX_READ_MARKS`] per request and `max_read_mark_requests` requests, in a session of its own on the mailbox's
+    /// circuit. Waits for a round of the same address to end and holds its next ones meanwhile (other addresses go on).
+    /// A stop after `generation` ([`MailSync::generation`]) cuts it short (`Interrupted`). Returns how many the server
+    /// now has; what it did not get stays for a later try. Only marks set at `queued_by` (local Unix seconds) or before
+    /// go, so none goes right after the user read. A mark with an id the server could never take (not 32 hex digits)
+    /// is dropped, so it never holds up the others.
+    pub async fn push_read_marks(
+        &self,
+        target: &SyncTarget,
+        generation: u64,
+        queued_by: i64,
+    ) -> Result<usize, MailError> {
+        let addr_key = target.addr_key;
+        let mailbox = self.mailbox(addr_key);
+        let holding = async { Ok((self.rounds.read().await, mailbox.lock_owned().await)) };
+        let _round = self.until_stopped(generation, holding).await?;
+        let pending = move || async move {
+            let limit = MAX_READ_MARKS as u32;
+            let marks = self.store.with(move |store| store.pending_read_marks(&addr_key, queued_by, limit)).await;
+            let (valid, invalid): (Vec<ReadMark>, Vec<ReadMark>) =
+                marks.map_err(|_| MailError::Store)?.into_iter().partition(|mark| is_message_id(&mark.server_id));
+            if !invalid.is_empty() {
+                log::warn!("mail: dropping {} read marks with an invalid id", invalid.len());
+                let dropping = move |store: &LocalStore| store.sent_read_marks(&addr_key, &invalid);
+                self.store.with(dropping).await.map_err(|_| MailError::Store)?;
+            }
+            Ok::<_, MailError>(valid)
+        };
+        let mut marks = pending().await?;
+        if marks.is_empty() {
+            return Ok(0);
+        }
+        let opening = self.client.open_session(&target.addr_key, &target.keys.auth_seed);
+        let mut session = self.until_stopped(generation, opening).await?;
+        let mut sent = 0;
+        for _ in 0..self.config.max_read_mark_requests {
+            let (read, unread): (Vec<&ReadMark>, Vec<&ReadMark>) = marks.iter().partition(|mark| mark.is_read);
+            let ids = |marks: Vec<&ReadMark>| marks.into_iter().map(|mark| mark.server_id.clone()).collect::<Vec<_>>();
+            let (read, unread) = (ids(read), ids(unread));
+            self.until_stopped(generation, self.client.set_read(&mut session, &read, &unread)).await?;
+            sent += marks.len();
+            self.store.with(move |store| store.sent_read_marks(&addr_key, &marks)).await.map_err(|_| MailError::Store)?;
+            marks = pending().await?;
+            if marks.is_empty() {
+                break;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// `call`, unless a stop after `generation` comes first: then `Interrupted`, at once.
+    pub async fn until_stopped<T>(
+        &self,
+        generation: u64,
+        call: impl Future<Output = Result<T, MailError>>,
+    ) -> Result<T, MailError> {
+        let stopped = async {
+            loop {
+                let notified = self.stop_notify.notified();
+                if self.generation() != generation {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stopped => Err(MailError::Transport(TransportError::Interrupted)),
+            result = call => result,
+        }
+    }
+
     async fn round_over(
         &self,
         targets: &[SyncTarget],
         senders: &dyn SenderDirectory,
         generation: u64,
     ) -> Option<Fetched> {
-        let _round = self.round.try_lock().ok()?;
+        let _rounds = self.rounds.try_read().ok()?;
+        let mut held = Vec::with_capacity(targets.len());
+        for target in targets {
+            held.push(self.mailbox(target.addr_key).try_lock_owned().ok()?);
+        }
         let deadline = Instant::now() + self.config.round_timeout;
-        let round =
-            Round { generation, deadline, senders, registry_down: AtomicBool::new(false), verdicts: AtomicUsize::new(0) };
+        let round = Round {
+            generation,
+            deadline,
+            senders,
+            registry_down: AtomicBool::new(false),
+            verdicts: AtomicUsize::new(0),
+            sent_restored: AtomicUsize::new(0),
+        };
         let mut report = SyncReport::default();
         for target in targets {
             if self.halted(&round) {
@@ -536,7 +713,9 @@ impl MailSync {
             }
             self.sync_target(target, &round, &mut report).await;
         }
-        Some(Fetched { report, verdicts: round.verdicts.load(Ordering::SeqCst) })
+        let (verdicts, sent_restored) =
+            (round.verdicts.load(Ordering::SeqCst), round.sent_restored.load(Ordering::SeqCst));
+        Some(Fetched { report, verdicts, sent_restored })
     }
 
     fn halted(&self, round: &Round<'_>) -> bool {
@@ -630,6 +809,7 @@ impl MailSync {
         let mut clean = true;
         for _ in 0..self.config.max_pages {
             let page = self.interruptible(pass.round, self.client.list(&mut pass.session, since)).await?;
+            self.progressed(pass.addr_key());
             if page.messages.is_empty() {
                 self.finish_listing(pass.addr_key(), since, relisting && clean).await?;
                 return Ok(true);
@@ -711,7 +891,10 @@ impl MailSync {
         }
         let download = self.client.download(&mut pass.session, listed);
         match self.interruptible(pass.round, download).await {
-            Ok(envelope) => self.keep(pass, listed, envelope).await,
+            Ok(envelope) => {
+                self.progressed(pass.addr_key());
+                self.keep(pass, listed, envelope).await
+            }
             Err(Halt::Error(error)) => self.failed_download(pass, listed, error).await,
             Err(Halt::Pause) => Err(Halt::Pause),
         }
@@ -775,9 +958,11 @@ impl MailSync {
 
     async fn keep(&self, pass: &mut Pass<'_>, listed: &ListedMessage, envelope: Vec<u8>) -> Result<Outcome, Halt> {
         let (addr_key, entry) = (pass.addr_key(), listed.clone());
-        let secret = Zeroizing::new(*pass.target.keys.enc_secret);
+        let (secret, auth_public) = (Zeroizing::new(*pass.target.keys.enc_secret), pass.target.keys.auth_public);
         let domain = Arc::clone(&self.mail_domain);
-        let keeping = move |store: &LocalStore| keep_envelope(store, &secret, (addr_key, &domain), &entry, envelope);
+        let keeping = move |store: &LocalStore| {
+            keep_envelope(store, (&secret, &auth_public), (addr_key, &domain), &entry, envelope)
+        };
         let mut kept = self.store.with(keeping).await?;
         if let Kept::E2e { plaintext, declared } = kept {
             let answer = self.lookup(pass.round, &declared).await?;
@@ -793,8 +978,16 @@ impl MailSync {
             Kept::Unparseable => self.skip(pass, listed, SkipReason::Unparseable).await,
             Kept::Forged => self.skip(pass, listed, SkipReason::ForgedSender).await,
             Kept::Stored(new) => {
+                if let (true, Some(read)) = (new, listed.read) {
+                    let (addr_key, id) = (pass.addr_key(), listed.id.clone());
+                    self.store.with(move |store| store.take_server_read_mark(&addr_key, &id, read)).await?;
+                }
                 pass.report.stored += usize::from(new);
                 pass.report.fresh += usize::from(new && pass.fresh);
+                Ok(Outcome::Done)
+            }
+            Kept::SentCopy { restored } => {
+                pass.round.sent_restored.fetch_add(usize::from(restored), Ordering::SeqCst);
                 Ok(Outcome::Done)
             }
             Kept::Pending | Kept::E2e { .. } => Ok(Outcome::Done),

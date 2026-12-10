@@ -45,7 +45,7 @@ import { Reader } from './Reader.tsx';
 import { RecoveryDialog, RecoveryRetry } from './Recovery.tsx';
 import { ResumeNotices } from './ResumeNotices.tsx';
 import { TorNotice, TorStatus } from './TorNotice.tsx';
-import { useTorNotice } from '../useTorNotice.ts';
+import type { TorNoticeState } from '../useTorNotice.ts';
 import { SentFolder } from './Sent.tsx';
 import { SentDrawing } from './SentDrawing.tsx';
 import { Settings } from './Settings.tsx';
@@ -319,7 +319,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
   return { compose, onNew, onReply, onChange, onDiscard, onSent, dialog, sentOpen, setSentOpen, sentTick, notice, dismissNotice: () => setNotice(null), sentDrawing, closeSentDrawing };
 }
 
-export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () => void }) {
+export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNoticeState; onLocked: () => void }) {
   // The chosen layout, unless this window (at this font size) cannot fit three panels.
   const layout = useEffectiveLayout();
   const [nav, onNav] = useNav(layout);
@@ -434,7 +434,7 @@ export function Main({ events, onLocked }: { events: CoreEvents; onLocked: () =>
   const goToInbox = useCallback(() => onNav({ type: 'go', view: 'bandeja' }), [onNav]);
   const recovered = late ?? events.recovered;
   const mailDown = mailDownShown(isList(view), serverNow);
-  const { notice: torNotice, slow: torSlow } = useTorNotice(events.tor);
+  const { notice: torNotice, slow: torSlow } = tor;
   const domain = mailDomain(addresses ?? []);
   const words = t().screensMail.compose;
   return (

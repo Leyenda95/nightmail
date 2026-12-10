@@ -7,6 +7,7 @@ import {
   NotRegistryState, page, Plan, readJsonCapped, type RegistryAt, slotNul, toHex, uint,
 } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
+import { INDEXER_TIMEOUT_MS } from './deadlines.ts';
 import { net } from './net.ts';
 import type { Handler } from './rpc.ts';
 import type { ContractFindBonosResult } from './protocol/ContractFindBonosResult.ts';
@@ -22,7 +23,6 @@ export const DEFAULT_SNAPSHOT_LIMIT = 1000;
 export const MAX_SNAPSHOT_LIMIT = 10_000;
 /** Cap on an indexer response (the whole contract state travels in it). */
 export const MAX_INDEXER_RESPONSE_BYTES = 128 * 1024 * 1024;
-const INDEXER_TIMEOUT_MS = 30_000;
 
 
 export type Params = Record<string, unknown>;

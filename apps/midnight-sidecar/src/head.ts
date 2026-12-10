@@ -8,6 +8,7 @@
 // - `Timestamp.Now` is the block's Unix time in ms, a SCALE `u64` (8 bytes, little endian) in hex.
 import { readBodyCapped } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
+import { HEAD_TIMEOUT_MS } from './deadlines.ts';
 import { net } from './net.ts';
 import type { Handler, HandlerContext } from './rpc.ts';
 import type { ChainHead } from './protocol/ChainHead.ts';
@@ -15,7 +16,6 @@ import type { InitializeParams } from './protocol/InitializeParams.ts';
 
 /** Storage key of `pallet_timestamp::Now`: twox128("Timestamp") ++ twox128("Now"). */
 export const TIMESTAMP_NOW_KEY = '0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb';
-const HEAD_TIMEOUT_MS = 5_000;
 /** The answer is a few dozen bytes: anything much larger is not a node's. */
 const MAX_HEAD_RESPONSE_BYTES = 4096;
 

@@ -306,8 +306,11 @@ fn onion() -> BaseUrl {
 }
 
 /// Short deadlines: a Tor that never connects is given up on quickly.
-const QUICK_TOR: TransportConfig =
-    TransportConfig { total_timeout: Duration::from_secs(10), connect_timeout: Duration::from_millis(200) };
+const QUICK_TOR: TransportConfig = TransportConfig {
+    total_timeout: Duration::from_secs(10),
+    connect_timeout: Duration::from_millis(200),
+    tor_wait: Duration::from_millis(200),
+};
 
 fn tokens(network: &LocalNetwork) -> Vec<arti_client::IsolationToken> {
     network.connections.lock().unwrap().iter().map(|c| c.2).collect()
@@ -395,8 +398,11 @@ async fn the_wait_for_tor_counts_against_the_total_deadline() {
     let server = TestServer::start(|_| Reply::hang()).await;
     let release = Arc::new(tokio::sync::Notify::new());
     let (tor, _) = testing::tor_released_by(address_of(&server), Arc::clone(&release)).await;
-    let config =
-        TransportConfig { total_timeout: Duration::from_millis(1000), connect_timeout: Duration::from_secs(5) };
+    let config = TransportConfig {
+        total_timeout: Duration::from_millis(1000),
+        connect_timeout: Duration::from_secs(5),
+        tor_wait: Duration::from_secs(5),
+    };
     let transport = Transport::tor(Arc::clone(&tor), "profile-1", config).unwrap();
     let started = Instant::now();
     let request = tokio::spawn(async move { transport.get(&onion(), "/v1/time", &[], 64, Isolation::Fresh).await });
@@ -405,6 +411,43 @@ async fn the_wait_for_tor_counts_against_the_total_deadline() {
     assert_eq!(request.await.unwrap(), Err(TransportError::Timeout));
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_millis(1400), "{elapsed:?}: not 600 ms more than the total");
+    tor.shutdown();
+}
+
+/// An onion service under attack asks for a proof of work before the connection opens; the bridge answers only then.
+/// The connect deadline covers it, the (shorter) wait for Tor to be ready does not.
+#[tokio::test]
+async fn a_slow_onion_connection_is_not_cut_by_the_wait_for_tor() {
+    let server = TestServer::start(|_| Reply::new(200).body("ok")).await;
+    let (tor, network) = testing::tor(address_of(&server), true).await;
+    *network.connect_delay.lock().unwrap() = Duration::from_millis(800);
+    let config = TransportConfig {
+        total_timeout: Duration::from_secs(10),
+        connect_timeout: Duration::from_secs(5),
+        tor_wait: Duration::from_millis(200),
+    };
+    let transport = Transport::tor(Arc::clone(&tor), "profile-1", config).unwrap();
+    let response = transport.get(&onion(), "/v1/time", &[], 64, Isolation::Fresh).await;
+    assert_eq!(response.unwrap().body, b"ok");
+    tor.shutdown();
+}
+
+/// A connection that takes longer than the connect deadline fails at the deadline: nothing waits for ever.
+#[tokio::test]
+async fn a_connection_slower_than_the_connect_deadline_fails_in_time() {
+    let server = TestServer::start(|_| Reply::new(200)).await;
+    let (tor, network) = testing::tor(address_of(&server), true).await;
+    *network.connect_delay.lock().unwrap() = Duration::from_secs(5);
+    let config = TransportConfig {
+        total_timeout: Duration::from_secs(10),
+        connect_timeout: Duration::from_millis(300),
+        tor_wait: Duration::from_millis(200),
+    };
+    let transport = Transport::tor(Arc::clone(&tor), "profile-1", config).unwrap();
+    let started = Instant::now();
+    let response = transport.get(&onion(), "/v1/time", &[], 64, Isolation::Fresh).await;
+    assert_eq!(response, Err(TransportError::Timeout));
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     tor.shutdown();
 }
 

@@ -21,6 +21,7 @@ import { ExitDialog } from './screens/ExitDialog.tsx';
 import { Main } from './screens/Main.tsx';
 import { AccountsScreen, Welcome } from './screens/Welcome.tsx';
 import { useCoreEvents } from './useCoreEvents.ts';
+import { useTorNotice } from './useTorNotice.ts';
 
 // The error is stored as is and translated when painting: if the language changes, its text changes.
 type Load =
@@ -131,6 +132,8 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
   // each `t()` reads the new language. No restart and no loss of the screens' state.
   useLocale();
   const events = useCoreEvents();
+  // Here, not in `Main`: the 30 s wait of Tor keeps counting while the profile is locked.
+  const tor = useTorNotice(events.tor);
   const [load, setLoad] = useState<Load>(first?.load ?? { kind: 'loading' });
 
   const refresh = useCallback(async () => {
@@ -270,7 +273,7 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
       );
     case 'ready':
       // Unlocked, the postponed-exit notice goes in `Main`'s strip; on the front screen, in a strip of its own above.
-      if (load.status.unlocked) return <Main events={events} onLocked={locked} />;
+      if (load.status.unlocked) return <Main events={events} tor={tor} onLocked={locked} />;
       return (
         <div className="nm-cierre">
           {events.exitDeferred && (

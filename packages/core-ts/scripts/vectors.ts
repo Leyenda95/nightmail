@@ -1,6 +1,6 @@
 // Known-answer vectors for mailbox encryption, request signing and end-to-end mail. This package's
 // tests check them and the Rust core must reproduce them.
-//   node scripts/vectors.ts   → writes packages/test-vectors/crypto/{mailbox,request-auth,e2e-mail}.json
+//   node scripts/vectors.ts   → writes packages/test-vectors/crypto/{mailbox,request-auth,e2e-mail,sent-copy}.json
 //   (changing the format requires deliberately regenerating them; the spec is in that folder's README)
 import { createCipheriv, createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -19,7 +19,8 @@ import {
 import type { MailboxRequest } from '../src/request-auth.ts';
 import {
   MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAX_MAIL_DATE, MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH,
-  MESSAGE_ID_LENGTH, encodeMailPayload, sealMailDeterministic, signMail,
+  MESSAGE_ID_LENGTH, MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN,
+  encodeMailPayload, sealMailDeterministic, sealSentCopyDeterministic, signMail, signSentCopy,
 } from '../src/mail.ts';
 import type { OutgoingMail } from '../src/mail.ts';
 import { NONCE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, canonicalHost, encodeAuthHeaders } from '../src/transport.ts';
@@ -35,6 +36,7 @@ const VECTORS_DIR = new URL('../../test-vectors/crypto/', import.meta.url);
 export const MAILBOX_VECTORS_FILE = fileURLToPath(new URL('mailbox.json', VECTORS_DIR));
 export const REQUEST_AUTH_VECTORS_FILE = fileURLToPath(new URL('request-auth.json', VECTORS_DIR));
 export const MAIL_VECTORS_FILE = fileURLToPath(new URL('e2e-mail.json', VECTORS_DIR));
+export const SENT_COPY_VECTORS_FILE = fileURLToPath(new URL('sent-copy.json', VECTORS_DIR));
 
 const utf8 = (text: string) => new TextEncoder().encode(text);
 const sha256 = (bytes: Uint8Array) => Uint8Array.from(createHash('sha256').update(bytes).digest());
@@ -969,12 +971,129 @@ export function computeMailVectors() {
   };
 }
 
+// ---------- Sent copies ----------
+
+const SENT_COPY_DOMAIN_BYTES = utf8(SENT_COPY_SIGNATURE_DOMAIN);
+/** The sender's own encryption key: a sent copy is sealed to it. */
+const senderEncSecretKey = seed('mail:sender:enc');
+
+/** `magic ‖ 0x02 ‖ mail ‖ Ed25519(key, domain ‖ magic ‖ 0x02 ‖ mail)`, with any mail bytes, key and domain. */
+const rawSentCopy = (mailBytes: Uint8Array, secretKey = mailSender.authSecretKey, domain = SENT_COPY_DOMAIN_BYTES) => {
+  const signed = concatBytes(MAIL_MAGIC_BYTES, Uint8Array.of(SENT_COPY_MARK), mailBytes);
+  return concatBytes(signed, signPayload(secretKey, signed, domain));
+};
+
+function sentCopyValidVectors() {
+  const longest = { ...baseMail, body: '' };
+  const largest = { ...longest, body: mailBodyPattern(bodyLengthFor(longest, MAX_MAIL_LENGTH)) };
+  const cases: [string, OutgoingMail, Uint8Array][] = [
+    ['typical mail', baseMail, mailSender.authSecretKey],
+    ['empty subject and body', { ...baseMail, subject: '', body: '' }, mailSender.authSecretKey],
+    ['accents and emoji', { ...baseMail, subject: 'Reunión 📅 del martes', body: '¡Gracias! 🙂' }, mailSender.authSecretKey],
+    ['longest addresses (64 + 1 + 190 bytes)', {
+      ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
+    }, mailLongSender.authSecretKey],
+    ['largest mail (25 MiB): the copy is 78 bytes more, in the same bucket', largest, mailSender.authSecretKey],
+  ];
+  const ownEncPublicKey = x25519PublicKey(senderEncSecretKey);
+  return cases.map(([name, mail, authSecretKey]) => {
+    const inline = mail !== largest;
+    const plaintext = signSentCopy(authSecretKey, mail);
+    const randomness = mailRandomness(`sent-copy:${name}`);
+    const envelope = sealSentCopyDeterministic(authSecretKey, ownEncPublicKey, mail, randomness);
+    return {
+      name,
+      me: toHex(mail.sender.addrKey),
+      mail: mailJson(mail, !inline),
+      plaintextLength: plaintext.length,
+      plaintextSha256: toHex(sha256(plaintext)),
+      ...(inline ? { plaintext: toHex(plaintext) } : {}),
+      ephemeralSecretKey: toHex(randomness.ephemeralSecretKey),
+      nonce: toHex(randomness.nonce),
+      envelopeLength: envelope.length,
+      envelopeSha256: toHex(sha256(envelope)),
+      ...(inline ? { envelope: toHex(envelope) } : {}),
+    };
+  });
+}
+
+/** Copies that decode but are not ours: `SentCopyError` 'forged'. */
+function sentCopyForgedVectors() {
+  const good = signSentCopy(mailSender.authSecretKey, baseMail);
+  const mailBytes = signMail(mailSender.authSecretKey, baseMail);
+  const flipped = (bytes: Uint8Array, offset: number) => {
+    const copy = Uint8Array.from(bytes);
+    copy[offset]! ^= 0x01;
+    return copy;
+  };
+  const me = toHex(mailSender.addrKey);
+  const cases: [string, Uint8Array, string][] = [
+    ['copy signature altered', flipped(good, good.length - 1), me],
+    ['mail signature altered, the copy signed again over it', rawSentCopy(flipped(mailBytes, mailBytes.length - 1)), me],
+    ['a genuine copy, opened at another address', good, toHex(mailOther.addrKey)],
+    ['both signed with another key', rawSentCopy(signMail(mailOther.authSecretKey, baseMail), mailOther.authSecretKey), me],
+    ['mail signed with another key, copy with ours', rawSentCopy(signMail(mailOther.authSecretKey, baseMail)), me],
+    ['copy signed under the mail domain', rawSentCopy(mailBytes, mailSender.authSecretKey, MAIL_DOMAIN_BYTES), me],
+    ['copy signed without a domain', rawSentCopy(mailBytes, mailSender.authSecretKey, new Uint8Array(0)), me],
+    ['copy of a mail sent from another address, signed with its key by us',
+      rawSentCopy(signMail(mailSender.authSecretKey, { ...baseMail, sender: partyOf(mailOther) })), me],
+  ];
+  return cases.map(([name, plaintext, at]) => ({ name, me: at, plaintext: toHex(plaintext) }));
+}
+
+/** Plaintexts that are not a sent copy at all: `SentCopyError` 'invalid'. */
+function sentCopyInvalidVectors() {
+  const good = signSentCopy(mailSender.authSecretKey, baseMail);
+  const mailBytes = signMail(mailSender.authSecretKey, baseMail);
+  const cases: [string, Uint8Array][] = [
+    ['empty', new Uint8Array(0)],
+    ['magic only', MAIL_MAGIC_BYTES],
+    ['magic and mark only', concatBytes(MAIL_MAGIC_BYTES, Uint8Array.of(SENT_COPY_MARK))],
+    ['a mail, not a copy', mailBytes],
+    ['last byte missing', good.subarray(0, good.length - 1)],
+    ['extra byte at the end, signed', rawSentCopy(concatBytes(mailBytes, new Uint8Array(1)))],
+    ['mail without its signature, signed', rawSentCopy(mailBytes.subarray(0, mailBytes.length - SIGNATURE_LENGTH))],
+    ['mail of version 0x03 inside, signed', rawSentCopy(signedRaw({ version: Uint8Array.of(0x03) }))],
+    ['a copy inside the copy, signed', rawSentCopy(good)],
+    ['mail with a line break in the subject inside, signed',
+      rawSentCopy(signedRaw({ subject: concatBytes(uintBE(11, 2), utf8('Hola\r\nBcc: x')) }))],
+  ];
+  return cases.map(([name, plaintext]) => ({ name, plaintext: toHex(plaintext) }));
+}
+
+export function computeSentCopyVectors() {
+  return {
+    note: 'NightMail sent copy: a sender\'s own copy of a mail it sent, delivered to its own address. Generated by '
+      + 'packages/core-ts (npm run vectors); the specification is in README.md §4.7. Lowercase hex without 0x. The '
+      + 'Rust core must reproduce plaintext and envelope of every `valid` entry and open them at `me`, refuse '
+      + '`forged` as forged and `invalid` as invalid. `me` is the addrKey of the address the copy arrived at.',
+    constants: {
+      magic: MAIL_MAGIC,
+      mark: SENT_COPY_MARK,
+      signatureDomain: SENT_COPY_SIGNATURE_DOMAIN,
+      overhead: SENT_COPY_OVERHEAD,
+      maxLength: MAX_SENT_COPY_LENGTH,
+    },
+    sender: {
+      authSecretKey: toHex(mailSender.authSecretKey),
+      authPublicKey: toHex(ed25519PublicKey(mailSender.authSecretKey)),
+      encSecretKey: toHex(senderEncSecretKey),
+      encPublicKey: toHex(x25519PublicKey(senderEncSecretKey)),
+      ...partyJson(mailSender),
+    },
+    valid: sentCopyValidVectors(),
+    forged: sentCopyForgedVectors(),
+    invalid: sentCopyInvalidVectors(),
+  };
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   mkdirSync(fileURLToPath(VECTORS_DIR), { recursive: true });
   const files: [string, object][] = [
     [MAILBOX_VECTORS_FILE, computeMailboxVectors()],
     [REQUEST_AUTH_VECTORS_FILE, computeRequestAuthVectors()],
     [MAIL_VECTORS_FILE, computeMailVectors()],
+    [SENT_COPY_VECTORS_FILE, computeSentCopyVectors()],
   ];
   for (const [file, vectors] of files) {
     writeFileSync(file, `${JSON.stringify(vectors, null, 2)}\n`);

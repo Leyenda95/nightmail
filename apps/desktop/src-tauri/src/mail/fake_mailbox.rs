@@ -1,6 +1,6 @@
 //! Fake mailbox server for tests. Mirrors `apps/server/src/api/mailbox-api.ts` and `mailbox/store.ts` (routes, list
-//! format, `since`, 401 with `Date`, 429 with `Retry-After`, per-address rate limit) and verifies signatures for real
-//! (`encode_request` + `verify_strict`, ±60 s window and single-use nonces).
+//! format, `since`, read marks, 401 with `Date`, 429 with `Retry-After`, per-address rate limit) and verifies signatures
+//! for real (`encode_request` + `verify_strict`, ±60 s window and single-use nonces).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -67,6 +67,10 @@ pub struct State {
     pub broken: HashMap<String, u16>,
     /// Size bucket advertised in the list for that id (to lie).
     pub listed_size: HashMap<String, u32>,
+    /// Read marks by id, as the owner set them (`POST …/flags`); the list shows `read` only for these.
+    pub read: HashMap<String, bool>,
+    /// The read-marks requests received, as sent (path with its query).
+    pub read_requests: Vec<String>,
     boxes: HashMap<String, (VerifyingKey, Vec<(String, i64)>)>,
     envelopes: HashMap<String, Vec<u8>>,
     nonces: HashSet<String>,
@@ -90,10 +94,35 @@ fn http_date(seconds: i64) -> String {
     httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap()))
 }
 
-/// `/v1/box/<addrKey>/messages…` → (hex addrKey, the rest after `/messages`).
+/// `/v1/box/<addrKey>/…` → (hex addrKey, the rest after it).
 fn split_box(target: &str) -> Option<(&str, &str)> {
     let (addr, rest) = target.strip_prefix("/v1/box/")?.split_at_checked(64)?;
-    Some((addr, rest.strip_prefix("/messages")?))
+    (rest.starts_with("/messages") || rest.starts_with("/flags?")).then_some((addr, rest))
+}
+
+/// Ids written one after the other (32 hex digits each).
+fn ids_in(text: &str) -> Option<Vec<String>> {
+    let ids: Vec<String> = text.as_bytes().chunks(32).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+    (!ids.is_empty() && ids.iter().all(|id| super::client::is_message_id(id))).then_some(ids)
+}
+
+/// `read=<ids>`, `unread=<ids>` or `read=<ids>&unread=<ids>`, at most 60 ids and none twice, like the server.
+fn read_marks(query: &str) -> Option<Vec<(String, bool)>> {
+    let (read, unread) = match query.split_once("&unread=") {
+        Some((read, unread)) => (Some(read.strip_prefix("read=")?), Some(unread)),
+        None => match query.strip_prefix("read=") {
+            Some(read) => (Some(read), None),
+            None => (None, Some(query.strip_prefix("unread=")?)),
+        },
+    };
+    let mut marks: Vec<(String, bool)> = Vec::new();
+    for (list, value) in [(read, true), (unread, false)] {
+        if let Some(list) = list {
+            marks.extend(ids_in(list)?.into_iter().map(|id| (id, value)));
+        }
+    }
+    let distinct = marks.iter().map(|(id, _)| id).collect::<HashSet<_>>().len() == marks.len();
+    (marks.len() <= 60 && distinct).then_some(marks)
 }
 
 struct Credentials {
@@ -130,6 +159,8 @@ impl FakeMailbox {
             rate_limit: None,
             broken: HashMap::new(),
             listed_size: HashMap::new(),
+            read: HashMap::new(),
+            read_requests: Vec::new(),
             boxes: HashMap::new(),
             envelopes: HashMap::new(),
             nonces: HashSet::new(),
@@ -175,6 +206,16 @@ impl FakeMailbox {
         id
     }
 
+    /// The read-marks requests received so far (paths with their query).
+    pub fn read_requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().read_requests.clone()
+    }
+
+    /// The read mark the owner set on a message, if any.
+    pub fn read_mark(&self, id: &str) -> Option<bool> {
+        self.state.lock().unwrap().read.get(id).copied()
+    }
+
     pub fn envelope(&self, id: &str) -> Vec<u8> {
         self.state.lock().unwrap().envelopes[id].clone()
     }
@@ -200,7 +241,12 @@ impl FakeMailbox {
         if take(&mut state.fail_next) {
             return Reply::new(500);
         }
-        serve_box(&state, addr, rest).unwrap_or_else(|| Reply::new(404))
+        let reply = match (request.method.as_str(), rest.strip_prefix("/flags?"), rest.strip_prefix("/messages")) {
+            ("POST", Some(query), _) => mark_read(&mut state, addr, &request.target, query),
+            ("GET", None, Some(rest)) => serve_box(&state, addr, rest),
+            _ => return Reply::new(405),
+        };
+        reply.unwrap_or_else(|| Reply::new(404))
     }
 
     /// Valid signature from the address in the path, within ±60 s and with an unused nonce.
@@ -209,7 +255,7 @@ impl FakeMailbox {
         let signed = MailboxRequest {
             host: self.host.get().unwrap(),
             version: 1,
-            method: "GET",
+            method: &request.method,
             path: &request.target,
             addr_key: hex::decode(addr).unwrap().try_into().unwrap(),
             timestamp: c.timestamp,
@@ -251,6 +297,17 @@ fn download(state: &State, messages: &[(String, i64)], id: &str) -> Option<Reply
     })
 }
 
+/// Read marks for this box's messages (others' ids are ignored, like the server).
+fn mark_read(state: &mut State, addr: &str, target: &str, query: &str) -> Option<Reply> {
+    let marks = read_marks(query)?;
+    let ids: HashSet<String> = state.boxes.get(addr)?.1.iter().map(|(id, _)| id.clone()).collect();
+    for (id, read) in marks.into_iter().filter(|(id, _)| ids.contains(id)) {
+        state.read.insert(id, read);
+    }
+    state.read_requests.push(target.to_owned());
+    Some(json_reply(json!({ "status": "saved" })))
+}
+
 /// List from `since` (cursor = position 1, 2, 3… in the mailbox) or the envelope of an id.
 fn serve_box(state: &State, addr: &str, rest: &str) -> Option<Reply> {
     let messages = &state.boxes.get(addr)?.1;
@@ -263,7 +320,10 @@ fn serve_box(state: &State, addr: &str, rest: &str) -> Option<Reply> {
         .iter()
         .map(|(id, at)| {
             let size = state.listed_size.get(id).copied().unwrap_or_else(|| bucket_of(&state.envelopes[id]));
-            json!({ "id": id, "size": size, "receivedAt": at })
+            match state.read.get(id.as_str()) {
+                Some(read) => json!({ "id": id, "size": size, "receivedAt": at, "read": read }),
+                None => json!({ "id": id, "size": size, "receivedAt": at }),
+            }
         })
         .collect();
     Some(json_reply(json!({ "messages": listed, "next": since + page.len() })))

@@ -23,8 +23,10 @@ mod bonos;
 mod cursors;
 mod inbox;
 mod messages;
+mod read_marks;
 mod schema;
 mod sent;
+mod sent_copies;
 mod slots;
 mod types;
 
@@ -46,7 +48,11 @@ pub use inbox::*;
 #[allow(unused_imports)]
 pub use messages::*;
 #[allow(unused_imports)]
+pub use read_marks::*;
+#[allow(unused_imports)]
 pub use sent::*;
+#[allow(unused_imports)]
+pub use sent_copies::*;
 #[allow(unused_imports)]
 pub use slots::*;
 #[allow(unused_imports)]

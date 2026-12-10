@@ -1,5 +1,6 @@
-//! Messages sent from this device («Enviados»). They are stored only here, inside the encrypted database like the
-//! received ones: never on the server or the chain, so a restore with the 24 words does not bring them back.
+//! Sent messages («Enviados»), stored inside the encrypted database like the received ones. Once delivered, each
+//! also goes as a copy to the sender's own address ([`super::sent_copies`]), so a restore with the 24 words
+//! brings it back; those sent before the copies existed stay on this device only.
 //!
 //! The types carry personal data: their `Debug` hides it and they are not `Serialize` (the UI gets its own DTO from
 //! the command layer). The body is returned in a `Zeroizing` buffer, wiped on drop.
@@ -155,7 +156,7 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<SentMessage> {
 }
 
 /// Limits of the e2e mail format; outside them, `OutOfRange` and nothing is written.
-fn check_limits(m: &NewSentMessage) -> Result<()> {
+pub(super) fn check_limits(m: &NewSentMessage) -> Result<()> {
     let address_ok = |a: &str| (1..=MAX_SENT_ADDRESS_LENGTH).contains(&a.len());
     let ok = address_ok(&m.from_addr)
         && address_ok(&m.to_addr)
@@ -229,15 +230,18 @@ impl LocalStore {
     /// Changes the delivery state ([`SentState::can_become`]); otherwise `InvalidTransition` and nothing changes.
     /// Missing or hidden: `NotFound`.
     pub fn set_sent_state(&self, id: i64, to: SentState) -> Result<()> {
+        self.write(|tx| set_state(tx, id, to))
+    }
+
+    /// Makes the message `sent` and queues its copy for the sender's own address (delivered to `to_addr_key`,
+    /// queued at `queued_at`, due at `due_at`), in one transaction: a sent message never lacks its copy.
+    pub fn mark_sent_with_copy(&self, id: i64, to_addr_key: &Bytes32, queued_at: i64, due_at: i64) -> Result<()> {
         self.write(|tx| {
-            let sql = format!("SELECT {SUMMARY_COLUMNS} FROM sent_messages WHERE id = ?1 AND {VISIBLE}");
-            let current = super::first(tx, &sql, [id], map_summary)?.ok_or(StoreError::NotFound)?;
-            if !current.state.can_become(to) {
-                return Err(StoreError::InvalidTransition);
-            }
+            set_state(tx, id, SentState::Sent)?;
             tx.execute(
-                "UPDATE sent_messages SET status = ?2, failure = ?3 WHERE id = ?1",
-                params![id, to.status(), to.failure()],
+                "INSERT INTO sent_copies (sent_id, to_addr_key, queued_at, due_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(sent_id) DO NOTHING",
+                params![id, to_addr_key, queued_at, due_at],
             )?;
             Ok(())
         })
@@ -247,4 +251,15 @@ impl LocalStore {
     pub fn delete_sent(&self, id: i64) -> Result<()> {
         self.run_found(&format!("DELETE FROM sent_messages WHERE id = ?1 AND {VISIBLE}"), [id])
     }
+}
+
+fn set_state(tx: &rusqlite::Transaction<'_>, id: i64, to: SentState) -> Result<()> {
+    let sql = format!("SELECT {SUMMARY_COLUMNS} FROM sent_messages WHERE id = ?1 AND {VISIBLE}");
+    let current = super::first(tx, &sql, [id], map_summary)?.ok_or(StoreError::NotFound)?;
+    if !current.state.can_become(to) {
+        return Err(StoreError::InvalidTransition);
+    }
+    let sql = "UPDATE sent_messages SET status = ?2, failure = ?3 WHERE id = ?1";
+    tx.execute(sql, params![id, to.status(), to.failure()])?;
+    Ok(())
 }

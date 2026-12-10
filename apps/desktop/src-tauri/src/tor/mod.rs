@@ -5,24 +5,30 @@
 //!   permission check accepts anything there).
 //! - It starts when the app opens and connects by itself: nothing to set, and it cannot be turned off. If joining the
 //!   Tor network fails, it tries again after a growing wait ([`Backoff`]: 15 s, 30 s, 1 min… up to 10 min), never in a
-//!   tight loop. arti keeps its own, also gentle, retries within each attempt.
+//!   tight loop. The user can cut a wait short («Reintentar ahora», [`Tor::retry_now`]): the waits then start again
+//!   from the first. arti keeps its own, also gentle, retries within each attempt.
 //! - [`TorState`] says where it is: connecting (with a percentage, and arti's words when it seems stuck), ready, failed
-//!   (and when it tries again) or stopped. Every change reaches the UI as [`crate::app::AppEvent::Tor`], and the
-//!   `tor_status` command reads it at any time, together with whether the open profile's network is local
+//!   (and when it tries again), unable to start at all (for the whole run) or stopped. Every change reaches the UI as
+//!   [`crate::app::AppEvent::Tor`], and the `tor_status` command reads it at any time, together with whether the open profile's network is local
 //!   ([`TorView::local_direct`]): the local test network's servers are on this machine, so its traffic never goes
 //!   through Tor even though Tor runs exactly the same.
 //! - Nothing goes out without Tor: [`Tor::route`] only gives the bridge while Tor is ready, and the bridge itself
 //!   holds every request until then (up to [`BRIDGE_WAIT`]; refused at once if Tor stops or a profile's user chooses
 //!   to go without Tor, so that sidecar can try again directly). The one exception is the user's explicit choice,
 //!   for one profile, to connect without Tor this time ([`Tor::connect_without_tor_this_time`], the button of 5.4),
-//!   never taken by the app on its own. It only counts while Tor is not ready, only for that profile, and only in memory: once Tor is ready it is
-//!   forgotten (that profile's traffic goes through Tor again), and it never outlives the app.
+//!   never taken by the app on its own. It only counts while Tor is not ready, only for that profile, and only in
+//!   memory: once Tor is ready it is forgotten (that profile's traffic goes through Tor again), and it never outlives
+//!   the app.
 //! - The bridge ([`socks`]) listens on 127.0.0.1, on a port picked by the system, with a password drawn for each run.
 //!   The SOCKS5 user name is the isolation key ([`IsolationKey`]): connections with the same key may share a circuit,
 //!   with different keys they never do.
+//! - Once ready, Tor stays ready when the network goes away for a while: the bridge notes how its connections end and,
+//!   when all of them fail for want of network for longer than [`NO_INTERNET_AFTER`], the UI says there is no internet
+//!   ([`TorView::no_internet`], [`reach`]). Only what it shows: nothing else changes.
 
 mod engine;
 mod isolation;
+mod reach;
 mod socks;
 
 use std::collections::HashSet;
@@ -35,7 +41,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use ts_rs::TS;
 use zeroize::Zeroizing;
@@ -45,6 +51,8 @@ use crate::protocol::Network;
 use engine::{ArtiEngine, Engine, Progress, ProgressSink};
 pub use isolation::IsolationKey;
 use isolation::IsolationTable;
+use reach::Reach;
+pub use reach::NO_INTERNET_AFTER;
 use socks::{Bridge, Gate};
 
 /// Folder, inside the app data folder, with Tor's state and directory cache.
@@ -56,14 +64,25 @@ pub const TOR_DIR: &str = "tor";
 #[ts(export, export_to = "../../../desktop/src/bindings/")]
 pub enum TorState {
     /// Joining the Tor network: `percent` 0-100, and `problem` in arti's words when it seems stuck (best effort).
-    /// Also when Tor was ready and lost the network for a while.
+    /// Also when Tor was ready and its directory went out of date (hours without network, or a long suspend). A shorter
+    /// loss of the network leaves it ready ([`TorView::no_internet`]).
     Connecting { percent: u8, problem: Option<String> },
     /// Connected: traffic can go out.
     Ready,
     /// The last attempt failed; the next one starts by itself in `retry_in_secs` seconds.
     Failed { error: String, retry_in_secs: u32 },
-    /// Stopped (the app is closing), or it could not start at all.
+    /// Stopped: the app is closing.
     Stopped,
+    /// It could not start at all (no app data folder, or the local bridge could not open), and it will not try again
+    /// while the app runs: `error` says why. Nothing goes out, unless the user chooses to go without Tor this time.
+    Unavailable { error: String },
+}
+
+impl TorState {
+    /// Whether nothing will change by itself any more (stopped, or it could not start): nothing to wait for.
+    pub fn is_final(&self) -> bool {
+        matches!(self, TorState::Stopped | TorState::Unavailable { .. })
+    }
 }
 
 /// What the UI is told about Tor.
@@ -77,6 +96,9 @@ pub struct TorView {
     pub local_direct: bool,
     /// The user chose to connect the open profile without Tor this time: until Tor is ready.
     pub without_tor: bool,
+    /// Tor is ready but every connection through it has failed for want of network for longer than
+    /// [`NO_INTERNET_AFTER`], with none opened since: what the UI shows only, Tor stays ready for everything else.
+    pub no_internet: bool,
 }
 
 /// Whether every server of `network` is on this machine (the local test network): such traffic never goes through Tor.
@@ -175,10 +197,17 @@ struct Shared {
     choices: AtomicU64,
     /// How long the bridge holds a request while Tor is not ready ([`BRIDGE_WAIT`]; shorter in tests), in ms.
     bridge_wait_ms: AtomicU64,
+    /// The user asked to try again now («Reintentar ahora»): wakes the supervisor from its wait after a failure.
+    retry: Notify,
+    /// How the connections through the bridge ended lately ([`reach`]).
+    reach: Mutex<Reach>,
+    /// After how long without network the UI is told so ([`NO_INTERNET_AFTER`]; shorter in tests), in ms.
+    no_internet_after_ms: AtomicU64,
 }
 
-/// How long the bridge holds a request that arrives while Tor is not ready, as the core's own HTTP waits for it.
-pub const BRIDGE_WAIT: Duration = Duration::from_secs(60);
+/// How long the bridge holds a request that arrives while Tor is not ready, as the core's own HTTP waits for it
+/// ([`crate::deadlines::TOR_WAIT`]).
+pub const BRIDGE_WAIT: Duration = crate::deadlines::TOR_WAIT;
 
 impl Shared {
     fn new(state: TorState) -> Self {
@@ -190,6 +219,9 @@ impl Shared {
             without_tor: Mutex::default(),
             choices: AtomicU64::new(0),
             bridge_wait_ms: AtomicU64::new(BRIDGE_WAIT.as_millis() as u64),
+            retry: Notify::new(),
+            reach: Mutex::default(),
+            no_internet_after_ms: AtomicU64::new(NO_INTERNET_AFTER.as_millis() as u64),
         }
     }
 
@@ -203,7 +235,7 @@ impl Shared {
         let wait = async {
             loop {
                 // Marked as seen before looking, so a change right after it still wakes the wait below.
-                let stopped = *states.borrow_and_update() == TorState::Stopped;
+                let stopped = states.borrow_and_update().is_final();
                 if let Some(engine) = self.ready_engine() {
                     return Some(engine);
                 }
@@ -221,21 +253,45 @@ impl Shared {
                 return false;
             }
             *current = state;
-            self.forget_choices_once_ready(current);
+            self.once_ready(current);
             true
         });
     }
 
     /// Tor is ready: every profile that chose to go without it goes through it again (and has to choose anew if Tor
     /// is lost later). Called while the new state is being sent, under its lock, so a choice cannot slip in between.
-    fn forget_choices_once_ready(&self, state: &TorState) {
+    /// What the connections showed before says nothing of now either ([`Reach::clear`]).
+    fn once_ready(&self, state: &TorState) {
         if *state == TorState::Ready {
+            self.reach.lock().unwrap_or_else(|e| e.into_inner()).clear(tokio::time::Instant::now());
             let mut chosen = self.without_tor.lock().unwrap_or_else(|e| e.into_inner());
             if !chosen.is_empty() {
                 log::info!("[tor] connected: every profile goes through Tor again");
                 chosen.clear();
             }
         }
+    }
+
+    /// A connection through the bridge that started at `started` ended now with `outcome`. When that changes whether
+    /// there is internet, the state's watchers (the UI) are woken: the state itself stays as it is.
+    fn note_connection(&self, outcome: Result<(), engine::ConnectFailure>, started: tokio::time::Instant) {
+        let after = Duration::from_millis(self.no_internet_after_ms.load(Ordering::SeqCst));
+        let mut reach = self.reach.lock().unwrap_or_else(|e| e.into_inner());
+        if !reach.note(outcome, started, tokio::time::Instant::now(), after) {
+            return;
+        }
+        let lost = reach.lost();
+        drop(reach);
+        if lost {
+            log::warn!("[tor] every connection fails for want of network: no internet");
+        } else {
+            log::info!("[tor] connections go through again");
+        }
+        self.state.send_modify(|_| {});
+    }
+
+    fn no_internet(&self) -> bool {
+        *self.state.borrow() == TorState::Ready && self.reach.lock().unwrap_or_else(|e| e.into_inner()).lost()
     }
 
     fn chose_without_tor(&self, profile: &str) -> bool {
@@ -256,7 +312,7 @@ impl Shared {
                 return false;
             }
             *current = state;
-            self.forget_choices_once_ready(current);
+            self.once_ready(current);
             true
         });
     }
@@ -289,10 +345,12 @@ impl Tor {
         Self::start_with(opener, Backoff::DEFAULT).await
     }
 
-    /// A Tor that never starts, with `error` as the reason (no app data folder, for example): nothing goes out.
+    /// A Tor that never starts, with `error` as the reason (no app data folder, for example): nothing goes out unless
+    /// the user chooses to go without Tor this time ([`TorState::Unavailable`]; there is no bridge, so a profile that
+    /// chose so, sidecar included, goes straight out).
     pub fn unavailable(error: &str) -> Arc<Tor> {
         log::error!("[tor] cannot start: {error}");
-        let shared = Shared::new(TorState::Stopped);
+        let shared = Shared::new(TorState::Unavailable { error: error.to_owned() });
         Arc::new(Tor { shared: Arc::new(shared), endpoint: None, tasks: Mutex::new(Vec::new()) })
     }
 
@@ -311,7 +369,10 @@ impl Tor {
         let gate_shared = Arc::clone(&shared);
         let gate: Gate = Arc::new(move || {
             let shared = Arc::clone(&gate_shared);
-            Box::pin(async move { shared.engine_when_ready().await })
+            Box::pin(async move {
+                let engine = shared.engine_when_ready().await?;
+                Some(Arc::new(Noting { engine, shared }) as Arc<dyn Engine>)
+            })
         });
         let bridge = Arc::new(Bridge::new(&password, IsolationTable::default(), gate));
         let tasks = vec![
@@ -342,7 +403,8 @@ impl Tor {
     /// What the UI is told, for the open profile: on `network` (`None`: unknown), and whether it goes without Tor by
     /// the user's choice ([`crate::transport::Transport::without_tor`]; `false` with no profile open).
     pub fn view(&self, network: Option<Network>, without_tor: bool) -> TorView {
-        TorView { status: self.state(), local_direct: network.is_some_and(local_direct), without_tor }
+        let no_internet = self.shared.no_internet();
+        TorView { status: self.state(), local_direct: network.is_some_and(local_direct), without_tor, no_internet }
     }
 
     /// How a connection of `profile` may go out now: through the bridge while Tor is ready (always, whatever was
@@ -361,7 +423,7 @@ impl Tor {
         let wait = async {
             loop {
                 // Marked as seen before looking, so a change right after it still wakes the wait below.
-                let stopped = *states.borrow_and_update() == TorState::Stopped;
+                let stopped = states.borrow_and_update().is_final();
                 let route = self.route(profile);
                 if route.is_ok() || stopped || states.changed().await.is_err() {
                     return route;
@@ -393,6 +455,20 @@ impl Tor {
         taken
     }
 
+    /// The user's «Reintentar ahora»: while the last attempt failed, the next one starts now instead of at the end of
+    /// its wait, and the waits start again from the first ([`Backoff`]). `false` in any other state (nothing changes):
+    /// attempts still go one at a time, so it can never turn into a tight loop.
+    pub fn retry_now(&self) -> bool {
+        if !matches!(*self.shared.state.borrow(), TorState::Failed { .. }) {
+            return false;
+        }
+        log::info!("[tor] the user asked to try again now");
+        // Only a supervisor already waiting hears it (no permit is kept for later). It starts listening before it says
+        // that it failed, so the call is never lost.
+        self.shared.retry.notify_waiters();
+        true
+    }
+
     /// Whether `profile` goes without Tor by the user's choice now (only until Tor is ready).
     pub fn without_tor(&self, profile: &str) -> bool {
         self.shared.chose_without_tor(profile)
@@ -404,6 +480,12 @@ impl Tor {
         self.shared.bridge_wait_ms.store(limit.as_millis() as u64, Ordering::SeqCst);
     }
 
+    /// Tests: after how long without network the UI is told so.
+    #[cfg(test)]
+    pub(crate) fn say_no_internet_after(&self, limit: Duration) {
+        self.shared.no_internet_after_ms.store(limit.as_millis() as u64, Ordering::SeqCst);
+    }
+
     /// Stops Tor and the bridge: every open connection through it ends. Idempotent.
     pub fn shutdown(&self) {
         for task in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
@@ -412,6 +494,33 @@ impl Tor {
         self.shared.engine.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.shared.state.send_replace(TorState::Stopped);
         log::info!("[tor] stopped");
+    }
+}
+
+/// The engine as the bridge uses it: notes how each connection ends ([`Shared::note_connection`]). A connection given
+/// up before it ends (its task dropped) is not noted.
+struct Noting {
+    engine: Arc<dyn Engine>,
+    shared: Arc<Shared>,
+}
+
+impl Engine for Noting {
+    fn bootstrap(&self) -> futures::future::BoxFuture<'_, Result<(), String>> {
+        self.engine.bootstrap()
+    }
+
+    fn connect<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        isolation: arti_client::IsolationToken,
+    ) -> futures::future::BoxFuture<'a, Result<Box<dyn engine::TorStream>, engine::ConnectFailure>> {
+        Box::pin(async move {
+            let started = tokio::time::Instant::now();
+            let opened = self.engine.connect(host, port, isolation).await;
+            self.shared.note_connection(opened.as_ref().map(|_| ()).map_err(|failure| *failure), started);
+            opened
+        })
     }
 }
 
@@ -457,8 +566,16 @@ async fn supervise(shared: Arc<Shared>, mut opener: Opener, backoff: Backoff) {
                 failures = failures.saturating_add(1);
                 log::warn!("[tor] could not connect (attempt {failures}), next in {} s: {error}", wait.as_secs());
                 let retry_in_secs = u32::try_from(wait.as_secs()).unwrap_or(u32::MAX);
+                // Listening before the state says failed, so a «Reintentar ahora» right after it is never lost.
+                let retry = shared.retry.notified();
+                tokio::pin!(retry);
+                retry.as_mut().enable();
                 shared.set(TorState::Failed { error, retry_in_secs });
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    // The user asked to try now: the waits start again from the first.
+                    () = &mut retry => failures = 0,
+                }
             }
         }
     }
@@ -478,6 +595,9 @@ pub(crate) mod testing {
         to: SocketAddr,
         release: Option<Arc<Notify>>,
         pub connections: Mutex<Vec<(String, u16, IsolationToken)>>,
+        /// How long each connection takes before it opens: a slow onion service (one under attack asks for a proof
+        /// of work first).
+        pub connect_delay: Mutex<Duration>,
     }
 
     impl Engine for LocalNetwork {
@@ -498,6 +618,8 @@ pub(crate) mod testing {
         ) -> BoxFuture<'a, Result<Box<dyn engine::TorStream>, engine::ConnectFailure>> {
             Box::pin(async move {
                 self.connections.lock().unwrap().push((host.to_owned(), port, isolation));
+                let delay = *self.connect_delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
                 let stream = tokio::net::TcpStream::connect(self.to).await;
                 stream.map(|s| Box::new(s) as Box<dyn engine::TorStream>).map_err(|_| engine::ConnectFailure::Refused)
             })
@@ -517,7 +639,8 @@ pub(crate) mod testing {
 
     async fn start(to: SocketAddr, release: Option<Arc<Notify>>) -> (Arc<Tor>, Arc<LocalNetwork>) {
         let ready = release.is_none();
-        let network = Arc::new(LocalNetwork { to, release, connections: Mutex::default() });
+        let network =
+            Arc::new(LocalNetwork { to, release, connections: Mutex::default(), connect_delay: Mutex::default() });
         let engine = Arc::clone(&network);
         let opener: Opener = Box::new(move |_| Ok(Arc::clone(&engine) as Arc<dyn Engine>));
         let tor = Tor::start_with(opener, Backoff::DEFAULT).await;
@@ -691,29 +814,32 @@ mod tests {
         tor.shutdown();
     }
 
+    /// A fake Tor whose bootstrap fails the first `left` times, noting when each attempt starts.
+    struct Failing {
+        left: AtomicU32,
+        attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl Engine for Failing {
+        fn bootstrap(&self) -> BoxFuture<'_, Result<(), String>> {
+            self.attempts.lock().unwrap().push(tokio::time::Instant::now());
+            let failed = self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            Box::pin(async move { if failed { Err("no network".to_owned()) } else { Ok(()) } })
+        }
+        fn connect<'a>(
+            &'a self,
+            _: &'a str,
+            _: u16,
+            _: arti_client::IsolationToken,
+        ) -> BoxFuture<'a, Result<Box<dyn engine::TorStream>, engine::ConnectFailure>> {
+            Box::pin(async { Err(engine::ConnectFailure::Unreachable) })
+        }
+    }
+
     /// The supervisor counts its failures: each attempt waits twice as long as the one before, up to the limit (the
     /// clock is paused, so the waits are exact and take no real time).
     #[tokio::test(start_paused = true)]
     async fn the_supervisor_waits_longer_after_each_failure_up_to_the_limit() {
-        struct Failing {
-            left: AtomicU32,
-            attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
-        }
-        impl Engine for Failing {
-            fn bootstrap(&self) -> BoxFuture<'_, Result<(), String>> {
-                self.attempts.lock().unwrap().push(tokio::time::Instant::now());
-                let failed = self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
-                Box::pin(async move { if failed { Err("no network".to_owned()) } else { Ok(()) } })
-            }
-            fn connect<'a>(
-                &'a self,
-                _: &'a str,
-                _: u16,
-                _: arti_client::IsolationToken,
-            ) -> BoxFuture<'a, Result<Box<dyn engine::TorStream>, engine::ConnectFailure>> {
-                Box::pin(async { Err(engine::ConnectFailure::Unreachable) })
-            }
-        }
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let engine = Arc::new(Failing { left: 5.into(), attempts: Arc::clone(&attempts) });
         let opener: Opener = Box::new(move |_| Ok(Arc::clone(&engine) as Arc<dyn Engine>));
@@ -727,6 +853,34 @@ mod tests {
         let times = attempts.lock().unwrap().clone();
         let waits: Vec<u64> = times.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
         assert_eq!(waits, [1, 2, 4, 4, 4], "five failures, then it connects");
+        tor.shutdown();
+    }
+
+    /// «Reintentar ahora» cuts the wait after a failure short and the waits start again from the first. It does
+    /// nothing while Tor is not failed (paused clock, as above).
+    #[tokio::test(start_paused = true)]
+    async fn trying_again_now_cuts_the_wait_and_starts_the_waits_again() {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let engine = Arc::new(Failing { left: 3.into(), attempts: Arc::clone(&attempts) });
+        let opener: Opener = Box::new(move |_| Ok(Arc::clone(&engine) as Arc<dyn Engine>));
+        let backoff = Backoff { first: Duration::from_secs(10), max: Duration::from_secs(100) };
+        let tor = Tor::start_with(opener, backoff).await;
+        let mut states = tor.subscribe();
+        fn failed(secs: u32) -> impl Fn(&TorState) -> bool {
+            move |s| matches!(s, TorState::Failed { retry_in_secs, .. } if *retry_in_secs == secs)
+        }
+        assert!(!tor.retry_now(), "nothing to cut short while connecting");
+        // The second failure waits 20 s: the user asks to try now instead.
+        tokio::time::timeout(Duration::from_secs(60), states.wait_for(failed(20))).await.unwrap().unwrap();
+        assert!(tor.retry_now());
+        // That attempt fails too: the next wait is the first one again (10 s, not 40 s).
+        tokio::time::timeout(Duration::from_secs(60), states.wait_for(failed(10))).await.unwrap().unwrap();
+        let ready = states.wait_for(|s| *s == TorState::Ready);
+        tokio::time::timeout(Duration::from_secs(60), ready).await.unwrap().unwrap();
+        assert!(!tor.retry_now(), "nothing to try again once ready");
+        let times = attempts.lock().unwrap().clone();
+        let waits: Vec<u64> = times.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(waits, [10, 0, 10], "the 20 s wait was cut short, and the waits started again");
         tor.shutdown();
     }
 
@@ -880,6 +1034,87 @@ mod tests {
         again.shutdown();
     }
 
+    /// Tor stays ready when the network goes away: once every connection through the bridge has failed for want of
+    /// network for longer than the limit, the UI is told there is no internet (and woken for it), and one connection
+    /// that opens clears it. Nothing else changes meanwhile: the route stays Tor and there is nothing to choose.
+    #[tokio::test]
+    async fn connections_failing_for_want_of_network_mean_no_internet_until_one_opens() {
+        let engine = Arc::new(FakeEngine::default());
+        let made = Arc::clone(&engine);
+        let opener: Opener = Box::new(move |_| Ok(Arc::clone(&made) as Arc<dyn Engine>));
+        let tor = Tor::start_with(opener, QUICK).await;
+        wait_for(&tor, |s| *s == TorState::Ready).await;
+        let limit = Duration::from_millis(300);
+        tor.say_no_internet_after(limit);
+        let no_internet = |tor: &Tor| tor.view(Some(Network::Preprod), false).no_internet;
+
+        *engine.fail_with.lock().unwrap() = Some(engine::ConnectFailure::NoNetwork);
+        assert_eq!(connect_through(&tor, "u").await.0, 3, "network unreachable");
+        assert!(!no_internet(&tor), "not before the limit");
+        tokio::time::sleep(limit + Duration::from_millis(50)).await;
+        let mut states = tor.subscribe();
+        states.borrow_and_update();
+        connect_through(&tor, "u").await;
+        assert!(no_internet(&tor));
+        tokio::time::timeout(Duration::from_secs(5), states.changed()).await.unwrap().unwrap();
+        assert_eq!(tor.state(), TorState::Ready, "Tor itself stays ready");
+        assert!(matches!(tor.route(P), Ok(Route::Tor(_))));
+        assert!(!tor.connect_without_tor_this_time(P), "nothing to choose while Tor is ready");
+        assert!(!tor.retry_now(), "nothing to try again");
+
+        *engine.fail_with.lock().unwrap() = None;
+        assert_eq!(connect_through(&tor, "u").await.0, 0);
+        assert!(!no_internet(&tor), "one opened connection clears it");
+        tor.shutdown();
+    }
+
+    /// Only failures of Tor itself count. An opened connection is a success whatever the server answers through it
+    /// (an HTTP error included), and a refusal or a slow exit say nothing against the network.
+    #[tokio::test]
+    async fn answers_from_beyond_tor_never_mean_no_internet() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let engine = Arc::new(FakeEngine::default());
+        let made = Arc::clone(&engine);
+        let opener: Opener = Box::new(move |_| Ok(Arc::clone(&made) as Arc<dyn Engine>));
+        let tor = Tor::start_with(opener, QUICK).await;
+        wait_for(&tor, |s| *s == TorState::Ready).await;
+        let limit = Duration::from_millis(200);
+        tor.say_no_internet_after(limit);
+        for failure in [engine::ConnectFailure::Refused, engine::ConnectFailure::TimedOut] {
+            *engine.fail_with.lock().unwrap() = Some(failure);
+            connect_through(&tor, "u").await;
+            tokio::time::sleep(limit + Duration::from_millis(50)).await;
+            connect_through(&tor, "u").await;
+            assert!(!tor.view(None, false).no_internet, "{failure:?}");
+        }
+        // The fake far end sends back what it gets: here, a server's HTTP error, over a connection that opened.
+        *engine.fail_with.lock().unwrap() = Some(engine::ConnectFailure::NoNetwork);
+        connect_through(&tor, "u").await;
+        *engine.fail_with.lock().unwrap() = None;
+        let endpoint = tor.endpoint().unwrap();
+        let mut socket = tokio::net::TcpStream::connect(endpoint.addr()).await.unwrap();
+        let mut hello = vec![5, 1, 2, 1, 1, b'u', endpoint.password().len() as u8];
+        hello.extend_from_slice(endpoint.password().as_bytes());
+        hello.extend_from_slice(&[5, 1, 0, 3, 9]);
+        hello.extend_from_slice(b"x.example");
+        hello.extend_from_slice(&443u16.to_be_bytes());
+        socket.write_all(&hello).await.unwrap();
+        let mut answers = [0u8; 14];
+        socket.read_exact(&mut answers).await.unwrap();
+        assert_eq!(answers[5], 0);
+        let error = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
+        socket.write_all(error).await.unwrap();
+        let mut back = vec![0u8; error.len()];
+        socket.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, error);
+        // The earlier failure for want of network is forgotten: another one after the limit does not say so.
+        tokio::time::sleep(limit + Duration::from_millis(50)).await;
+        *engine.fail_with.lock().unwrap() = Some(engine::ConnectFailure::NoNetwork);
+        connect_through(&tor, "u").await;
+        assert!(!tor.view(None, false).no_internet);
+        tor.shutdown();
+    }
+
     #[tokio::test]
     async fn the_password_never_shows_and_the_proxy_url_carries_the_key() {
         let (tor, _, _) = start(0, None, 0).await;
@@ -941,8 +1176,33 @@ mod tests {
     #[test]
     fn a_tor_that_cannot_start_lets_nothing_out() {
         let tor = Tor::unavailable("no app data folder");
+        let unavailable = TorState::Unavailable { error: "no app data folder".into() };
+        assert_eq!(tor.state(), unavailable, "told apart from a Tor stopped because the app is closing");
+        assert_eq!(tor.route(P), Err(TorUnavailable(unavailable)));
+        assert!(tor.endpoint().is_none());
+    }
+
+    /// Tor could not start: nothing to wait for, but the user may still go without Tor this time (the only way out),
+    /// for that profile only. The choice wakes the state's watchers (the UI's event forwarder and the sidecar's), and
+    /// closing the app stops it as usual.
+    #[tokio::test]
+    async fn a_tor_that_cannot_start_still_lets_the_user_go_without_it() {
+        let tor = Tor::unavailable("local bridge: denied");
+        let started = std::time::Instant::now();
+        assert!(tor.wait_route(P, Duration::from_secs(5)).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1), "nothing to wait for");
+        let mut states = tor.subscribe();
+        states.borrow_and_update();
+        assert!(tor.connect_without_tor_this_time(P));
+        tokio::time::timeout(Duration::from_secs(5), states.changed()).await.unwrap().unwrap();
+        assert_eq!(tor.route(P), Ok(Route::Direct));
+        assert_eq!(tor.wait_route(P, Duration::from_secs(5)).await, Ok(Route::Direct));
+        assert!(tor.route("profile-2").is_err(), "only the profile that chose it");
+        assert!(matches!(tor.state(), TorState::Unavailable { .. }));
+        tor.shutdown();
         assert_eq!(tor.state(), TorState::Stopped);
-        assert_eq!(tor.route(P), Err(TorUnavailable(TorState::Stopped)));
+        assert!(TorState::Stopped.is_final() && tor.state().is_final());
+        assert!(!TorState::Ready.is_final());
     }
 
     #[test]
@@ -964,6 +1224,7 @@ mod tests {
             status: TorState::Failed { error: "x".into(), retry_in_secs: 15 },
             local_direct: true,
             without_tor: false,
+            no_internet: false,
         };
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(
@@ -972,9 +1233,13 @@ mod tests {
                 "status": { "state": "failed", "error": "x", "retryInSecs": 15 },
                 "localDirect": true,
                 "withoutTor": false,
+                "noInternet": false,
             })
         );
         let connecting = serde_json::to_value(TorState::Connecting { percent: 5, problem: None }).unwrap();
         assert_eq!(connecting, serde_json::json!({ "state": "connecting", "percent": 5, "problem": null }));
+        let unavailable = serde_json::to_value(TorState::Unavailable { error: "y".into() }).unwrap();
+        assert_eq!(unavailable, serde_json::json!({ "state": "unavailable", "error": "y" }));
+        assert_eq!(serde_json::to_value(TorState::Stopped).unwrap(), serde_json::json!({ "state": "stopped" }));
     }
 }

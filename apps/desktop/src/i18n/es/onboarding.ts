@@ -131,8 +131,8 @@ export default {
     later: 'También puedes poner el nombre más tarde, en «Direcciones».',
     doneTitle: 'Restauración terminada',
     sentNote:
-      'Los mensajes enviados no se recuperan con las 24 palabras. Solo se guardan en el dispositivo desde el que se ' +
-      'enviaron.',
+      'Los mensajes enviados se recuperan poco a poco al recibir el correo. ' +
+      'Los más recientes pueden tardar un poco más.',
     continue: 'Continuar',
     retry: 'Reintentar restauración',
     retrying: RETRYING,

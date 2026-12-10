@@ -8,7 +8,9 @@
 //! one), a missing contract or key means the deployment is not there: an error, as before.
 
 use std::path::{Path, PathBuf};
+use crate::mail::read_marks::ReadMarksConfig;
 use crate::mail::schedule::ScheduleConfig;
+use crate::mail::sent_copies::SentCopyConfig;
 use crate::mail::sync::SyncConfig;
 use crate::network::{NetworkSpec, Server, TokenSpec};
 use crate::orchestrator::Pacing;
@@ -54,6 +56,10 @@ pub struct AppConfig {
     pub sync: SyncConfig,
     /// When each address is fetched ([`crate::mail::schedule`]).
     pub polling: ScheduleConfig,
+    /// When read marks go up to the mail server ([`crate::mail::read_marks`]).
+    pub read_marks: ReadMarksConfig,
+    /// When the copies of sent mail go to the sender's own address ([`crate::mail::sent_copies`]).
+    pub sent_copies: SentCopyConfig,
     /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
     /// `None` means no faucet.
     pub test_token: Option<TestToken>,
@@ -179,6 +185,10 @@ impl AppConfig {
             // Each address at its own random moment: the same on every network, the local
             // devnet included.
             polling: ScheduleConfig::DEFAULT,
+            // Random moments, never as the user reads; the same on every network.
+            read_marks: ReadMarksConfig::DEFAULT,
+            // 5 minutes to 6 hours after the delivery; the same on every network.
+            sent_copies: SentCopyConfig::DEFAULT,
             test_token,
         })
     }

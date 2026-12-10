@@ -347,7 +347,7 @@ pub async fn sidecar_ping(state: State<'_>) -> Result<MidnightHealth, CommandErr
         Arc::clone(&profile.sidecar)
     };
     let client = sidecar.client().await?;
-    let ping: PingResult = client.call("ping", &serde_json::Value::Null, Duration::from_secs(10)).await?;
+    let ping: PingResult = client.call("ping", &serde_json::Value::Null, crate::deadlines::SIDECAR_PING).await?;
     Ok(MidnightHealth {
         sidecar_version: ping.sidecar_version,
         node_version: ping.node,
@@ -1110,6 +1110,14 @@ pub async fn connect_without_tor(state: State<'_>) -> Reply<bool> {
     Ok(state.profile().await.app()?.connect_without_tor_this_time())
 }
 
+/// The user's «Reintentar ahora» while Tor could not connect: the next attempt starts now and the waits start again
+/// from the first (`crate::tor::Tor::retry_now`). `false` if Tor is not failed (nothing changes). The new state
+/// arrives as `AppEvent::Tor`.
+#[tauri::command]
+pub async fn tor_retry(tor: tauri::State<'_, Arc<crate::tor::Tor>>) -> Reply<bool> {
+    Ok(tor.retry_now())
+}
+
 /// Names of all commands (the same ones `build.rs` declares for capabilities).
 #[cfg(test)]
 pub const COMMANDS: &[&str] = &[
@@ -1175,6 +1183,7 @@ pub const COMMANDS: &[&str] = &[
     "confirm_exit",
     "tor_status",
     "connect_without_tor",
+    "tor_retry",
 ];
 
 #[cfg(test)]

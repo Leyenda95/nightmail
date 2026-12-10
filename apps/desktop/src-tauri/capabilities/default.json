@@ -68,6 +68,7 @@
     "allow-confirm-exit",
     "allow-tor-status",
     "allow-connect-without-tor",
+    "allow-tor-retry",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

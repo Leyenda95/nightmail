@@ -10,6 +10,7 @@ import { registerSecret } from '@nightmail/midnight/redact';
 import pkg from '../package.json' with { type: 'json' };
 import { AppError, codes } from './codes.ts';
 import { contractHandlers } from './contract.ts';
+import { PING_INDEXER_TIMEOUT_MS, PING_PROVER_TIMEOUT_MS } from './deadlines.ts';
 import { headHandlers } from './head.ts';
 import { setRoute, setWithoutTor } from './egress.ts';
 import { net, validateEndpoints, withProjectKey } from './net.ts';
@@ -120,15 +121,16 @@ export function createHandlers(state: SidecarState): Record<string, Handler> {
 
     ping: async (_params, { signal }): Promise<PingResult> => {
       const ep = endpoints();
-      const timeout = () => AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+      const timeout = (ms: number) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
       const [proofServer, indexer] = await Promise.all([
-        reachable(async () => (await net.fetch('prover', `${ep.proofServer}/version`, { signal: timeout() })).ok),
+        reachable(async () =>
+          (await net.fetch('prover', `${ep.proofServer}/version`, { signal: timeout(PING_PROVER_TIMEOUT_MS) })).ok),
         reachable(async () => {
           const res = await net.fetch('indexer', ep.indexer, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ query: '{ block { height } }' }),
-            signal: timeout(),
+            signal: timeout(PING_INDEXER_TIMEOUT_MS),
           }, 'health');
           if (!res.ok) return false;
           // GraphQL answers 200 even on errors, so require a block in the response.

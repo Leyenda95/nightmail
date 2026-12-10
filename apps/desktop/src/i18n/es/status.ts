@@ -244,15 +244,28 @@ export default {
     failedText:
       'NightMail vuelve a intentarlo por su cuenta. Mientras tanto, este perfil no se conecta a ningún servidor, para no ' +
       'hacerlo sin Tor.',
+    // Tor could not start at all (it will not try again until the app opens again): the button is the only way out, or
+    // closing and opening NightMail again.
+    unavailableTitle: 'No se puede iniciar Tor.',
+    unavailableText:
+      'Cierra y vuelve a abrir NightMail para intentarlo de nuevo. Mientras tanto, este perfil no se conecta a ningún ' +
+      'servidor, para no hacerlo sin Tor.',
+    // The app is closing: no button.
     stoppedTitle: 'Tor no está en marcha.',
     stoppedText: 'Este perfil no se conecta a ningún servidor, para no hacerlo sin Tor.',
     // The local test network: its servers are on this computer and never need Tor. No button there.
     localText: 'En la red local de pruebas, los servidores están en este equipo y no necesitan Tor.',
     withoutTorTitle: 'Este perfil está conectado sin Tor esta vez.',
     withoutTorText: 'Los servidores pueden ver desde dónde te conectas. Cuando Tor conecte, este perfil volverá a usarlo por su cuenta.',
+    // Tor could not start: it only tries again the next time the app opens.
+    withoutTorUntilReopenText:
+      'Los servidores pueden ver desde dónde se conecta este perfil. La próxima vez que se abra NightMail, volverá a ' +
+      'intentar conectar con Tor.',
     backOnTor: 'Tor ya está conectado. Este perfil vuelve a usarlo.',
     dismiss: 'Cerrar el aviso',
     button: 'Conectar sin Tor esta vez',
+    // Tor failed and waits before its next attempt: this starts it now. Not when Tor could not start.
+    retryButton: 'Reintentar ahora',
     confirm: {
       title: '¿Conectar sin Tor esta vez?',
       body: [
@@ -261,6 +274,12 @@ export default {
         'Solo afecta a este perfil y solo hasta que Tor conecte. Entonces volverá a usar Tor por su cuenta, aunque lo ' +
           'que esté en marcha en ese momento puede terminar sin Tor.',
       ],
+      // Tor could not start: it only tries again the next time NightMail opens.
+      bodyUntilReopen: [
+        'Hasta que se cierre NightMail, este perfil se conectará directamente a los servidores de NightMail y de ' +
+          'Midnight, y estos podrán ver desde dónde te conectas.',
+        'Solo afecta a este perfil. La próxima vez que se abra NightMail, volverá a intentar conectar con Tor.',
+      ],
       yes: 'Conectar sin Tor',
       no: 'Cancelar',
     },
@@ -268,8 +287,13 @@ export default {
     rows: { connection: 'Conexión a Tor', profile: 'Este perfil' },
     words: {
       connected: 'conectado',
+      // Tor is connected but nothing through it has got anywhere for a while: Wi-Fi off, airplane mode…
+      noInternet: 'sin internet',
       connecting: (percent: string): string => `conectando (${percent})`,
       failed: 'no conecta',
+      // Connecting past `TOR_SLOW_MS`: the row beside it still says «conectando» with its percentage.
+      slow: 'tarda demasiado',
+      unavailable: 'no puede iniciarse',
       stopped: 'detenido',
       throughTor: 'por Tor',
       withoutTor: 'sin Tor esta vez',
@@ -277,6 +301,8 @@ export default {
       local: 'red local, sin Tor',
       // Tor is not ready and the profile did not choose to go without it: nothing goes out.
       held: 'en espera',
+      // Tor cannot start and the profile did not choose to go without it: nothing goes out, and nothing to wait for.
+      disconnected: 'sin conexión',
     },
   },
 };

@@ -189,10 +189,9 @@ export default {
     count: (n: number): string => plural(n, { one: '1 message', other: `${n} messages` }, 'en'),
     capped: (n: number): string => `Showing the ${n} most recent.`,
     empty: "You haven't sent any messages yet.",
-    emptyRestoredTitle: 'There are no sent messages on this device.',
+    emptyRestoredTitle: 'There are no sent messages yet.',
     emptyRestored:
-      "Sent messages are only kept on the device they were sent from. Restoring the profile with the 24 words doesn't " +
-      'bring them back.',
+      'Sent messages come back little by little as the mail is fetched. The latest ones can take a little longer.',
     refresh: 'Refresh the list',
     toSr: 'To ',
     noSubject: '(no subject)',

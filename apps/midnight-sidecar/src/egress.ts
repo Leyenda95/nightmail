@@ -26,6 +26,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import tcp, { type Socket } from 'node:net';
 import tls from 'node:tls';
 import { Agent, setGlobalDispatcher, type Dispatcher } from 'undici';
+import { CONNECT_TIMEOUT_MS } from './deadlines.ts';
 import type { SidecarCircuits } from './protocol/SidecarCircuits.ts';
 import type { SidecarTor } from './protocol/SidecarTor.ts';
 
@@ -33,7 +34,7 @@ import type { SidecarTor } from './protocol/SidecarTor.ts';
 export type Circuit = keyof SidecarCircuits;
 
 /** Longest wait for a connection to be ready (through Tor: the bridge, the circuit, the far end and TLS). */
-export const CONNECT_TIMEOUT_MS = 60_000;
+export { CONNECT_TIMEOUT_MS };
 
 /** Is `host` this machine? Only a literal 127.0.0.0/8 or ::1 (as `URL` writes them), never a name. */
 export function isLoopbackHost(host: string): boolean {

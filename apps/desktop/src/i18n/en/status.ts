@@ -230,14 +230,21 @@ export default {
     failedText:
       'NightMail tries again on its own. Until then, this profile connects to no server, so that it never does so without ' +
       'Tor.',
+    unavailableTitle: 'Tor cannot start.',
+    unavailableText:
+      'Close and reopen NightMail to try again. Until then, this profile connects to no server, so that it never does ' +
+      'so without Tor.',
     stoppedTitle: 'Tor is not running.',
     stoppedText: 'This profile connects to no server, so that it never does so without Tor.',
     localText: 'On the local test network, the servers are on this computer and do not need Tor.',
     withoutTorTitle: 'This profile is connected without Tor this time.',
     withoutTorText: 'Servers can see where you connect from. Once Tor connects, this profile goes back to it on its own.',
+    withoutTorUntilReopenText:
+      'Servers can see where this profile connects from. The next time NightMail is opened, it will try Tor again.',
     backOnTor: 'Tor is connected. This profile uses it again.',
     dismiss: 'Dismiss notice',
     button: 'Connect without Tor this time',
+    retryButton: 'Try again now',
     confirm: {
       title: 'Connect without Tor this time?',
       body: [
@@ -246,19 +253,28 @@ export default {
         'It only affects this profile, and only until Tor connects. It then goes back to Tor on its own, although ' +
           'whatever is under way at that moment may finish without Tor.',
       ],
+      bodyUntilReopen: [
+        'Until NightMail is closed, this profile will connect directly to the NightMail and Midnight servers, and ' +
+          'they will be able to see where you connect from.',
+        'It only affects this profile. The next time NightMail is opened, it will try Tor again.',
+      ],
       yes: 'Connect without Tor',
       no: 'Cancel',
     },
     rows: { connection: 'Tor connection', profile: 'This profile' },
     words: {
       connected: 'connected',
+      noInternet: 'no internet',
       connecting: (percent: string): string => `connecting (${percent})`,
       failed: 'not connecting',
+      slow: 'taking too long',
+      unavailable: 'cannot start',
       stopped: 'stopped',
       throughTor: 'through Tor',
       withoutTor: 'without Tor this time',
       local: 'local network, no Tor',
       held: 'on hold',
+      disconnected: 'not connected',
     },
   },
 } satisfies Messages['status'];

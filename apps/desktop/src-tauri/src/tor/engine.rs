@@ -41,8 +41,11 @@ pub enum ConnectFailure {
     Refused,
     /// The destination's name does not exist or could not be resolved (by the exit, never here).
     NotFound,
-    /// No answer in time.
+    /// No answer in time from the exit or the destination.
     TimedOut,
+    /// Tor itself got nowhere: no circuit could be built, or our relays could not be reached or did not answer in
+    /// time. It says nothing about the destination: what a machine without network sees (`super::reach`).
+    NoNetwork,
     /// Anything else: the destination or the Tor network could not be reached.
     Unreachable,
 }
@@ -122,20 +125,40 @@ impl Engine for ArtiEngine {
                 Ok(stream) => Ok(Box::new(stream) as Box<dyn TorStream>),
                 Err(e) => {
                     log::warn!("[tor] connection failed: {:?}", e.kind());
-                    Err(failure_of(e.kind()))
+                    Err(failure_of(e.kind(), is_onion(host)))
                 }
             }
         })
     }
 }
 
-fn failure_of(kind: ErrorKind) -> ConnectFailure {
+/// Whether `host` is an onion service (the same rule as the bridge's log).
+fn is_onion(host: &str) -> bool {
+    host.to_ascii_lowercase().trim_end_matches('.').ends_with(".onion")
+}
+
+/// arti's error kind for a connection to a clearnet host or to an onion service (`onion`).
+fn failure_of(kind: ErrorKind, onion: bool) -> ConnectFailure {
     match kind {
         ErrorKind::RemoteConnectionRefused => ConnectFailure::Refused,
         ErrorKind::RemoteHostNotFound | ErrorKind::RemoteHostResolutionFailed => ConnectFailure::NotFound,
-        ErrorKind::RemoteNetworkTimeout | ErrorKind::TorNetworkTimeout | ErrorKind::ExitTimeout => {
-            ConnectFailure::TimedOut
+        ErrorKind::RemoteNetworkTimeout | ErrorKind::ExitTimeout => ConnectFailure::TimedOut,
+        // Our side of Tor, whatever the destination: no way to the guards, or a directory out of date.
+        ErrorKind::LocalNetworkError | ErrorKind::TorAccessFailed | ErrorKind::DirectoryExpired => {
+            ConnectFailure::NoNetwork
         }
+        // The relays of a new circuit. For an onion service the same kinds also come from the service itself (its
+        // introduction points or directories down or slow), so only a clearnet host says the network is gone.
+        ErrorKind::TorNetworkTimeout
+        | ErrorKind::CircuitCollapse
+        | ErrorKind::TransientFailure
+        | ErrorKind::TorDirectoryError
+        | ErrorKind::TorDirectoryUnusable
+            if !onion =>
+        {
+            ConnectFailure::NoNetwork
+        }
+        ErrorKind::TorNetworkTimeout => ConnectFailure::TimedOut,
         _ => ConnectFailure::Unreachable,
     }
 }
@@ -146,11 +169,37 @@ mod tests {
 
     #[test]
     fn arti_errors_become_the_bridge_failures() {
-        assert_eq!(failure_of(ErrorKind::RemoteConnectionRefused), ConnectFailure::Refused);
-        assert_eq!(failure_of(ErrorKind::RemoteHostNotFound), ConnectFailure::NotFound);
-        assert_eq!(failure_of(ErrorKind::RemoteHostResolutionFailed), ConnectFailure::NotFound);
-        assert_eq!(failure_of(ErrorKind::ExitTimeout), ConnectFailure::TimedOut);
-        assert_eq!(failure_of(ErrorKind::TorNetworkTimeout), ConnectFailure::TimedOut);
-        assert_eq!(failure_of(ErrorKind::BootstrapRequired), ConnectFailure::Unreachable);
+        for onion in [false, true] {
+            assert_eq!(failure_of(ErrorKind::RemoteConnectionRefused, onion), ConnectFailure::Refused);
+            assert_eq!(failure_of(ErrorKind::RemoteHostNotFound, onion), ConnectFailure::NotFound);
+            assert_eq!(failure_of(ErrorKind::RemoteHostResolutionFailed, onion), ConnectFailure::NotFound);
+            assert_eq!(failure_of(ErrorKind::ExitTimeout, onion), ConnectFailure::TimedOut);
+            assert_eq!(failure_of(ErrorKind::RemoteNetworkTimeout, onion), ConnectFailure::TimedOut);
+            assert_eq!(failure_of(ErrorKind::LocalNetworkError, onion), ConnectFailure::NoNetwork);
+            assert_eq!(failure_of(ErrorKind::TorAccessFailed, onion), ConnectFailure::NoNetwork);
+            assert_eq!(failure_of(ErrorKind::DirectoryExpired, onion), ConnectFailure::NoNetwork);
+            assert_eq!(failure_of(ErrorKind::OnionServiceNotRunning, onion), ConnectFailure::Unreachable);
+            assert_eq!(failure_of(ErrorKind::BootstrapRequired, onion), ConnectFailure::Unreachable);
+        }
+    }
+
+    /// A circuit that times out says the network is gone on the clearnet. For an onion service it may be the service
+    /// (down, or its introduction points slow): it does not count as no internet there.
+    #[test]
+    fn circuit_failures_say_no_network_only_on_the_clearnet() {
+        for kind in [
+            ErrorKind::TorNetworkTimeout,
+            ErrorKind::CircuitCollapse,
+            ErrorKind::TransientFailure,
+            ErrorKind::TorDirectoryError,
+            ErrorKind::TorDirectoryUnusable,
+        ] {
+            assert_eq!(failure_of(kind, false), ConnectFailure::NoNetwork, "{kind:?}");
+            assert_ne!(failure_of(kind, true), ConnectFailure::NoNetwork, "{kind:?}");
+        }
+        assert_eq!(failure_of(ErrorKind::TorNetworkTimeout, true), ConnectFailure::TimedOut);
+        assert!(is_onion("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzab.ONION."));
+        assert!(!is_onion("correo.pruebas.nightmail-test.com"));
+        assert!(!is_onion("onion.example"));
     }
 }

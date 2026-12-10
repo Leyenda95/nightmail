@@ -126,8 +126,12 @@ async fn fixture_with(transport: TransportConfig) -> Fixture {
 }
 
 async fn fixture() -> Fixture {
-    fixture_with(TransportConfig { total_timeout: Duration::from_secs(10), connect_timeout: Duration::from_secs(5) })
-        .await
+    let config = TransportConfig {
+        total_timeout: Duration::from_secs(10),
+        connect_timeout: Duration::from_secs(5),
+        ..TransportConfig::default()
+    };
+    fixture_with(config).await
 }
 
 impl Fixture {
@@ -276,7 +280,11 @@ async fn a_retry_after_is_kept_and_no_retry_goes_out_before_it() {
 
 #[tokio::test]
 async fn network_failures_leave_it_failed_and_retryable() {
-    let quick = TransportConfig { total_timeout: Duration::from_millis(800), connect_timeout: Duration::from_secs(1) };
+    let quick = TransportConfig {
+        total_timeout: Duration::from_millis(800),
+        connect_timeout: Duration::from_secs(1),
+        ..TransportConfig::default()
+    };
     let f = fixture_with(quick).await;
     f.answer_next(Reply::hang());
     let id = f.send().await;
@@ -555,4 +563,95 @@ async fn delivers_through_the_real_mailbox_api() {
     let stray = crate::crypto::seal_envelope(&ctx.bob.enc_public(), b"x").unwrap();
     assert_eq!(outcome(client().deliver(&[0x77; 32], stray).await), (SentState::Failed(SendFailure::NoRecipient), None));
     drop(child);
+}
+
+// ---------- Sent copies ----------
+
+impl Fixture {
+    /// Alice as the mail loop knows her: her address and keys.
+    fn alice_target(&self) -> SyncTarget {
+        SyncTarget { addr_key: self.ctx.alice.addr_key, address: ALICE.into(), keys: self.ctx.alice.keys() }
+    }
+
+    fn copy(&self, id: i64) -> Option<PendingCopy> {
+        self.store.sent_copy(id).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_delivered_mail_queues_its_copy_between_five_minutes_and_six_hours_later() {
+    let f = fixture().await;
+    let before = local_now();
+    let id = f.send().await;
+    let copy = f.copy(id).expect("a copy is queued");
+    assert_eq!((copy.addr_key, copy.to_addr_key, copy.attempts), (f.ctx.alice.addr_key, f.ctx.bob.addr_key, 0));
+    assert!((before..=local_now()).contains(&copy.queued_at));
+    assert!((copy.queued_at + 300..=copy.queued_at + 6 * 3600).contains(&copy.due_at), "{copy:?}");
+    assert_eq!(f.deliveries().len(), 1, "the copy does not go with the mail");
+
+    f.answer_next(Reply::new(503));
+    let failed = f.send().await;
+    assert_eq!(f.copy(failed), None, "a mail that did not go has no copy");
+    f.outbox.retry(&f.ctx, failed).await.unwrap();
+    assert!(f.copy(failed).is_some(), "until a retry delivers it");
+}
+
+#[tokio::test]
+async fn the_copy_is_the_same_mail_signed_again_and_sealed_to_our_own_address() {
+    let f = fixture().await;
+    let id = f.send().await;
+    let mail = f.open_as_bob(&f.deliveries()[0].body);
+    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Delivered);
+    let copy = &f.deliveries()[1];
+    assert_eq!(copy.target, format!("/v1/box/{}/deliver", hex::encode(f.ctx.alice.addr_key)), "to Alice herself");
+    assert_eq!(copy.header("content-type"), Some("application/octet-stream"));
+    for header in ["nightmail-signature", "nightmail-timestamp", "nightmail-nonce", "cookie"] {
+        assert_eq!(copy.header(header), None, "anonymous, like any delivery: {header}");
+    }
+    let plaintext = crate::crypto::open_envelope(&f.ctx.alice.enc_secret, &copy.body).unwrap();
+    let opened = e2e::open_sent_copy(&plaintext, &f.ctx.alice.addr_key, &f.ctx.alice.auth_public()).unwrap();
+    assert!(opened == mail, "the very mail Bob got, with Bob inside");
+    assert_eq!(f.copy(id), None, "forgotten once delivered");
+    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Gone);
+    assert_eq!(f.deliveries().len(), 2, "never twice");
+}
+
+#[tokio::test]
+async fn a_copy_refused_for_a_while_waits_longer_and_one_refused_for_good_is_given_up() {
+    let f = fixture().await;
+    let id = f.send().await;
+    for status in [503, 507, 429, 500, 502] {
+        f.answer_next(Reply::new(status));
+        let before = local_now();
+        assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Later, "{status}");
+        let copy = f.copy(id).unwrap();
+        assert!(copy.due_at >= before + 300, "at least the first retry wait: {copy:?}");
+    }
+    assert_eq!(f.copy(id).unwrap().attempts, 5);
+    f.answer_next(Reply::new(404));
+    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::GaveUp);
+    assert_eq!(f.copy(id), None, "never tried again");
+    assert_eq!(f.store.given_up_sent_copies().unwrap(), [id], "but kept as a trace");
+
+    let other = f.send().await;
+    f.store.with(move |s| (0..40).try_for_each(|_| s.retry_sent_copy(other, 0))).await.unwrap();
+    f.answer_next(Reply::new(503));
+    let done = f.outbox.deliver_copy(&f.alice_target(), other).await.unwrap();
+    assert_eq!(done, CopyDelivery::Later, "no limit of tries");
+    let copy = f.copy(other).unwrap();
+    assert!(copy.due_at <= local_now() + 6 * 3600, "never more than 6 hours away: {copy:?}");
+    for status in [400, 413] {
+        let id = f.send().await;
+        f.answer_next(Reply::new(status));
+        assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::GaveUp, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_message_deleted_before_its_copy_left_sends_nothing() {
+    let f = fixture().await;
+    let id = f.send().await;
+    f.outbox.delete(id).await.unwrap();
+    assert_eq!(f.outbox.deliver_copy(&f.alice_target(), id).await.unwrap(), CopyDelivery::Gone);
+    assert_eq!(f.deliveries().len(), 1, "only the mail itself went");
 }

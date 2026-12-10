@@ -382,7 +382,8 @@ fn v3_database_with_data(dir: &TempDir) -> i64 {
     }
     s.abandon_address(&[3; 32], 7).unwrap();
     let read = s.insert_message(&message(1, "m1", "leído")).unwrap().unwrap();
-    s.set_flags(read, &MessageFlags { is_read: Some(true), starred: Some(true), ..MessageFlags::default() }).unwrap();
+    // By hand: `set_flags` also queues the read mark for the server, in a table a v3 database does not have (v10).
+    s.conn().execute("UPDATE messages SET is_read = 1, starred = 1 WHERE id = ?1", [read]).unwrap();
     s.insert_message(&message(2, "m2", "otro")).unwrap();
     s.insert_message(&message(3, "m3", "oculto")).unwrap();
     s.mark_skipped(&[1; 32], "bad", SkipReason::Undecryptable, 9).unwrap();

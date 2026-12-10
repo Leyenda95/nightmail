@@ -72,18 +72,18 @@ test('Tor: the latest state is kept and locking does not forget it (Tor belongs 
   assert.equal(INITIAL.tor, null);
   const connecting: AppEvent = {
     kind: 'tor',
-    tor: { status: { state: 'connecting', percent: 40, problem: null }, localDirect: false, withoutTor: false },
+    tor: { status: { state: 'connecting', percent: 40, problem: null }, localDirect: false, withoutTor: false, noInternet: false },
   };
-  const ready: AppEvent = { kind: 'tor', tor: { status: { state: 'ready' }, localDirect: true, withoutTor: false } };
+  const ready: AppEvent = { kind: 'tor', tor: { status: { state: 'ready' }, localDirect: true, withoutTor: false, noInternet: false } };
   const state = run([connecting, ready]);
-  assert.deepEqual(state.tor, { status: { state: 'ready' }, localDirect: true, withoutTor: false });
+  assert.deepEqual(state.tor, { status: { state: 'ready' }, localDirect: true, withoutTor: false, noInternet: false });
   assert.deepEqual(withoutSession(state).tor, state.tor);
 });
 
 test('Tor: the state read on mounting fills in only what no event has said yet (an event is always newer)', () => {
-  const read = { status: { state: 'connecting', percent: 10, problem: null }, localDirect: false, withoutTor: false } as const;
+  const read = { status: { state: 'connecting', percent: 10, problem: null }, localDirect: false, withoutTor: false, noInternet: false } as const;
   assert.deepEqual(withTorRead(INITIAL, read).tor, read, 'nothing heard yet: the read counts');
-  const ready: AppEvent = { kind: 'tor', tor: { status: { state: 'ready' }, localDirect: false, withoutTor: false } };
+  const ready: AppEvent = { kind: 'tor', tor: { status: { state: 'ready' }, localDirect: false, withoutTor: false, noInternet: false } };
   const heard = run([ready]);
   assert.equal(withTorRead(heard, read), heard, 'an event came first: the older read is dropped');
 });

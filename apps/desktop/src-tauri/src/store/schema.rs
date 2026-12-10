@@ -120,8 +120,8 @@ CREATE TABLE journal (
 /// (`NULL` = active). The row is kept so its messages are not cascade-deleted.
 const MIGRATION_V2: &str = "ALTER TABLE addresses ADD COLUMN abandoned_at INTEGER;";
 
-/// v3, additive: messages sent from this device. They live only here (not on the server or the chain), so restoring
-/// with the 24 words on another device does not bring them back.
+/// v3, additive: messages sent from this device. Since v11 a copy of each delivered one also goes to the sender's own
+/// address, so a restore with the 24 words brings them back (`sent_copies`); those sent before v11 live only here.
 /// - `addr_key` is our sending address (cascade like `messages`; hidden, not deleted, when it is abandoned).
 /// - `message_id` (16 bytes) makes the insert idempotent.
 /// - `sent_at` is the client's clock at send time (unverified), in the e2e date range `0..2^53`.
@@ -269,6 +269,46 @@ ALTER TABLE messages ADD COLUMN sender_problem TEXT CHECK(sender_problem IS NULL
   AND e2e = 1 AND sender_verified = 0));
 ";
 
+/// v10, additive: read marks waiting to reach the mail server, so a restore on another device shows the same
+/// mail as read. One row per message whose read state the user changed and the server has not been told yet, with
+/// the latest value and when it was set (`queued_at`, local Unix seconds). They go up in batches at random moments,
+/// never as the user reads, and only once at least 5 minutes old (`mail::read_marks`). A removed message takes its
+/// row with it (cascade).
+const MIGRATION_V10: &str = "
+CREATE TABLE read_marks (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  is_read INTEGER NOT NULL CHECK(is_read IN (0, 1)),
+  queued_at INTEGER NOT NULL
+) STRICT;
+";
+
+/// v11, additive: sent copies waiting to go to the sender's own address (`mail::sent_copies`), so a restore brings
+/// «Sent» back. One row per sent message delivered and whose copy has not gone yet: the recipient's `addrKey` (the
+/// sent message keeps only its text, and the copy rebuilds the very mail that was signed), when it was queued and
+/// when it is due (local Unix seconds, a random moment between 5 minutes and 6 hours after the delivery), and the
+/// failed tries so far. A deleted sent message takes its copy with it (cascade): what the user deletes before its copy
+/// leaves never reaches the server. A delivered copy's row is deleted; one given up for good (the server refused it
+/// for a reason that will not change) keeps its row with `gave_up_at` set, as a trace, and never goes.
+///
+/// `copy_read_marks`: the read mark each copy downloaded from the server still has to get there (as `read_marks`
+/// does for `messages`), so the server never sees copies as the messages left unread for ever.
+const MIGRATION_V11: &str = "
+CREATE TABLE sent_copies (
+  sent_id INTEGER PRIMARY KEY REFERENCES sent_messages(id) ON DELETE CASCADE,
+  to_addr_key BLOB NOT NULL CHECK(length(to_addr_key) = 32),
+  queued_at INTEGER NOT NULL,
+  due_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+  gave_up_at INTEGER
+) STRICT;
+CREATE TABLE copy_read_marks (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32) REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  server_id TEXT NOT NULL,
+  queued_at INTEGER NOT NULL,
+  PRIMARY KEY(addr_key, server_id)
+) STRICT;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -279,6 +319,8 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V7,
     MIGRATION_V8,
     MIGRATION_V9,
+    MIGRATION_V10,
+    MIGRATION_V11,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

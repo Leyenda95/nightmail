@@ -2295,3 +2295,202 @@ fn migration_v9_keeps_the_messages_and_leaves_old_unverified_mail_without_a_reas
     assert_eq!(set(unverified, "forged"), Err(StoreError::Db));
     assert_eq!(set(unverified, "key-mismatch"), Ok(()));
 }
+
+/// A change of read state waits for the server, with its latest value; marking what already was changes nothing.
+#[test]
+fn a_change_of_read_state_waits_for_the_server_with_its_latest_value() {
+    let (_d, s) = fresh();
+    s.insert_address(&address(1)).unwrap();
+    s.insert_address(&address(2)).unwrap();
+    let a = s.insert_message(&message(1, "a", 1)).unwrap().unwrap();
+    let b = s.insert_message(&message(1, "b", 2)).unwrap().unwrap();
+    let other = s.insert_message(&message(2, "c", 3)).unwrap().unwrap();
+    let read = |value| MessageFlags { is_read: Some(value), ..Default::default() };
+    let mark = |id: &str, is_read| ReadMark { server_id: id.into(), is_read };
+    s.set_flags(a, &MessageFlags { starred: Some(true), ..Default::default() }).unwrap();
+    s.set_flags(b, &read(false)).unwrap();
+    assert!(!s.has_read_marks(&[1; 32], i64::MAX).unwrap(), "other flags and a read state that did not change: nothing");
+    s.set_flags_many(&[a, b], &read(true)).unwrap();
+    s.set_flags(other, &read(true)).unwrap();
+    s.set_flags(b, &read(false)).unwrap();
+    assert_eq!(s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap(), [mark("a", true), mark("b", false)]);
+    assert_eq!(s.pending_read_marks(&[1; 32], i64::MAX, 1).unwrap(), [mark("a", true)]);
+    assert_eq!(s.pending_read_marks(&[2; 32], i64::MAX, 10).unwrap(), [mark("c", true)], "each address its own");
+    assert_eq!(s.set_flags(999, &read(true)), Err(StoreError::NotFound));
+}
+
+/// Once sent, a mark is forgotten, unless it changed again meanwhile; a message removed takes its mark along.
+#[test]
+fn a_mark_the_server_has_is_forgotten_unless_it_changed_again() {
+    let (_d, s) = fresh();
+    s.insert_address(&address(1)).unwrap();
+    let a = s.insert_message(&message(1, "a", 1)).unwrap().unwrap();
+    let b = s.insert_message(&message(1, "b", 2)).unwrap().unwrap();
+    let read = |value| MessageFlags { is_read: Some(value), ..Default::default() };
+    s.set_flags_many(&[a, b], &read(true)).unwrap();
+    let sent = s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap();
+    s.set_flags(b, &read(false)).unwrap();
+    s.sent_read_marks(&[1; 32], &sent).unwrap();
+    assert_eq!(s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap(), [ReadMark { server_id: "b".into(), is_read: false }]);
+    s.conn().execute("DELETE FROM messages WHERE id = ?1", [b]).unwrap();
+    assert!(!s.has_read_marks(&[1; 32], i64::MAX).unwrap());
+}
+
+/// The server's mark on a message just downloaded is taken as it is and not sent back.
+#[test]
+fn the_servers_read_mark_is_taken_and_not_queued() {
+    let (_d, s) = fresh();
+    s.insert_address(&address(1)).unwrap();
+    let a = s.insert_message(&message(1, "a", 1)).unwrap().unwrap();
+    s.take_server_read_mark(&[1; 32], "a", true).unwrap();
+    assert!(s.get_message(a).unwrap().unwrap().summary.is_read);
+    assert!(!s.has_read_marks(&[1; 32], i64::MAX).unwrap());
+    s.take_server_read_mark(&[1; 32], "nope", true).unwrap();
+}
+
+/// A mark is kept with when it was set (a new change sets it again), so only marks old enough can be asked for.
+#[test]
+fn only_marks_old_enough_are_given() {
+    let (_d, s) = fresh();
+    s.insert_address(&address(1)).unwrap();
+    let a = s.insert_message(&message(1, "a", 1)).unwrap().unwrap();
+    let b = s.insert_message(&message(1, "b", 2)).unwrap().unwrap();
+    let read = |value| MessageFlags { is_read: Some(value), ..Default::default() };
+    s.set_flags(a, &read(true)).unwrap();
+    s.age_read_marks(600).unwrap();
+    s.set_flags(b, &read(true)).unwrap();
+    let five_minutes_ago = crate::mail::client::local_now() - 300;
+    let old = s.pending_read_marks(&[1; 32], five_minutes_ago, 10).unwrap();
+    assert_eq!(old, [ReadMark { server_id: "a".into(), is_read: true }]);
+    assert!(s.has_read_marks(&[1; 32], five_minutes_ago).unwrap());
+    s.set_flags(a, &read(false)).unwrap();
+    assert!(!s.has_read_marks(&[1; 32], five_minutes_ago).unwrap(), "changed again: young again");
+    assert_eq!(s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap().len(), 2);
+}
+
+// ---------- Sent copies (v11) ----------
+
+#[test]
+fn a_sent_copy_waits_until_it_goes_and_leaves_with_its_message() {
+    let (_d, s) = with_senders();
+    let id = s.insert_sent(&sent(1, 1, 10)).unwrap().id();
+    let other = s.insert_sent(&sent(2, 2, 10)).unwrap().id();
+    s.queue_sent_copy(id, &[9; 32], 100, 500).unwrap();
+    s.queue_sent_copy(id, &[8; 32], 200, 900).unwrap();
+    s.queue_sent_copy(other, &[9; 32], 100, 400).unwrap();
+    let copy =
+        PendingCopy { sent_id: id, addr_key: [1; 32], to_addr_key: [9; 32], queued_at: 100, due_at: 500, attempts: 0 };
+    assert_eq!(s.sent_copy(id).unwrap(), Some(copy), "queued once: the second call changes nothing");
+    let order = |s: &LocalStore| s.pending_sent_copies().unwrap().iter().map(|c| c.sent_id).collect::<Vec<_>>();
+    assert_eq!(order(&s), [other, id], "soonest first");
+    s.retry_sent_copy(id, 2000).unwrap();
+    assert_eq!(s.sent_copy(id).unwrap(), Some(PendingCopy { attempts: 1, due_at: 2000, ..copy }));
+    s.abandon_address(&[2; 32], 5).unwrap();
+    assert_eq!(s.pending_sent_copies().unwrap().len(), 1, "an abandoned address's copies never go");
+    s.forget_sent_copy(id).unwrap();
+    assert!(s.pending_sent_copies().unwrap().is_empty());
+    let third = s.insert_sent(&sent(1, 3, 10)).unwrap().id();
+    s.queue_sent_copy(third, &[9; 32], 100, 500).unwrap();
+    s.delete_sent(third).unwrap();
+    assert_eq!(s.sent_copy(third).unwrap(), None, "deleting the message takes its copy with it");
+}
+
+#[test]
+fn a_sent_copy_brings_the_message_back_once_and_as_sent() {
+    let (_d, s) = with_senders();
+    let copy = sent(1, 1, 10);
+    let CopyInsert::New(id) = s.insert_sent_from_copy(&[1; 32], "s1", &copy, None).unwrap() else { panic!("not kept") };
+    let stored = s.get_sent(id).unwrap().unwrap();
+    assert_eq!(stored.summary.state, SentState::Sent, "a copy is only made of a delivered mail");
+    assert_eq!((stored.summary.subject.as_str(), stored.body.as_str()), ("asunto 1", "cuerpo 1"));
+    assert_eq!(s.insert_sent_from_copy(&[1; 32], "s1", &copy, None).unwrap(), CopyInsert::Known, "the same envelope");
+    assert_eq!(s.insert_sent_from_copy(&[1; 32], "s2", &copy, None).unwrap(), CopyInsert::Known, "a second copy of it");
+    assert_eq!(s.count_sent(None).unwrap(), 1);
+    assert_eq!(s.known_server_ids(&[1; 32], &["s1".into(), "s2".into()]).unwrap().len(), 2, "never downloaded again");
+    assert!(s.list_messages(&MessageFilter::default()).unwrap().is_empty(), "never in the inbox");
+    assert!(s.pending_sent_copies().unwrap().is_empty(), "a copy that came back does not go again");
+}
+
+#[test]
+fn the_device_that_sent_it_keeps_its_own_message_and_only_notes_the_copy() {
+    let (_d, s) = with_senders();
+    let id = s.insert_sent(&sent(1, 1, 10)).unwrap().id();
+    s.set_sent_state(id, SentState::Sent).unwrap();
+    assert_eq!(s.insert_sent_from_copy(&[1; 32], "s1", &sent(1, 1, 10), None).unwrap(), CopyInsert::Known);
+    let mut changed = sent(1, 1, 10);
+    changed.subject = "otro".into();
+    let second = s.insert_sent_from_copy(&[1; 32], "s2", &changed, None).unwrap();
+    assert_eq!(second, CopyInsert::Known, "ours is kept as it is");
+    assert_eq!(s.get_sent(id).unwrap().unwrap().summary.subject, "asunto 1");
+    assert_eq!(s.count_sent(None).unwrap(), 1);
+}
+
+#[test]
+fn a_copy_for_an_abandoned_address_or_out_of_limits_is_dropped_but_noted() {
+    let (_d, s) = with_senders();
+    s.abandon_address(&[2; 32], 5).unwrap();
+    assert_eq!(s.insert_sent_from_copy(&[2; 32], "s1", &sent(2, 1, 10), None).unwrap(), CopyInsert::Dropped);
+    let mut negative = sent(1, 2, 10);
+    negative.sent_at = -1;
+    assert_eq!(s.insert_sent_from_copy(&[1; 32], "s2", &negative, None).unwrap(), CopyInsert::Dropped);
+    assert_eq!(s.known_server_ids(&[2; 32], &["s1".into()]).unwrap().len(), 1);
+    assert_eq!(s.known_server_ids(&[1; 32], &["s2".into()]).unwrap().len(), 1);
+    let foreign = s.insert_sent_from_copy(&[2; 32], "s3", &sent(1, 3, 10), None);
+    assert_eq!(foreign, Err(StoreError::Conflict), "another box's");
+    let rows: i64 = s.conn().query_row("SELECT count(*) FROM sent_messages", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn a_copy_first_seen_queues_a_read_mark_that_goes_with_the_others() {
+    let (_d, s) = with_senders();
+    let id = s.insert_sent(&sent(1, 1, 10)).unwrap().id();
+    s.set_sent_state(id, SentState::Sent).unwrap();
+    let now = crate::mail::client::local_now();
+    s.insert_sent_from_copy(&[1; 32], "s1", &sent(1, 1, 10), Some(now)).unwrap();
+    s.insert_sent_from_copy(&[1; 32], "s2", &sent(1, 2, 10), Some(now + 3600)).unwrap();
+    s.insert_sent_from_copy(&[1; 32], "s3", &sent(1, 3, 10), None).unwrap();
+    s.insert_sent_from_copy(&[1; 32], "s1", &sent(1, 1, 10), Some(now - 9999)).unwrap();
+    assert!(!s.has_read_marks(&[1; 32], now - 300).unwrap(), "young: it waits like any mark");
+    s.age_read_marks(600).unwrap();
+    let read = |id: &str| ReadMark { server_id: id.into(), is_read: true };
+    assert_eq!(s.pending_read_marks(&[1; 32], now - 300, 10).unwrap(), [read("s1")], "the other set an hour ahead");
+    let marks = s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap();
+    assert_eq!(marks, [read("s1"), read("s2")], "once each; none for one the server already has read");
+    assert_eq!(s.pending_read_marks(&[1; 32], i64::MAX, 1).unwrap(), [read("s1")], "within the batch limit");
+    s.sent_read_marks(&[1; 32], &marks).unwrap();
+    assert!(s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap().is_empty(), "sent: forgotten");
+    assert!(!s.has_read_marks(&[1; 32], i64::MAX).unwrap());
+}
+
+#[test]
+fn sent_and_its_copy_are_one_write_and_a_given_up_copy_stays_as_a_trace() {
+    let (_d, s) = with_senders();
+    let id = s.insert_sent(&sent(1, 1, 10)).unwrap().id();
+    s.mark_sent_with_copy(id, &[9; 32], 100, 500).unwrap();
+    assert_eq!(s.get_sent(id).unwrap().unwrap().summary.state, SentState::Sent);
+    assert_eq!(s.sent_copy(id).unwrap().map(|c| c.due_at), Some(500));
+    let other = s.insert_sent(&sent(2, 2, 10)).unwrap().id();
+    s.abandon_address(&[2; 32], 5).unwrap();
+    assert_eq!(s.mark_sent_with_copy(other, &[9; 32], 100, 500), Err(StoreError::NotFound));
+    let copies: i64 = s.conn().query_row("SELECT count(*) FROM sent_copies", [], |r| r.get(0)).unwrap();
+    assert_eq!(copies, 1, "a refused change queues nothing");
+    s.give_up_sent_copy(id, 700).unwrap();
+    assert!(s.pending_sent_copies().unwrap().is_empty(), "given up: it never goes");
+    assert_eq!(s.given_up_sent_copies().unwrap(), [id]);
+}
+
+/// A batch mixing marks of messages and of copies is in server-id order, so where the copies
+/// start does not show.
+#[test]
+fn a_batch_of_read_marks_mixes_messages_and_copies_in_server_id_order() {
+    let (_d, s) = with_senders();
+    let late = s.insert_message(&message(1, "m5", 1)).unwrap().unwrap();
+    let early = s.insert_message(&message(1, "m1", 2)).unwrap().unwrap();
+    s.insert_sent_from_copy(&[1; 32], "m9", &sent(1, 1, 10), Some(0)).unwrap();
+    s.insert_sent_from_copy(&[1; 32], "m2", &sent(1, 2, 10), Some(0)).unwrap();
+    s.set_flags_many(&[late, early], &MessageFlags { is_read: Some(true), ..Default::default() }).unwrap();
+    let ids: Vec<String> =
+        s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap().into_iter().map(|mark| mark.server_id).collect();
+    assert_eq!(ids, ["m1", "m2", "m5", "m9"]);
+}

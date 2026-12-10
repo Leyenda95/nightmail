@@ -314,6 +314,19 @@ if ($keyHashes.Code -eq 0 -and $keyHashes.Out.Trim()) {
     Write-Host ''
   }
 }
+# Onion keys that differ from the ones the addresses had: the backup keeps them in onion-keys-expected.sha256. Only a
+# hint; accepting new keys is up to the operator and is never done here (watch\aceptar-llaves-onion.ps1).
+try {
+  $watchConfig = Join-Path $Target 'watch\config.json'
+  if (Test-Path -LiteralPath $watchConfig) {
+    $backupFolder = (Get-Content -LiteralPath $watchConfig -Raw -Encoding UTF8 | ConvertFrom-Json).BackupFolder
+    if ($backupFolder -and (Test-Path -LiteralPath (Join-Path $backupFolder 'onion-keys-expected.sha256'))) {
+      Write-Host 'Las claves .onion del servidor son distintas de las que tenían las direcciones (la copia diaria da ERROR por eso). Si NO fue a propósito, no las acepte: restaure las claves del USB (README, W8). Si fue a propósito, acéptelas con:' -ForegroundColor Yellow
+      Write-Host "  powershell -ExecutionPolicy Bypass -File `"$Target\watch\aceptar-llaves-onion.ps1`""
+      Write-Host ''
+    }
+  }
+} catch { }
 if ($results | Where-Object { $_.Resultado -ne 'OK' }) {
   Write-Host 'La actualización ha terminado con algún fallo. Revise las líneas marcadas FALLO.' -ForegroundColor Red
   exit 1

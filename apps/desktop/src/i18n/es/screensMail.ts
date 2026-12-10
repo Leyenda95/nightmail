@@ -194,10 +194,10 @@ export default {
     capped: (n: number): string => `Se ven los ${n} más recientes.`,
     empty: 'Aún no has enviado ningún mensaje.',
     // When the profile was restored with its 24 words: this heading and then `emptyRestored`, instead of `empty`.
-    emptyRestoredTitle: 'No hay mensajes enviados en este dispositivo.',
+    emptyRestoredTitle: 'Todavía no hay mensajes enviados.',
     emptyRestored:
-      'Los mensajes enviados solo se guardan en el dispositivo desde el que se enviaron. Al restaurar el perfil con ' +
-      'las 24 palabras no se recuperan.',
+      'Los mensajes enviados se recuperan poco a poco al recibir el correo. ' +
+      'Los más recientes pueden tardar un poco más.',
     refresh: 'Actualizar la lista',
     toSr: 'Para ',
     noSubject: '(sin asunto)',
