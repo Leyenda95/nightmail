@@ -15,8 +15,8 @@ import {
 } from '../src/index.ts';
 import type { MailboxRequest } from '../src/index.ts';
 import {
-  MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, declaredSender, encodeMailPayload, isE2eMail, openMail,
-  openMailEnvelope, SentCopyError, isSentCopy, openSentCopy, sealSentCopy, signMail, signSentCopy,
+  MAIL_VERSION_1, MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, declaredSender, encodeMailPayload, isE2eMail,
+  openMail, openMailEnvelope, SentCopyError, isSentCopy, openSentCopy, sealSentCopy, signMail, signSentCopy,
   isSentBatch, openSentBatch, sealSentBatch, sentBatchLength, signSentBatch,
 } from '../src/mail.ts';
 import type { MailParty, OutgoingMail, ReceivedMail, SenderResolver } from '../src/mail.ts';
@@ -178,13 +178,16 @@ test('signing: the stored time window', () => {
 // ---------- End-to-end mail (README §4), through the public API ----------
 
 type PartyJson = { addrKey: string; address: string };
-type MailJson = { messageId: string; date: number; sender: PartyJson; recipient: PartyJson; subject: string }
+type MailJson = {
+  messageId: string; date: number; sender: PartyJson; recipient: PartyJson; inReplyTo: string | null; subject: string;
+}
   & ({ body: string } | { bodyPattern: string; bodyLength: number });
 
 const toParty = (json: PartyJson): MailParty => ({ addrKey: fromHex(json.addrKey), address: json.address });
 const toMail = (json: MailJson): OutgoingMail => ({
   messageId: fromHex(json.messageId), date: json.date, sender: toParty(json.sender), recipient: toParty(json.recipient),
-  subject: json.subject, body: 'body' in json ? json.body : mailBodyPattern(json.bodyLength),
+  inReplyTo: json.inReplyTo === null ? null : fromHex(json.inReplyTo), subject: json.subject,
+  body: 'body' in json ? json.body : mailBodyPattern(json.bodyLength),
 });
 
 /** The directory as the chain gives it: a key only for a registered addrKey with its own address text. */
@@ -194,15 +197,16 @@ const directory: SenderResolver = (addrKey, address) => {
 };
 
 const expectedReceived = (json: MailJson, senderVerified: boolean): ReceivedMail => {
-  const { messageId, date, sender, recipient, subject, body } = toMail(json);
-  return { messageId, date, sender, recipient, subject, body, senderVerified };
+  const { messageId, date, sender, recipient, inReplyTo, subject, body } = toMail(json);
+  return { messageId, date, sender, recipient, inReplyTo: inReplyTo ?? null, subject, body, senderVerified };
 };
 
 const isOpenError = (e: unknown) => e instanceof MailOpenError && e.code === 'invalid' && e.message === 'invalid mail';
 
 test('e2e mail: the stored example is the first valid payload, field by field', () => {
   assert.equal(Object.values(mail.encodingExample).join(''), mail.valid[0]!.payload);
-  assert.equal(mail.constants.fixedLength, 174);
+  assert.equal(mail.constants.fixedLength, 190);
+  assert.ok(mail.valid.some((v) => v.mail.inReplyTo !== null), 'there is a vector of a mail that answers another');
   assert.ok(mail.valid.some((v) => v.payloadLength + 64 === MAX_MAIL_LENGTH), 'there is a vector of the largest mail');
 });
 
@@ -227,6 +231,18 @@ test('e2e mail: every valid vector is reproduced and opens with the sender verif
     assert.equal(sha256(envelope), v.envelopeSha256, v.name);
     const received = openMailEnvelope(encSecretKey, envelope, outgoing.recipient, directory);
     assert.deepEqual(received, expectedReceived(v.mail, true), v.name);
+  }
+});
+
+test('e2e mail: a version 0x01 mail (no inReplyTo) still opens with the sender verified', () => {
+  assert.equal(mail.constants.version1, MAIL_VERSION_1);
+  assert.ok(mail.version1.length >= 3);
+  for (const v of mail.version1) {
+    const me = toParty(v.mail.recipient);
+    const plaintext = fromHex(v.plaintext);
+    assert.equal(plaintext[mail.constants.magic.length], MAIL_VERSION_1, v.name);
+    assert.deepEqual(openMail(plaintext, me, directory), expectedReceived(v.mail, true), v.name);
+    assert.equal(openMail(plaintext, me, directory).inReplyTo, null, v.name);
   }
 });
 
@@ -342,6 +358,15 @@ test('sent copy: every valid vector is reproduced, opens at its own address and 
     assert.deepEqual(openSentCopy(opened, fromHex(v.me), authPublicKey), expected, v.name);
     // A reader of mail alone takes it for a mail of an unknown version.
     assert.throws(() => openMail(opened, outgoing.sender, directory), isOpenError, v.name);
+  }
+});
+
+test('sent copy: a copy holding a version 0x01 mail is still taken', () => {
+  const authPublicKey = fromHex(sentCopy.sender.authPublicKey);
+  assert.ok(sentCopy.version1.length >= 1);
+  for (const v of sentCopy.version1) {
+    const { senderVerified: _, ...expected } = expectedReceived(v.mail, true);
+    assert.deepEqual(openSentCopy(fromHex(v.plaintext), fromHex(v.me), authPublicKey), expected, v.name);
   }
 });
 

@@ -2074,6 +2074,7 @@ async fn a_copy_mark_set_ahead_does_not_draw_the_mailboxs_moment() {
         subject: "Hola".into(),
         body: zeroize::Zeroizing::new("Hola, Bob.".into()),
         sent_at: 1_900_000_000,
+        in_reply_to: None,
     };
     let ahead = crate::mail::client::local_now() + 3600;
     let copy_id = "cd".repeat(16);
@@ -2423,6 +2424,7 @@ async fn sent_with_copy_from(session: &Session, key: u8, age: i64, due_in: i64) 
         subject: "Hola".into(),
         body: zeroize::Zeroizing::new("Hola, Bob.".into()),
         sent_at: 1_900_000_000,
+        in_reply_to: None,
     };
     let now = crate::mail::client::local_now();
     session
@@ -3117,6 +3119,7 @@ async fn a_repacked_batch_and_the_delete_mark_it_frees_go_in_the_same_turn() {
         subject: "Hola".into(),
         body: zeroize::Zeroizing::new("Hola, Bob.".into()),
         sent_at: 1_900_000_000,
+        in_reply_to: None,
     };
     let envelope = "cd".repeat(16);
     let now = local_now();
@@ -3288,5 +3291,24 @@ async fn a_press_takes_up_a_plan_nothing_runs() {
     assert!(session.upload_all().await.unwrap().running, "the press takes it up");
     assert!(eventually_within(PATIENT, || copies_delivered(&server) == 1).await);
     assert_eq!(upload_over(&session).await.left, 0);
+    app.shutdown().await;
+}
+
+/// Unlocking a profile that is not waiting for a restore looks for its new addresses on the chain quietly: without
+/// Midnight it says nothing to the UI (no restore result or failure, no address change) and resumes work as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn unlocking_looks_for_new_addresses_quietly() {
+    let dir = private_tempdir();
+    let (app, events) = make_app(dir.path());
+    app.create_seed_now(secret("uno")).await.unwrap();
+    app.lock().await.unwrap();
+    app.unlock(secret("uno")).await.unwrap();
+    let seen = wait_event(&events, |e| matches!(e, AppEvent::ResumeStarted | AppEvent::ResumeFailed { .. } | AppEvent::Resumed { .. })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let seen: Vec<_> = seen.into_iter().chain(events.lock().unwrap().clone()).collect();
+    assert!(
+        !seen.iter().any(|e| matches!(e, AppEvent::Recovered { .. } | AppEvent::RecoverFailed { .. } | AppEvent::AddressesChanged)),
+        "{seen:?}"
+    );
     app.shutdown().await;
 }

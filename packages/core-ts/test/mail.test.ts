@@ -30,7 +30,14 @@ test('a sealed mail opens, with the sender verified and every field intact', () 
   const envelope = sealMail(senderAuth, x25519PublicKey(recipientEnc), mail);
   const received = openMailEnvelope(recipientEnc, envelope, me, directory);
   assert.equal(received.senderVerified, true);
-  assert.deepEqual(received, { ...mail, messageId: Uint8Array.from(mail.messageId), senderVerified: true });
+  const expected = { ...mail, messageId: Uint8Array.from(mail.messageId), inReplyTo: null, senderVerified: true };
+  assert.deepEqual(received, expected);
+});
+
+test('a reply carries the id of the mail it answers', () => {
+  const inReplyTo = generateSecretKey().subarray(0, 16);
+  const envelope = sealMail(senderAuth, x25519PublicKey(recipientEnc), { ...mail, inReplyTo });
+  assert.deepEqual(openMailEnvelope(recipientEnc, envelope, me, directory).inReplyTo, Uint8Array.from(inReplyTo));
 });
 
 test('each sealing uses a fresh ephemeral key and nonce; the signature is deterministic', () => {

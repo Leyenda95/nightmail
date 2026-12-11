@@ -157,7 +157,14 @@ async fn send(from: &Profile, to: &str, subject: &str, body: &str) -> (SentView,
     let started = Instant::now();
     let sent = from
         .session
-        .send_mail(from.mailbox.addr_key.clone(), to.into(), subject.into(), Secret(Zeroizing::new(body.into())), 0)
+        .send_mail(
+            from.mailbox.addr_key.clone(),
+            to.into(),
+            subject.into(),
+            Secret(Zeroizing::new(body.into())),
+            None,
+            0,
+        )
         .await
         .expect("send_mail");
     (sent, started.elapsed())
@@ -240,7 +247,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let nobody = format!("{}@{}", fresh_name(), a.app.config.mail_domain);
     let error = a
         .session
-        .send_mail(a.mailbox.addr_key.clone(), nobody, "Hola".into(), Secret(Zeroizing::new("x".into())), 0)
+        .send_mail(a.mailbox.addr_key.clone(), nobody, "Hola".into(), Secret(Zeroizing::new("x".into())), None, 0)
         .await
         .unwrap_err();
     assert_eq!(error, AppError::Send(SendError::RecipientNotFound));
@@ -253,6 +260,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
             b.mailbox.display.clone(),
             "Grande".into(),
             Secret(Zeroizing::new(huge)),
+            None,
             0,
         )
         .await
@@ -299,6 +307,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
         date: u64::try_from(stored.summary.sent_at).unwrap(),
         sender: Party { addr_key: stored.summary.addr_key, address: &stored.summary.from_addr },
         recipient: Party { addr_key: recipient.addr_key, address: &recipient.address },
+        in_reply_to: None,
         subject: &stored.summary.subject,
         body: &stored.body,
     };

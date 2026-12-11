@@ -420,6 +420,9 @@ pub struct MessageView {
     /// Only with `e2e`, not `sender_verified` and not `sender_checking`: why the sender did not check out. `null`
     /// there is a message stored by an older version, whose reason was not kept: treat it as not authentic.
     pub sender_problem: Option<SenderProblemView>,
+    /// Its conversation: the messages with the same one go together (one address of ours, one correspondent).
+    #[ts(type = "number")]
+    pub thread_id: i64,
 }
 
 impl std::fmt::Debug for MessageView {
@@ -449,6 +452,7 @@ impl From<&MessageSummary> for MessageView {
                 .sender_problem
                 .filter(|_| m.e2e && !m.sender_verified && !m.sender_checking)
                 .map(SenderProblemView::from),
+            thread_id: m.thread_id,
         }
     }
 }
@@ -772,6 +776,7 @@ mod tests {
             sender_verified: false,
             sender_problem: None,
             sender_checking: false,
+            thread_id: 7,
         }
     }
 

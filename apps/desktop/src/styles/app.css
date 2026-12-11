@@ -755,6 +755,10 @@
 .nm-msg__sello--forged,
 .nm-msg__sello--notAuthentic { color: var(--signal-warning); }
 .nm-msg__hora { flex: none; color: var(--text-weak); font-size: 0.75rem; }
+/* How many messages of the conversation are in the list: a quiet count after the sender. */
+.nm-msg__hilo { margin-inline-start: 0.375rem; color: var(--text-weak); font-family: var(--nm-font-sans); font-weight: normal; }
+.nm-msg__hilo::before { content: "("; }
+.nm-msg__hilo::after { content: ")"; }
 .nm-msg__asunto, .nm-msg__resumen { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nm-msg__resumen { color: var(--text-weak); font-size: 0.8125rem; }
 .nm-msg__para { display: flex; align-items: center; gap: 0.375rem; margin-block-start: 0.125rem; color: var(--text-hint); font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.6875rem; }
@@ -1433,3 +1437,31 @@
   .nm-fila__ir, .nm-fila--num .nm-fila__ir { padding-inline-end: 0.5rem; padding-block-end: 2rem; }
   .nm-fila__fin { inset-block: auto 0.25rem; }
 }
+
+/* The conversation of the open message (screens/Conversation.tsx): one folded line per message, oldest first. */
+.nm-hilo { margin: 0 0.75rem 0.75rem; border: 1px solid var(--border-weak); border-radius: var(--border-radius-md); }
+.nm-hilo__titulo { margin: 0; padding: 0.5rem 0.75rem; border-block-end: 1px solid var(--border-weak); color: var(--text-weak); font-size: 0.8125rem; font-weight: normal; }
+.nm-hilo__lista { margin: 0; padding: 0; list-style: none; }
+.nm-hilo__item + .nm-hilo__item { border-block-start: 1px solid var(--border-weak); }
+.nm-hilo__cab {
+  display: grid;
+  grid-template-columns: minmax(0, auto) 1fr;
+  align-items: baseline;
+  gap: 0.125rem 0.75rem;
+  inline-size: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+button.nm-hilo__cab { cursor: pointer; }
+button.nm-hilo__cab:hover { background: var(--interaction-default-hover); }
+.nm-hilo__item--actual .nm-hilo__cab { color: var(--text-weak); }
+.nm-hilo__item--nuevo .nm-hilo__quien { font-weight: 600; }
+.nm-hilo__quien { display: inline-flex; align-items: center; gap: 0.375rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.75rem; }
+.nm-hilo__quien .nm-ic { inline-size: 0.75rem; block-size: 0.75rem; flex: none; }
+.nm-hilo__cuando { justify-self: end; color: var(--text-weak); font-size: 0.75rem; }
+.nm-hilo__resumen { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-weak); font-size: 0.8125rem; }
+.nm-hilo__texto { padding: 0 0.75rem 0.75rem; font-size: 0.875rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }

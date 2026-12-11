@@ -122,6 +122,7 @@ mod tests {
             subject: "asunto".into(),
             body: Zeroizing::new("cuerpo".into()),
             sent_at: 10,
+            in_reply_to: None,
         };
         let sent_id = store.insert_sent(&sent).unwrap().id();
         store.set_sent_state(sent_id, SentState::Sent).unwrap();

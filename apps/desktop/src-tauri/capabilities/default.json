@@ -37,6 +37,7 @@
     "allow-set-flags",
     "allow-set-flags-many",
     "allow-send-mail",
+    "allow-get-thread",
     "allow-retry-sent",
     "allow-list-sent",
     "allow-get-sent",

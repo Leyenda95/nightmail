@@ -245,7 +245,12 @@ fn into_body(response: HttpResponse) -> Result<Vec<u8>, MailError> {
         401 => Err(MailError::Unauthorized),
         404 => Err(MailError::NotFound),
         429 => Err(MailError::Busy { retry_after: response.retry_after.unwrap_or(1) }),
-        _ => Err(MailError::Protocol),
+        status => {
+            // Only the code (a 500 or a 503 from the server, a 400 from a request it does not take): what the
+            // «invalid mailbox server response» that follows was, never the path or the mailbox.
+            log::warn!("mail: the mailbox server answered HTTP {status}");
+            Err(MailError::Protocol)
+        }
     }
 }
 

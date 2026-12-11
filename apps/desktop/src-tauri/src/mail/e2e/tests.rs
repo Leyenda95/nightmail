@@ -18,6 +18,7 @@ struct MailData {
     date: u64,
     sender: ([u8; 32], String),
     recipient: ([u8; 32], String),
+    in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
     subject: String,
     body: String,
 }
@@ -42,6 +43,10 @@ impl MailData {
             date: v["date"].as_u64()?,
             sender: party_from(&v["sender"])?,
             recipient: party_from(&v["recipient"])?,
+            in_reply_to: match v.get("inReplyTo") {
+                None | Some(Value::Null) => None,
+                Some(id) => Some(hex::decode(id.as_str()?).ok()?.try_into().ok()?),
+            },
             subject: v["subject"].as_str()?.to_owned(),
             body,
         })
@@ -53,6 +58,7 @@ impl MailData {
             date: self.date,
             sender: Party { addr_key: self.sender.0, address: &self.sender.1 },
             recipient: Party { addr_key: self.recipient.0, address: &self.recipient.1 },
+            in_reply_to: self.in_reply_to,
             subject: &self.subject,
             body: &self.body,
         }
@@ -66,6 +72,7 @@ impl MailData {
             sender: mail.sender.into(),
             sender_problem,
             recipient: mail.recipient.into(),
+            in_reply_to: self.in_reply_to,
             subject: Zeroizing::new(self.subject.clone()),
             body: Zeroizing::new(self.body.clone()),
         }
@@ -109,6 +116,7 @@ fn constants_match() {
     let c = &load("e2e-mail.json")["constants"];
     assert_eq!(text(&c["magic"]).as_bytes(), MAGIC);
     assert_eq!(number(&c["version"]), usize::from(VERSION));
+    assert_eq!(number(&c["version1"]), usize::from(VERSION_1));
     assert_eq!(text(&c["signatureDomain"]).as_bytes(), SIGNATURE_DOMAIN);
     assert_eq!(number(&c["messageIdLength"]), MESSAGE_ID_LENGTH);
     assert_eq!(number(&c["signatureLength"]), SIGNATURE_LENGTH);
@@ -143,7 +151,7 @@ fn encoding_example_is_the_first_payload() {
     // In layout order (serde_json does not keep the JSON order).
     let fields = [
         "magic", "version", "messageId", "date", "senderAddrKey", "senderAddress", "recipientAddrKey",
-        "recipientAddress", "subject", "body",
+        "recipientAddress", "inReplyTo", "subject", "body",
     ];
     assert_eq!(vectors["encodingExample"].as_object().unwrap().len(), fields.len());
     let joined: String = fields.iter().map(|field| text(&vectors["encodingExample"][field])).collect();
@@ -185,9 +193,42 @@ fn valid_vectors_are_reproduced_and_open_verified() {
     let valid = items(&vectors["valid"]);
     assert!(valid.len() >= 9);
     assert!(valid.iter().any(|v| number(&v["payloadLength"]) + SIGNATURE_LENGTH == MAX_MAIL_LENGTH));
+    assert!(valid.iter().any(|v| !v["mail"]["inReplyTo"].is_null()), "a mail that answers another");
     for v in valid {
         check_valid(v, &vectors);
     }
+}
+
+#[test]
+fn version_1_mail_still_opens_verified_without_in_reply_to() {
+    let vectors = load("e2e-mail.json");
+    let version1 = items(&vectors["version1"]);
+    assert!(version1.len() >= 3);
+    for v in version1 {
+        let name = text(&v["name"]);
+        let data = MailData::from_json(&v["mail"]).unwrap();
+        let plaintext = bytes(&v["plaintext"]);
+        assert_eq!(plaintext[MAGIC.len()], VERSION_1, "{name}");
+        let received = open_mail(&plaintext, &data.mail().recipient, directory(&vectors)).unwrap();
+        assert!(received.sender_verified() && received.in_reply_to.is_none(), "{name}");
+        assert!(received == data.received(None), "{name}: fields");
+    }
+}
+
+#[test]
+fn a_reply_carries_the_id_it_answers_and_all_zeros_is_refused() {
+    let (data, seed, _) = sample();
+    let mut mail = data.mail();
+    mail.in_reply_to = Some([7; MESSAGE_ID_LENGTH]);
+    let signed = sign_mail(&seed, &mail).unwrap();
+    assert_eq!(decode(&signed).unwrap().in_reply_to, Some([7; MESSAGE_ID_LENGTH]));
+    mail.in_reply_to = Some([0; MESSAGE_ID_LENGTH]);
+    assert_eq!(sign_mail(&seed, &mail).err(), Some(MailBuildError::Field(MailField::InReplyTo)));
+    mail.in_reply_to = None;
+    let signed = sign_mail(&seed, &mail).unwrap();
+    let variable = data.sender.1.len() + data.recipient.1.len() + data.subject.len() + data.body.len();
+    assert_eq!(signed.len(), FIXED_LENGTH + variable);
+    assert_eq!(decode(&signed).unwrap().in_reply_to, None);
 }
 
 #[test]
@@ -497,6 +538,19 @@ fn sent_copy_vectors_are_reproduced_and_open_at_their_own_address() {
         assert!(copy == data.received(None), "{name}: fields");
         // A reader of mail alone takes it for a mail of an unknown version.
         assert_eq!(declared_sender(&opened).err(), Some(MailOpenError::Invalid), "{name}");
+    }
+}
+
+#[test]
+fn a_sent_copy_holding_a_version_1_mail_is_still_taken() {
+    let vectors = load("sent-copy.json");
+    let auth_public = array(&vectors["sender"]["authPublicKey"]);
+    let version1 = items(&vectors["version1"]);
+    assert!(!version1.is_empty());
+    for v in version1 {
+        let data = MailData::from_json(&v["mail"]).unwrap();
+        let copy = open_sent_copy(&bytes(&v["plaintext"]), &array(&v["me"]), &auth_public).unwrap();
+        assert!(copy == data.received(None), "{}", text(&v["name"]));
     }
 }
 

@@ -17,7 +17,8 @@
 //! - **During the session**: each batch at its own moment, never two in a row closer than `[gap_min, gap_max]`,
 //!   whichever mailboxes they are of, so mailboxes never upload in a burst.
 //! - **After the computer slept** (the clock moved more than `clock_jump` since the loop last looked): as a new
-//!   opening, so the batches whose moment fell while it slept do not all go on waking up.
+//!   opening, so the batches whose moment fell while it slept do not all go on waking up. Also when it slept during a
+//!   delivery (one that took longer than any real one can).
 //! - **The mode switched** ([`CopyClock::follow`]): the opening's draws held in memory are dropped (the store's
 //!   moments were drawn again under the new numbers), with no new picks.
 //! - A batch that does not go is tried again later, waiting longer each time ([`SentCopyConfig::retry_wait`], up to
@@ -62,6 +63,11 @@ pub struct SentCopyConfig {
 }
 
 const MINUTE: Duration = Duration::from_secs(60);
+
+/// A delivery that took longer than this means the computer slept during it: well above the longest a real one can
+/// take (the server's time and the delivery, each within [`crate::deadlines::TOR_TOTAL`], 200 s), so a slow Tor is
+/// never taken for a sleep. Mistaking one costs little: the next look is an opening.
+const SLEPT_DURING_DELIVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Two pieces of one mailbox's batch (more than one envelope's worth waiting) go at least this many bytes per hour
 /// apart: half the 40 MiB an hour the server takes for a box, so a large batch never uses up the hour's room for its
@@ -326,8 +332,12 @@ impl CopyClock {
     /// or the next piece's, is in the store).
     pub fn delivered(&mut self, addr_key: Bytes32, now: i64) {
         self.opening.remove(&addr_key);
-        // A slow delivery (Tor) is not the computer sleeping.
-        self.last_seen = Some(now);
+        // A slow delivery (Tor) is not the computer sleeping, but one longer than any real delivery can be is: the
+        // computer slept during it, so the last look stays the one before it and the next look is an opening.
+        let slept = self.last_seen.is_some_and(|seen| now.saturating_sub(seen) > seconds(SLEPT_DURING_DELIVERY));
+        if !slept {
+            self.last_seen = Some(now);
+        }
         let gap = (self.draw)(self.config.gap_min, self.config.gap_max);
         self.not_before = now.saturating_add(seconds(gap));
     }
@@ -455,6 +465,31 @@ mod tests {
         }
         assert_eq!(sent, [3, 4, 5], "only the three oldest, as at an opening");
         assert_eq!(clock.next(&all, woke + 299), Next::Wait(Duration::from_secs(1)), "the rest: a new moment");
+    }
+
+    #[test]
+    fn a_sleep_during_a_delivery_is_a_jump_too() {
+        let mut clock = CopyClock::new(SentCopyConfig::MAXIMUM).with_draw(least);
+        assert_eq!(clock.next(&[], NOW), Next::Wait(MINUTE), "the opening, with nothing waiting yet");
+        // Six mailboxes: the first goes at its moment, and the computer sleeps three hours during its delivery, while
+        // the other five's moments fall.
+        let mut all: Vec<CopyBatch> =
+            (1..=6).map(|key| batch(key, NOW - i64::from(key), NOW + 60 * i64::from(key))).collect();
+        let Next::Deliver(first) = clock.next(&all, NOW + 60) else { panic!("the first is due") };
+        assert_eq!(first.addr_key[0], 1);
+        all.retain(|b| b.addr_key != first.addr_key);
+        let woke = NOW + 60 + 3 * 3600;
+        clock.delivered(first.addr_key, woke);
+        let mut sent = Vec::new();
+        let mut now = woke + 30;
+        while let Next::Deliver(batch) = clock.next(&all, now) {
+            sent.push(batch.addr_key[0]);
+            all.retain(|b| b.addr_key != batch.addr_key);
+            clock.delivered(batch.addr_key, now);
+            now += 30;
+        }
+        assert_eq!(sent, [4, 5, 6], "only the three oldest, as at an opening");
+        assert!(!clock.take_redraws().is_empty(), "the rest drew a new moment");
     }
 
     #[test]

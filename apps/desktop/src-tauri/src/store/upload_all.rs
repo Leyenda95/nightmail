@@ -189,6 +189,7 @@ mod tests {
             subject: "s".into(),
             body: zeroize::Zeroizing::new("b".into()),
             sent_at: 10,
+            in_reply_to: None,
         };
         let id = s.insert_sent(&sent).unwrap().id();
         s.queue_sent_copy(id, &[0xb0; 32], now, now + 6 * 3600).unwrap();

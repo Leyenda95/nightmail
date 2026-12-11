@@ -1,10 +1,12 @@
-// End-to-end mail between NightMail addresses (`nightmail:e2e`, version 1). Spec and vectors in
+// End-to-end mail between NightMail addresses (`nightmail:e2e`). Spec and vectors in
 // packages/test-vectors/crypto/README.md §4:
 //
-//   payload   = "nightmail:e2e" (13) ‖ version (1) = 0x01 ‖ messageId (16) ‖ u64be(date)
+//   payload   = "nightmail:e2e" (13) ‖ version (1) = 0x04 ‖ messageId (16) ‖ u64be(date)
 //               ‖ sender addrKey (32) ‖ u8(len) ‖ sender address
 //               ‖ recipient addrKey (32) ‖ u8(len) ‖ recipient address
+//               ‖ inReplyTo (16, all zeros: answers none)
 //               ‖ u16be(len) ‖ subject ‖ u32be(len) ‖ body
+//   Version 0x01, the same without inReplyTo, is still read and never written.
 //   signature = Ed25519(sender auth key, "nightmail:mail-sig:v1" ‖ payload)
 //   mail      = payload ‖ signature (64), sealed whole in the mailbox envelope to the recipient's encPk
 //
@@ -28,7 +30,10 @@ import type { SealRandomness } from './mailbox.ts';
 import { ADDR_KEY_LENGTH, SIGNATURE_LENGTH, ed25519Sign } from './request-auth.ts';
 
 export const MAIL_MAGIC = 'nightmail:e2e';
-export const MAIL_VERSION = 0x01;
+/** The mail version written. `0x02` and `0x03` are the sent copy and the sent batch. */
+export const MAIL_VERSION = 0x04;
+/** The first mail version, without `inReplyTo`: still read, never written. */
+export const MAIL_VERSION_1 = 0x01;
 /** Signing domain, distinct from the request one (`nightmail:mailbox-api:v1`) although the key is the same. */
 export const MAIL_SIGNATURE_DOMAIN = 'nightmail:mail-sig:v1';
 export const MESSAGE_ID_LENGTH = 16;
@@ -36,12 +41,15 @@ export const MAX_SUBJECT_LENGTH = 1024;
 /** Largest encoded mail (payload and signature), the same 25 MiB the SMTP ingress accepts. */
 export const MAX_MAIL_LENGTH = 25 * 1024 * 1024;
 /** Payload and signature without the four variable fields. */
-export const MAIL_FIXED_LENGTH = 13 + 1 + MESSAGE_ID_LENGTH + 8 + 2 * (ADDR_KEY_LENGTH + 1) + 2 + 4 + SIGNATURE_LENGTH;
+export const MAIL_FIXED_LENGTH =
+  13 + 1 + MESSAGE_ID_LENGTH + 8 + 2 * (ADDR_KEY_LENGTH + 1) + MESSAGE_ID_LENGTH + 2 + 4 + SIGNATURE_LENGTH;
 /** Latest date (9999-12-31 23:59:59 UTC): any later one cannot be shown as a normal calendar date. */
 export const MAX_MAIL_DATE = 253402300799;
 
 const MAGIC_BYTES = new TextEncoder().encode(MAIL_MAGIC);
 const DOMAIN_BYTES = new TextEncoder().encode(MAIL_SIGNATURE_DOMAIN);
+/** `inReplyTo` of a mail that answers none. */
+const NO_REPLY = new Uint8Array(MESSAGE_ID_LENGTH);
 // Lowercase ASCII as `normalizeName` produces it, so comparing two addresses is comparing bytes.
 const ADDRESS = /^[a-z0-9._-]{1,64}@[a-z0-9.-]{1,190}$/;
 // With the `u` flag, `\p{Cs}` only matches unpaired surrogates, which TextEncoder would silently turn into U+FFFD.
@@ -62,11 +70,16 @@ export type OutgoingMail = {
   date: number;
   sender: MailParty;
   recipient: MailParty;
+  /**
+   * The `messageId` of the mail this one answers, received at or sent from the same address (never
+   * one of another address of ours). Absent or `null`: it answers none. Never all zeros.
+   */
+  inReplyTo?: Uint8Array | null;
   subject: string;
   body: string;
 };
 
-export type MailField = 'messageId' | 'date' | 'sender' | 'recipient' | 'subject' | 'body';
+export type MailField = 'messageId' | 'date' | 'sender' | 'recipient' | 'inReplyTo' | 'subject' | 'body';
 
 /** A mail that cannot be built. The message names the field, never its value. */
 export class MailEncodingError extends Error {
@@ -108,6 +121,11 @@ export type ReceivedMail = {
   /** The signature is valid, by the sender's on-chain key, and the mail was signed for this address. */
   senderVerified: boolean;
   recipient: MailParty;
+  /**
+   * The `messageId` of the mail it answers, as the sender wrote it: a link to follow only within
+   * the same address and correspondent. `null` for a version `0x01` mail.
+   */
+  inReplyTo: Uint8Array | null;
   subject: string;
   body: string;
 };
@@ -185,6 +203,11 @@ export function encodeMailPayload(mail: OutgoingMail): Uint8Array {
   if (!isDate(date)) throw new MailEncodingError('date');
   const sender = party(mail, 'sender');
   const recipient = party(mail, 'recipient');
+  const inReplyTo = mail.inReplyTo ?? NO_REPLY;
+  if (!(inReplyTo instanceof Uint8Array) || inReplyTo.length !== MESSAGE_ID_LENGTH
+    || (mail.inReplyTo != null && inReplyTo.every(byte => byte === 0))) {
+    throw new MailEncodingError('inReplyTo');
+  }
   if (!isText(subject) || !isSubject(subject)) throw new MailEncodingError('subject');
   const subjectBytes = new TextEncoder().encode(subject);
   if (subjectBytes.length > MAX_SUBJECT_LENGTH) throw new MailEncodingError('subject');
@@ -194,7 +217,7 @@ export function encodeMailPayload(mail: OutgoingMail): Uint8Array {
   // The body is the only field with no limit of its own.
   if (MAIL_FIXED_LENGTH + variable > MAX_MAIL_LENGTH) throw new MailEncodingError('body');
   return concatBytes(
-    MAGIC_BYTES, Uint8Array.of(MAIL_VERSION), messageId, uintBE(date, 8), sender, recipient,
+    MAGIC_BYTES, Uint8Array.of(MAIL_VERSION), messageId, uintBE(date, 8), sender, recipient, inReplyTo,
     uintBE(subjectBytes.length, 2), subjectBytes, uintBE(bodyBytes.length, 4), bodyBytes,
   );
 }
@@ -270,7 +293,8 @@ function decodeMail(plaintext: Uint8Array): DecodedMail {
   if (plaintext.length > MAX_MAIL_LENGTH || !isE2eMail(plaintext)) throw new MailOpenError();
   const reader = new Reader(plaintext);
   reader.take(MAGIC_BYTES.length);
-  if (reader.uint(1) !== MAIL_VERSION) throw new MailOpenError();
+  const version = reader.uint(1);
+  if (version !== MAIL_VERSION && version !== MAIL_VERSION_1) throw new MailOpenError();
   const messageId = Uint8Array.from(reader.take(MESSAGE_ID_LENGTH));
   // Read as two halves: 2^64 − 1 does not fit in a JavaScript number.
   const dateHigh = reader.uint(4), dateLow = reader.uint(4);
@@ -278,6 +302,11 @@ function decodeMail(plaintext: Uint8Array): DecodedMail {
   if (dateHigh >= 2 ** 21 || !isDate(date)) throw new MailOpenError();
   const sender = reader.party();
   const recipient = reader.party();
+  let inReplyTo: Uint8Array | null = null;
+  if (version === MAIL_VERSION) {
+    inReplyTo = Uint8Array.from(reader.take(MESSAGE_ID_LENGTH));
+    if (inReplyTo.every(byte => byte === 0)) inReplyTo = null;
+  }
   const subjectLength = reader.uint(2);
   if (subjectLength > MAX_SUBJECT_LENGTH) throw new MailOpenError();
   const subject = UTF8.decode(reader.take(subjectLength));
@@ -286,7 +315,7 @@ function decodeMail(plaintext: Uint8Array): DecodedMail {
   const payload = plaintext.subarray(0, reader.position);
   const signature = reader.take(SIGNATURE_LENGTH);
   if (!reader.done) throw new MailOpenError();
-  return { messageId, date, sender, recipient, subject, body, payload, signature };
+  return { messageId, date, sender, recipient, inReplyTo, subject, body, payload, signature };
 }
 
 /**
@@ -375,7 +404,7 @@ export function openMailEnvelope(
 // ---------- Sent copies (README §4.7) ----------
 //
 //   copy      = "nightmail:e2e" (13) ‖ 0x02 ‖ mail ‖ signature (64)
-//   mail      = the version 1 mail (payload ‖ signature) exactly as signed for its recipient
+//   mail      = a mail (payload ‖ signature, version 0x01 or 0x04) exactly as signed for its recipient
 //   signature = Ed25519(sender auth key, "nightmail:sent-copy-sig:v1" ‖ "nightmail:e2e" ‖ 0x02 ‖ mail)
 //
 // Sealed to the sender's own encPk and delivered to its own address, so that a restore with the 24
@@ -469,7 +498,8 @@ export function openSentCopy(plaintext: Uint8Array, me: Uint8Array, authPublicKe
 // ---------- Sent batches (README §4.8) ----------
 //
 //   batch     = "nightmail:e2e" (13) ‖ 0x03 ‖ format (1) = 0x01 ‖ u16be(count ≥ 1) ‖ entry × count ‖ signature (64)
-//   entry     = kind (1) ‖ u32be(length) ‖ body; kind 0x01: a version 1 mail exactly as signed for its recipient
+//   entry     = kind (1) ‖ u32be(length) ‖ body; kind 0x01: a mail (version 0x01 or 0x04) exactly as
+//               signed for its recipient
 //   signature = Ed25519(sender auth key, "nightmail:sent-batch-sig:v1" ‖ everything before it)
 //
 // Many sent mails of one address in one envelope to its own address, padded like any envelope.

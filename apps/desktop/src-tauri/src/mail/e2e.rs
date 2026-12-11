@@ -1,4 +1,5 @@
-//! End-to-end mail between NightMail addresses (`nightmail:e2e`, version 1). The payload is signed with the sender
+//! End-to-end mail between NightMail addresses (`nightmail:e2e`, version `0x04`, which says which mail it answers;
+//! version `0x01`, without it, is still read). The payload is signed with the sender
 //! address's auth key (Ed25519) and sealed whole, signature included, in the mailbox envelope to the recipient's
 //! `encPk`. Byte layout in `packages/test-vectors/crypto/README.md` §4; the tests replay `e2e-mail.json`, which the
 //! TypeScript implementation (`packages/core-ts/src/mail.ts`) generates.
@@ -35,7 +36,10 @@ use crate::crypto::{
 };
 
 pub const MAGIC: &[u8; 13] = b"nightmail:e2e";
-pub const VERSION: u8 = 1;
+/// The mail version written: `0x01` with `inReplyTo` (README §4.1). `0x02` and `0x03` are the sent copy and batch.
+pub const VERSION: u8 = 0x04;
+/// The first mail version, without `inReplyTo`: still read, never written.
+pub const VERSION_1: u8 = 0x01;
 /// Distinct from the request signing domain (`nightmail:mailbox-api:v1`), which uses the same key.
 const SIGNATURE_DOMAIN: &[u8] = b"nightmail:mail-sig:v1";
 pub const MESSAGE_ID_LENGTH: usize = 16;
@@ -45,8 +49,11 @@ pub const MAX_MAIL_LENGTH: usize = 25 * 1024 * 1024;
 const SIGNATURE_LENGTH: usize = 64;
 /// Latest date, 9999-12-31 23:59:59 UTC: any later one cannot be shown as a normal calendar date.
 pub const MAX_DATE: u64 = 253_402_300_799;
-/// Payload and signature without the four variable fields.
-pub(crate) const FIXED_LENGTH: usize = MAGIC.len() + 1 + MESSAGE_ID_LENGTH + 8 + 2 * (32 + 1) + 2 + 4 + SIGNATURE_LENGTH;
+/// Payload and signature without the four variable fields, as written ([`VERSION`]).
+pub(crate) const FIXED_LENGTH: usize =
+    MAGIC.len() + 1 + MESSAGE_ID_LENGTH + 8 + 2 * (32 + 1) + MESSAGE_ID_LENGTH + 2 + 4 + SIGNATURE_LENGTH;
+/// `inReplyTo` of a mail that answers none.
+const NO_REPLY: [u8; MESSAGE_ID_LENGTH] = [0; MESSAGE_ID_LENGTH];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailField {
@@ -54,6 +61,7 @@ pub enum MailField {
     Date,
     Sender,
     Recipient,
+    InReplyTo,
     Subject,
     Body,
 }
@@ -66,6 +74,7 @@ impl MailField {
             Self::Date => "date",
             Self::Sender => "sender",
             Self::Recipient => "recipient",
+            Self::InReplyTo => "inReplyTo",
             Self::Subject => "subject",
             Self::Body => "body",
         }
@@ -220,6 +229,9 @@ pub struct OutgoingMail<'a> {
     pub date: u64,
     pub sender: Party<'a>,
     pub recipient: Party<'a>,
+    /// The `messageId` of the mail this one answers, received at or sent from the same address (never one of another
+    /// address of ours: the recipient would learn both are ours). Never all zeros, which on the wire means none.
+    pub in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
     pub subject: &'a str,
     pub body: &'a str,
 }
@@ -236,6 +248,9 @@ pub struct ReceivedMail {
     /// address. Otherwise why not.
     pub sender_problem: Option<SenderProblem>,
     pub recipient: Address,
+    /// The `messageId` of the mail it answers, as the sender wrote it: a link to follow only within the same address
+    /// and the same correspondent. `None` for a version `0x01` mail.
+    pub in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
     /// Subject and body are wiped from memory when dropped: the subject is as private as the body.
     pub subject: Zeroizing<String>,
     pub body: Zeroizing<String>,
@@ -325,6 +340,9 @@ fn check(mail: &OutgoingMail<'_>) -> Result<Lengths, MailBuildError> {
     }
     let sender = address_length(mail.sender.address).ok_or(field(MailField::Sender))?;
     let recipient = address_length(mail.recipient.address).ok_or(field(MailField::Recipient))?;
+    if mail.in_reply_to == Some(NO_REPLY) {
+        return Err(field(MailField::InReplyTo));
+    }
     if !is_subject(mail.subject) {
         return Err(field(MailField::Subject));
     }
@@ -357,6 +375,7 @@ fn write_payload(out: &mut Vec<u8>, mail: &OutgoingMail<'_>, lengths: &Lengths) 
         out.push(length);
         out.extend_from_slice(party.address.as_bytes());
     }
+    out.extend_from_slice(&mail.in_reply_to.unwrap_or(NO_REPLY));
     out.extend_from_slice(&lengths.subject.to_be_bytes());
     out.extend_from_slice(mail.subject.as_bytes());
     out.extend_from_slice(&lengths.body.to_be_bytes());
@@ -429,6 +448,7 @@ struct Decoded<'a> {
     date: u64,
     sender: Party<'a>,
     recipient: Party<'a>,
+    in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
     subject: &'a str,
     body: &'a str,
     payload: &'a [u8],
@@ -441,13 +461,15 @@ fn decode(plaintext: &[u8]) -> Option<Decoded<'_>> {
     }
     let mut reader = Reader { rest: plaintext };
     reader.take(MAGIC.len())?;
-    if reader.array()? != [VERSION] {
+    let [version] = reader.array()?;
+    if version != VERSION && version != VERSION_1 {
         return None;
     }
     let message_id = reader.array()?;
     let date = Some(u64::from_be_bytes(reader.array()?)).filter(|&date| date <= MAX_DATE)?;
     let sender = reader.party()?;
     let recipient = reader.party()?;
+    let in_reply_to = if version == VERSION { Some(reader.array()?).filter(|id| *id != NO_REPLY) } else { None };
     let subject_length = usize::from(u16::from_be_bytes(reader.array()?));
     let subject = reader.text(subject_length).filter(|subject| is_subject(subject))?;
     let body_length = usize::try_from(u32::from_be_bytes(reader.array()?)).ok()?;
@@ -457,7 +479,7 @@ fn decode(plaintext: &[u8]) -> Option<Decoded<'_>> {
     if !reader.rest.is_empty() {
         return None;
     }
-    Some(Decoded { message_id, date, sender, recipient, subject, body, payload, signature })
+    Some(Decoded { message_id, date, sender, recipient, in_reply_to, subject, body, payload, signature })
 }
 
 /// `verify_strict`: canonical S, R compared byte for byte, neither R nor the key of low order, no cofactor. The
@@ -527,6 +549,7 @@ pub fn open_mail(
         sender: mail.sender.into(),
         sender_problem,
         recipient: mail.recipient.into(),
+        in_reply_to: mail.in_reply_to,
         subject: Zeroizing::new(mail.subject.to_owned()),
         body: Zeroizing::new(mail.body.to_owned()),
     })
@@ -632,6 +655,7 @@ fn own_mail(mail: &Decoded<'_>) -> ReceivedMail {
         sender: mail.sender.into(),
         sender_problem: None,
         recipient: mail.recipient.into(),
+        in_reply_to: mail.in_reply_to,
         subject: Zeroizing::new(mail.subject.to_owned()),
         body: Zeroizing::new(mail.body.to_owned()),
     }

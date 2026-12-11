@@ -7,6 +7,7 @@ import { api } from '../api.ts';
 import type { AppEvent } from '../bindings/AppEvent.ts';
 import type { InlineImageView } from '../bindings/InlineImageView.ts';
 import type { MessageDetail } from '../bindings/MessageDetail.ts';
+import type { ThreadView } from '../bindings/ThreadView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { replyBlockedText, replySubject, replyTarget, type ReplySeed, type ReplyTarget } from '../compose.ts';
@@ -21,6 +22,8 @@ import { bodyKind, canToggle, focusTarget, usableText, type BodyKind } from '../
 import { notAuthenticReason, senderSeal } from '../seal.ts';
 import { cleanToSrcDoc, sanitizeHtml } from '../sanitize.ts';
 import { Attachments } from './Attachments.tsx';
+import { conversationTargets } from '../conversation.ts';
+import { Conversation } from './Conversation.tsx';
 import { ErrorAviso } from './common.tsx';
 import { DeleteDialog } from './DeleteDialog.tsx';
 import { MessageLinks } from './MessageLinks.tsx';
@@ -130,8 +133,10 @@ function useView(detail: MessageDetail | null, asText: boolean): View {
 }
 
 /** Loads message `id`, marks it read and knows how to archive it, take it out of the archive or delete it. */
-function useMessage({ id, onChanged, onGone }: Pick<Props, 'id' | 'onChanged' | 'onGone'>) {
+function useMessage({ id, archived, onChanged, onGone }: Pick<Props, 'id' | 'archived' | 'onChanged' | 'onGone'>) {
   const [detail, setDetail] = useState<MessageDetail | null>(null);
+  // Its conversation (`null` until read, or if it cannot be read: then the message alone).
+  const [thread, setThread] = useState<ThreadView | null>(null);
   // The load failed: the message is not shown, but it can still be archived or deleted (flags do not need the body;
   // otherwise a message that fails to load would stay in the list forever).
   const [failed, setFailed] = useState(false);
@@ -148,8 +153,12 @@ function useMessage({ id, onChanged, onGone }: Pick<Props, 'id' | 'onChanged' | 
         return;
       }
       setDetail(d);
+      const conversation = await api.getThread(id).catch(() => null);
+      if (cancelled) return;
+      setThread(conversation);
+      // Only the message that is open is read; the folded ones of its conversation, when they are opened (`Conversation`).
       if (!d.summary.isRead) {
-        await run(() => api.setFlags(id, { isRead: true }));
+        await run(() => api.setFlagsMany([id], { isRead: true }));
         onChanged();
       }
     })();
@@ -163,8 +172,10 @@ function useMessage({ id, onChanged, onGone }: Pick<Props, 'id' | 'onChanged' | 
     // a second press while the first still runs does nothing.
     if (marking.current) return;
     marking.current = true;
+    // "Archivar", "Sacar del archivo" and "Borrar" act on the whole conversation in this list.
+    const targets = conversationTargets(thread, id, archived);
     const ok = await run(async () => {
-      await api.setFlags(id, flags);
+      await api.setFlagsMany(targets, flags);
       return true;
     });
     marking.current = false;
@@ -174,7 +185,15 @@ function useMessage({ id, onChanged, onGone }: Pick<Props, 'id' | 'onChanged' | 
     }
   }
 
-  return { detail, failed, error, mark };
+  /** A folded received message of the conversation was opened: it is read now. */
+  const readFolded = useCallback(
+    async (messageId: number) => {
+      if (await run(() => api.setFlagsMany([messageId], { isRead: true }).then(() => true))) onChanged();
+    },
+    [run, onChanged],
+  );
+
+  return { detail, thread, failed, error, mark, readFolded };
 }
 
 /**
@@ -222,7 +241,9 @@ function ReplyButton({ detail, live, domain, onReply }: { detail: MessageDetail;
         aria-describedby={blocked ? noteId : undefined}
         title={blocked ?? undefined}
         onClick={() => {
-          if (target.ok) onReply({ addrKey: detail.summary.addrKey, to: target.to, subject: replySubject(detail.summary.subject) });
+          if (!target.ok) return;
+          const { addrKey, id, subject } = detail.summary;
+          onReply({ addrKey, to: target.to, subject: replySubject(subject), replyTo: id });
         }}
       >
         {words.reply}
@@ -522,7 +543,7 @@ function Body({ kind, srcDoc, text, bodyRef }: BodyProps) {
 }
 
 export function Reader({ id, onChanged, backToList, onClose, onGone, archived, domain, onReply }: Props) {
-  const { detail, failed, error, mark } = useMessage({ id, onChanged, onGone });
+  const { detail, thread, failed, error, mark, readFolded } = useMessage({ id, archived, onChanged, onGone });
   const [asText, setAsText] = useState(false);
   const view = useView(detail, asText);
   const live = useLiveSeal(detail?.summary ?? null);
@@ -544,6 +565,7 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
       onAnimationEnd={entrance.onAnimationEnd}
     >
       <Bar reply={detail && <ReplyButton detail={detail} live={live} domain={domain} onReply={onReply} />} loaded={detail !== null || failed} archived={archived} toggle={view.toggle} asText={asText} onMark={mark} onDelete={() => setConfirming(true)} onToggle={() => setAsText((v) => !v)} backToList={backToList} onClose={onClose} />
+      {thread && <Conversation thread={thread} currentId={id} onRead={readFolded} />}
       {detail && <Header detail={detail} live={live} domain={domain} />}
       {detail && view.kind !== 'ilegible' && <DevNotice />}
       <RemoteImagesNote count={view.remoteImages} />

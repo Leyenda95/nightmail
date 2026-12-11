@@ -161,6 +161,7 @@ impl LocalStore {
             super::sent::set_state(tx, id, super::SentState::Sent)?;
             let addr_key: Bytes32 = tx.query_row("SELECT addr_key FROM sent_messages WHERE id = ?1", [id], |r| r.get(0))?;
             tx.execute("UPDATE sent_messages SET to_addr_key = ?2 WHERE id = ?1", params![id, to_addr_key])?;
+            super::threads::link(tx, super::threads::Mail::Sent(id))?;
             queue_in_batch(tx, id, &addr_key, to_addr_key, queued_at, due_if_first)
         })
     }
@@ -331,8 +332,8 @@ impl LocalStore {
                 }
                 tx.execute(
                     "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status,
-                       to_addr_key, copied_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,'sent',?8,?9)",
+                       to_addr_key, copied_at, in_reply_to)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,'sent',?8,?9,?10)",
                     params![
                         m.message_id,
                         m.addr_key,
@@ -342,10 +343,13 @@ impl LocalStore {
                         m.body.as_str(),
                         m.sent_at,
                         entry.to_addr_key,
-                        now
+                        now,
+                        m.in_reply_to
                     ],
                 )?;
-                restored.push(tx.last_insert_rowid());
+                let id = tx.last_insert_rowid();
+                super::threads::link(tx, super::threads::Mail::Sent(id))?;
+                restored.push(id);
             }
             let fate = super::deletions::settle_envelope(tx, &addr_key, server_id, now, due_if_first)?;
             Ok(EnvelopeInsert::Recorded { restored, fate })
@@ -458,9 +462,19 @@ impl LocalStore {
             }
             // A copy is only made of a delivered mail: it comes back as `sent`.
             tx.execute(
-                "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'sent')",
-                params![m.message_id, m.addr_key, m.from_addr, m.to_addr, m.subject, m.body.as_str(), m.sent_at],
+                "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status,
+                   in_reply_to)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'sent',?8)",
+                params![
+                    m.message_id,
+                    m.addr_key,
+                    m.from_addr,
+                    m.to_addr,
+                    m.subject,
+                    m.body.as_str(),
+                    m.sent_at,
+                    m.in_reply_to
+                ],
             )?;
             Ok(CopyInsert::New(tx.last_insert_rowid()))
         })

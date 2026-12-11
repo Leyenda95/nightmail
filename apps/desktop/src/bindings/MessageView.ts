@@ -27,4 +27,8 @@ senderChecking: boolean,
  * Only with `e2e`, not `sender_verified` and not `sender_checking`: why the sender did not check out. `null`
  * there is a message stored by an older version, whose reason was not kept: treat it as not authentic.
  */
-senderProblem: SenderProblemView | null, };
+senderProblem: SenderProblemView | null, 
+/**
+ * Its conversation: the messages with the same one go together (one address of ours, one correspondent).
+ */
+threadId: number, };

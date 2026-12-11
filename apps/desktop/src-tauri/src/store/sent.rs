@@ -72,6 +72,8 @@ pub struct NewSentMessage {
     /// Unix seconds UTC: the date written in the mail, the sending address's server time when it was first sent
     /// (never the local clock, README §4.3). A retry sends the same date again.
     pub sent_at: i64,
+    /// The `messageId` of the mail it answers (e2e `0x04`), signed into the mail: a retry and the copy repeat it.
+    pub in_reply_to: Option<[u8; SENT_MESSAGE_ID_LENGTH]>,
 }
 
 opaque_debug!(NewSentMessage { sent_at });
@@ -103,6 +105,7 @@ pub struct SentSummary {
     pub subject: String,
     pub sent_at: i64,
     pub state: SentState,
+    pub in_reply_to: Option<[u8; SENT_MESSAGE_ID_LENGTH]>,
 }
 
 opaque_debug!(SentSummary { id, sent_at, state });
@@ -127,7 +130,8 @@ opaque_debug!(SentFilter { limit, offset });
 
 const VISIBLE: &str = visible!();
 
-const SUMMARY_COLUMNS: &str = "id, message_id, addr_key, from_addr, to_addr, subject, sent_at, status, failure";
+const SUMMARY_COLUMNS: &str =
+    "id, message_id, addr_key, from_addr, to_addr, subject, sent_at, status, failure, in_reply_to";
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<SentSummary> {
     let state = match (row.get::<_, SentStatus>(7)?, row.get::<_, Option<SendFailure>>(8)?) {
@@ -145,6 +149,7 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<SentSummary> {
         subject: row.get(5)?,
         sent_at: row.get(6)?,
         state,
+        in_reply_to: row.get(9)?,
     })
 }
 
@@ -152,7 +157,7 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<SentMessage> {
     Ok(SentMessage {
         summary: map_summary(row)?,
         // The `String` moves into the buffer without another copy.
-        body: Zeroizing::new(row.get(9)?),
+        body: Zeroizing::new(row.get(10)?),
     })
 }
 
@@ -172,6 +177,12 @@ impl LocalStore {
     /// id (whatever its state now); the same Message-ID with other content is `Conflict`. Limits: `OutOfRange`. The
     /// sending address must exist and not be abandoned: `NotFound` otherwise.
     pub fn insert_sent(&self, m: &NewSentMessage) -> Result<SentInsert> {
+        self.insert_sent_to(m, None)
+    }
+
+    /// [`Self::insert_sent`] with the recipient's `addrKey` already known (`to_addr_key`), so the message joins its
+    /// conversation right away (`store::threads`), before it goes out.
+    pub fn insert_sent_to(&self, m: &NewSentMessage, to_addr_key: Option<&Bytes32>) -> Result<SentInsert> {
         check_limits(m)?;
         self.write(|tx| {
             let sender = "SELECT 1 FROM addresses WHERE addr_key = ?1 AND abandoned_at IS NULL";
@@ -179,18 +190,32 @@ impl LocalStore {
                 return Err(StoreError::NotFound);
             }
             let rows = tx.execute(
-                "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'queued') ON CONFLICT(message_id) DO NOTHING",
-                params![m.message_id, m.addr_key, m.from_addr, m.to_addr, m.subject, m.body.as_str(), m.sent_at],
+                "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status,
+                   in_reply_to, to_addr_key)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9) ON CONFLICT(message_id) DO NOTHING",
+                params![
+                    m.message_id,
+                    m.addr_key,
+                    m.from_addr,
+                    m.to_addr,
+                    m.subject,
+                    m.body.as_str(),
+                    m.sent_at,
+                    m.in_reply_to,
+                    to_addr_key
+                ],
             )?;
             if rows == 1 {
-                return Ok(SentInsert::New(tx.last_insert_rowid()));
+                let id = tx.last_insert_rowid();
+                super::threads::link(tx, super::threads::Mail::Sent(id))?;
+                return Ok(SentInsert::New(id));
             }
             // Compared in SQL, so the stored body is never copied out.
             let same = "SELECT id FROM sent_messages WHERE message_id = ?1 AND addr_key = ?2 AND from_addr = ?3
-                        AND to_addr = ?4 AND subject = ?5 AND body = ?6 AND sent_at = ?7";
+                        AND to_addr = ?4 AND subject = ?5 AND body = ?6 AND sent_at = ?7 AND in_reply_to IS ?8";
+            let body = m.body.as_str();
             let args =
-                params![m.message_id, m.addr_key, m.from_addr, m.to_addr, m.subject, m.body.as_str(), m.sent_at];
+                params![m.message_id, m.addr_key, m.from_addr, m.to_addr, m.subject, body, m.sent_at, m.in_reply_to];
             match super::first(tx, same, args, |r| r.get(0))? {
                 Some(id) => Ok(SentInsert::Existing(id)),
                 None => Err(StoreError::Conflict),
@@ -222,6 +247,14 @@ impl LocalStore {
         self.query_opt(&sql, [id], map_message)
     }
 
+    /// The sent messages of conversation `thread_id` (`store::threads`), oldest first.
+    pub fn sent_in_thread(&self, thread_id: i64) -> Result<Vec<SentSummary>> {
+        let sql = format!(
+            "SELECT {SUMMARY_COLUMNS} FROM sent_messages WHERE thread_id = ?1 AND {VISIBLE} ORDER BY sent_at, id"
+        );
+        self.query_all(&sql, [thread_id], map_summary)
+    }
+
     /// The id of the message with that Message-ID, if it is visible.
     pub fn find_sent(&self, message_id: &[u8; SENT_MESSAGE_ID_LENGTH]) -> Result<Option<i64>> {
         let sql = format!("SELECT id FROM sent_messages WHERE message_id = ?1 AND {VISIBLE}");
@@ -240,6 +273,7 @@ impl LocalStore {
         self.write(|tx| {
             set_state(tx, id, SentState::Sent)?;
             tx.execute("UPDATE sent_messages SET to_addr_key = ?2 WHERE id = ?1", params![id, to_addr_key])?;
+            super::threads::link(tx, super::threads::Mail::Sent(id))?;
             tx.execute(
                 "INSERT INTO sent_copies (sent_id, to_addr_key, queued_at, due_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(sent_id) DO NOTHING",

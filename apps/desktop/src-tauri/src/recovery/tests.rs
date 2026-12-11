@@ -204,6 +204,7 @@ async fn sent_messages_are_not_restored_and_survive_a_restore_on_the_same_profil
         subject: "hola".into(),
         body: zeroize::Zeroizing::new("cuerpo".into()),
         sent_at: 10,
+        in_reply_to: None,
     };
     let id = a.store.insert_sent(&sent).unwrap().id();
     a.store.set_sent_state(id, SentState::Sent).unwrap();

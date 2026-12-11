@@ -20,7 +20,7 @@ import { showSentDrawing } from '../dibujos.ts';
 import { errorParts } from '../errors.ts';
 import { mailDomain } from '../format.ts';
 import { t } from '../i18n/index.ts';
-import { emptyState, headingFor, inAddress, isCapped, unreadCounts, type Unread } from '../inbox.ts';
+import { conversations, emptyState, headingFor, inAddress, isCapped, unreadCounts, type Unread } from '../inbox.ts';
 import { isArrival, nextArrivals, NO_ARRIVALS } from '../motion.ts';
 import { useMailNotice } from '../newMail.ts';
 import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocusSelectors, openHere, panes, quietSwap, START, type List, type SwapState, type Nav, type NavAction, type View } from '../nav.ts';
@@ -94,9 +94,10 @@ interface InboxViewProps {
   arrived: number;
 }
 
-/** The messages of the chosen address (all without a filter), and reports with `onLoaded` how the list ends up. */
+/** The conversations of the chosen address (all without a filter), one row each, and reports with `onLoaded` how the
+ *  list ends up. */
 function useShown(messages: MessageView[] | null, addrKey: string | null, onLoaded: (ids: number[]) => void) {
-  const shown = useMemo(() => (messages === null ? null : inAddress(messages, addrKey)), [messages, addrKey]);
+  const shown = useMemo(() => (messages === null ? null : conversations(inAddress(messages, addrKey))), [messages, addrKey]);
   useEffect(() => {
     if (shown) onLoaded(shown.map((m) => m.id));
   }, [shown, onLoaded]);
@@ -269,7 +270,8 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
   const onReply = (seed: ReplySeed) => {
     // "Para" carries the domain fixed at its end: the reply opens with only the sender's name in it.
     const to = toFieldText(seed.to, mailDomain(addresses ?? []));
-    const next = fresh({ fromKey: pickFrom(addresses ?? [], seed.addrKey), to, subject: seed.subject, body: '' }, true);
+    const fromKey = pickFrom(addresses ?? [], seed.addrKey);
+    const next = fresh({ fromKey, to, subject: seed.subject, body: '', replyTo: seed.replyTo }, true);
     if (written) setWaiting(next);
     else show(next);
   };

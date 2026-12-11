@@ -94,6 +94,22 @@ pub struct SentView {
     pub retry_at: Option<i64>,
 }
 
+/// A conversation (`get_thread`): its received messages (deleted ones left out) and the ones we sent, each oldest
+/// first. The app puts them in one line by time.
+#[derive(Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub struct ThreadView {
+    pub received: Vec<crate::app::views::MessageView>,
+    pub sent: Vec<SentView>,
+}
+
+impl std::fmt::Debug for ThreadView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ThreadView {{ received: {}, sent: {} }}", self.received.len(), self.sent.len())
+    }
+}
+
 impl SentView {
     fn new(summary: &SentSummary, retry_at: Option<i64>) -> Self {
         let (status, failure) = match summary.state {
@@ -202,13 +218,15 @@ impl SendContext for Session {
 impl Session {
     /// Sends a mail from our address `from_addr_key` (hex) to the NightMail address in `to_text`, and returns it as
     /// stored (`sent`, or `failed` with the reason). Errors only when nothing was stored or sent. Its progress
-    /// (checking a recipient created a moment ago) goes out with the operation id `op`.
+    /// (checking a recipient created a moment ago) goes out with the operation id `op`. `reply_to`: the received
+    /// message it answers (its id), signed into the mail when it is end-to-end mail of that same address and sender.
     pub async fn send_mail(
         &self,
         from_addr_key: String,
         to_text: String,
         subject: String,
         body: Secret,
+        reply_to: Option<i64>,
         op: u64,
     ) -> Result<SentView> {
         let from = addr_key(&from_addr_key)?;
@@ -222,7 +240,7 @@ impl Session {
             return Err(SendError::MessageTooLarge.into());
         }
         let _op = self.enter("send_mail")?;
-        let id = tracked(op, self.outbox.send(self, &from, &to_text, &subject, body.0)).await?;
+        let id = tracked(op, self.outbox.send(self, &from, &to_text, &subject, body.0, reply_to)).await?;
         self.sent_view(id).await
     }
 
@@ -246,6 +264,23 @@ impl Session {
         let key = addr_key_hex.as_deref().map(addr_key).transpose()?;
         let _op = self.enter("count_sent")?;
         Ok(self.store.with(move |s| s.count_sent(key.as_ref())).await?)
+    }
+
+    /// The conversation of our received message `id`: its received messages and the ones we sent in it.
+    pub async fn get_thread(&self, id: i64) -> Result<ThreadView> {
+        let _op = self.enter("get_thread")?;
+        let (received, sent) = self
+            .store
+            .with(move |s| {
+                let Some((thread, received)) = s.messages_in_thread_of(id)? else { return Ok(None) };
+                Ok(Some((received, s.sent_in_thread(thread)?)))
+            })
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        Ok(ThreadView {
+            received: received.iter().map(crate::app::views::MessageView::from).collect(),
+            sent: sent.iter().map(|summary| SentView::new(summary, self.outbox.retry_at(summary.id))).collect(),
+        })
     }
 
     pub async fn get_sent(&self, id: i64) -> Result<SentDetail> {
@@ -281,6 +316,7 @@ mod tests {
             subject: "Hola".into(),
             sent_at: 1_900_000_000,
             state,
+            in_reply_to: None,
         }
     }
 

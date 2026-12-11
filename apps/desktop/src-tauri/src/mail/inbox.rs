@@ -191,6 +191,7 @@ fn store_mail(
         sender_message_id: mail.message_id,
         sender_date: mail.date,
         sender_problem: mail.sender_problem,
+        in_reply_to: mail.in_reply_to,
     };
     let inserted = match check {
         Some(check) => store.insert_e2e_checking(&message, &meta, check),

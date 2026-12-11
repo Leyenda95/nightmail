@@ -1,0 +1,34 @@
+# Writes SHA256SUMS.txt for the files published with a GitHub release (the exe and, if it is there, the kit zip), so
+# whoever downloads them can check them (README, «Check a download»). Upload SHA256SUMS.txt with the other files.
+#
+#   powershell -ExecutionPolicy Bypass -File tools\dev\release-sums.ps1 [-Dir <release folder>]
+#
+# -Dir defaults to ..\nightmail-release\v<version>-alpha next to this checkout (version from tauri.conf.json).
+# Hashes every file directly in the folder except SHA256SUMS.txt itself and *.log, in sha256sum -c format
+# (lowercase hash, two spaces, file name), sorted by name. Prints the result.
+param(
+    [string]$Dir = ''
+)
+$ErrorActionPreference = 'Stop'
+
+$Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+if (-not $Dir) {
+    $Version = (Get-Content -Raw (Join-Path $Repo 'apps\desktop\src-tauri\tauri.conf.json') | ConvertFrom-Json).version
+    $Dir = Join-Path (Split-Path $Repo -Parent) "nightmail-release\v$Version-alpha"
+}
+if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { Write-Host "ERROR: no folder $Dir"; exit 1 }
+$Dir = (Resolve-Path -LiteralPath $Dir).Path
+
+$files = @(Get-ChildItem -LiteralPath $Dir -File |
+    Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Extension -ne '.log' } |
+    Sort-Object { $_.Name } -Culture ([Globalization.CultureInfo]::InvariantCulture))
+if ($files.Count -eq 0) { Write-Host "ERROR: no files to hash in $Dir"; exit 1 }
+
+$sums = $files | ForEach-Object {
+    "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+}
+# Plain ASCII with LF endings: sha256sum -c reads it on Linux, and the README's PowerShell check too.
+[System.IO.File]::WriteAllText((Join-Path $Dir 'SHA256SUMS.txt'), (($sums -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+Write-Host "$Dir\SHA256SUMS.txt:"
+$sums | ForEach-Object { Write-Host "  $_" }

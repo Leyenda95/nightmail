@@ -67,6 +67,36 @@ export function archiveHeading(count: number | null): ListHeading {
 /** The empty archive, in the place of the rows. */
 export const archiveEmptyText = (): string => t().mail.inbox.archiveEmpty;
 
+/** A row of the list: a conversation, shown by its newest message, with how many of its messages are in this list
+ *  (`count`) and which (`members`, newest first). It counts as unread if any of them is. */
+export type ConversationRow = MessageView & { count: number; members: number[] };
+
+/** One row per conversation (`threadId`: one address of ours, one correspondent), in the order of the list (newest
+ *  first): each takes the place of its newest message. */
+export function conversations(messages: readonly MessageView[]): ConversationRow[] {
+  const rows = new Map<number, ConversationRow>();
+  const order: ConversationRow[] = [];
+  for (const m of messages) {
+    const row = rows.get(m.threadId);
+    if (row) {
+      row.count += 1;
+      row.members.push(m.id);
+      if (!m.isRead) row.isRead = false;
+      continue;
+    }
+    const first: ConversationRow = { ...m, count: 1, members: [m.id] };
+    rows.set(m.threadId, first);
+    order.push(first);
+  }
+  return order;
+}
+
+/** The messages behind the rows `ids` (all of each conversation in the list), for an action on the rows. */
+export function membersOf(rows: readonly ConversationRow[], ids: readonly number[]): number[] {
+  const wanted = new Set(ids);
+  return rows.filter((r) => wanted.has(r.id)).flatMap((r) => r.members);
+}
+
 /** "-> address that received it" of a row, as named in the sidebar. If it belongs to none known, nothing. */
 export function recipientText(addrKey: string, addresses: readonly AddressView[]): string | null {
   const a = addresses.find((x) => x.addrKey === addrKey);

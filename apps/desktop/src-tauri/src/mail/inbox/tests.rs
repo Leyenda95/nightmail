@@ -99,6 +99,7 @@ impl TestSender {
             date: 1_794_873_600,
             sender: Party { addr_key: self.addr_key, address: &self.address },
             recipient: Party { addr_key: to.0, address: to.1 },
+            in_reply_to: None,
             subject,
             body,
         };
@@ -116,6 +117,7 @@ fn received(subject: &str, body: &str, verified: bool) -> ReceivedMail {
         sender: Address { addr_key: [2; 32], address: "nube.verde.k7m2q9xa4b3c@nightmail.local".into() },
         sender_problem: (!verified).then_some(SenderProblem::BadSignature),
         recipient: Address { addr_key: ME_KEY, address: ME.into() },
+        in_reply_to: None,
         subject: Zeroizing::new(subject.into()),
         body: Zeroizing::new(body.into()),
     }
@@ -379,6 +381,7 @@ fn a_mail_that_no_longer_decodes_when_checked_again_ends_undecodable() {
         sender_message_id: [7; 16],
         sender_date: 99,
         sender_problem: Some(SenderProblem::SenderNotFound),
+        in_reply_to: None,
     };
     let check = NewSenderCheck { plaintext: &damaged, next_at: 7210 };
     let Ok(E2eInsert::Stored { id, .. }) = store.insert_e2e_checking(&message, &meta, check) else { panic!("not stored") };

@@ -93,6 +93,7 @@ fn main() {
         "set_flags",
         "set_flags_many",
         "send_mail",
+        "get_thread",
         "retry_sent",
         "list_sent",
         "get_sent",

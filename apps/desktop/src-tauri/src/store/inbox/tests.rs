@@ -59,7 +59,13 @@ fn message(addr: u8, server_id: &str, subject: &str) -> NewMessage {
 /// Mail `id` from sender `sender`.
 fn meta(sender: u8, id: u8, verified: bool) -> E2eMeta {
     let sender_problem = (!verified).then_some(NOT_FOUND);
-    E2eMeta { sender_addr_key: [sender; 32], sender_message_id: [id; 16], sender_date: 99, sender_problem }
+    E2eMeta {
+        sender_addr_key: [sender; 32],
+        sender_message_id: [id; 16],
+        sender_date: 99,
+        sender_problem,
+        in_reply_to: None,
+    }
 }
 
 fn listed(store: &LocalStore) -> Vec<(String, bool, bool)> {
@@ -388,16 +394,15 @@ fn v3_database_with_data(dir: &TempDir) -> i64 {
     s.insert_message(&message(3, "m3", "oculto")).unwrap();
     s.mark_skipped(&[1; 32], "bad", SkipReason::Undecryptable, 9).unwrap();
     s.set_sync_cursor(&[1; 32], "4").unwrap();
-    let sent = NewSentMessage {
-        message_id: [9; 16],
-        addr_key: [1; 32],
-        from_addr: "a1@nightmail.local".into(),
-        to_addr: "destino@nightmail.local".into(),
-        subject: "enviado".into(),
-        body: Zeroizing::new("cuerpo enviado".into()),
-        sent_at: 50,
-    };
-    s.insert_sent(&sent).unwrap();
+    // By hand: `insert_sent` writes `in_reply_to`, a column a v3 database does not have (v13).
+    s.conn()
+        .execute(
+            "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status)
+             VALUES (?1, ?2, 'a1@nightmail.local', 'destino@nightmail.local', 'enviado', 'cuerpo enviado', 50,
+                     'queued')",
+            params![[9u8; 16], [1u8; 32]],
+        )
+        .unwrap();
     assert!(s.conn().prepare("SELECT e2e FROM messages").is_err(), "v3 has no e2e column");
     s.close().unwrap();
     read
@@ -514,4 +519,84 @@ fn a_profile_that_was_not_restored_stores_all_mail_unread() {
     let old = s.insert_message(&at(1, "old", 1)).unwrap().unwrap();
     let e2e = stored_id(s.insert_e2e_message(&at(1, "e", 1), &meta(9, 1, true)).unwrap());
     assert!(!is_read(&s, old) && !is_read(&s, e2e));
+}
+
+// ---------- v13: which mail a mail answers ----------
+
+fn in_reply_to_of(store: &LocalStore, id: i64) -> Option<[u8; 16]> {
+    store.conn().query_row("SELECT in_reply_to FROM messages WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_received_reply_keeps_the_id_it_answers_and_a_reply_to_it_may_name_it_from_the_same_address_only() {
+    let (_dir, store) = fresh();
+    let answer = E2eMeta { in_reply_to: Some([0x33; 16]), ..meta(9, 1, true) };
+    let E2eInsert::Stored { id, .. } = store.insert_e2e_message(&message(1, "r", "Re: Hola"), &answer).unwrap() else {
+        panic!("not stored");
+    };
+    assert_eq!(in_reply_to_of(&store, id), Some([0x33; 16]));
+    assert_eq!(store.reply_link(id, &[1; 32]).unwrap(), Some(([9; 32], [1; 16])));
+    assert_eq!(store.reply_link(id, &[2; 32]).unwrap(), None, "from another address of ours: nothing");
+    assert_eq!(store.reply_link(id + 1, &[1; 32]).unwrap(), None, "no such mail");
+    // SMTP mail is not end-to-end: nothing to name.
+    let smtp = store.insert_message(&message(1, "smtp", "Hola")).unwrap().unwrap();
+    assert_eq!(store.reply_link(smtp, &[1; 32]).unwrap(), None);
+    // An abandoned address: hidden.
+    store.abandon_address(&[1; 32], 5).unwrap();
+    assert_eq!(store.reply_link(id, &[1; 32]).unwrap(), None);
+}
+
+#[test]
+fn only_end_to_end_mail_can_answer_and_a_sent_mail_is_the_same_only_with_the_same_answered_id() {
+    let (_dir, store) = fresh();
+    let smtp = store.insert_message(&message(1, "smtp", "Hola")).unwrap().unwrap();
+    let set = store.conn().execute("UPDATE messages SET in_reply_to = ?2 WHERE id = ?1", params![smtp, [1u8; 16]]);
+    assert!(set.is_err(), "the CHECK refuses it");
+    let sent = NewSentMessage {
+        message_id: [5; 16],
+        addr_key: [1; 32],
+        from_addr: "a1@nightmail.local".into(),
+        to_addr: "b@nightmail.local".into(),
+        subject: "Re: Hola".into(),
+        body: Zeroizing::new("cuerpo".into()),
+        sent_at: 10,
+        in_reply_to: Some([0x44; 16]),
+    };
+    let id = store.insert_sent(&sent).unwrap().id();
+    assert_eq!(store.get_sent(id).unwrap().unwrap().summary.in_reply_to, Some([0x44; 16]));
+    assert_eq!(store.insert_sent(&sent).unwrap(), crate::store::SentInsert::Existing(id));
+    let other = NewSentMessage { in_reply_to: None, ..sent.clone() };
+    assert_eq!(store.insert_sent(&other).err(), Some(StoreError::Conflict));
+}
+
+#[test]
+fn migration_v13_keeps_mail_and_leaves_it_answering_nothing() {
+    let dir = TempDir::new().unwrap();
+    {
+        let s = LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..12]).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 12);
+        s.insert_address(&address(1)).unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status)
+                 VALUES (?1, ?2, 'a1@x', 'b@x', 's', 'cuerpo', 10, 'sent')",
+                params![[1u8; 16], [1u8; 32]],
+            )
+            .unwrap();
+        // As a v12 app wrote it, without `in_reply_to`.
+        s.conn()
+            .execute(
+                "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, e2e, sender_verified,
+                   sender_addr_key, sender_message_id, sender_date)
+                 VALUES (?1, 'r', 1, 4096, x'6869', 1, 1, ?2, ?3, 99)",
+                params![[1u8; 32], [9u8; 32], [1u8; 16]],
+            )
+            .unwrap();
+    }
+    let s = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 13);
+    let sent = s.list_sent(&Default::default()).unwrap();
+    assert_eq!(sent.iter().map(|m| m.in_reply_to).collect::<Vec<_>>(), [None]);
+    let id: i64 = s.conn().query_row("SELECT id FROM messages", [], |r| r.get(0)).unwrap();
+    assert_eq!(in_reply_to_of(&s, id), None);
 }

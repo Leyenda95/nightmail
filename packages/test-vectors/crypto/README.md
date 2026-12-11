@@ -406,7 +406,7 @@ The following are outside its reach, and are accepted in the MVP:
 
 ---
 
-## 4. End-to-end mail between NightMail addresses (`nightmail:e2e`, version 1)
+## 4. End-to-end mail between NightMail addresses (`nightmail:e2e`, version `0x04`; `0x01` still read)
 
 The sending app **signs** the mail with the Ed25519 key of the sending address (the `auth` key of §2, with a different signature domain). It then **seals the whole mail, signature included**, with the envelope of §1, to the recipient's `encPk`. The server only sees one more envelope: same header, same buckets. Anyone can encrypt to a public `encPk`, the server too. So the only proof of who wrote the mail is the signature inside.
 
@@ -427,19 +427,20 @@ What goes inside the envelope is `payload ‖ signature`:
 | Order | Field | Bytes |
 |---|---|---|
 | 1 | magic | `"nightmail:e2e"`, 13 ASCII bytes |
-| 2 | version | 1 byte, currently `0x01` |
+| 2 | version | 1 byte, `0x04` (written); `0x01` is still read (below) |
 | 3 | `messageId` | 16 random bytes |
 | 4 | date | `u64be`, Unix seconds |
 | 5 | sender `addrKey` | 32 bytes |
 | 6 | sender address | `u8(length)` ‖ ASCII |
 | 7 | recipient `addrKey` | 32 bytes |
 | 8 | recipient address | `u8(length)` ‖ ASCII |
-| 9 | subject | `u16be(length)` ‖ UTF-8 |
-| 10 | body | `u32be(length)` ‖ UTF-8 |
-| 11 | signature | 64 bytes |
+| 9 | `inReplyTo` | 16 bytes: the `messageId` of the mail this one answers; all zeros: it answers none |
+| 10 | subject | `u16be(length)` ‖ UTF-8 |
+| 11 | body | `u32be(length)` ‖ UTF-8 |
+| 12 | signature | 64 bytes |
 
 ```
-payload   = fields 1 to 10
+payload   = fields 1 to 11
 signature = Ed25519(auth seed of the sending address, "nightmail:mail-sig:v1" (21 ASCII bytes) ‖ payload)
 envelope  = §1.4 envelope (payload ‖ signature), to the recipient's encPk
 ```
@@ -448,6 +449,8 @@ envelope  = §1.4 envelope (payload ‖ signature), to the recipient's encPk
 - **Everything is encrypted**, signature included. The server sees neither the subject nor who signs.
 - **Separate signature domain.** The signed messages of §2 start with `nightmail:mailbox-api:v1`, and these start with `nightmail:mail-sig:v1`. They differ at byte offset 14 (the 15th byte). So a request signature is never valid as a mail signature, nor the other way round, even with the same key. The magic (`nightmail:e2e`) is another string: it marks the content, not the signature.
 - Pure Ed25519 (RFC 8032, deterministic), over the whole message, without prehash.
+- **Version `0x01`** (the first one, written up to app 0.4.0) is the same without field 9. Readers take both; writers write only `0x04`. An app that knows only `0x01` sets a `0x04` mail aside as unreadable (§4.6). `0x02` and `0x03` are the sent copy and batch (§4.7, §4.8), never a mail.
+- **`inReplyTo`** is a fixed 16 bytes, so a reply is exactly as long as any other mail with the same text. It is what lets the reader group a conversation in the app. The sender only puts the id of a mail received at, or sent from, **the same address** it sends from: an id of another address of its own would tell the recipient both addresses belong together. The reader follows it only within the same address and correspondent. It is signed like everything else, but it is the sender's word: it proves nothing about the answered mail.
 - Variable-length fields carry their length in front, and the signature is exactly the final 64 bytes. So two different mails never give the same bytes. `encodingExample` in the JSON breaks down the first vector field by field.
 
 ### 4.2 Field rules
@@ -455,11 +458,12 @@ envelope  = §1.4 envelope (payload ‖ signature), to the recipient's encPk
 | Field | Rule |
 |---|---|
 | `messageId` | exactly 16 bytes |
+| `inReplyTo` | exactly 16 bytes, none or an id that is not all zeros (all zeros is "none" on the wire: the writer refuses it as an id) |
 | date | Unix seconds, integer from 0 to **253402300799** (9999-12-31 23:59:59 UTC). A later date cannot be shown as a normal calendar date |
 | address | `local@domain` in lowercase ASCII: local part of 1–64 characters from `a-z 0-9 . _ -`, one `@`, and a domain of 1–190 characters from `a-z 0-9 . -` (255 bytes at most). It is the form `normalizeName` gives, so two addresses are compared byte for byte |
 | subject | valid UTF-8 of 0–1024 bytes, a single line: no C0 controls (`0x00`–`0x1f`, line breaks and tab included), no DEL (`0x7f`), no line or paragraph separators (U+2028, U+2029), and no **deceptive characters** (below) |
 | body | valid UTF-8, with no limit of its own. Of the C0 controls only tab (`0x09`), line feed (`0x0a`) and carriage return (`0x0d`) are allowed: no NUL, no ESC, none of the rest. No DEL and no **deceptive characters**, except one U+FEFF as the first character (below) |
-| total | payload + signature ≤ **26214400 bytes (25 MiB, the same limit as SMTP)**. The fixed part is 174 bytes (`constants.fixedLength`). If the total is exceeded, the field at fault is the body |
+| total | payload + signature ≤ **26214400 bytes (25 MiB, the same limit as SMTP)**. The fixed part is 190 bytes for `0x04` (`constants.fixedLength`; 174 for `0x01`). If the total is exceeded, the field at fault is the body |
 
 **Deceptive characters** (`constants.deceptiveCharacters`) change what is shown without being visible themselves. They are not allowed in the subject or in the body:
 
@@ -501,7 +505,7 @@ Applying the rules:
 2. **Decode**, in this order:
    - the 25 MiB limit, before anything else;
    - the magic;
-   - version `0x01` (any other is not read);
+   - version `0x04` or `0x01` (any other is not read); `inReplyTo` only for `0x04`, all zeros read as none;
    - each field, with its length and its rules;
    - the signature takes exactly what is left (64 bytes, not one more or one less).
 
@@ -529,14 +533,14 @@ Applying the rules:
       - Older OpenSSL (3.5.4 tested) does not reject a low-order `R`. A key holder can build a signature with `R` = identity that it accepts. Newer OpenSSL (3.5.9 tested) rejects it. The TypeScript version adds that check to give the same verdict as Rust.
       - Both check **without the cofactor** (`S·B = R + k·A`). Take a key with a small-order component (`A = a·B + T`, `T` of order 8; it is usable because it is not low order). A signature by its owner is valid only if 8 divides `k`, the same on both sides (vectors `mixedOrderKey`).
       - A verifier **with** the cofactor would accept all of them. Another implementation must verify without it to give the same verdict.
-4. **Result**: `messageId`, date, sender (`addrKey` and text) with **sender verified: yes/no**, recipient, subject and body. As "From", only the verified address may be shown as genuine, never unverified text from the mail.
+4. **Result**: `messageId`, date, sender (`addrKey` and text) with **sender verified: yes/no**, recipient, `inReplyTo` (none for `0x01`), subject and body. As "From", only the verified address may be shown as genuine, never unverified text from the mail.
    - **The date is unverified data**, even when the sender is verified. The signature only says the sender wrote that number. The interface **shows and sorts by arrival time** (the download time, or the one the server stores), never by the mail date. If it shows the mail date, it is as secondary information.
 
 The receiver keeps a single mail per (sender `addrKey`, `messageId`): the server may deliver a copy again.
 
 ### 4.5 What is in `e2e-mail.json`
 
-- `constants`: magic, version, signature domain, lengths, limits and `deceptiveCharacters` (`[first, last]` ranges from 4.2). Both sides check their subject and body rules against this list, code point by code point.
+- `constants`: magic, version (`0x04`) and `version1` (`0x01`), signature domain, lengths, limits and `deceptiveCharacters` (`[first, last]` ranges from 4.2). Both sides check their subject and body rules against this list, code point by code point.
 - `sender` (`authSecretKey`, `authPublicKey`, `addrKey`, `address`) and `recipient` (`encSecretKey`, `encPublicKey`, `addrKey`, `address`).
 - `directory[]`: what the chain would say (`addrKey`, `address`, `authPublicKey`). It holds:
   - the sender;
@@ -549,7 +553,9 @@ The receiver keeps a single mail per (sender `addrKey`, `messageId`): the server
 - `encodingExample`: the first vector, field by field (with its length prefix).
 - `valid[]`: `mail` → `payload` (or only `payloadSha256` and `payloadLength`), `signature` and, with `ephemeralSecretKey` and `nonce`, the envelope (in full in `envelope` except for the large one; `envelopeLength` and `envelopeSha256` always).
   - A large body is given as `bodyPattern` + `bodyLength`: **byte `i` is `a` + `i mod 26`**.
-  - The vectors cover: empty subject and body; accents, emoji and mixed line breaks; a body starting with U+FEFF; U+200D in an emoji and U+200C in Persian (allowed) with a lone CR in the body; the longest subject (1024 bytes: 512 × `ñ`); the longest addresses; date 0; the maximum date (253402300799); and the largest mail (exactly 25 MiB).
+  - Each `mail` has `inReplyTo` (hex, or `null` for none).
+  - The vectors cover: two replies (`inReplyTo` set, one an id of all `ff` but its last byte); empty subject and body; accents, emoji and mixed line breaks; a body starting with U+FEFF; U+200D in an emoji and U+200C in Persian (allowed) with a lone CR in the body; the longest subject (1024 bytes: 512 × `ñ`); the longest addresses; date 0; the maximum date (253402300799); and the largest mail (exactly 25 MiB).
+- `version1[]`: `plaintext` of version `0x01` mails (no `inReplyTo`) and the `mail` they open to, sender verified, `inReplyTo` none: a typical mail, empty subject and body, the longest addresses (opened at their own recipient).
 - `unverified[]`: `plaintext` that decodes but gives **sender verified = no**, and the `mail` it must return. Cases:
   - altered signature (in `R` and in `S`);
   - subject changed after signing;
@@ -570,7 +576,7 @@ The receiver keeps a single mail per (sender `addrKey`, `messageId`): the server
 - `mixedOrderKey[]`: mails from the address with the mixed-component key, with `plaintext`, `mail` and the expected `senderVerified`. One has `k` a multiple of 8 (**yes**) and another does not (**no**; with the cofactor it would be accepted). The generator checks that OpenSSL gives the same verdict.
 - `openFailures[]`: `plaintext` that must give the error:
   - empty, magic only, another magic;
-  - versions `0x02` and `0x00`;
+  - versions `0x02`, `0x05` and `0x00`; `0x01` with an `inReplyTo` field; `0x04` without it;
   - truncated (without the last byte, without signature, cut inside the body);
   - one byte too many;
   - lengths that run past the end of the text;
@@ -583,11 +589,12 @@ The receiver keeps a single mail per (sender `addrKey`, `messageId`): the server
 
   Entries marked `signed` carry a valid signature: they are rejected for their format, not for the signature.
 - `openFailureOversized`: a well-formed, signed mail of 25 MiB + 1 byte. It is not stored in full. Rebuild it with `bodyPattern` and `bodyLength`, and compare it with `plaintextSha256`.
-- `encodeFailures[]`: `mail` + `field`: mails that must not be buildable, and the field that prevents it. They include one example of each group of deceptive characters in the subject and in the body, and the C0 controls of the body (ESC, BEL, vertical tab, form feed). Some of them (a 15-byte identifier, a negative date or one with decimals, a 31-byte `addrKey`) only make sense for an untyped implementation.
+- `encodeFailures[]`: `mail` + `field`: mails that must not be buildable, and the field that prevents it (among them an `inReplyTo` of all zeros, and of 15 and 17 bytes). They include one example of each group of deceptive characters in the subject and in the body, and the C0 controls of the body (ESC, BEL, vertical tab, form feed). Some of them (a 15-byte identifier, a negative date or one with decimals, a 31-byte `addrKey`) only make sense for an untyped implementation.
 
 The Rust core must:
 
 - reproduce `payload`, `signature` and the envelope of each `valid` entry (sealing with the given ephemeral key and nonce), open them and verify the sender;
+- open each `version1` entry with the sender verified and no `inReplyTo`;
 - give sender not verified for `unverified`, and the stored verdict for `mixedOrderKey`, with the expected `mail`;
 - reject `openFailures` and `openFailureOversized`;
 - refuse to build `encodeFailures`, for that same field.
@@ -606,6 +613,7 @@ Since both sides produce exactly the same bytes, what one side seals the other o
   - So the verification result must be stored on receipt and not recomputed on display. The domain change must happen before there is real mail between NightMail addresses.
   - Accepting both domains for a while would require changing the resolver and the recipient comparison. This is not done today.
 - The verification is only as good as the function of 4.4. If the indexer lies about the `authPk`, the verified sender lies too.
+- **Moving from `0x01` to `0x04`**: an app that reads only `0x01` (0.4.0 and older) takes a `0x04` mail, a copy holding one, or a batch entry holding one, for an unknown version: it sets the mail aside as unreadable, the copy as invalid, and the batch as opaque (never repacked nor deleted). Nothing is lost, but it cannot be read until the app is updated. Accepted for the alpha.
 - A mail arriving over SMTP can start with the magic on purpose. Without the sender's key it cannot come out verified. But the reader has to decide what to do with a mail that starts with the magic and does not decode (for example, not show it as e2e).
 
 ### 4.7 Sent copy (version `0x02`)
@@ -633,7 +641,8 @@ What is in `sent-copy.json`:
 
 - `constants`: magic, mark (`0x02`), signature domain, overhead and maximum length.
 - `sender`: the sending address's `auth` and `enc` keys, `addrKey` and address.
-- `valid[]`: `me`, `mail`, the copy `plaintext` (or only `plaintextSha256` and `plaintextLength` for the largest, rebuilt as in §4.5) and, with `ephemeralSecretKey` and `nonce`, the envelope. Cases: a typical mail, empty subject and body, accents and emoji, the longest addresses, and the largest mail (25 MiB).
+- `valid[]`: `me`, `mail`, the copy `plaintext` (or only `plaintextSha256` and `plaintextLength` for the largest, rebuilt as in §4.5) and, with `ephemeralSecretKey` and `nonce`, the envelope. Cases: a typical mail, empty subject and body, accents and emoji, the longest addresses, the largest mail (25 MiB), and a reply (`inReplyTo`).
+- `version1[]`: `me`, `mail` and the `plaintext` of a copy holding a version `0x01` mail, as apps before `0x04` sent it: it is still taken.
 - `forged[]`: `me` + `plaintext` that must be refused as forged: altered copy or mail signature, a genuine copy opened at another address, another key, the mail domain or no domain for the copy signature, and a copy of another address's mail.
 - `invalid[]`: `plaintext` that must be refused as invalid: empty, magic only, magic and mark only, a plain mail, truncated, one byte too many, a mail without its signature, an inner version `0x03`, a copy inside the copy, and an inner subject with a line break.
 

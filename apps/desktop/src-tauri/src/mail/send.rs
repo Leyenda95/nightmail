@@ -201,7 +201,10 @@ fn build_error(error: MailBuildError, mail: &OutgoingMail<'_>) -> SendError {
                 .fold(FIXED_LENGTH, usize::saturating_add);
             if length > MAX_MAIL_LENGTH { SendError::MessageTooLarge } else { SendError::BodyInvalid }
         }
-        MailBuildError::Field(MailField::Date | MailField::MessageId) => SendError::ServerTimeUnavailable,
+        // Never from what the user wrote: the date and id come from the server time, the answered id from the store.
+        MailBuildError::Field(MailField::Date | MailField::MessageId | MailField::InReplyTo) => {
+            SendError::ServerTimeUnavailable
+        }
         MailBuildError::RecipientKey => SendError::RecipientUnusable,
     }
 }
@@ -346,14 +349,22 @@ impl Outbox {
         to: &str,
         subject: &str,
         body: Zeroizing<String>,
+        reply_to: Option<i64>,
     ) -> Result<i64> {
         let (sender, auth_seed) = self.sender(ctx, from).await?;
+        // The mail it answers, if it was received at this very address; a link that is gone is no reason not to send.
+        let from_key = *from;
+        let link = match reply_to {
+            Some(id) => self.store.with(move |s| s.reply_link(id, &from_key)).await.map_err(|_| OutboxError::Store)?,
+            None => None,
+        };
         let draft = OutgoingMail {
             message_id: [0; MESSAGE_ID_LENGTH],
             date: 0,
             sender: Party { addr_key: *from, address: &sender.display },
             // A stand-in until the recipient is known: the format checks it again with the real one.
             recipient: Party { addr_key: *from, address: &sender.display },
+            in_reply_to: None,
             subject,
             body: &body,
         };
@@ -362,11 +373,14 @@ impl Outbox {
         let recipient = ctx.resolve_recipient(to).await.map_err(SendError::from)?;
         let date = self.server_time(from, &auth_seed).await?;
         let message_id: [u8; MESSAGE_ID_LENGTH] = random_bytes();
+        // Only to the one who wrote it: an id of someone else's mail is not for this recipient to see.
+        let in_reply_to = link.filter(|(sender, _)| *sender == recipient.addr_key).map(|(_, id)| id);
         let mail = OutgoingMail {
             message_id,
             date,
             sender: Party { addr_key: *from, address: &sender.display },
             recipient: Party { addr_key: recipient.addr_key, address: &recipient.address },
+            in_reply_to,
             subject,
             body: &body,
         };
@@ -382,8 +396,10 @@ impl Outbox {
             subject: subject.to_owned(),
             body,
             sent_at: i64::try_from(date).map_err(|_| SendError::ServerTimeUnavailable)?,
+            in_reply_to,
         };
-        let id = match self.store.with(move |s| s.insert_sent(&new)).await {
+        let to_addr_key = recipient.addr_key;
+        let id = match self.store.with(move |s| s.insert_sent_to(&new, Some(&to_addr_key))).await {
             Ok(SentInsert::New(id)) => id,
             // The address was abandoned a moment ago.
             Err(StoreError::NotFound) => return Err(SendError::SenderUnavailable.into()),
@@ -686,6 +702,7 @@ fn sign_copy(sent: &SentMessage, copy: &PendingCopy, from: &SyncTarget) -> Optio
         date: u64::try_from(summary.sent_at).ok()?,
         sender: Party { addr_key: summary.addr_key, address: &summary.from_addr },
         recipient: Party { addr_key: copy.to_addr_key, address: &summary.to_addr },
+        in_reply_to: summary.in_reply_to,
         subject: &summary.subject,
         body: &sent.body,
     };
@@ -705,6 +722,7 @@ fn seal_again(
         date: u64::try_from(summary.sent_at).map_err(|_| SendFailure::Failed)?,
         sender: Party { addr_key: summary.addr_key, address: &summary.from_addr },
         recipient: Party { addr_key: recipient.addr_key, address: &recipient.address },
+        in_reply_to: summary.in_reply_to,
         subject: &summary.subject,
         body: &sent.body,
     };

@@ -63,6 +63,8 @@ pub struct MessageSummary {
     /// Only with `e2e` and not `sender_verified`: the registry did not have the sender yet, and it is still being
     /// looked up again (`store::inbox`, sender checks). The verdict is not final.
     pub sender_checking: bool,
+    /// Its conversation (`store::threads`, v13).
+    pub thread_id: i64,
 }
 
 opaque_debug!(MessageSummary {
@@ -131,7 +133,7 @@ const SET_FLAGS: &str = concat!(
 const SUMMARY_COLUMNS: &str = "id, addr_key, server_id, received_at, size_bucket, from_addr, subject, sent_at, \
                                preview, is_read, starred, archived, deleted, e2e, sender_verified, \
                                EXISTS(SELECT 1 FROM sender_checks c WHERE c.message_id = messages.id), \
-                               sender_problem";
+                               sender_problem, thread_id";
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
     Ok(MessageSummary {
@@ -155,13 +157,14 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         sender_checking: row.get(15)?,
         // A code this version does not know (written by a newer one) reads as unknown: not authentic.
         sender_problem: row.get::<_, Option<String>>(16)?.and_then(|code| SenderProblem::from_code(&code)),
+        thread_id: row.get(17)?,
     })
 }
 
 fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         summary: map_summary(row)?,
-        raw: row.get(17)?,
+        raw: row.get(18)?,
     })
 }
 
@@ -210,6 +213,18 @@ impl LocalStore {
             filter.offset
         ];
         self.query_all(&sql, args, map_summary)
+    }
+
+    /// The received messages of the conversation of our message `id`, oldest first, deleted ones left out. `None` if
+    /// `id` does not exist (or is hidden: an abandoned address, whose conversations are hidden whole).
+    pub fn messages_in_thread_of(&self, id: i64) -> Result<Option<(i64, Vec<MessageSummary>)>> {
+        let sql = format!("SELECT thread_id FROM messages WHERE id = ?1 AND {VISIBLE}");
+        let Some(thread) = self.query_opt(&sql, [id], |r| r.get::<_, i64>(0))? else { return Ok(None) };
+        let sql = format!(
+            "SELECT {SUMMARY_COLUMNS} FROM messages WHERE thread_id = ?1 AND deleted = 0 AND {VISIBLE}
+             ORDER BY received_at, id"
+        );
+        Ok(Some((thread, self.query_all(&sql, [thread], map_summary)?)))
     }
 
     /// A full message with its MIME. One belonging to an abandoned address does not exist ([`VISIBLE`]).

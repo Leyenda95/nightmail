@@ -18,7 +18,8 @@ import {
 } from '../src/request-auth.ts';
 import type { MailboxRequest } from '../src/request-auth.ts';
 import {
-  MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAX_MAIL_DATE, MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH,
+  MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAIL_VERSION_1, MAX_MAIL_DATE, MAX_MAIL_LENGTH,
+  MAX_SUBJECT_LENGTH,
   MESSAGE_ID_LENGTH, MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN,
   encodeMailPayload, sealMailDeterministic, sealSentCopyDeterministic, signMail, signSentCopy,
   MAX_SENT_BATCH_ENTRIES, MAX_SENT_BATCH_LENGTH, SENT_BATCH_ENTRY_OVERHEAD, SENT_BATCH_FORMAT, SENT_BATCH_MAIL,
@@ -566,9 +567,10 @@ const bodyLengthFor = (mail: OutgoingMail, total: number) => total - MAIL_FIXED_
 
 /** Mail as JSON; a large body goes as `bodyPattern` + `bodyLength`. */
 function mailJson(mail: OutgoingMail, patternBody = false) {
-  const { messageId, date, sender, recipient, subject, body } = mail;
+  const { messageId, date, sender, recipient, inReplyTo, subject, body } = mail;
   return {
-    messageId: toHex(messageId), date, sender: partyJson(sender), recipient: partyJson(recipient), subject,
+    messageId: toHex(messageId), date, sender: partyJson(sender), recipient: partyJson(recipient),
+    inReplyTo: inReplyTo == null ? null : toHex(inReplyTo), subject,
     ...(patternBody ? { bodyPattern: 'a + i mod 26', bodyLength: body.length } : { body }),
   };
 }
@@ -586,6 +588,7 @@ function payloadParts(mail: OutgoingMail) {
     senderAddress: address(mail.sender.address),
     recipientAddrKey: mail.recipient.addrKey,
     recipientAddress: address(mail.recipient.address),
+    inReplyTo: mail.inReplyTo ?? new Uint8Array(MESSAGE_ID_LENGTH),
     subject: concatBytes(uintBE(subject.length, 2), subject),
     body: concatBytes(uintBE(body.length, 4), body),
   };
@@ -596,6 +599,18 @@ type PayloadParts = ReturnType<typeof payloadParts>;
 const rawPayload = (change: Partial<PayloadParts>, mail = baseMail) =>
   concatBytes(...Object.values({ ...payloadParts(mail), ...change }));
 
+/** A version `0x01` payload: no `inReplyTo` field. Still read, no longer written. */
+function version1Payload(mail: OutgoingMail): Uint8Array {
+  const { inReplyTo: _, ...parts } = { ...payloadParts(mail), version: Uint8Array.of(MAIL_VERSION_1) };
+  return concatBytes(...Object.values(parts));
+}
+
+/** `payload ‖ signature` of a version `0x01` mail, signed as the sender's app did before `0x04`. */
+const signedVersion1 = (mail: OutgoingMail, secretKey = mailSender.authSecretKey) => {
+  const payload = version1Payload(mail);
+  return concatBytes(payload, signPayload(secretKey, payload));
+};
+
 const signPayload = (secretKey: Uint8Array, payload: Uint8Array, domain = MAIL_DOMAIN_BYTES) =>
   ed25519Sign(secretKey, concatBytes(domain, payload));
 
@@ -604,6 +619,9 @@ const signedRaw = (change: Partial<PayloadParts>, mail = baseMail) => {
   const payload = rawPayload(change, mail);
   return concatBytes(payload, signPayload(mailSender.authSecretKey, payload));
 };
+
+/** The id of the mail `baseMail` answers in the reply vectors. */
+const replyId = seed('mail:in-reply-to').subarray(0, MESSAGE_ID_LENGTH);
 
 const mailRandomness = (label: string) => ({
   ephemeralSecretKey: seed(`mail:eph:${label}`),
@@ -630,6 +648,11 @@ function mailValidVectors() {
     ['date 0', { ...baseMail, date: 0 }, mailSender.authSecretKey],
     ['largest date (9999-12-31 23:59:59 UTC)', { ...baseMail, date: MAX_MAIL_DATE }, mailSender.authSecretKey],
     ['largest mail (25 MiB in total)', largest, mailSender.authSecretKey],
+    ['answers another mail (inReplyTo)', { ...baseMail, subject: 'Re: Reunión del martes', inReplyTo: replyId },
+      mailSender.authSecretKey],
+    ['answers a mail whose id is all ones but its last byte', {
+      ...baseMail, inReplyTo: concatBytes(new Uint8Array(MESSAGE_ID_LENGTH - 1).fill(0xff), Uint8Array.of(0)),
+    }, mailSender.authSecretKey],
   ];
   return cases.map(([name, mail, authSecretKey]) => {
     const inline = mail !== largest;
@@ -731,7 +754,9 @@ function mailUnverifiedVectors() {
     copy[offset]! ^= 0x01;
     return copy;
   };
-  const subjectOffset = Object.values(payloadParts(baseMail)).slice(0, 8).reduce((n, part) => n + part.length, 0) + 2;
+  const beforeSubject = Object.entries(payloadParts(baseMail))
+    .filter(([field]) => field !== 'subject' && field !== 'body');
+  const subjectOffset = beforeSubject.reduce((n, [, part]) => n + part.length, 0) + 2;
   const signedAs = (mail: OutgoingMail, secretKey = mailSender.authSecretKey) => signMail(secretKey, mail);
   const withSignature = (sig: Uint8Array, mail = baseMail) => concatBytes(encodeMailPayload(mail), sig);
   const lowOrderMail = { ...baseMail, sender: partyOf(lowOrderSender) };
@@ -781,6 +806,20 @@ function mailUnverifiedVectors() {
   return cases.map(([name, plaintext, mail]) => ({ name, plaintext: toHex(plaintext), mail: mailJson(mail) }));
 }
 
+/** Version `0x01` mails (no `inReplyTo`), signed as before `0x04`: still opened, with the sender verified. */
+function mailVersion1Vectors() {
+  const cases: [string, OutgoingMail, Uint8Array][] = [
+    ['typical mail', baseMail, mailSender.authSecretKey],
+    ['empty subject and body', { ...baseMail, subject: '', body: '' }, mailSender.authSecretKey],
+    ['longest addresses (64 + 1 + 190 bytes)', {
+      ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
+    }, mailLongSender.authSecretKey],
+  ];
+  return cases.map(([name, mail, authSecretKey]) => ({
+    name, mail: mailJson(mail), plaintext: toHex(signedVersion1(mail, authSecretKey)),
+  }));
+}
+
 /** Mail from the mixed-order key (`mixedOrderSender`): the verdict depends on k, the same on both sides. */
 function mailMixedOrderVectors() {
   const mail = { ...baseMail, sender: partyOf(mixedOrderSender) };
@@ -809,6 +848,9 @@ function mailOpenFailureVectors() {
     ['magic only', MAIL_MAGIC_BYTES],
     ['another magic (N instead of n), signed', signedRaw({ magic: otherMagic })],
     ['unknown version 0x02, signed', signedRaw({ version: Uint8Array.of(0x02) })],
+    ['unknown version 0x05, signed', signedRaw({ version: Uint8Array.of(0x05) })],
+    ['version 0x01 with an inReplyTo field, signed', signedRaw({ version: Uint8Array.of(MAIL_VERSION_1) })],
+    ['version 0x04 without its inReplyTo field, signed', signedRaw({ inReplyTo: new Uint8Array(0) })],
     ['version 0x00, signed', signedRaw({ version: Uint8Array.of(0x00) })],
     ['last byte missing', good.subarray(0, good.length - 1)],
     ['signature missing', good.subarray(0, good.length - SIGNATURE_LENGTH)],
@@ -863,6 +905,10 @@ function mailEncodeFailureVectors() {
   const recipient = (address: string) => ({ recipient: { ...partyOf(mailRecipient), address } });
   const cases: [string, keyof OutgoingMail, Partial<OutgoingMail>][] = [
     ['15-byte messageId', 'messageId', { messageId: baseMail.messageId.subarray(0, 15) }],
+    ['inReplyTo all zeros (on the wire, that is no answer)', 'inReplyTo',
+      { inReplyTo: new Uint8Array(MESSAGE_ID_LENGTH) }],
+    ['15-byte inReplyTo', 'inReplyTo', { inReplyTo: replyId.subarray(0, 15) }],
+    ['17-byte inReplyTo', 'inReplyTo', { inReplyTo: concatBytes(replyId, new Uint8Array(1)) }],
     ['17-byte messageId', 'messageId', { messageId: concatBytes(baseMail.messageId, new Uint8Array(1)) }],
     ['date one second after 9999-12-31 23:59:59 UTC', 'date', { date: MAX_MAIL_DATE + 1 }],
     ['date 2^53', 'date', { date: 2 ** 53 }],
@@ -930,14 +976,16 @@ export function computeMailVectors() {
   const directoryEntry = (entry: { addrKey: Uint8Array; address: string }, authPublicKey: Uint8Array) =>
     ({ ...partyJson(entry), authPublicKey: toHex(authPublicKey) });
   return {
-    note: 'NightMail end-to-end mail (nightmail:e2e v1). Generated by packages/core-ts (npm run vectors); the '
-      + 'specification is in README.md §4. Lowercase hex without 0x. The Rust core must reproduce payload, '
-      + 'signature and envelope of every `valid` entry, open and verify them, return senderVerified = false for '
+    note: 'NightMail end-to-end mail (nightmail:e2e, version 0x04; 0x01 still read). Generated by packages/core-ts '
+      + '(npm run vectors); the specification is in README.md §4. Lowercase hex without 0x. The Rust core must '
+      + 'reproduce payload, signature and envelope of every `valid` entry, open and verify them and every `version1` '
+      + 'entry, return senderVerified = false for '
       + '`unverified` and the stored senderVerified for `mixedOrderKey`, reject `openFailures` and '
       + '`openFailureOversized`, and refuse to build `encodeFailures`.',
     constants: {
       magic: MAIL_MAGIC,
       version: MAIL_VERSION,
+      version1: MAIL_VERSION_1,
       signatureDomain: MAIL_SIGNATURE_DOMAIN,
       messageIdLength: MESSAGE_ID_LENGTH,
       addrKeyLength: ADDR_KEY_LENGTH,
@@ -966,6 +1014,7 @@ export function computeMailVectors() {
     ],
     encodingExample: Object.fromEntries(Object.entries(parts).map(([field, bytes]) => [field, toHex(bytes)])),
     valid: mailValidVectors(),
+    version1: mailVersion1Vectors(),
     unverified: mailUnverifiedVectors(),
     mixedOrderKey: mailMixedOrderVectors(),
     openFailures: mailOpenFailureVectors(),
@@ -997,6 +1046,7 @@ function sentCopyValidVectors() {
       ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
     }, mailLongSender.authSecretKey],
     ['largest mail (25 MiB): the copy is 78 bytes more, in the same bucket', largest, mailSender.authSecretKey],
+    ['a mail that answers another (inReplyTo)', { ...baseMail, inReplyTo: replyId }, mailSender.authSecretKey],
   ];
   const ownEncPublicKey = x25519PublicKey(senderEncSecretKey);
   return cases.map(([name, mail, authSecretKey]) => {
@@ -1085,6 +1135,11 @@ export function computeSentCopyVectors() {
       ...partyJson(mailSender),
     },
     valid: sentCopyValidVectors(),
+    // A copy holding a version 0x01 mail, as an app before 0x04 sent it: still taken.
+    version1: [{
+      name: 'typical mail of version 0x01', me: toHex(baseMail.sender.addrKey), mail: mailJson(baseMail),
+      plaintext: toHex(rawSentCopy(signedVersion1(baseMail))),
+    }],
     forged: sentCopyForgedVectors(),
     invalid: sentCopyInvalidVectors(),
   };

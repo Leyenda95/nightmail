@@ -11,7 +11,8 @@ export {
 } from './mailbox.ts';
 export type { MailboxErrorCode } from './mailbox.ts';
 export {
-  MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAX_MAIL_DATE, MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH,
+  MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAIL_VERSION_1, MAX_MAIL_DATE, MAX_MAIL_LENGTH,
+  MAX_SUBJECT_LENGTH,
   MESSAGE_ID_LENGTH, MailEncodingError, MailOpenError, SENDER_UNAVAILABLE, declaredSender, encodeMailPayload, isE2eMail,
   isMailAddress, openMail, openMailEnvelope, sealMail, senderResolverFor, signMail,
   MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN, SentCopyError, isSentCopy,

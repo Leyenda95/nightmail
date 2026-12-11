@@ -59,7 +59,13 @@ fn message(addr: u8, server_id: &str) -> NewMessage {
 
 fn meta(sender: u8, id: u8, verified: bool) -> E2eMeta {
     let sender_problem = (!verified).then_some(SenderProblem::SenderNotFound);
-    E2eMeta { sender_addr_key: [sender; 32], sender_message_id: [id; 16], sender_date: 99, sender_problem }
+    E2eMeta {
+        sender_addr_key: [sender; 32],
+        sender_message_id: [id; 16],
+        sender_date: 99,
+        sender_problem,
+        in_reply_to: None,
+    }
 }
 
 fn sent(addr: u8, id: u8) -> NewSentMessage {
@@ -71,6 +77,7 @@ fn sent(addr: u8, id: u8) -> NewSentMessage {
         subject: format!("asunto {id}"),
         body: Zeroizing::new(format!("cuerpo {id}")),
         sent_at: 10,
+        in_reply_to: None,
     }
 }
 
@@ -162,7 +169,7 @@ fn migration_v12_backfills_from_a_v11_store_and_loses_nothing() {
     let before = crate::mail::client::local_now();
     let s = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
     let after = crate::mail::client::local_now();
-    assert_eq!(s.schema_version().unwrap(), 12);
+    assert_eq!(s.schema_version().unwrap(), schema::MIGRATIONS.len() as u32);
     // Nothing lost.
     assert_eq!(count(&s, "SELECT count(*) FROM messages"), 3);
     assert_eq!(count(&s, "SELECT count(*) FROM sent_messages"), 2);
@@ -191,7 +198,7 @@ fn migration_v12_backfills_from_a_v11_store_and_loses_nothing() {
     drop(s);
     // Opening again changes nothing (the migration runs once).
     let s = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 12);
+    assert_eq!(s.schema_version().unwrap(), schema::MIGRATIONS.len() as u32);
     assert_eq!(count(&s, "SELECT queued_at FROM delete_marks"), rows[0].2);
     assert_eq!(count(&s, "SELECT count(*) FROM delete_marks"), 1);
     assert_eq!(count(&s, "SELECT count(*) FROM relink_todo"), 2);
@@ -202,7 +209,7 @@ fn migration_v12_on_an_empty_v11_store() {
     let dir = TempDir::new().unwrap();
     drop(LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..11]).unwrap());
     let s = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 12);
+    assert_eq!(s.schema_version().unwrap(), schema::MIGRATIONS.len() as u32);
     assert_eq!(s.backup_counts().unwrap(), BackupCounts::default());
 }
 

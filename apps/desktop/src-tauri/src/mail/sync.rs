@@ -449,6 +449,7 @@ fn keep_sent_copy(
             subject: mail.subject.to_string(),
             body: Zeroizing::new(mail.body.to_string()),
             sent_at,
+            in_reply_to: mail.in_reply_to,
         };
         entries.push(CopyEntry { mail: sent, to_addr_key: mail.recipient.addr_key });
     }

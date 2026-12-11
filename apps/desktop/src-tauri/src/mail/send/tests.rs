@@ -147,7 +147,7 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     async fn send_to(&self, to: &str, subject: &str, body: &str) -> Result<i64> {
-        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, to, subject, Zeroizing::new(body.to_owned())).await
+        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, to, subject, Zeroizing::new(body.to_owned()), None).await
     }
 
     async fn send(&self) -> i64 {
@@ -374,11 +374,11 @@ async fn only_our_active_addresses_send() {
     let f = fixture().await;
     let stranger = TestBox::new(0x5a);
     let body = || Zeroizing::new("x".to_owned());
-    let error = f.outbox.send(&f.ctx, &stranger.addr_key, BOB, "Hola", body()).await.unwrap_err();
+    let error = f.outbox.send(&f.ctx, &stranger.addr_key, BOB, "Hola", body(), None).await.unwrap_err();
     assert_eq!(error, OutboxError::Send(SendError::SenderUnavailable));
 
     f.store.abandon_address(&f.ctx.alice.addr_key, 2).unwrap();
-    let error = f.outbox.send(&f.ctx, &f.ctx.alice.addr_key, BOB, "Hola", body()).await.unwrap_err();
+    let error = f.outbox.send(&f.ctx, &f.ctx.alice.addr_key, BOB, "Hola", body(), None).await.unwrap_err();
     assert_eq!(error, OutboxError::Send(SendError::SenderUnavailable));
     assert!(f.server.requests().is_empty());
 }
@@ -402,6 +402,77 @@ async fn a_retry_sends_the_same_mail_again_until_it_is_sent() {
 
     f.outbox.retry(&f.ctx, id).await.unwrap();
     assert_eq!(f.deliveries().len(), 2, "a sent message is not delivered again");
+}
+
+impl Fixture {
+    /// A mail received at our address `at` from `sender`, Message-ID `[id; 16]`: its local id.
+    fn received(&self, at: &[u8; 32], sender: &[u8; 32], id: u8) -> i64 {
+        let message = crate::store::NewMessage {
+            addr_key: *at,
+            server_id: format!("recibido-{id}"),
+            received_at: 7200,
+            size_bucket: 4096,
+            raw: b"Subject: Hola\r\n\r\nx".to_vec(),
+            parsed: Default::default(),
+        };
+        let meta = crate::store::E2eMeta {
+            sender_addr_key: *sender,
+            sender_message_id: [id; 16],
+            sender_date: 99,
+            sender_problem: None,
+            in_reply_to: None,
+        };
+        match self.store.insert_e2e_message(&message, &meta).unwrap() {
+            crate::store::E2eInsert::Stored { id, .. } => id,
+            other => panic!("not stored: {other:?}"),
+        }
+    }
+
+    async fn reply(&self, reply_to: i64) -> i64 {
+        let body = Zeroizing::new("Respuesta".to_owned());
+        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, BOB, "Re: Hola", body, Some(reply_to)).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_reply_says_which_mail_it_answers_and_a_retry_and_the_copy_say_it_again() {
+    let f = fixture().await;
+    let from_bob = f.received(&f.ctx.alice.addr_key, &f.ctx.bob.addr_key, 0x42);
+    f.answer_next(Reply::new(404));
+    let id = f.reply(from_bob).await;
+    let stored = f.store.get_sent(id).unwrap().unwrap();
+    assert_eq!(stored.summary.in_reply_to, Some([0x42; 16]));
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    let deliveries = f.deliveries();
+    assert_eq!(deliveries.len(), 2);
+    for delivery in &deliveries {
+        assert_eq!(f.open_as_bob(&delivery.body).in_reply_to, Some([0x42; 16]));
+    }
+    let copy = f.copy(id).expect("its copy waits");
+    let signed = sign_copy(&f.store.get_sent(id).unwrap().unwrap(), &copy, &f.alice_target()).unwrap();
+    assert_eq!(e2e::declared_message(&signed).unwrap().1, stored.summary.message_id);
+    assert_eq!(signed[e2e::MAGIC.len()], e2e::VERSION);
+    let plain = crate::crypto::open_envelope(&f.ctx.bob.enc_secret, &deliveries[1].body).unwrap();
+    assert_eq!(signed.as_slice(), plain.as_slice(), "the copy holds the very mail Bob got");
+}
+
+#[tokio::test]
+async fn a_reply_names_no_mail_of_another_address_of_ours_nor_of_someone_else() {
+    let f = fixture().await;
+    // Received at another address of ours: never named from Alice's.
+    let other = TestBox::new(0xc3);
+    let other_address =
+        Address { n: 1, display: "otra@nightmail.local".into(), name: Some("otra".into()), ..alice_address(&other) };
+    f.store.insert_address(&other_address).unwrap();
+    let elsewhere = f.received(&other.addr_key, &f.ctx.bob.addr_key, 0x51);
+    // Received at Alice's, but from someone who is not the recipient.
+    let from_carol = f.received(&f.ctx.alice.addr_key, &[0xca; 32], 0x52);
+    for (reply_to, why) in [(elsewhere, "another address of ours"), (from_carol, "another sender"), (9999, "gone")] {
+        let id = f.reply(reply_to).await;
+        assert_eq!(f.store.get_sent(id).unwrap().unwrap().summary.in_reply_to, None, "{why}");
+        let delivery = f.deliveries().pop().unwrap();
+        assert_eq!(f.open_as_bob(&delivery.body).in_reply_to, None, "{why}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -553,7 +624,7 @@ async fn delivers_through_the_real_mailbox_api() {
     let outbox = Outbox::new(client(), store.clone());
 
     let body = Zeroizing::new("Hola, Bob.\r\nEsto va cifrado.".to_owned());
-    let id = outbox.send(&ctx, &ctx.alice.addr_key, BOB, "De Alice", body).await.unwrap();
+    let id = outbox.send(&ctx, &ctx.alice.addr_key, BOB, "De Alice", body, None).await.unwrap();
     assert_eq!(store.get_sent(id).unwrap().unwrap().summary.state, SentState::Sent);
 
     let bob = client();
@@ -787,6 +858,7 @@ impl Fixture {
                 subject: s.subject.clone(),
                 body: sent.body.clone(),
                 sent_at: s.sent_at,
+                in_reply_to: None,
             };
             entries.push(crate::store::CopyEntry { mail, to_addr_key: self.ctx.bob.addr_key });
         }

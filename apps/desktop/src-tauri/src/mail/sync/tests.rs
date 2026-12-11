@@ -1010,6 +1010,7 @@ async fn a_deleted_sent_mails_copy_envelope_goes_from_the_server_and_is_forgotte
         subject: "Enviado 1".into(),
         body: Zeroizing::new("Hola, Bob.".into()),
         sent_at: 1_900_000_000,
+        in_reply_to: None,
     };
     let sent_id = f.store.insert_sent(&mail).unwrap().id();
     f.store.mark_sent_with_batch_copy(sent_id, &[0xb0; 32], 100, 500).unwrap();
@@ -1034,6 +1035,7 @@ fn to_bob<'a>(tb: &TestBox, sender: &'a str, id: u8, subject: &'a str) -> crate:
         date: 1_900_000_000,
         sender: Party { addr_key: tb.addr_key, address: sender },
         recipient: Party { addr_key: [0xb0; 32], address: "bob@nightmail.local" },
+        in_reply_to: None,
         subject,
         body: "Hola, Bob.",
     }
@@ -1206,6 +1208,7 @@ async fn a_mail_deleted_before_its_batch_comes_back_never_reappears() {
             subject: format!("Enviado {id}"),
             body: Zeroizing::new("Hola, Bob.".into()),
             sent_at: 1_900_000_000,
+            in_reply_to: None,
         };
         let sent_id = f.store.insert_sent(&mail).unwrap().id();
         f.store.mark_sent_with_batch_copy(sent_id, &[0xb0; 32], 100, 500).unwrap();
@@ -1371,6 +1374,7 @@ async fn the_relink_records_old_copies_once_and_deletes_those_of_mail_deleted_be
         subject: "Enviado 1".into(),
         body: Zeroizing::new("Hola, Bob.".into()),
         sent_at: 1_900_000_000,
+        in_reply_to: None,
     };
     assert!(matches!(f.store.insert_sent_from_copy(&addr, &kept, &mail, None), Ok(crate::store::CopyInsert::New(_))));
     let deleted = f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 2, "Enviado 2"));

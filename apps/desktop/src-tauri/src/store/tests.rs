@@ -429,6 +429,7 @@ fn summary_of(m: &NewMessage) -> MessageSummary {
         sender_verified: false,
         sender_problem: None,
         sender_checking: false,
+        thread_id: 1,
     }
 }
 
@@ -1651,6 +1652,7 @@ fn sent(addr: u8, id: u8, sent_at: i64) -> NewSentMessage {
         subject: format!("asunto {id}"),
         body: zeroize::Zeroizing::new(format!("cuerpo {id}")),
         sent_at,
+        in_reply_to: None,
     }
 }
 
@@ -1725,6 +1727,7 @@ fn sent_get_returns_everything_with_the_body() {
         subject: m.subject.clone(),
         sent_at: m.sent_at,
         state: SentState::Queued,
+        in_reply_to: None,
     };
     assert_eq!(got, SentMessage { summary: expected.clone(), body: m.body.clone() });
     assert_eq!(s.list_sent(&SentFilter::default()).unwrap(), vec![expected]);
@@ -1984,6 +1987,7 @@ fn sent_debug_hides_personal_data() {
         subject: m.subject.clone(),
         sent_at: m.sent_at,
         state: SentState::Failed(SendFailure::Network),
+        in_reply_to: None,
     };
     let full = SentMessage { summary: summary.clone(), body: m.body.clone() };
     let filter = SentFilter { addr_key: Some([0xCD; 32]), limit: Some(5), offset: 0 };
@@ -2250,6 +2254,7 @@ fn migration_v9_keeps_the_messages_and_leaves_old_unverified_mail_without_a_reas
         sender_message_id: [id; 16],
         sender_date: 99,
         sender_problem,
+        in_reply_to: None,
     };
     let (verified, unverified, plain) = {
         let s = LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..8]).unwrap();

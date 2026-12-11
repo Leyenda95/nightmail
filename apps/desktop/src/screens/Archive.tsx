@@ -1,11 +1,11 @@
 // "Archivo" view: what the core already stores with `archived: true`, with the same list and reader as the inbox. In
 // the reader, "Archivar" becomes "Sacar del archivo". It is not filtered by address: the sidebar filters the inbox.
 // Navigation (which message is open and where focus goes) is that of `nav.ts`.
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { AddressView } from '../bindings/AddressView.ts';
 import type { ReplySeed } from '../compose.ts';
 import { t } from '../i18n/index.ts';
-import { archiveEmptyText, archiveHeading, isCapped } from '../inbox.ts';
+import { archiveEmptyText, archiveHeading, conversations, isCapped } from '../inbox.ts';
 import { ARCHIVE_TITLE_ID, openHere, panes, type Nav, type NavAction } from '../nav.ts';
 import { classes } from '../pieces.ts';
 import { usePrefs, type Layout } from '../prefs.ts';
@@ -37,7 +37,9 @@ export function ArchiveView({ nav, layout, hidden, archive, syncError, syncing, 
   const openId = openHere(nav, 'archivo');
   const show = panes({ openId }, layout);
   const { listWidth } = usePrefs();
-  const messages = archive.messages;
+  const read = archive.messages;
+  // One row per conversation, as in the inbox.
+  const messages = useMemo(() => (read === null ? null : conversations(read)), [read]);
   // The list as shown: on taking out or deleting the open one, focus goes to the row that takes its place (`nav.ts`, `gone`).
   const shownIds = useRef<number[]>([]);
   useEffect(() => {
@@ -70,7 +72,7 @@ export function ArchiveView({ nav, layout, hidden, archive, syncError, syncing, 
         resizable={layout === 'tres'}
         scope={String(hidden)}
         archived
-        capped={isCapped(messages?.length)}
+        capped={isCapped(read?.length)}
         onBulkDone={onBulkDone}
         label={t().screensMail.archive.listLabel}
         titleId={ARCHIVE_TITLE_ID}

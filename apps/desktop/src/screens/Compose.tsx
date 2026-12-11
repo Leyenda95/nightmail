@@ -206,7 +206,7 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
     const myOp = nextOp();
     setOp(myOp);
     try {
-      const view = await api.sendMail(draft.fromKey, recipient, draft.subject, draft.body, myOp);
+      const view = await api.sendMail(draft.fromKey, recipient, draft.subject, draft.body, draft.replyTo, myOp);
       onSent(view);
     } catch (e) {
       const field = sendErrorField(errorCode(e));

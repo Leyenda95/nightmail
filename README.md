@@ -90,6 +90,17 @@ To start the local demo from scratch, first back up the backend data. It holds t
 
 Alternative with WSL (Ubuntu) instead of the backend in Docker: clone to `C:\nightmail`, run `bash /mnt/c/nightmail/tools/dev/demo-wsl.sh` in an Ubuntu terminal and keep it open, then run `npm run demo:windows -- -Wsl` on Windows.
 
+#### Check a download
+
+Each release on GitHub has a `SHA256SUMS.txt` with the SHA-256 of every file published with it, and the portable kit has its own `SHA256SUMS.txt` inside covering every file of the kit. Download the file and `SHA256SUMS.txt` into the same folder and compare. In PowerShell:
+
+```powershell
+Get-FileHash .\nightmail-desktop-windows-x64.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+```
+
+The hash must match the line with the same file name (PowerShell prints it in capitals, the file in lower case: that is the same). On Linux or WSL, `sha256sum -c --ignore-missing SHA256SUMS.txt` checks every file that is there and must print `OK`. `npm run demo:windows` checks the prebuilt app the same way before running it. The workflows in `.github` use only actions pinned to a commit, and CI fails if one is not.
+
 ### Linux or WSL
 
 You need Git, Node.js 24.12.0 or later (tested on Node 24 and Node 26) and Docker.

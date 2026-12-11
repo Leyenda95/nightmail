@@ -3,14 +3,13 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
-import type { MessageView } from '../bindings/MessageView.ts';
 import { Copiable } from '../components/Copiable.tsx';
 import { Escena } from '../components/dibujos/Escena.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { emptyDrawing } from '../dibujos.ts';
 import { formatReceived, formatShortDate, senderAddress } from '../format.ts';
 import { t } from '../i18n/index.ts';
-import { cappedNote, firstUseSteps, focusOrphaned, recipientText, stepRow, type EmptyState, type ListHeading } from '../inbox.ts';
+import { cappedNote, firstUseSteps, focusOrphaned, membersOf, recipientText, stepRow, type ConversationRow, type EmptyState, type ListHeading } from '../inbox.ts';
 import { ARRIVAL_FALLBACK_MS, arrivalEnds, onceOrAfter, STAGGER_ANIMATION, staggerEnds, staggerStyle, useStagger, type Once, type StaggerList } from '../motion.ts';
 import { LIST_TITLE_ID } from '../nav.ts';
 import { planKind, type PlanKind } from '../payment.ts';
@@ -69,7 +68,7 @@ function Casilla({ state, label, id, focusable = true, className, onChange, chil
 type Pick = (id: number, how: 'toggle' | 'range') => void;
 
 interface RowProps {
-  m: MessageView;
+  m: ConversationRow;
   /** The message open in the reader: its row is marked and stops looking new. */
   current: boolean;
   /** "-> address that received it"; `null` with the filter on (redundant) or if it belongs to none known. */
@@ -92,7 +91,7 @@ interface RowProps {
  *  sealed but its sender not in the registry (warning), or not authentic: sealed with proof that it is not what it
  *  says, or said to come from NightMail without being end-to-end mail (warning, in the warning colour). Nothing for
  *  other SMTP mail. */
-function SealMark({ message, domain }: { message: MessageView; domain: string | null }) {
+function SealMark({ message, domain }: { message: ConversationRow; domain: string | null }) {
   const seal = senderSeal(message, domain);
   if (seal === 'none') return null;
   const words = t().screensMail.reader;
@@ -163,6 +162,13 @@ function Row({ m, current, recipient, selected, arrives, onArrived, style, onOpe
             {fresh && <span className="sr-only">{words.unreadSr}</span>}
             <SealMark message={m} domain={domain} />
             {senderAddress(m.from)}
+            {/* Gmail-like: how many messages of the conversation are in this list. */}
+            {m.count > 1 && (
+              <span className="nm-msg__hilo" title={words.threadCount(m.count)}>
+                <span aria-hidden="true">{m.count}</span>
+                <span className="sr-only">{` (${words.threadCount(m.count)})`}</span>
+              </span>
+            )}
           </span>
           <time className="nm-msg__hora" dateTime={new Date(m.receivedAt * 1000).toISOString()} title={formatReceived(m.receivedAt)}>
             {formatShortDate(m.receivedAt)}
@@ -308,8 +314,8 @@ interface SyncProps {
 const syncLabel = (syncing: boolean) => (syncing ? t().screensMail.inbox.syncing : t().screensMail.inbox.syncNow);
 
 interface InboxProps extends SyncProps {
-  /** The messages shown (already filtered), in order; `null` while they are read. */
-  messages: MessageView[] | null;
+  /** The conversations shown (already filtered), one row each, in order; `null` while they are read. */
+  messages: ConversationRow[] | null;
   heading: ListHeading;
   /** To name the address that received each one; `null` with the filter on (redundant to say). */
   addresses: readonly AddressView[] | null;
@@ -367,7 +373,7 @@ function useSelection(ids: readonly number[], scope: string) {
 
 /** Archives, takes out of the archive or deletes the chosen ones at once (`set_flags_many`: all or none). "Borrar"
  *  asks first (`DeleteDialog` with the count). A second press while the first runs does nothing. */
-function useBulk(picked: readonly number[], ids: readonly number[], finish: (done: Done) => void, onBulkDone: InboxProps['onBulkDone']) {
+function useBulk(picked: readonly number[], rows: readonly ConversationRow[], finish: (done: Done) => void, onBulkDone: InboxProps['onBulkDone']) {
   const { error, run } = useAction();
   const working = useRef(false);
   const [confirming, setConfirming] = useState(false);
@@ -376,9 +382,11 @@ function useBulk(picked: readonly number[], ids: readonly number[], finish: (don
     if (working.current || picked.length === 0) return;
     working.current = true;
     const target = [...picked];
-    const shown = [...ids];
+    const shown = rows.map((r) => r.id);
+    // A row stands for its whole conversation in this list: all its messages go.
+    const messages = membersOf(rows, target);
     const ok = await run(async () => {
-      await api.setFlagsMany(target, bulkFlags(kind));
+      await api.setFlagsMany(messages, bulkFlags(kind));
       return true;
     });
     working.current = false;
@@ -457,7 +465,7 @@ export function Inbox({ messages, heading, addresses, openId, error, hidden, syn
   const list = useMemo(() => messages ?? [], [messages]);
   const ids = useMemo(() => list.map((m) => m.id), [list]);
   const { picked, done, dispatch, finish, onPick } = useSelection(ids, scope);
-  const bulk = useBulk(picked, ids, finish, onBulkDone);
+  const bulk = useBulk(picked, list, finish, onBulkDone);
   const pickedSet = useMemo(() => new Set(picked), [picked]);
   const allId = useId();
   const shownError = error ?? bulk.error;

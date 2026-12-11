@@ -547,6 +547,12 @@ pub async fn set_flags(state: State<'_>, id: i64, flags: FlagsInput) -> Reply<()
     state.profile().await.app()?.session().await?.set_flags(id, flags).await
 }
 
+/// The conversation of a received message: its received messages and the ones we sent in it.
+#[tauri::command]
+pub async fn get_thread(state: State<'_>, id: i64) -> Reply<crate::app::send::ThreadView> {
+    state.profile().await.app()?.session().await?.get_thread(id).await
+}
+
 /// Applies the same flags to several messages in one transaction (Inbox or Archive selection).
 #[tauri::command]
 pub async fn set_flags_many(state: State<'_>, ids: Vec<i64>, flags: FlagsInput) -> Reply<()> {
@@ -557,7 +563,8 @@ pub async fn set_flags_many(state: State<'_>, ids: Vec<i64>, flags: FlagsInput) 
 
 /// Sends a mail from one of our addresses (`fromAddrKey`, hex) to a NightMail address. An error (`SendError`, or
 /// `invalidInput`) means nothing was stored or sent; otherwise the message as stored: `sent`, or `failed` with its
-/// reason (retry it with `retry_sent`). The body is wiped from the core's memory once sent.
+/// reason (retry it with `retry_sent`). The body is wiped from the core's memory once sent. `replyTo`: the id of the
+/// received message it answers, if any.
 #[tauri::command]
 pub async fn send_mail(
     state: State<'_>,
@@ -565,9 +572,10 @@ pub async fn send_mail(
     to_text: String,
     subject: String,
     body: Secret,
+    reply_to: Option<i64>,
     op: u64,
 ) -> Reply<SentView> {
-    core(&state).await?.session().await?.send_mail(from_addr_key, to_text, subject, body, op).await
+    core(&state).await?.session().await?.send_mail(from_addr_key, to_text, subject, body, reply_to, op).await
 }
 
 /// Delivers a sent message that is not `sent` again: the same mail (Message-ID and date), so the recipient keeps one.
@@ -1178,6 +1186,7 @@ pub const COMMANDS: &[&str] = &[
     "set_flags",
     "set_flags_many",
     "send_mail",
+    "get_thread",
     "retry_sent",
     "list_sent",
     "get_sent",

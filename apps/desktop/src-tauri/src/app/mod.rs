@@ -1302,6 +1302,7 @@ async fn resume_in_background(session: Arc<Session>) {
         (session.sink)(event);
     } else {
         session.resume_now();
+        session.rediscover().await;
     }
 }
 
@@ -1802,6 +1803,30 @@ impl Session {
             .await?;
         self.addresses_changed();
         Ok(report)
+    }
+
+    /// On unlock, looks on the chain for addresses of this profile that this computer does not know: those created on
+    /// another computer with the same 24 words since this one restored it. The same scan as a restore (idempotent, and
+    /// searched locally on the whole contract state: no lookup leaves the app), quiet: only logged, under
+    /// [`BACKGROUND_OP`] (the UI shows none of its progress). New addresses are announced; if one of them is a mailbox
+    /// without a readable name, the UI asks for it as after a restore.
+    async fn rediscover(&self) {
+        let count = |s: &crate::store::LocalStore| s.list_addresses().map(|a| a.len());
+        let Ok(before) = self.store.with(count).await else { return };
+        let found = self
+            .unless_locked(async {
+                let orch = self.orchestrator().await?;
+                Ok(logged("rediscover", BACKGROUND_OP, orch.recover()).await?)
+            })
+            .await;
+        let Ok(report) = found else { return };
+        let Ok(after) = self.store.with(count).await else { return };
+        if after == before || *self.stop.borrow() {
+            return;
+        }
+        log::info!("[accounts] {} address(es) of this profile found on the chain", after.saturating_sub(before));
+        self.addresses_changed();
+        (self.sink)(if report.needs_name.is_empty() { AppEvent::AddressesChanged } else { AppEvent::Recovered { report } });
     }
 
     // ---------- Plan and addresses ----------

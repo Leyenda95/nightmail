@@ -26,6 +26,7 @@ import type { ServerHealth } from './bindings/ServerHealth.ts';
 import type { SidecarStatus } from './bindings/SidecarStatus.ts';
 import type { SlotId } from './bindings/SlotId.ts';
 import type { SwitchOutcome } from './bindings/SwitchOutcome.ts';
+import type { ThreadView } from './bindings/ThreadView.ts';
 import type { TorView } from './bindings/TorView.ts';
 import type { UploadStatus } from './bindings/UploadStatus.ts';
 import type { WalletView } from './bindings/WalletView.ts';
@@ -79,11 +80,13 @@ export const api = {
   syncNow: () => invoke<void>('sync_now'),
   // Sending to NightMail addresses and "Enviados". `send_mail` fails (`SendError`) only when nothing was stored or sent;
   // once stored, a refused delivery is the message's state (`failed`), to retry with `retrySent`.
-  sendMail: (fromAddrKey: string, toText: string, subject: string, body: string, op: number) =>
-    invoke<SentView>('send_mail', { fromAddrKey, toText, subject, body, op }),
+  sendMail: (fromAddrKey: string, toText: string, subject: string, body: string, replyTo: number | null, op: number) =>
+    invoke<SentView>('send_mail', { fromAddrKey, toText, subject, body, replyTo, op }),
   retrySent: (id: number) => invoke<SentView>('retry_sent', { id }),
   listSent: (query: SentQuery) => invoke<SentView[]>('list_sent', { query }),
   getSent: (id: number) => invoke<SentDetail>('get_sent', { id }),
+  // The conversation of a received message: its received messages (not deleted) and the ones we sent in it.
+  getThread: (id: number) => invoke<ThreadView>('get_thread', { id }),
   deleteSent: (id: number) => invoke<void>('delete_sent', { id }),
   // From one of our addresses (`addrKey` in hex) or, with `null`, from all.
   countSent: (addrKey: string | null) => invoke<number>('count_sent', { addrKey }),

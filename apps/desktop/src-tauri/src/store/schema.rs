@@ -377,6 +377,41 @@ DELETE FROM read_marks WHERE message_id IN (SELECT m.id FROM messages m JOIN del
   ON d.addr_key = m.addr_key AND d.server_id = m.server_id);
 ";
 
+/// v13, additive (conversations):
+/// - `in_reply_to`: the `messageId` of the mail a mail answers (e2e mail version `0x04`, README §4.1), as the sender
+///   wrote it. In `messages` only for end-to-end mail; mail stored before v13 has none (the synthesised MIME does not
+///   carry it). In `sent_messages` because a retry and the sent copy sign the very same mail again.
+/// - `thread_id`: the conversation a mail belongs to, in both tables. Every new row gets a fresh one from
+///   `thread_seq` (the triggers); `store::threads` then joins it with the mail it answers and the mails that answer
+///   it, only within one address of ours and one correspondent. Mail before v13 starts on its own.
+const MIGRATION_V13: &str = "
+ALTER TABLE messages ADD COLUMN in_reply_to BLOB
+  CHECK(in_reply_to IS NULL OR (length(in_reply_to) = 16 AND e2e = 1));
+ALTER TABLE sent_messages ADD COLUMN in_reply_to BLOB CHECK(in_reply_to IS NULL OR length(in_reply_to) = 16);
+ALTER TABLE messages ADD COLUMN thread_id INTEGER;
+ALTER TABLE sent_messages ADD COLUMN thread_id INTEGER;
+CREATE TABLE thread_seq (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  next INTEGER NOT NULL
+) STRICT;
+UPDATE messages SET thread_id = id;
+UPDATE sent_messages SET thread_id = id + (SELECT coalesce(max(id), 0) FROM messages);
+INSERT INTO thread_seq (id, next) VALUES (1, 1 + max(
+  (SELECT coalesce(max(thread_id), 0) FROM messages), (SELECT coalesce(max(thread_id), 0) FROM sent_messages)));
+CREATE TRIGGER messages_new_thread AFTER INSERT ON messages WHEN NEW.thread_id IS NULL BEGIN
+  UPDATE messages SET thread_id = (SELECT next FROM thread_seq WHERE id = 1) WHERE id = NEW.id;
+  UPDATE thread_seq SET next = next + 1 WHERE id = 1;
+END;
+CREATE TRIGGER sent_messages_new_thread AFTER INSERT ON sent_messages WHEN NEW.thread_id IS NULL BEGIN
+  UPDATE sent_messages SET thread_id = (SELECT next FROM thread_seq WHERE id = 1) WHERE id = NEW.id;
+  UPDATE thread_seq SET next = next + 1 WHERE id = 1;
+END;
+CREATE INDEX messages_by_thread ON messages(thread_id);
+CREATE INDEX sent_messages_by_thread ON sent_messages(thread_id);
+CREATE INDEX messages_by_answered ON messages(addr_key, in_reply_to) WHERE in_reply_to IS NOT NULL;
+CREATE INDEX sent_messages_by_answered ON sent_messages(addr_key, in_reply_to) WHERE in_reply_to IS NOT NULL;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -390,6 +425,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V10,
     MIGRATION_V11,
     MIGRATION_V12,
+    MIGRATION_V13,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

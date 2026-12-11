@@ -35,7 +35,13 @@ fn receive(s: &LocalStore, addr: u8, server_id: &str, id: u8, verified: bool) ->
         parsed: ParsedFields { subject: Some("hola".into()), ..ParsedFields::default() },
     };
     let sender_problem = (!verified).then_some(SenderProblem::SenderNotFound);
-    let meta = E2eMeta { sender_addr_key: [9; 32], sender_message_id: [id; 16], sender_date: 99, sender_problem };
+    let meta = E2eMeta {
+        sender_addr_key: [9; 32],
+        sender_message_id: [id; 16],
+        sender_date: 99,
+        sender_problem,
+        in_reply_to: None,
+    };
     s.insert_e2e_message(&message, &meta).unwrap()
 }
 
@@ -120,6 +126,7 @@ fn the_relink_leaves_alone_a_copy_that_could_never_have_been_stored() {
             subject: "asunto".into(),
             body: Zeroizing::new("cuerpo".into()),
             sent_at,
+            in_reply_to: None,
         },
         to_addr_key: [0xb0; 32],
     };

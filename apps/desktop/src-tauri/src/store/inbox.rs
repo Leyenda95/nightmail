@@ -35,6 +35,8 @@ pub struct E2eMeta {
     pub sender_date: u64,
     /// `None`: the sender checked out. Otherwise why not (migration v9).
     pub sender_problem: Option<SenderProblem>,
+    /// The `messageId` of the mail it answers, as the sender wrote it (v13).
+    pub in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
 }
 
 opaque_debug!(E2eMeta { sender_problem });
@@ -159,6 +161,17 @@ fn remove_unverified_copies(tx: &Transaction<'_>, key: &DedupKey, keep: Option<i
 }
 
 impl LocalStore {
+    /// What a reply to our received message `id` may say it answers: the sender's `addrKey` and the mail's
+    /// `messageId`, only for end-to-end mail received at `addr_key` (the address the reply goes from) and visible.
+    /// `None` otherwise: the reply goes out answering nothing, never with an id of another address of ours.
+    pub fn reply_link(&self, id: i64, addr_key: &Bytes32) -> Result<Option<(Bytes32, [u8; MESSAGE_ID_LENGTH])>> {
+        let sql = concat!(
+            "SELECT sender_addr_key, sender_message_id FROM messages WHERE id = ?1 AND addr_key = ?2 AND e2e = 1 AND ",
+            visible!()
+        );
+        self.query_opt(sql, params![id, addr_key], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
     /// Stores a received e2e mail (`m.raw` is its synthesised MIME) following the deduplication rules of this module,
     /// in one transaction that also forgets its pending copy and its failed attempts. The address must exist. In a
     /// restored profile, mail that arrived before the restore is stored as read ([`super::RESTORED_AT`]).
@@ -200,8 +213,8 @@ impl LocalStore {
             tx.execute(
                 "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, from_addr, subject, sent_at,
                    preview, e2e, sender_verified, sender_addr_key, sender_message_id, sender_date, sender_problem,
-                   is_read)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15)",
+                   is_read, in_reply_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     m.addr_key,
                     m.server_id,
@@ -217,10 +230,14 @@ impl LocalStore {
                     e2e.sender_message_id,
                     sender_date,
                     e2e.sender_problem.map(SenderProblem::code),
-                    is_read
+                    is_read,
+                    e2e.in_reply_to
                 ],
             )?;
             let message_id = tx.last_insert_rowid();
+            if e2e.sender_verified() {
+                super::threads::link(tx, super::threads::Mail::Received(message_id))?;
+            }
             if let Some(check) = check {
                 tx.execute(
                     "INSERT INTO sender_checks (message_id, plaintext, attempts, next_at) VALUES (?1, ?2, 0, ?3)",
@@ -293,6 +310,7 @@ impl LocalStore {
             }
             let replaced = remove_unverified_copies(tx, &key, Some(message_id))?;
             tx.execute("UPDATE messages SET sender_verified = 1, sender_problem = NULL WHERE id = ?1", [message_id])?;
+            super::threads::link(tx, super::threads::Mail::Received(message_id))?;
             Ok(SenderCheckSettled::Verified { replaced })
         })
     }

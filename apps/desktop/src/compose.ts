@@ -31,9 +31,12 @@ export interface Draft {
   to: string;
   subject: string;
   body: string;
+  /** The received message a reply answers (its id), or `null`. The core names it in the mail only if the reply still
+   *  goes from the address that received it and to the one who wrote it. */
+  replyTo: number | null;
 }
 
-export const EMPTY_DRAFT: Draft = { fromKey: '', to: '', subject: '', body: '' };
+export const EMPTY_DRAFT: Draft = { fromKey: '', to: '', subject: '', body: '', replyTo: null };
 
 /** The fields of the form, in the order they are seen (the first one with a problem receives focus). */
 export const FIELDS = ['from', 'to', 'subject', 'body'] as const;
@@ -264,11 +267,12 @@ export function replyTarget(message: SealFlags, domain: string | null): ReplyTar
 }
 
 /** What "Responder" hands over: the address that received the message (the reply goes from it, if it can still send),
- *  the sender's address and the subject with "Re:". */
+ *  the sender's address, the subject with "Re:" and the message answered (its id). */
 export interface ReplySeed {
   addrKey: string;
   to: string;
   subject: string;
+  replyTo: number;
 }
 
 /** Why "Responder" does not work, in the current language. */

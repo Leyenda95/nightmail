@@ -120,6 +120,13 @@ impl IsolationTable {
         token
     }
 
+    /// A new token for `user` from now on, in place of the one it had: its next connections go on a new circuit (with
+    /// another exit). For a circuit whose exit stopped answering: arti would otherwise keep using it for that key.
+    pub fn renew(&mut self, user: &[u8], now: Instant) -> IsolationToken {
+        self.entries.remove(user);
+        self.token(user, now)
+    }
+
     /// How many keys it remembers now.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -192,6 +199,19 @@ mod tests {
         table.token(b"b", later);
         table.token(b"c", later + Duration::from_secs(150));
         assert_eq!(table.len(), 1, "a and b expired when c came");
+    }
+
+    #[test]
+    fn a_renewed_user_gets_a_new_token_and_keeps_it() {
+        let mut table = IsolationTable::default();
+        let now = Instant::now();
+        let old = table.token(b"a", now);
+        let other = table.token(b"b", now);
+        let new = table.renew(b"a", now);
+        assert_ne!(new, old);
+        assert_eq!(table.token(b"a", now + Duration::from_secs(1)), new);
+        assert_eq!(table.token(b"b", now + Duration::from_secs(1)), other, "the others keep theirs");
+        assert_eq!(table.len(), 2);
     }
 
     #[test]

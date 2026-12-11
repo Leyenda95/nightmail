@@ -438,6 +438,7 @@ pub fn run() {
             commands::set_flags,
             commands::set_flags_many,
             commands::send_mail,
+            commands::get_thread,
             commands::retry_sent,
             commands::list_sent,
             commands::get_sent,

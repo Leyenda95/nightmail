@@ -162,7 +162,8 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(engine) = (bridge.gate)().await else {
         return reply(&mut socket, Reply::GeneralFailure).await;
     };
-    let isolation = bridge.table.lock().unwrap_or_else(|e| e.into_inner()).token(&user, Instant::now());
+    let table = || bridge.table.lock().unwrap_or_else(|e| e.into_inner());
+    let mut isolation = table().token(&user, Instant::now());
     let first = Instant::now();
     let mut attempt = 1;
     let opened = loop {
@@ -171,6 +172,15 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
         let took = started.elapsed();
         log_opening(&host, took, opened.is_ok());
         match opened {
+            Err(ConnectFailure::TimedOut) if !is_onion(&host) => {
+                // The exit of this key's circuit did not answer: this key goes on a new circuit from now on.
+                isolation = table().renew(&user, Instant::now());
+                if attempt >= CLEARNET_ATTEMPTS {
+                    break Err(ConnectFailure::TimedOut);
+                }
+                log::info!("[tor] clearnet connection tried again on a new circuit");
+                attempt += 1;
+            }
             Err(failure) if retry_opening(&host, failure, took, first.elapsed(), attempt) => {
                 tokio::time::sleep(ONION_RETRY_PAUSE).await;
                 attempt += 1;
@@ -188,6 +198,13 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Most tries of one clearnet opening (the first one included). A clearnet timeout comes from the exit of the circuit
+/// (`RemoteNetworkTimeout`, arti's 10 s): a machine without network sees other kinds (`ConnectFailure::NoNetwork`).
+/// arti keeps using that circuit for the same isolation, so the sidecar's fixed keys (one per kind of traffic) would
+/// hit the same dead exit on every retry for up to the table's expiry: each timeout moves the key to a new circuit,
+/// and the first one is tried again there at once.
+const CLEARNET_ATTEMPTS: u32 = 2;
+
 /// Most tries of one onion opening (the first one included).
 const ONION_ATTEMPTS: u32 = 4;
 /// A timed out onion opening is tried again only if it failed faster than this. arti cuts an onion opening by itself
@@ -202,8 +219,8 @@ const ONION_RETRY_WINDOW: Duration = Duration::from_secs(40);
 const ONION_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 /// Whether a failed opening (try number `attempt`, which took `took`, `since_first` after the first try began) is tried
-/// again: only an onion service that timed out fast. A clearnet timeout means our own network is gone
-/// (`ConnectFailure::NoNetwork`), and the other failures are answers.
+/// again: only an onion service that timed out fast (a clearnet timeout has its own rule, [`CLEARNET_ATTEMPTS`]). The
+/// other failures are answers, or our own network gone (`ConnectFailure::NoNetwork`).
 fn retry_opening(host: &str, failure: ConnectFailure, took: Duration, since_first: Duration, attempt: u32) -> bool {
     is_onion(host)
         && failure == ConnectFailure::TimedOut
@@ -591,9 +608,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn only_an_onion_timeout_is_tried_again() {
+    async fn a_clearnet_timeout_is_tried_again_once_on_a_new_circuit_that_the_key_keeps() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.fail_first.lock().unwrap().push_back(ConnectFailure::TimedOut);
+        let (port, _server) = bridge(Arc::clone(&engine), true).await;
+        let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("x.example", 443)).await;
+        assert_eq!(reply_code(&answers), Reply::Succeeded as u8);
+        let (_later, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("x.example", 443)).await;
+        assert_eq!(reply_code(&answers), Reply::Succeeded as u8);
+        let connections = engine.connections.lock().unwrap();
+        assert_eq!(connections.len(), 3);
+        assert_ne!(connections[0].2, connections[1].2, "the retry goes on a new circuit");
+        assert_eq!(connections[1].2, connections[2].2, "and the key stays on it");
+    }
+
+    #[tokio::test]
+    async fn a_clearnet_host_that_keeps_timing_out_fails_and_its_key_moves_on() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.fail_first.lock().unwrap().extend([ConnectFailure::TimedOut, ConnectFailure::TimedOut]);
+        let (port, _server) = bridge(Arc::clone(&engine), true).await;
+        let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("x.example", 443)).await;
+        assert_eq!(reply_code(&answers), Reply::TtlExpired as u8);
+        let (_later, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("x.example", 443)).await;
+        assert_eq!(reply_code(&answers), Reply::Succeeded as u8);
+        let connections = engine.connections.lock().unwrap();
+        assert_eq!(connections.len(), CLEARNET_ATTEMPTS as usize + 1);
+        let tokens: Vec<_> = connections.iter().map(|c| c.2).collect();
+        assert!(tokens[0] != tokens[1] && tokens[1] != tokens[2], "a new circuit after each timeout");
+    }
+
+    #[tokio::test]
+    async fn only_a_timeout_is_tried_again() {
         for (host, failure) in [
-            ("x.example", ConnectFailure::TimedOut),
+            ("x.example", ConnectFailure::Refused),
             ("x.example", ConnectFailure::NoNetwork),
             ("abc.onion", ConnectFailure::Unreachable),
             ("abc.onion", ConnectFailure::Refused),
