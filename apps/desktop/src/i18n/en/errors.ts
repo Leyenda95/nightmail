@@ -233,6 +233,8 @@ export default {
       null,
       'Try again in a few minutes.',
     ),
+    tooManyRecipients: parts('A mail can go to 10 addresses at most.', null, 'Remove some or send another mail.'),
+    recipientRepeated: parts('That address is there twice.', null, 'Leave it only once.'),
   },
 
   wait: {

@@ -78,6 +78,47 @@ pub struct NewSentMessage {
 
 opaque_debug!(NewSentMessage { sent_at });
 
+/// Most recipients of one sent message (mirrors `mail::e2e::MAX_RECIPIENTS`).
+pub const MAX_SENT_RECIPIENTS: usize = 10;
+
+/// One recipient of a message to save with [`LocalStore::insert_sent_many`], in the order written.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewRecipient {
+    pub address: String,
+    pub addr_key: Bytes32,
+    /// Local Unix seconds: when its envelope goes (a spread-out delivery); `None`: the caller delivers it now.
+    pub due_at: Option<i64>,
+    /// Its mail goes without `in_reply_to`: it did not have the mail answered.
+    pub reply_hidden: bool,
+}
+
+opaque_debug!(NewRecipient { due_at, reply_hidden });
+
+/// One recipient of a sent message, in the order written, with its own delivery state.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SentRecipient {
+    /// 0 is the first (`SentSummary::to_addr`).
+    pub position: u8,
+    pub address: String,
+    /// Unknown only for a message sent before v12 whose copy never went.
+    pub addr_key: Option<Bytes32>,
+    pub state: SentState,
+    /// Local Unix seconds: when its envelope goes, while it waits for its moment.
+    pub due_at: Option<i64>,
+    /// Its mail goes without `in_reply_to` ([`NewRecipient::reply_hidden`]).
+    pub reply_hidden: bool,
+}
+
+opaque_debug!(SentRecipient { position, state, due_at, reply_hidden });
+
+/// A recipient whose envelope's moment has come ([`LocalStore::due_deliveries`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueDelivery {
+    pub sent_id: i64,
+    pub position: u8,
+    pub due_at: i64,
+}
+
 /// Result of [`LocalStore::insert_sent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SentInsert {
@@ -153,6 +194,23 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<SentSummary> {
     })
 }
 
+fn map_recipient(row: &Row<'_>) -> rusqlite::Result<SentRecipient> {
+    let state = match (row.get::<_, SentStatus>(3)?, row.get::<_, Option<SendFailure>>(4)?) {
+        (SentStatus::Queued, None) => SentState::Queued,
+        (SentStatus::Sent, None) => SentState::Sent,
+        (SentStatus::Failed, Some(reason)) => SentState::Failed(reason),
+        _ => return Err(rusqlite::Error::InvalidColumnType(4, "failure".into(), rusqlite::types::Type::Text)),
+    };
+    Ok(SentRecipient {
+        position: row.get(0)?,
+        address: row.get(1)?,
+        addr_key: row.get(2)?,
+        state,
+        due_at: row.get(5)?,
+        reply_hidden: row.get(6)?,
+    })
+}
+
 fn map_message(row: &Row<'_>) -> rusqlite::Result<SentMessage> {
     Ok(SentMessage {
         summary: map_summary(row)?,
@@ -184,45 +242,171 @@ impl LocalStore {
     /// conversation right away (`store::threads`), before it goes out.
     pub fn insert_sent_to(&self, m: &NewSentMessage, to_addr_key: Option<&Bytes32>) -> Result<SentInsert> {
         check_limits(m)?;
+        self.write(|tx| insert_in(tx, m, to_addr_key))
+    }
+
+    /// [`Self::insert_sent_to`] for a message to several: `recipients` in the order written (1 to
+    /// [`MAX_SENT_RECIPIENTS`], none twice, the first one `m.to_addr`), each `queued` and, if it has one, with its
+    /// moment. An existing message (`Existing`) is left as it is.
+    pub fn insert_sent_many(&self, m: &NewSentMessage, recipients: &[NewRecipient]) -> Result<SentInsert> {
+        check_limits(m)?;
+        let fits = |r: &NewRecipient| (1..=MAX_SENT_ADDRESS_LENGTH).contains(&r.address.len());
+        let first = recipients.first().filter(|first| first.address == m.to_addr).ok_or(StoreError::OutOfRange)?;
+        if recipients.len() > MAX_SENT_RECIPIENTS || !recipients.iter().all(fits) {
+            return Err(StoreError::OutOfRange);
+        }
         self.write(|tx| {
-            let sender = "SELECT 1 FROM addresses WHERE addr_key = ?1 AND abandoned_at IS NULL";
-            if super::first(tx, sender, [m.addr_key], |r| r.get::<_, i64>(0))?.is_none() {
-                return Err(StoreError::NotFound);
-            }
-            let rows = tx.execute(
-                "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status,
-                   in_reply_to, to_addr_key)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9) ON CONFLICT(message_id) DO NOTHING",
-                params![
-                    m.message_id,
-                    m.addr_key,
-                    m.from_addr,
-                    m.to_addr,
-                    m.subject,
-                    m.body.as_str(),
-                    m.sent_at,
-                    m.in_reply_to,
-                    to_addr_key
-                ],
+            let inserted = insert_in(tx, m, Some(&first.addr_key))?;
+            let SentInsert::New(id) = inserted else { return Ok(inserted) };
+            tx.execute(
+                "UPDATE sent_recipients SET due_at = ?2, reply_hidden = ?3 WHERE sent_id = ?1 AND position = 0",
+                params![id, first.due_at, first.reply_hidden],
             )?;
-            if rows == 1 {
-                let id = tx.last_insert_rowid();
-                super::threads::link(tx, super::threads::Mail::Sent(id))?;
-                return Ok(SentInsert::New(id));
+            for (position, r) in recipients.iter().enumerate().skip(1) {
+                let rows = tx.execute(
+                    "INSERT INTO sent_recipients (sent_id, position, address, addr_key, status, due_at, reply_hidden)
+                     VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6) ON CONFLICT DO NOTHING",
+                    params![
+                        id,
+                        i64::try_from(position).unwrap_or(i64::MAX),
+                        r.address,
+                        r.addr_key,
+                        r.due_at,
+                        r.reply_hidden
+                    ],
+                )?;
+                if rows == 0 {
+                    return Err(StoreError::Conflict);
+                }
             }
-            // Compared in SQL, so the stored body is never copied out.
-            let same = "SELECT id FROM sent_messages WHERE message_id = ?1 AND addr_key = ?2 AND from_addr = ?3
-                        AND to_addr = ?4 AND subject = ?5 AND body = ?6 AND sent_at = ?7 AND in_reply_to IS ?8";
-            let body = m.body.as_str();
-            let args =
-                params![m.message_id, m.addr_key, m.from_addr, m.to_addr, m.subject, body, m.sent_at, m.in_reply_to];
-            match super::first(tx, same, args, |r| r.get(0))? {
-                Some(id) => Ok(SentInsert::Existing(id)),
-                None => Err(StoreError::Conflict),
-            }
+            // Its other recipients join its conversations too.
+            super::threads::link(tx, super::threads::Mail::Sent(id))?;
+            Ok(inserted)
         })
     }
 
+    /// The recipients of a visible message, in the order written (one for every message sent before v14).
+    pub fn sent_recipients(&self, id: i64) -> Result<Vec<SentRecipient>> {
+        let sql = format!(
+            "SELECT position, address, addr_key, status, failure, due_at, reply_hidden FROM sent_recipients
+             WHERE sent_id = ?1 AND sent_id IN (SELECT id FROM sent_messages WHERE {VISIBLE}) ORDER BY position"
+        );
+        self.query_all(&sql, [id], map_recipient)
+    }
+
+    /// The recipients waiting for their moment (`queued` with one) at `now` or before, soonest first; those of
+    /// abandoned addresses never.
+    pub fn due_deliveries(&self, now: i64) -> Result<Vec<DueDelivery>> {
+        let sql = format!(
+            "SELECT sent_id, position, due_at FROM sent_recipients
+             WHERE due_at IS NOT NULL AND due_at <= ?1 AND sent_id IN (SELECT id FROM sent_messages WHERE {VISIBLE})
+             ORDER BY due_at, sent_id, position"
+        );
+        self.query_all(&sql, [now], |r| Ok(DueDelivery { sent_id: r.get(0)?, position: r.get(1)?, due_at: r.get(2)? }))
+    }
+
+    /// The soonest moment of a recipient waiting for one, if any.
+    pub fn next_delivery_due(&self) -> Result<Option<i64>> {
+        let sql = format!(
+            "SELECT min(due_at) FROM sent_recipients
+             WHERE due_at IS NOT NULL AND sent_id IN (SELECT id FROM sent_messages WHERE {VISIBLE})"
+        );
+        Ok(self.query_opt(&sql, [], |r| r.get::<_, Option<i64>>(0))?.flatten())
+    }
+
+    /// Moves the moment of a recipient that waits for one (an opening draws again those it missed).
+    pub fn set_recipient_due(&self, id: i64, position: u8, due_at: i64) -> Result<()> {
+        let sql = "UPDATE sent_recipients SET due_at = ?3 WHERE sent_id = ?1 AND position = ?2 AND due_at IS NOT NULL";
+        self.exec(sql, params![id, position, due_at])
+    }
+
+    /// Changes one recipient's delivery state ([`SentState::can_become`]; otherwise `InvalidTransition`), clears its
+    /// moment, and settles the message's state. Missing or hidden: `NotFound`.
+    pub fn set_recipient_state(&self, id: i64, position: u8, to: SentState) -> Result<()> {
+        self.write(|tx| set_recipient_in(tx, id, position, to))
+    }
+
+    /// One recipient got its envelope: it becomes `sent`, the message's state is settled and, if it is the first of
+    /// its recipients to get it, the message's copy for the sender's own address is queued in its mailbox's batch
+    /// (`due_if_first` if none waits there), all in one transaction. Missing or hidden: `NotFound`.
+    ///
+    /// `key`: the recipient's key it was sealed to. A first recipient stored without one (a message failed before v12)
+    /// gets it now, and the message joins its conversation, as it did when it was sent.
+    pub fn recipient_delivered(
+        &self,
+        id: i64,
+        position: u8,
+        key: &Bytes32,
+        queued_at: i64,
+        due_if_first: i64,
+    ) -> Result<()> {
+        self.write(|tx| {
+            let any_sent = "SELECT 1 FROM sent_recipients WHERE sent_id = ?1 AND status = 'sent'";
+            let first_delivery = super::first(tx, any_sent, [id], |r| r.get::<_, i64>(0))?.is_none();
+            set_recipient_in(tx, id, position, SentState::Sent)?;
+            let sql = "SELECT addr_key, to_addr_key FROM sent_messages WHERE id = ?1";
+            let (addr_key, to_addr_key): (Bytes32, Option<Bytes32>) =
+                tx.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let to = match to_addr_key {
+                Some(to) => Some(to),
+                None if position == 0 => {
+                    // The trigger copies it to the first recipient's row.
+                    tx.execute("UPDATE sent_messages SET to_addr_key = ?2 WHERE id = ?1", params![id, key])?;
+                    super::threads::link(tx, super::threads::Mail::Sent(id))?;
+                    Some(*key)
+                }
+                None => None,
+            };
+            if first_delivery {
+                // The copy goes to the first recipient's mailbox key: known by now unless only another one got it.
+                let to = to.ok_or(StoreError::Conflict)?;
+                super::sent_copies::queue_in_batch(tx, id, &addr_key, &to, queued_at, due_if_first)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Inserts `m` as `queued` (the trigger adds its first recipient), or finds it again. See [`LocalStore::insert_sent`].
+fn insert_in(tx: &rusqlite::Transaction<'_>, m: &NewSentMessage, to_addr_key: Option<&Bytes32>) -> Result<SentInsert> {
+    let sender = "SELECT 1 FROM addresses WHERE addr_key = ?1 AND abandoned_at IS NULL";
+    if super::first(tx, sender, [m.addr_key], |r| r.get::<_, i64>(0))?.is_none() {
+        return Err(StoreError::NotFound);
+    }
+    let rows = tx.execute(
+        "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status,
+           in_reply_to, to_addr_key)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9) ON CONFLICT(message_id) DO NOTHING",
+        params![
+            m.message_id,
+            m.addr_key,
+            m.from_addr,
+            m.to_addr,
+            m.subject,
+            m.body.as_str(),
+            m.sent_at,
+            m.in_reply_to,
+            to_addr_key
+        ],
+    )?;
+    if rows == 1 {
+        let id = tx.last_insert_rowid();
+        super::threads::link(tx, super::threads::Mail::Sent(id))?;
+        return Ok(SentInsert::New(id));
+    }
+    // Compared in SQL, so the stored body is never copied out.
+    let same = "SELECT id FROM sent_messages WHERE message_id = ?1 AND addr_key = ?2 AND from_addr = ?3
+                AND to_addr = ?4 AND subject = ?5 AND body = ?6 AND sent_at = ?7 AND in_reply_to IS ?8";
+    let body = m.body.as_str();
+    let args =
+        params![m.message_id, m.addr_key, m.from_addr, m.to_addr, m.subject, body, m.sent_at, m.in_reply_to];
+    match super::first(tx, same, args, |r| r.get(0))? {
+        Some(id) => Ok(SentInsert::Existing(id)),
+        None => Err(StoreError::Conflict),
+    }
+}
+
+impl LocalStore {
     /// Summaries without the body, newest first (`sent_at`, then `id`), paginated, optionally only those sent from one
     /// address. Those of abandoned addresses never appear.
     pub fn list_sent(&self, filter: &SentFilter) -> Result<Vec<SentSummary>> {
@@ -295,13 +479,49 @@ impl LocalStore {
     }
 }
 
+/// The message's state as a whole ([`SentState::can_become`] from it): every recipient not yet `sent` takes it (all of
+/// them for `sent`), with no moment left.
 pub(super) fn set_state(tx: &rusqlite::Transaction<'_>, id: i64, to: SentState) -> Result<()> {
     let sql = format!("SELECT {SUMMARY_COLUMNS} FROM sent_messages WHERE id = ?1 AND {VISIBLE}");
     let current = super::first(tx, &sql, [id], map_summary)?.ok_or(StoreError::NotFound)?;
     if !current.state.can_become(to) {
         return Err(StoreError::InvalidTransition);
     }
-    let sql = "UPDATE sent_messages SET status = ?2, failure = ?3 WHERE id = ?1";
+    let sql = "UPDATE sent_recipients SET status = ?2, failure = ?3, due_at = NULL WHERE sent_id = ?1 AND status <> 'sent'";
     tx.execute(sql, params![id, to.status(), to.failure()])?;
+    settle(tx, id)
+}
+
+fn set_recipient_in(tx: &rusqlite::Transaction<'_>, id: i64, position: u8, to: SentState) -> Result<()> {
+    let sql = format!(
+        "SELECT position, address, addr_key, status, failure, due_at, reply_hidden FROM sent_recipients
+         WHERE sent_id = ?1 AND position = ?2 AND sent_id IN (SELECT id FROM sent_messages WHERE {VISIBLE})"
+    );
+    let current = super::first(tx, &sql, params![id, position], map_recipient)?.ok_or(StoreError::NotFound)?;
+    if !current.state.can_become(to) {
+        return Err(StoreError::InvalidTransition);
+    }
+    let sql = "UPDATE sent_recipients SET status = ?3, failure = ?4, due_at = NULL WHERE sent_id = ?1 AND position = ?2";
+    tx.execute(sql, params![id, position, to.status(), to.failure()])?;
+    settle(tx, id)
+}
+
+/// The message's state from its recipients': `queued` while one is, else `failed` (the first failed one's reason)
+/// while one is, else `sent`.
+pub(super) fn settle(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    let sql = "UPDATE sent_messages SET
+                 status = CASE
+                   WHEN EXISTS(SELECT 1 FROM sent_recipients WHERE sent_id = ?1 AND status = 'queued') THEN 'queued'
+                   WHEN EXISTS(SELECT 1 FROM sent_recipients WHERE sent_id = ?1 AND status = 'failed') THEN 'failed'
+                   ELSE 'sent' END,
+                 failure = CASE
+                   WHEN EXISTS(SELECT 1 FROM sent_recipients WHERE sent_id = ?1 AND status = 'queued') THEN NULL
+                   ELSE (SELECT failure FROM sent_recipients WHERE sent_id = ?1 AND status = 'failed'
+                         ORDER BY position LIMIT 1) END
+               WHERE id = ?1";
+    tx.execute(sql, [id])?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

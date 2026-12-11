@@ -10,7 +10,7 @@ import type { MessageDetail } from '../bindings/MessageDetail.ts';
 import type { ThreadView } from '../bindings/ThreadView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
-import { replyBlockedText, replySubject, replyTarget, type ReplySeed, type ReplyTarget } from '../compose.ts';
+import { replyAllTargets, replyBlockedText, replySubject, replyTarget, type ReplySeed, type ReplyTarget } from '../compose.ts';
 import { formatReceived, senderAddress } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { useLocale } from '../i18n/locale.ts';
@@ -221,9 +221,10 @@ function useReaderFocus(kind: BodyKind | null) {
 const BUTTON = 'button button-small button-outline-weak nm-btn';
 const QUIET = 'button button-small button-ghost-weak nm-btn';
 
-/** "Responder". Only a NightMail sender can be answered: otherwise the button is still there, marked as unavailable
- *  (`aria-disabled`, so it can still be reached with Tab) and it says why (tooltip and description). */
-function ReplyButton({ detail, live, domain, onReply }: { detail: MessageDetail; live: MessageDetail['summary'] | null; domain: string | null; onReply: (seed: ReplySeed) => void }) {
+/** "Responder" (or, with `all`, "Responder a todos": the sender and the rest of the list). Only a NightMail sender can
+ *  be answered: otherwise the button is still there, marked as unavailable (`aria-disabled`, so it can still be
+ *  reached with Tab) and it says why (tooltip and description). */
+function ReplyButton({ detail, live, domain, all = false, onReply }: { detail: MessageDetail; live: MessageDetail['summary'] | null; domain: string | null; all?: boolean; onReply: (seed: ReplySeed) => void }) {
   const noteId = useId();
   // The same verdict the seal shows (`live`, from one `useLiveSeal`): a sender still being checked may end up proven false
   // while the message is open. If the message is gone, there is nothing to answer.
@@ -243,10 +244,11 @@ function ReplyButton({ detail, live, domain, onReply }: { detail: MessageDetail;
         onClick={() => {
           if (!target.ok) return;
           const { addrKey, id, subject } = detail.summary;
-          onReply({ addrKey, to: target.to, subject: replySubject(subject), replyTo: id });
+          const to = all ? replyAllTargets(target.to, detail.to, domain) : [target.to];
+          onReply({ addrKey, to, subject: replySubject(subject), replyTo: id });
         }}
       >
-        {words.reply}
+        {all ? words.replyAll : words.reply}
       </button>
       {blocked && (
         <span id={noteId} className="sr-only">
@@ -564,7 +566,25 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
       tabIndex={-1}
       onAnimationEnd={entrance.onAnimationEnd}
     >
-      <Bar reply={detail && <ReplyButton detail={detail} live={live} domain={domain} onReply={onReply} />} loaded={detail !== null || failed} archived={archived} toggle={view.toggle} asText={asText} onMark={mark} onDelete={() => setConfirming(true)} onToggle={() => setAsText((v) => !v)} backToList={backToList} onClose={onClose} />
+      <Bar
+        reply={
+          detail && (
+            <>
+              <ReplyButton detail={detail} live={live} domain={domain} onReply={onReply} />
+              {detail.to.length > 1 && <ReplyButton detail={detail} live={live} domain={domain} all onReply={onReply} />}
+            </>
+          )
+        }
+        loaded={detail !== null || failed}
+        archived={archived}
+        toggle={view.toggle}
+        asText={asText}
+        onMark={mark}
+        onDelete={() => setConfirming(true)}
+        onToggle={() => setAsText((v) => !v)}
+        backToList={backToList}
+        onClose={onClose}
+      />
       {thread && <Conversation thread={thread} currentId={id} onRead={readFolded} />}
       {detail && <Header detail={detail} live={live} domain={domain} />}
       {detail && view.kind !== 'ilegible' && <DevNotice />}

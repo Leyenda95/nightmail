@@ -593,7 +593,7 @@ fn migration_v13_keeps_mail_and_leaves_it_answering_nothing() {
             )
             .unwrap();
     }
-    let s = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
+    let s = LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..13]).unwrap();
     assert_eq!(s.schema_version().unwrap(), 13);
     let sent = s.list_sent(&Default::default()).unwrap();
     assert_eq!(sent.iter().map(|m| m.in_reply_to).collect::<Vec<_>>(), [None]);

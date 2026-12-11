@@ -39,7 +39,10 @@ pub struct CopyBatch {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CopyEntry {
     pub mail: NewSentMessage,
+    /// The first recipient's `addrKey` (`mail.to_addr` is its text).
     pub to_addr_key: Bytes32,
+    /// The other recipients, in the order written (e2e `0x05`): a restore brings back the whole list.
+    pub others: Vec<(String, Bytes32)>,
 }
 
 opaque_debug!(CopyEntry { mail });
@@ -348,6 +351,13 @@ impl LocalStore {
                     ],
                 )?;
                 let id = tx.last_insert_rowid();
+                for (position, (address, key)) in (1_i64..).zip(&entry.others) {
+                    tx.execute(
+                        "INSERT INTO sent_recipients (sent_id, position, address, addr_key, status)
+                         VALUES (?1, ?2, ?3, ?4, 'sent') ON CONFLICT DO NOTHING",
+                        params![id, position, address, key],
+                    )?;
+                }
                 super::threads::link(tx, super::threads::Mail::Sent(id))?;
                 restored.push(id);
             }

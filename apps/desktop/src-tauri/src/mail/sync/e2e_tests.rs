@@ -460,7 +460,7 @@ async fn the_shared_vectors_open_and_verify_through_sync() {
     // Each valid mail (as the TypeScript side sealed it) in its own mailbox: they share sender and id, so one store
     // would keep only the first.
     for case in items(&vectors["valid"]).iter().filter(|case| case.get("envelope").is_some()) {
-        let f = vectors_fixture(&vectors, &case["mail"]["recipient"]).await;
+        let f = vectors_fixture(&vectors, &case["me"]).await;
         f.fake.deliver_envelope(&f.tb, bytes(&case["envelope"]));
         assert_eq!(f.run().await.stored, 1, "{}", text(&case["name"]));
         let message = &f.messages()[0];
@@ -481,7 +481,7 @@ async fn the_shared_vectors_open_and_verify_through_sync() {
     assert_eq!(verdicts(&f), vec![(true, false); count]);
     // A sender key with a small-order component: each vector says whether it verifies.
     for case in items(&vectors["mixedOrderKey"]) {
-        let f = vectors_fixture(&vectors, &case["mail"]["recipient"]).await;
+        let f = vectors_fixture(&vectors, &case["mail"]["recipients"][0]).await;
         f.deliver(&bytes(&case["plaintext"]));
         assert_eq!(f.run().await.stored, 1);
         assert_eq!(verdicts(&f), [(true, case["senderVerified"].as_bool().unwrap())], "{}", text(&case["name"]));

@@ -82,7 +82,7 @@ fn sent(addr: u8, id: u8) -> NewSentMessage {
 }
 
 fn entry(addr: u8, id: u8) -> CopyEntry {
-    CopyEntry { mail: sent(addr, id), to_addr_key: RECIPIENT }
+    CopyEntry { mail: sent(addr, id), to_addr_key: RECIPIENT, others: vec![] }
 }
 
 /// Sends mail `id` from address `addr`: stored, `sent`, its copy queued (and delivered, with `delivered`).

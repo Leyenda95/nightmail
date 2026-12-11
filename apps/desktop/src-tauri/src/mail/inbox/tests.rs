@@ -98,7 +98,7 @@ impl TestSender {
             message_id: id,
             date: 1_794_873_600,
             sender: Party { addr_key: self.addr_key, address: &self.address },
-            recipient: Party { addr_key: to.0, address: to.1 },
+            recipients: &[Party { addr_key: to.0, address: to.1 }],
             in_reply_to: None,
             subject,
             body,
@@ -116,7 +116,7 @@ fn received(subject: &str, body: &str, verified: bool) -> ReceivedMail {
         date: 99,
         sender: Address { addr_key: [2; 32], address: "nube.verde.k7m2q9xa4b3c@nightmail.local".into() },
         sender_problem: (!verified).then_some(SenderProblem::BadSignature),
-        recipient: Address { addr_key: ME_KEY, address: ME.into() },
+        recipients: vec![Address { addr_key: ME_KEY, address: ME.into() }],
         in_reply_to: None,
         subject: Zeroizing::new(subject.into()),
         body: Zeroizing::new(body.into()),
@@ -143,6 +143,26 @@ fn the_synthesised_mime_reads_back_with_the_arrival_date() {
     assert!(text.contains(&format!("Message-ID: <{}@nightmail.local>\r\n", "ab".repeat(16))));
     assert!(text.contains("Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n"));
     assert!(text.lines().all(|line| line.len() <= 76), "every line within the MIME limits");
+}
+
+#[test]
+fn the_mime_to_is_the_signed_list_when_it_holds_this_address() {
+    let ana = Address { addr_key: [3; 32], address: "ana@nightmail.local".into() };
+    let mut mail = received("Hola", "x", true);
+    mail.recipients = vec![ana.clone(), Address { addr_key: ME_KEY, address: ME.into() }];
+    for _ in 0..8 {
+        let n = mail.recipients.len();
+        let addr_key = [10 + u8::try_from(n).unwrap(); 32];
+        mail.recipients.push(Address { addr_key, address: format!("p{n}@nightmail.local") });
+    }
+    let parsed = reparse(&mail, 5);
+    let expected: Vec<String> = mail.recipients.iter().map(|r| format!("<{}>", r.address)).collect();
+    assert_eq!(parsed.to, expected, "in the order written");
+    let text = String::from_utf8(synthesize_mime(&mail, ME, 0).to_vec()).unwrap();
+    assert!(text.lines().all(|line| line.len() <= 76), "one address per line");
+    // Signed for others: only this address, never the sender's list as if it were ours.
+    mail.recipients = vec![ana];
+    assert_eq!(reparse(&mail, 5).to, ["<juan@nightmail.local>"]);
 }
 
 #[test]

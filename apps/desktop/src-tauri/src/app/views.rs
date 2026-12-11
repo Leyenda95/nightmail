@@ -75,6 +75,17 @@ pub enum AppError {
     Orch(OrchError),
     Link(crate::link::LinkError),
     Send(crate::mail::send::SendError),
+    Recipient(RecipientError),
+}
+
+/// Sending stopped at one recipient (`send_mail`): which (`position`, 0 is the first written) and why. Nothing was
+/// stored or sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub struct RecipientError {
+    pub position: u8,
+    pub error: crate::mail::send::SendError,
 }
 
 impl From<crate::mail::send::SendError> for AppError {

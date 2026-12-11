@@ -206,8 +206,9 @@ fn store_mail(
 const ENCODED_WORD_BYTES: usize = 45;
 /// Body bytes per line: 76 characters of base64, the most RFC 2045 allows.
 const BODY_LINE_BYTES: usize = 57;
-/// Room for every header but the subject: fixed text, the date, two addresses of up to 255 bytes, a domain and the id.
-const HEADER_ROOM: usize = 2048;
+/// Room for every header but the subject: fixed text, the date, eleven addresses of up to 255 bytes (the sender and
+/// up to ten recipients), a domain and the id.
+const HEADER_ROOM: usize = 4096;
 
 /// `Date` header value, `Tue, 24 Nov 2026 10:00:00 +0000`. Outside `0..=9999-12-31` it is clamped.
 fn mime_date(seconds: i64) -> String {
@@ -247,14 +248,21 @@ fn push_subject(out: &mut Vec<u8>, subject: &str) {
 /// The MIME message an e2e mail is stored as: plain text in UTF-8, body in base64 (so any line break, a lone CR or a
 /// leading byte order mark survive as they are), headers from fields the e2e format already restricts (addresses of
 /// `[a-z0-9._-]`, a one-line subject). `me` is the address of ours that received it; `received_at` the arrival time.
-/// Subject and body only go through buffers that are wiped.
+/// `To` is the signed list, in its order, one address per line (folded), when `me` is in it; otherwise (a mail
+/// signed for someone else) only `me`, as the sender's list is not ours to show as if it were. Subject and body only
+/// go through buffers that are wiped.
 pub fn synthesize_mime(mail: &ReceivedMail, me: &str, received_at: i64) -> Zeroizing<Vec<u8>> {
     let lines = mail.body.len().div_ceil(BODY_LINE_BYTES);
     let capacity = HEADER_ROOM + 2 * mail.subject.len() + lines * (4 * BODY_LINE_BYTES / 3 + 2);
     let mut out = Zeroizing::new(Vec::with_capacity(capacity));
     let domain = mail.sender.address.rsplit_once('@').map_or("", |(_, domain)| domain);
+    let to = if mail.recipients.iter().any(|r| r.address == me) {
+        mail.recipients.iter().map(|r| format!("<{}>", r.address)).collect::<Vec<_>>().join(",\r\n ")
+    } else {
+        format!("<{me}>")
+    };
     let head = format!(
-        "From: <{}>\r\nTo: <{me}>\r\nDate: {}\r\nMessage-ID: <{}@{domain}>\r\n",
+        "From: <{}>\r\nTo: {to}\r\nDate: {}\r\nMessage-ID: <{}@{domain}>\r\n",
         mail.sender.address,
         mime_date(received_at),
         hex::encode(mail.message_id),

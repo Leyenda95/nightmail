@@ -172,6 +172,13 @@ impl LocalStore {
         self.query_opt(sql, params![id, addr_key], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
+    /// The stored MIME of the mail [`Self::reply_link`] names (same conditions), whose `To` is the list it was
+    /// signed for when this address is in it.
+    pub fn reply_mime(&self, id: i64, addr_key: &Bytes32) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let sql = concat!("SELECT raw FROM messages WHERE id = ?1 AND addr_key = ?2 AND e2e = 1 AND ", visible!());
+        self.query_opt(sql, params![id, addr_key], |r| Ok(Zeroizing::new(r.get(0)?)))
+    }
+
     /// Stores a received e2e mail (`m.raw` is its synthesised MIME) following the deduplication rules of this module,
     /// in one transaction that also forgets its pending copy and its failed attempts. The address must exist. In a
     /// restored profile, mail that arrived before the restore is stored as read ([`super::RESTORED_AT`]).

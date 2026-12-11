@@ -412,6 +412,44 @@ CREATE INDEX messages_by_answered ON messages(addr_key, in_reply_to) WHERE in_re
 CREATE INDEX sent_messages_by_answered ON sent_messages(addr_key, in_reply_to) WHERE in_reply_to IS NOT NULL;
 ";
 
+/// v14, additive (several recipients, e2e mail `0x05`): `sent_recipients`, every recipient of a sent
+/// message in the order written (`position` 0 to 9), each with its own delivery: one envelope per recipient, the first
+/// at once and the others at a random moment 5-60 s after it (`due_at`, local Unix seconds, set while one waits).
+/// - `sent_messages.to_addr` / `to_addr_key` stay as the first recipient (position 0), which the triggers copy here
+///   (on insert, and when its `addrKey` is learnt), so every older path that stores one recipient keeps working.
+/// - `sent_messages.status` / `failure` become what the recipients add up to (`store::sent::settle`): `queued` while
+///   one waits, else `failed` (the reason of the first that failed) while one failed, else `sent`.
+/// - `reply_hidden`: this recipient's mail goes without `in_reply_to` (the id of the mail answered), as it was not
+///   among those who had that mail (its sender and its list): someone added by hand gets a new mail, not that id.
+/// - Backfilled with the one recipient of every message already stored.
+const MIGRATION_V14: &str = "
+CREATE TABLE sent_recipients (
+  sent_id INTEGER NOT NULL REFERENCES sent_messages(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 9),
+  address TEXT NOT NULL CHECK(length(CAST(address AS BLOB)) BETWEEN 1 AND 255),
+  addr_key BLOB CHECK(addr_key IS NULL OR length(addr_key) = 32),
+  status TEXT NOT NULL CHECK(status IN ('queued','sent','failed')),
+  failure TEXT CHECK(failure IS NULL OR failure IN
+    ('no-recipient','recipient-key','mailbox-full','rate-limited','too-large','network','chain-unavailable','failed')),
+  due_at INTEGER CHECK(due_at IS NULL OR status = 'queued'),
+  reply_hidden INTEGER NOT NULL DEFAULT 0 CHECK(reply_hidden IN (0, 1)),
+  CHECK((status = 'failed') = (failure IS NOT NULL)),
+  PRIMARY KEY(sent_id, position)
+) STRICT;
+CREATE UNIQUE INDEX sent_recipients_by_address ON sent_recipients(sent_id, address);
+CREATE INDEX sent_recipients_by_key ON sent_recipients(addr_key) WHERE addr_key IS NOT NULL;
+CREATE INDEX sent_recipients_due ON sent_recipients(due_at) WHERE due_at IS NOT NULL;
+INSERT INTO sent_recipients (sent_id, position, address, addr_key, status, failure)
+  SELECT id, 0, to_addr, to_addr_key, status, failure FROM sent_messages;
+CREATE TRIGGER sent_messages_first_recipient AFTER INSERT ON sent_messages BEGIN
+  INSERT INTO sent_recipients (sent_id, position, address, addr_key, status, failure)
+    VALUES (NEW.id, 0, NEW.to_addr, NEW.to_addr_key, NEW.status, NEW.failure);
+END;
+CREATE TRIGGER sent_messages_first_recipient_key AFTER UPDATE OF to_addr_key ON sent_messages BEGIN
+  UPDATE sent_recipients SET addr_key = NEW.to_addr_key WHERE sent_id = NEW.id AND position = 0;
+END;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -426,6 +464,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V11,
     MIGRATION_V12,
     MIGRATION_V13,
+    MIGRATION_V14,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

@@ -14,9 +14,10 @@ use crate::mail::directory::{DirectoryError, Recipient};
 use crate::mail::e2e::{MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH};
 use crate::mail::send::{OutboxError, SendContext, SendError};
 use crate::orchestrator::{sync_target, tracked};
-use crate::store::{Address, SendFailure, SentFilter, SentState, SentSummary};
+use crate::store::{Address, SendFailure, SentFilter, SentRecipient, SentState, SentSummary};
 
-/// Longest recipient text accepted from the UI: an address takes at most 255 bytes, plus spaces around it.
+/// Longest recipient text accepted from the UI, for each one: an address takes at most 255 bytes, plus spaces around
+/// it.
 const MAX_RECIPIENT_TEXT: usize = 512;
 
 /// Delivery state of a sent message.
@@ -80,7 +81,8 @@ pub struct SentView {
     /// The address it was sent from (`addrKey` in hex, as in `AddressView`).
     pub addr_key: String,
     pub from: String,
-    pub to: String,
+    /// Its recipients in the order written, each with its own delivery (one for a message to one).
+    pub to: Vec<SentRecipientView>,
     pub subject: String,
     /// The date written in the mail (Unix seconds): the server's time when it was first sent.
     #[ts(type = "number")]
@@ -92,6 +94,42 @@ pub struct SentView {
     /// go out. Kept only while the app is unlocked.
     #[ts(type = "number | null")]
     pub retry_at: Option<i64>,
+}
+
+/// One recipient of a sent message and how its delivery went.
+#[derive(Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub struct SentRecipientView {
+    pub address: String,
+    pub status: SentStatusView,
+    /// Set exactly when `status` is `failed`.
+    pub failure: Option<SentFailureView>,
+    /// While it waits for its moment (sent a little after the first): Unix seconds when it goes.
+    #[ts(type = "number | null")]
+    pub due_at: Option<i64>,
+}
+
+/// Leaves the address out of logs.
+impl std::fmt::Debug for SentRecipientView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SentRecipientView").field("status", &self.status).field("failure", &self.failure).finish()
+    }
+}
+
+fn state_view(state: SentState) -> (SentStatusView, Option<SentFailureView>) {
+    match state {
+        SentState::Queued => (SentStatusView::Queued, None),
+        SentState::Sent => (SentStatusView::Sent, None),
+        SentState::Failed(reason) => (SentStatusView::Failed, Some(reason.into())),
+    }
+}
+
+impl From<&SentRecipient> for SentRecipientView {
+    fn from(r: &SentRecipient) -> Self {
+        let (status, failure) = state_view(r.state);
+        Self { address: r.address.clone(), status, failure, due_at: r.due_at }
+    }
 }
 
 /// A conversation (`get_thread`): its received messages (deleted ones left out) and the ones we sent, each oldest
@@ -111,17 +149,18 @@ impl std::fmt::Debug for ThreadView {
 }
 
 impl SentView {
-    fn new(summary: &SentSummary, retry_at: Option<i64>) -> Self {
-        let (status, failure) = match summary.state {
-            SentState::Queued => (SentStatusView::Queued, None),
-            SentState::Sent => (SentStatusView::Sent, None),
-            SentState::Failed(reason) => (SentStatusView::Failed, Some(reason.into())),
+    /// `recipients` as the store keeps them (`LocalStore::sent_recipients`); none stands for its first one alone.
+    fn new(summary: &SentSummary, recipients: &[SentRecipient], retry_at: Option<i64>) -> Self {
+        let (status, failure) = state_view(summary.state);
+        let to = match recipients {
+            [] => vec![SentRecipientView { address: summary.to_addr.clone(), status, failure, due_at: None }],
+            list => list.iter().map(SentRecipientView::from).collect(),
         };
         Self {
             id: summary.id,
             addr_key: hex::encode(summary.addr_key),
             from: summary.from_addr.clone(),
-            to: summary.to_addr.clone(),
+            to,
             subject: summary.subject.clone(),
             sent_at: summary.sent_at,
             status,
@@ -198,6 +237,9 @@ impl From<OutboxError> for AppError {
     fn from(error: OutboxError) -> Self {
         match error {
             OutboxError::Send(error) => AppError::Send(error),
+            OutboxError::Recipient { position, error } => {
+                AppError::Recipient(crate::app::views::RecipientError { position, error })
+            }
             OutboxError::NotFound => AppError::Core(CoreError::NotFound),
             OutboxError::Store => AppError::Core(CoreError::Storage),
         }
@@ -216,22 +258,27 @@ impl SendContext for Session {
 }
 
 impl Session {
-    /// Sends a mail from our address `from_addr_key` (hex) to the NightMail address in `to_text`, and returns it as
-    /// stored (`sent`, or `failed` with the reason). Errors only when nothing was stored or sent. Its progress
+    /// Sends a mail from our address `from_addr_key` (hex) to the NightMail addresses in `to` (1 to 10, in the order
+    /// written), and returns it as stored (`sent`, `queued` while the others wait for their moment, or `failed` with
+    /// the reason). Errors only when nothing was stored or sent; one about a recipient says which. Its progress
     /// (checking a recipient created a moment ago) goes out with the operation id `op`. `reply_to`: the received
     /// message it answers (its id), signed into the mail when it is end-to-end mail of that same address and sender.
     pub async fn send_mail(
         &self,
         from_addr_key: String,
-        to_text: String,
+        to: Vec<String>,
         subject: String,
         body: Secret,
         reply_to: Option<i64>,
         op: u64,
     ) -> Result<SentView> {
         let from = addr_key(&from_addr_key)?;
-        if to_text.len() > MAX_RECIPIENT_TEXT {
-            return Err(SendError::RecipientInvalid.into());
+        if to.len() > crate::mail::e2e::MAX_RECIPIENTS {
+            return Err(SendError::TooManyRecipients.into());
+        }
+        if let Some(position) = to.iter().position(|text| text.len() > MAX_RECIPIENT_TEXT) {
+            let position = u8::try_from(position).unwrap_or(u8::MAX);
+            return Err(OutboxError::Recipient { position, error: SendError::RecipientInvalid }.into());
         }
         if subject.len() > MAX_SUBJECT_LENGTH {
             return Err(SendError::SubjectInvalid.into());
@@ -240,7 +287,7 @@ impl Session {
             return Err(SendError::MessageTooLarge.into());
         }
         let _op = self.enter("send_mail")?;
-        let id = tracked(op, self.outbox.send(self, &from, &to_text, &subject, body.0, reply_to)).await?;
+        let id = tracked(op, self.outbox.send(self, &from, &to, &subject, body.0, reply_to)).await?;
         self.sent_view(id).await
     }
 
@@ -255,8 +302,12 @@ impl Session {
     pub async fn list_sent(&self, query: SentQuery) -> Result<Vec<SentView>> {
         let filter = query.filter()?;
         let _op = self.enter("list_sent")?;
-        let list = self.store.with(move |s| s.list_sent(&filter)).await?;
-        Ok(list.iter().map(|summary| SentView::new(summary, self.outbox.retry_at(summary.id))).collect())
+        let list = self.store.with(move |s| with_recipients(s, s.list_sent(&filter)?)).await?;
+        Ok(self.views(&list))
+    }
+
+    fn views(&self, list: &[(SentSummary, Vec<SentRecipient>)]) -> Vec<SentView> {
+        list.iter().map(|(summary, to)| SentView::new(summary, to, self.outbox.retry_at(summary.id))).collect()
     }
 
     /// How many are listed for that address (`addrKey` in hex), or for all.
@@ -273,20 +324,21 @@ impl Session {
             .store
             .with(move |s| {
                 let Some((thread, received)) = s.messages_in_thread_of(id)? else { return Ok(None) };
-                Ok(Some((received, s.sent_in_thread(thread)?)))
+                Ok(Some((received, with_recipients(s, s.sent_in_thread(thread)?)?)))
             })
             .await?
             .ok_or(CoreError::NotFound)?;
         Ok(ThreadView {
             received: received.iter().map(crate::app::views::MessageView::from).collect(),
-            sent: sent.iter().map(|summary| SentView::new(summary, self.outbox.retry_at(summary.id))).collect(),
+            sent: self.views(&sent),
         })
     }
 
     pub async fn get_sent(&self, id: i64) -> Result<SentDetail> {
         let _op = self.enter("get_sent")?;
-        let message = self.store.with(move |s| s.get_sent(id)).await?.ok_or(CoreError::NotFound)?;
-        let summary = SentView::new(&message.summary, self.outbox.retry_at(id));
+        let found = self.store.with(move |s| Ok(s.get_sent(id)?.map(|m| (m, s.sent_recipients(id))))).await?;
+        let (message, to) = found.ok_or(CoreError::NotFound)?;
+        let summary = SentView::new(&message.summary, &to?, self.outbox.retry_at(id));
         Ok(SentDetail { summary, body: message.body.as_str().to_owned() })
     }
 
@@ -297,9 +349,23 @@ impl Session {
     }
 
     async fn sent_view(&self, id: i64) -> Result<SentView> {
-        let message = self.store.with(move |s| s.get_sent(id)).await?.ok_or(CoreError::NotFound)?;
-        Ok(SentView::new(&message.summary, self.outbox.retry_at(id)))
+        let found = self.store.with(move |s| Ok(s.get_sent(id)?.map(|m| (m.summary, s.sent_recipients(id))))).await?;
+        let (summary, to) = found.ok_or(CoreError::NotFound)?;
+        Ok(SentView::new(&summary, &to?, self.outbox.retry_at(id)))
     }
+}
+
+/// Each summary with its recipients.
+fn with_recipients(
+    s: &crate::store::LocalStore,
+    list: Vec<SentSummary>,
+) -> crate::store::Result<Vec<(SentSummary, Vec<SentRecipient>)>> {
+    list.into_iter()
+        .map(|summary| {
+            let to = s.sent_recipients(summary.id)?;
+            Ok((summary, to))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -322,15 +388,40 @@ mod tests {
 
     #[test]
     fn views_carry_state_and_reason_but_log_nothing_personal() {
-        let failed = SentView::new(&summary(SentState::Failed(SendFailure::RateLimited)), Some(77));
+        let failed = SentView::new(&summary(SentState::Failed(SendFailure::RateLimited)), &[], Some(77));
         let json = serde_json::to_value(&failed).unwrap();
         assert_eq!(json["status"], "failed");
         assert_eq!(json["failure"], "rateLimited");
         assert_eq!(json["retryAt"], 77);
         assert_eq!(json["addrKey"], "ab".repeat(32));
         assert_eq!(json["sentAt"], 1_900_000_000);
-        let sent = serde_json::to_value(SentView::new(&summary(SentState::Sent), None)).unwrap();
+        assert_eq!(json["to"][0]["address"], "bob@nightmail.local");
+        assert_eq!(json["to"][0]["failure"], "rateLimited");
+        let sent = serde_json::to_value(SentView::new(&summary(SentState::Sent), &[], None)).unwrap();
         assert_eq!((sent["status"].as_str(), sent["failure"].is_null()), (Some("sent"), true));
+        // Several: each with its own state, in order.
+        let to = [("bob", SentState::Sent, None), ("carol", SentState::Queued, Some(90))].map(|(name, state, due_at)| {
+            SentRecipient {
+                position: 0,
+                address: format!("{name}@nightmail.local"),
+                addr_key: None,
+                state,
+                due_at,
+                reply_hidden: false,
+            }
+        });
+        let several = serde_json::to_value(SentView::new(&summary(SentState::Queued), &to, None)).unwrap();
+        let seen: Vec<_> = several["to"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["address"].clone(), r["status"].clone(), r["dueAt"].clone()))
+            .collect();
+        let expected: [(serde_json::Value, serde_json::Value, serde_json::Value); 2] = [
+            ("bob@nightmail.local".into(), "sent".into(), serde_json::Value::Null),
+            ("carol@nightmail.local".into(), "queued".into(), 90.into()),
+        ];
+        assert_eq!(seen, expected);
 
         let detail = SentDetail { summary: failed, body: "secreto".into() };
         let logged = format!("{detail:?}");

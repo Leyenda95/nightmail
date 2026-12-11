@@ -2,9 +2,10 @@
 import type { CoreError } from "./CoreError.ts";
 import type { LinkError } from "./LinkError.ts";
 import type { OrchError } from "./OrchError.ts";
+import type { RecipientError } from "./RecipientError.ts";
 import type { SendError } from "./SendError.ts";
 
 /**
  * A command error: from the application layer, the orchestrator, a link (`link`) or sending a mail (`mail::send`).
  */
-export type AppError = CoreError | OrchError | LinkError | SendError;
+export type AppError = CoreError | OrchError | LinkError | SendError | RecipientError;

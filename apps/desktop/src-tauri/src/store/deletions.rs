@@ -129,12 +129,14 @@ pub(super) fn settle_envelope(
     Ok(EnvelopeFate::Repacking)
 }
 
-/// Deletes sent message `id` (visible) inside the caller's transaction: tombstone if it was ever sent, the row (its
+/// Deletes sent message `id` (visible) inside the caller's transaction: tombstone if any recipient got it, the row (its
 /// waiting copy and repack waits cascade), then the deletion rule on every copy envelope that holds it. `false`: no
 /// such visible message.
 pub(super) fn delete_sent_in(tx: &Transaction<'_>, id: i64, now: i64, due_if_first: i64) -> Result<bool> {
     let sql = concat!(
-        "SELECT message_id, addr_key, status = 'sent' FROM sent_messages WHERE id = ?1 AND ",
+        // Sent to anyone (the status is the sum of its recipients: one that got it is enough for its copy to exist).
+        "SELECT message_id, addr_key, EXISTS(SELECT 1 FROM sent_recipients r WHERE r.sent_id = sent_messages.id
+           AND r.status = 'sent') FROM sent_messages WHERE id = ?1 AND ",
         visible!()
     );
     let row = super::first(tx, sql, [id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Bytes32>(1)?, r.get(2)?)));

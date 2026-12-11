@@ -2,25 +2,31 @@
 //!
 //! [`Outbox::send`]:
 //! 1. The sending address must be one of ours and not abandoned; subject and body within the format's limits.
-//! 2. The recipient is looked up in the registry on this device ([`SendContext::resolve_recipient`], that is
-//!    `Orchestrator::resolve_new_recipient`, which waits a little for an address created a moment ago): nobody is
-//!    asked which address we are after.
+//! 2. Each recipient (1 to [`e2e::MAX_RECIPIENTS`], none twice) is looked up in the registry on this device
+//!    ([`SendContext::resolve_recipient`], that is `Orchestrator::resolve_new_recipient`, which waits a little for an
+//!    address created a moment ago): nobody is asked which address we are after. One that fails stops it all, and
+//!    says which ([`OutboxError::Recipient`]).
 //! 3. The date is the sending address's server time (`GET /v1/time` in a session of its own, `mail::client`), never
 //!    the local clock: a clock offset shared by all of a user's addresses would link them. Without it nothing is sent.
-//! 4. The mail is signed with the sending address's auth key and sealed to the recipient's `encPk`
-//!    (`e2e::seal_mail`), with a random Message-ID.
-//! 5. It is saved as `queued` before anything goes out for delivery.
+//! 4. The mail, with the whole list, is signed with the sending address's auth key (`e2e` `0x05`, a random
+//!    Message-ID) and sealed to each recipient's `encPk` in an envelope of its own.
+//! 5. It is saved as `queued` before anything goes out for delivery, each recipient with its own state.
 //! 6. Delivery is anonymous (`MailboxClient::deliver`): no signature, no header that says who sends, the app's only
 //!    HTTP path (`Transport`: fixed `User-Agent`, no cookies, no redirects, deadlines, one connection per request).
-//! 7. The answer becomes the stored state ([`outcome`]). Only a `200` makes it `sent`.
+//!    The first recipient's envelope goes at once; each of the others at a random moment of its own,
+//!    [`SPREAD_MIN`]-[`SPREAD_MAX`] after the first, so the server does not see them go together.
+//!    Their moments are stored: an app closed meanwhile sends them when it opens again ([`Outbox::deliver_due`],
+//!    driven by the session).
+//! 7. The answer becomes the recipient's stored state ([`outcome`]); the message's is what they add up to. Only a
+//!    `200` makes a recipient `sent`.
 //!
-//! Once a mail is `sent`, a copy of it is queued for the sender's own address ([`super::sent_copies`]), so a
-//! restore brings «Sent» back; [`Outbox::deliver_batch`] sends it with the other copies of its mailbox when their
+//! Once one recipient has the mail, a copy of it is queued for the sender's own address ([`super::sent_copies`]),
+//! so a restore brings «Sent» back; [`Outbox::deliver_batch`] sends it with the other copies of its mailbox when their
 //! moment comes.
 //!
-//! [`Outbox::retry`] signs and seals the same Message-ID and date again (a new envelope: fresh ephemeral key and
-//! nonce) and delivers it; the recipient keeps one mail per sender and Message-ID, so a mail delivered twice shows
-//! once. A message is delivered by one call at a time.
+//! [`Outbox::retry`] signs the same mail again (Ed25519 is deterministic: the very same bytes) and seals it anew
+//! (fresh ephemeral key and nonce) to each recipient that does not have it; the recipient keeps one mail per sender
+//! and Message-ID, so a mail delivered twice shows once. A message is delivered by one call at a time.
 //!
 //! Errors are fixed codes ([`SendError`]): never an address, a subject, a body or server text, and nothing is logged.
 
@@ -38,11 +44,12 @@ use super::privacy::Privacy;
 use super::sent_copies::{first_piece, piece_spacing};
 use super::sync::SyncTarget;
 use super::e2e::{
-    self, FIXED_LENGTH, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
+    self, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
 };
 use crate::crypto::random_bytes;
 use crate::store::{
-    Address, LocalStore, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage, SentState, StoreError,
+    Address, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
+    SentRecipient, SentState, StoreError,
 };
 use crate::transport::{HttpResponse, TransportError};
 
@@ -76,6 +83,10 @@ pub enum SendError {
     RegistryClock,
     /// The server's time could not be obtained, and a mail is never dated with the local clock.
     ServerTimeUnavailable,
+    /// More recipients than a mail can have ([`e2e::MAX_RECIPIENTS`]).
+    TooManyRecipients,
+    /// The same address twice among the recipients.
+    RecipientRepeated,
 }
 
 impl std::fmt::Display for SendError {
@@ -104,6 +115,8 @@ impl From<DirectoryError> for SendError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxError {
     Send(SendError),
+    /// The recipient at this position (0 is the first written) is why nothing was sent.
+    Recipient { position: u8, error: SendError },
     /// No such sent message (or it belongs to an abandoned address).
     NotFound,
     Store,
@@ -128,6 +141,17 @@ type Result<T> = std::result::Result<T, OutboxError>;
 
 /// A recipient looked up in the registry.
 pub type Lookup = std::result::Result<Recipient, DirectoryError>;
+
+/// The soonest moment after the first envelope that each other recipient's goes at.
+pub const SPREAD_MIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// The latest. See [`SPREAD_MIN`].
+pub const SPREAD_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A random moment [`SPREAD_MIN`]-[`SPREAD_MAX`] after `now` (local Unix seconds).
+pub fn spread_due(now: i64) -> i64 {
+    let after = super::random_between(SPREAD_MIN, SPREAD_MAX).as_secs();
+    now.saturating_add(i64::try_from(after).unwrap_or(i64::MAX))
+}
 
 /// What sending needs from the session: our keys and the registry.
 pub trait SendContext: Sync {
@@ -196,9 +220,8 @@ fn build_error(error: MailBuildError, mail: &OutgoingMail<'_>) -> SendError {
         MailBuildError::Field(MailField::Recipient) => SendError::RecipientInvalid,
         MailBuildError::Field(MailField::Subject) => SendError::SubjectInvalid,
         MailBuildError::Field(MailField::Body) => {
-            let length = [mail.sender.address.len(), mail.recipient.address.len(), mail.subject.len(), mail.body.len()]
-                .into_iter()
-                .fold(FIXED_LENGTH, usize::saturating_add);
+            let recipients: Vec<usize> = mail.recipients.iter().map(|party| party.address.len()).collect();
+            let length = e2e::mail_length(mail.sender.address.len(), &recipients, mail.subject.len(), mail.body.len());
             if length > MAX_MAIL_LENGTH { SendError::MessageTooLarge } else { SendError::BodyInvalid }
         }
         // Never from what the user wrote: the date and id come from the server time, the answered id from the store.
@@ -255,9 +278,10 @@ pub struct Outbox {
     client: MailboxClient,
     store: Arc<LocalStore>,
     in_flight: Locks<[u8; MESSAGE_ID_LENGTH]>,
-    /// When a refused message may go out again (local Unix seconds), from the refusal's `Retry-After`. In memory
+    /// When a refused recipient may get it again (local Unix seconds), from the refusal's `Retry-After`. In memory
     /// only: the sent store has no column for it, so it does not outlive the session.
-    retry_at: Mutex<HashMap<i64, i64>>,
+    /// By message and recipient position: a `Retry-After` is about the one it was delivered to.
+    retry_at: Mutex<HashMap<(i64, u8), i64>>,
     /// The profile's privacy mode: when the copies of sent mail go ([`super::sent_copies`]), read at every draw.
     privacy: Arc<Privacy>,
     /// One batch of sent copies per mailbox at a time ([`Outbox::deliver_batch`]).
@@ -266,6 +290,8 @@ pub struct Outbox {
     piece_limits: Mutex<HashMap<[u8; 32], Pieces>>,
     /// Mailboxes whose batch the server asked to wait (`Retry-After`), for «Subir todo ahora» to say so.
     asked_to_wait: Mutex<std::collections::HashSet<[u8; 32]>>,
+    /// Told when a message with recipients waiting for their moment is saved ([`Self::deliveries_changed`]).
+    deliveries: tokio::sync::Notify,
 }
 
 /// A piece of a batch larger than this (bytes of the batch plaintext, the smallest envelope) that went without an
@@ -313,7 +339,24 @@ impl Outbox {
         let privacy = Arc::new(Privacy::default());
         let (in_flight, batches, piece_limits) = (Locks::default(), Locks::default(), Mutex::default());
         let asked_to_wait = Mutex::default();
-        Self { client, store, in_flight, retry_at: Mutex::default(), privacy, batches, piece_limits, asked_to_wait }
+        let deliveries = tokio::sync::Notify::new();
+        Self {
+            client,
+            store,
+            in_flight,
+            retry_at: Mutex::default(),
+            privacy,
+            batches,
+            piece_limits,
+            asked_to_wait,
+            deliveries,
+        }
+    }
+
+    /// Resolves once a message with recipients waiting for their moment has been saved since the last call (or
+    /// during it): the session then looks at the moments again.
+    pub async fn deliveries_changed(&self) {
+        self.deliveries.notified().await;
     }
 
     /// With the session's privacy mode.
@@ -322,118 +365,254 @@ impl Outbox {
         self
     }
 
-    fn retry_map(&self) -> std::sync::MutexGuard<'_, HashMap<i64, i64>> {
+    fn retry_map(&self) -> std::sync::MutexGuard<'_, HashMap<(i64, u8), i64>> {
         self.retry_at.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Until when (local Unix seconds) a retry of this message is not sent, after a refusal that said so.
+    /// Until when (local Unix seconds) a retry of this message sends nothing, after a refusal that said so: the
+    /// earliest wait of its recipients, as from then a retry delivers to the one whose wait ran out.
     pub fn retry_at(&self, id: i64) -> Option<i64> {
+        let now = local_now();
         let mut map = self.retry_map();
-        match map.get(&id) {
-            Some(&at) if at > local_now() => Some(at),
-            Some(_) => {
-                map.remove(&id);
-                None
-            }
-            None => None,
-        }
+        map.retain(|_, at| *at > now);
+        map.iter().filter(|((m, _), _)| *m == id).map(|(_, &at)| at).min()
     }
 
-    /// Sends a mail from our address `from` (its `addrKey`) to the address written in `to`, and returns the id of the
-    /// stored message. An `Err` means that nothing was stored or delivered; once stored, a refused delivery is not an
-    /// error but the message's state (`failed` and its reason), to retry with [`Self::retry`].
+    /// Whether recipient `position` of message `id` was asked to wait and still has to.
+    fn waits(&self, id: i64, position: u8) -> bool {
+        self.retry_map().get(&(id, position)).is_some_and(|&at| at > local_now())
+    }
+
+    /// Sends a mail from our address `from` (its `addrKey`) to the addresses written in `to` (in that order), and
+    /// returns the id of the stored message. An `Err` means that nothing was stored or delivered; once stored, a
+    /// refused delivery is not an error but the recipient's state (`failed` and its reason), to retry with
+    /// [`Self::retry`]. The first recipient's envelope goes before this returns; the others' at their moments.
     pub async fn send(
         &self,
         ctx: &impl SendContext,
         from: &[u8; 32],
-        to: &str,
+        to: &[String],
         subject: &str,
         body: Zeroizing<String>,
         reply_to: Option<i64>,
     ) -> Result<i64> {
+        if to.is_empty() {
+            return Err(SendError::RecipientInvalid.into());
+        }
+        if to.len() > e2e::MAX_RECIPIENTS {
+            return Err(SendError::TooManyRecipients.into());
+        }
         let (sender, auth_seed) = self.sender(ctx, from).await?;
         // The mail it answers, if it was received at this very address; a link that is gone is no reason not to send.
         let from_key = *from;
+        // With who had that mail: its sender and the list it was signed for (in our stored copy's `To`).
         let link = match reply_to {
-            Some(id) => self.store.with(move |s| s.reply_link(id, &from_key)).await.map_err(|_| OutboxError::Store)?,
+            Some(id) => {
+                let read = move |s: &LocalStore| {
+                    let Some(link) = s.reply_link(id, &from_key)? else { return Ok(None) };
+                    let raw = s.reply_mime(id, &from_key)?;
+                    let had = raw.map(|raw| super::parser::to_addresses(&raw)).unwrap_or_default();
+                    Ok(Some((link, had)))
+                };
+                self.store.with(read).await.map_err(|_| OutboxError::Store)?
+            }
             None => None,
         };
+        // A stand-in until the recipients are known: the format checks it again with the real ones.
+        let stand_in = [Party { addr_key: *from, address: &sender.display }];
         let draft = OutgoingMail {
             message_id: [0; MESSAGE_ID_LENGTH],
             date: 0,
             sender: Party { addr_key: *from, address: &sender.display },
-            // A stand-in until the recipient is known: the format checks it again with the real one.
-            recipient: Party { addr_key: *from, address: &sender.display },
+            recipients: &stand_in,
             in_reply_to: None,
             subject,
             body: &body,
         };
         e2e::check_mail(&draft).map_err(|error| build_error(error, &draft))?;
 
-        let recipient = ctx.resolve_recipient(to).await.map_err(SendError::from)?;
+        let mut recipients: Vec<Recipient> = Vec::with_capacity(to.len());
+        for (position, text) in (0u8..).zip(to) {
+            let at = |error| OutboxError::Recipient { position, error };
+            let recipient = ctx.resolve_recipient(text).await.map_err(|error| at(SendError::from(error)))?;
+            if recipients.iter().any(|r| r.addr_key == recipient.addr_key || r.address == recipient.address) {
+                return Err(at(SendError::RecipientRepeated));
+            }
+            recipients.push(recipient);
+        }
         let date = self.server_time(from, &auth_seed).await?;
         let message_id: [u8; MESSAGE_ID_LENGTH] = random_bytes();
-        // Only to the one who wrote it: an id of someone else's mail is not for this recipient to see.
-        let in_reply_to = link.filter(|(sender, _)| *sender == recipient.addr_key).map(|(_, id)| id);
+        // The id of the mail answered only goes to those who had it (its sender and its list): to anyone else, added
+        // by hand, it is a new mail. Kept with the message if one of them had it.
+        let had_it = |r: &Recipient| {
+            link.as_ref().is_some_and(|((sender, _), had)| r.addr_key == *sender || had.contains(&r.address))
+        };
+        let in_reply_to = link.as_ref().filter(|_| recipients.iter().any(had_it)).map(|((_, id), _)| *id);
+        let parties: Vec<Party<'_>> =
+            recipients.iter().map(|r| Party { addr_key: r.addr_key, address: &r.address }).collect();
         let mail = OutgoingMail {
             message_id,
             date,
             sender: Party { addr_key: *from, address: &sender.display },
-            recipient: Party { addr_key: recipient.addr_key, address: &recipient.address },
+            recipients: &parties,
             in_reply_to,
             subject,
             body: &body,
         };
-        let envelope =
-            e2e::seal_mail(&auth_seed, &recipient.enc_pk, &mail).map_err(|error| build_error(error, &mail))?;
+        let first = &recipients[0];
+        let first_mail = OutgoingMail { in_reply_to: in_reply_to.filter(|_| had_it(first)), ..mail };
+        let signed = e2e::sign_mail(&auth_seed, &first_mail).map_err(|error| build_error(error, &mail))?;
+        let envelope = e2e::seal_signed(&first.enc_pk, &signed).map_err(|error| match error {
+            MailBuildError::RecipientKey => OutboxError::Recipient { position: 0, error: SendError::RecipientUnusable },
+            error => build_error(error, &mail).into(),
+        })?;
+        drop(signed);
 
         let _delivering = self.in_flight.lock(message_id).await;
+        let now = local_now();
+        let list: Vec<NewRecipient> = (0..)
+            .zip(&recipients)
+            .map(|(i, r)| NewRecipient {
+                address: r.address.clone(),
+                addr_key: r.addr_key,
+                due_at: (i > 0).then(|| spread_due(now)),
+                reply_hidden: in_reply_to.is_some() && !had_it(r),
+            })
+            .collect();
         let new = NewSentMessage {
             message_id,
             addr_key: *from,
             from_addr: sender.display.clone(),
-            to_addr: recipient.address.clone(),
+            to_addr: first.address.clone(),
             subject: subject.to_owned(),
             body,
             sent_at: i64::try_from(date).map_err(|_| SendError::ServerTimeUnavailable)?,
             in_reply_to,
         };
-        let to_addr_key = recipient.addr_key;
-        let id = match self.store.with(move |s| s.insert_sent_to(&new, Some(&to_addr_key))).await {
+        let id = match self.store.with(move |s| s.insert_sent_many(&new, &list)).await {
             Ok(SentInsert::New(id)) => id,
             // The address was abandoned a moment ago.
             Err(StoreError::NotFound) => return Err(SendError::SenderUnavailable.into()),
             // A fresh random Message-ID is never already there.
             Ok(SentInsert::Existing(_)) | Err(_) => return Err(OutboxError::Store),
         };
-        self.deliver(id, &recipient.addr_key, envelope).await?;
+        if recipients.len() > 1 {
+            self.deliveries.notify_one();
+        }
+        let delivered = self.deliver(id, 0, &first.addr_key, envelope).await;
+        if recipients.len() > 1 {
+            // The others' moments count from when the first one went, however long that took (Tor): drawn again
+            // here, still under the lock that kept them from going meanwhile, so they never leave together.
+            let now = local_now();
+            let others: Vec<(u8, i64)> = (1..).zip(&recipients[1..]).map(|(p, _)| (p, spread_due(now))).collect();
+            self.store
+                .with(move |s| others.iter().try_for_each(|&(position, due)| s.set_recipient_due(id, position, due)))
+                .await?;
+        }
+        delivered?;
         Ok(id)
     }
 
-    /// Delivers a stored message that is not `sent` again: the same Message-ID, date, subject and body, signed and
-    /// sealed anew to the recipient's key, looked up again. Already `sent`, or refused with a `Retry-After` that has
-    /// not run out ([`Self::retry_at`]): nothing goes out. If the recipient cannot be looked up now, the message stays
-    /// `failed` with the reason. `NotFound` if there is no such message.
+    /// Delivers again a stored message that is not `sent`: to each recipient that does not have it and is not waiting
+    /// for its moment, the same mail (Message-ID, date, list, subject and body) signed and sealed anew to its key,
+    /// looked up again. Already `sent`, or refused with a `Retry-After` that has not run out ([`Self::retry_at`]):
+    /// nothing goes out. A recipient that cannot be looked up now stays `failed` with the reason. `NotFound` if there
+    /// is no such message.
     pub async fn retry(&self, ctx: &impl SendContext, id: i64) -> Result<()> {
         let message_id = self.message_id(id).await?;
         let _delivering = self.in_flight.lock(message_id).await;
         // Read again under the lock: another call may have delivered it meanwhile.
-        let sent = self.store.with(move |s| s.get_sent(id)).await?.ok_or(OutboxError::NotFound)?;
-        if sent.summary.state == SentState::Sent || self.retry_at(id).is_some() {
+        let (sent, list) = self.with_recipients(id).await?;
+        if sent.summary.state == SentState::Sent {
             return Ok(());
         }
         let (_, auth_seed) = self.sender(ctx, &sent.summary.addr_key).await?;
-        let recipient = match ctx.resolve_recipient(&sent.summary.to_addr).await {
-            Ok(recipient) if recipient.address == sent.summary.to_addr => recipient,
-            Ok(_) => return self.set_state(id, SentState::Failed(SendFailure::NoRecipient)).await,
-            Err(error) => return self.set_state(id, SentState::Failed(lookup_failure(error))).await,
+        let pending = |r: &&SentRecipient| r.state != SentState::Sent && r.due_at.is_none() && !self.waits(id, r.position);
+        for r in list.iter().filter(pending) {
+            self.deliver_one(ctx, &sent, &list, r.position, &auth_seed).await?;
+        }
+        Ok(())
+    }
+
+    /// The envelope of recipient `position` of message `id`, at its moment (the session calls it when it comes): the
+    /// stored mail signed again and sealed to the recipient's key, looked up again. One no longer waiting (delivered,
+    /// failed, deleted, its address abandoned) is left as it is.
+    pub async fn deliver_due(&self, ctx: &impl SendContext, id: i64, position: u8) -> Result<()> {
+        let message_id = match self.message_id(id).await {
+            Ok(message_id) => message_id,
+            Err(OutboxError::NotFound) => return Ok(()),
+            Err(error) => return Err(error),
         };
-        let envelope = match seal_again(&sent, &auth_seed, &recipient) {
+        let _delivering = self.in_flight.lock(message_id).await;
+        let (sent, list) = match self.with_recipients(id).await {
+            Ok(found) => found,
+            Err(OutboxError::NotFound) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // Its moment may have been drawn again while the lock was held (the first delivery took long).
+        let now = local_now();
+        if !list.iter().any(|r| r.position == position && r.due_at.is_some_and(|due| due <= now)) {
+            return Ok(());
+        }
+        let auth_seed = match self.sender(ctx, &sent.summary.addr_key).await {
+            Ok((_, seed)) => seed,
+            Err(_) => return self.set_recipient(id, position, SentState::Failed(SendFailure::Failed)).await,
+        };
+        self.deliver_one(ctx, &sent, &list, position, &auth_seed).await
+    }
+
+    /// The moments of the recipients still waiting that `now` has gone past by more than a little (an app that was
+    /// closed or locked) are drawn again, [`SPREAD_MIN`]-[`SPREAD_MAX`] ahead, so they do not all go at once.
+    pub async fn spread_overdue(&self, now: i64) -> Result<()> {
+        let late = now.saturating_sub(i64::try_from(SPREAD_MIN.as_secs()).unwrap_or(0));
+        self.store
+            .with(move |s| {
+                s.due_deliveries(late)?.iter().try_for_each(|d| s.set_recipient_due(d.sent_id, d.position, spread_due(now)))
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The recipients whose moment has come at `now`, soonest first, and the next moment after them.
+    pub async fn due(&self, now: i64) -> Result<(Vec<crate::store::DueDelivery>, Option<i64>)> {
+        Ok(self.store.with(move |s| Ok((s.due_deliveries(now)?, s.next_delivery_due()?))).await?)
+    }
+
+    /// Seals the message's mail to recipient `position` (looked up again, and still the one signed) and delivers it.
+    async fn deliver_one(
+        &self,
+        ctx: &impl SendContext,
+        sent: &SentMessage,
+        list: &[SentRecipient],
+        position: u8,
+        auth_seed: &[u8; 32],
+    ) -> Result<()> {
+        let id = sent.summary.id;
+        let Some(stored) = list.iter().find(|r| r.position == position) else { return Ok(()) };
+        let recipient = match ctx.resolve_recipient(&stored.address).await {
+            // The list is signed: the key it holds must still be this address's.
+            Ok(recipient)
+                if recipient.address == stored.address
+                    && stored.addr_key.is_none_or(|key| key == recipient.addr_key) =>
+            {
+                recipient
+            }
+            Ok(_) => return self.set_recipient(id, position, SentState::Failed(SendFailure::NoRecipient)).await,
+            Err(error) => return self.set_recipient(id, position, SentState::Failed(lookup_failure(error))).await,
+        };
+        let envelope = match seal_again(sent, list, auth_seed, &recipient) {
             Ok(envelope) => envelope,
-            Err(reason) => return self.set_state(id, SentState::Failed(reason)).await,
+            Err(reason) => return self.set_recipient(id, position, SentState::Failed(reason)).await,
         };
-        self.set_state(id, SentState::Queued).await?;
-        self.deliver(id, &recipient.addr_key, envelope).await
+        self.set_recipient(id, position, SentState::Queued).await?;
+        self.deliver(id, position, &recipient.addr_key, envelope).await
+    }
+
+    /// The message and its recipients, under the caller's lock. `NotFound` if it is gone or hidden.
+    async fn with_recipients(&self, id: i64) -> Result<(SentMessage, Vec<SentRecipient>)> {
+        let found = self.store.with(move |s| Ok(s.get_sent(id)?.map(|sent| (sent, s.sent_recipients(id))))).await?;
+        let (sent, list) = found.ok_or(OutboxError::NotFound)?;
+        Ok((sent, list?))
     }
 
     /// Deletes a sent message from this device, after any delivery of it in flight. `NotFound` if there is none.
@@ -445,7 +624,7 @@ impl Outbox {
         let now = local_now();
         let due_if_first = self.privacy.sent_copies().due_at(now);
         self.store.with(move |s| s.delete_sent_with(id, now, due_if_first)).await?;
-        self.retry_map().remove(&id);
+        self.retry_map().retain(|(m, _), _| *m != id);
         Ok(())
     }
 
@@ -476,28 +655,29 @@ impl Outbox {
         Some(session.now()).filter(|&now| now <= MAX_DATE).ok_or(OutboxError::Send(SendError::ServerTimeUnavailable))
     }
 
-    async fn set_state(&self, id: i64, state: SentState) -> Result<()> {
-        Ok(self.store.with(move |s| s.set_sent_state(id, state)).await?)
+    async fn set_recipient(&self, id: i64, position: u8, state: SentState) -> Result<()> {
+        Ok(self.store.with(move |s| s.set_recipient_state(id, position, state)).await?)
     }
 
-    /// Hands the envelope to the server and stores what it answered. Once `sent`, its copy is queued in the same
-    /// store transaction.
-    async fn deliver(&self, id: i64, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<()> {
+    /// Hands recipient `position`'s envelope to the server and stores what it answered. Once the first recipient has
+    /// it, the message's copy is queued in the same store transaction.
+    async fn deliver(&self, id: i64, position: u8, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<()> {
         let (state, retry_after) = outcome(self.client.deliver(recipient, envelope).await);
         if state == SentState::Sent {
             // Drawn and stored under the mode's guard: a switch never falls in between.
             let _mode = self.privacy.guard().await;
-            let (to, now) = (*recipient, local_now());
+            let now = local_now();
             // Its copy joins its mailbox's batch, at the batch's moment: drawn here only if it is the first.
             let due_if_first = self.privacy.sent_copies().due_at(now);
-            self.store.with(move |s| s.mark_sent_with_batch_copy(id, &to, now, due_if_first)).await?;
+            let key = *recipient;
+            self.store.with(move |s| s.recipient_delivered(id, position, &key, now, due_if_first)).await?;
         } else {
-            self.set_state(id, state).await?;
+            self.set_recipient(id, position, state).await?;
         }
         let mut retry = self.retry_map();
         match retry_after {
-            Some(seconds) => retry.insert(id, local_now().saturating_add_unsigned(seconds)),
-            None => retry.remove(&id),
+            Some(seconds) => retry.insert((id, position), local_now().saturating_add_unsigned(seconds)),
+            None => retry.remove(&(id, position)),
         };
         Ok(())
     }
@@ -551,15 +731,16 @@ impl Outbox {
         for copy in copies {
             let sent_id = copy.sent_id;
             // Gone meanwhile (deleted): its copy went with it.
-            let Some(sent) = self.store.with(move |s| s.get_sent(sent_id)).await? else { continue };
-            waiting.push((copy, sent));
+            let found = self.store.with(move |s| Ok(s.get_sent(sent_id)?.map(|sent| (sent, s.sent_recipients(sent_id))))).await?;
+            let Some((sent, list)) = found else { continue };
+            waiting.push((copy, sent, list?));
         }
-        let lengths: Vec<usize> = waiting.iter().map(|(_, sent)| signed_length(sent)).collect();
+        let lengths: Vec<usize> = waiting.iter().map(|(_, sent, list)| signed_length(sent, list)).collect();
         let mut mails = Vec::new();
         let mut unbuildable = Vec::new();
         for index in first_piece(&lengths, self.piece_limit(&addr_key)) {
-            let (copy, sent) = &waiting[index];
-            match sign_copy(sent, copy, from) {
+            let (copy, sent, list) = &waiting[index];
+            match sign_copy(sent, list, copy, from) {
                 Some(mail) => mails.push((copy.sent_id, mail)),
                 None => unbuildable.push(copy.sent_id),
             }
@@ -687,45 +868,62 @@ impl Outbox {
 
 /// The length of a sent message's mail as [`e2e::sign_mail`] writes it, from what is stored: a piece is packed
 /// before anything is signed.
-fn signed_length(sent: &SentMessage) -> usize {
+fn signed_length(sent: &SentMessage, list: &[SentRecipient]) -> usize {
     let summary = &sent.summary;
-    [summary.from_addr.len(), summary.to_addr.len(), summary.subject.len(), sent.body.len()]
-        .into_iter()
-        .fold(e2e::FIXED_LENGTH, usize::saturating_add)
+    let recipients: Vec<usize> = list.iter().map(|r| r.address.len()).collect();
+    e2e::mail_length(summary.from_addr.len(), &recipients, summary.subject.len(), sent.body.len())
 }
 
-/// A copy's mail exactly as it was signed for its recipient: `None` if the format refuses it now.
-fn sign_copy(sent: &SentMessage, copy: &PendingCopy, from: &SyncTarget) -> Option<Zeroizing<Vec<u8>>> {
+/// The stored list as the mail's recipients. `first_key` stands in for the first one's key when it was never
+/// stored (a message sent before v12 to one recipient); another without its key cannot be signed again: `None`.
+fn parties(list: &[SentRecipient], first_key: Option<[u8; 32]>) -> Option<Vec<Party<'_>>> {
+    list.iter()
+        .map(|r| {
+            let key = r.addr_key.or(if r.position == 0 { first_key } else { None })?;
+            Some(Party { addr_key: key, address: &r.address })
+        })
+        .collect()
+}
+
+/// The stored message as the mail it was signed as (Message-ID, date, sender text as first sent, the list).
+fn stored_mail<'a>(sent: &'a SentMessage, recipients: &'a [Party<'a>]) -> Option<OutgoingMail<'a>> {
     let summary = &sent.summary;
-    let mail = OutgoingMail {
+    Some(OutgoingMail {
         message_id: summary.message_id,
         date: u64::try_from(summary.sent_at).ok()?,
         sender: Party { addr_key: summary.addr_key, address: &summary.from_addr },
-        recipient: Party { addr_key: copy.to_addr_key, address: &summary.to_addr },
+        recipients,
         in_reply_to: summary.in_reply_to,
         subject: &summary.subject,
         body: &sent.body,
-    };
-    e2e::sign_mail(&from.keys.auth_seed, &mail).ok()
+    })
 }
 
-/// The stored message as the same mail again (Message-ID, date, sender text as first sent), sealed to `recipient`;
-/// the failure to store if the format refuses it now.
+/// A copy's mail exactly as it was signed for its recipients: `None` if the format refuses it now.
+fn sign_copy(
+    sent: &SentMessage,
+    list: &[SentRecipient],
+    copy: &PendingCopy,
+    from: &SyncTarget,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let recipients = parties(list, Some(copy.to_addr_key))?;
+    e2e::sign_mail(&from.keys.auth_seed, &stored_mail(sent, &recipients)?).ok()
+}
+
+/// The stored message as the same mail again, sealed to `recipient` (one of its list; the first one of a message
+/// sent before v12 gives its key here); the failure to store if the format refuses it now.
 fn seal_again(
     sent: &SentMessage,
+    list: &[SentRecipient],
     auth_seed: &[u8; 32],
     recipient: &Recipient,
 ) -> std::result::Result<Vec<u8>, SendFailure> {
-    let summary = &sent.summary;
-    let mail = OutgoingMail {
-        message_id: summary.message_id,
-        date: u64::try_from(summary.sent_at).map_err(|_| SendFailure::Failed)?,
-        sender: Party { addr_key: summary.addr_key, address: &summary.from_addr },
-        recipient: Party { addr_key: recipient.addr_key, address: &recipient.address },
-        in_reply_to: summary.in_reply_to,
-        subject: &summary.subject,
-        body: &sent.body,
-    };
+    let first_key = list.first().filter(|r| r.address == recipient.address).map(|_| recipient.addr_key);
+    let recipients = parties(list, first_key).ok_or(SendFailure::Failed)?;
+    let mut mail = stored_mail(sent, &recipients).ok_or(SendFailure::Failed)?;
+    if list.iter().any(|r| r.address == recipient.address && r.reply_hidden) {
+        mail.in_reply_to = None;
+    }
     e2e::seal_mail(auth_seed, &recipient.enc_pk, &mail).map_err(|error| match error {
         MailBuildError::RecipientKey => SendFailure::RecipientKey,
         MailBuildError::Field(_) => SendFailure::Failed,

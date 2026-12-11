@@ -445,13 +445,15 @@ fn keep_sent_copy(
             message_id: mail.message_id,
             addr_key,
             from_addr: mail.sender.address.clone(),
-            to_addr: mail.recipient.address.clone(),
+            // The first recipient; the others go with the entry (`others`).
+            to_addr: mail.recipients[0].address.clone(),
             subject: mail.subject.to_string(),
             body: Zeroizing::new(mail.body.to_string()),
             sent_at,
             in_reply_to: mail.in_reply_to,
         };
-        entries.push(CopyEntry { mail: sent, to_addr_key: mail.recipient.addr_key });
+        let others = mail.recipients[1..].iter().map(|r| (r.address.clone(), r.addr_key)).collect();
+        entries.push(CopyEntry { mail: sent, to_addr_key: mail.recipients[0].addr_key, others });
     }
     if opaque {
         log::warn!("mail: a sent batch holds entries this app cannot read: the rest is kept, the envelope as it is");

@@ -23,7 +23,9 @@ import {
   limitText,
   mailSize,
   problemText,
-  recipientAddress,
+  recipientAddresses,
+  recipientRefusal,
+  recipientsProblem,
   sendErrorField,
   senderAddresses,
   sendingText,
@@ -68,10 +70,12 @@ interface Props {
   onAddresses: () => void;
 }
 
-/** A `send_mail` error, stored untranslated (the text follows the language), and the field it belongs to. */
+/** A `send_mail` error, stored untranslated (the text follows the language), the field it belongs to and, for a
+ *  refusal about one recipient, its address. */
 interface Failure {
   error: unknown;
   field: ComposeField | null;
+  address?: string;
 }
 
 /** The help and the error under a field, tied to it with `aria-describedby` (as in `Campo`). */
@@ -156,10 +160,12 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
   const titleId = `${base}titulo`;
   const senders = senderAddresses(addresses ?? []);
   const from = senders.find((a) => a.addrKey === draft.fromKey) ?? null;
-  // "Para" holds the name (the domain is fixed at its end) or a whole address: this is where the mail goes.
-  const recipient = recipientAddress(draft.to, domain);
+  // "Para" holds names (the domain is put after each) or whole addresses, separated by commas: where the mail goes.
+  const recipients = recipientAddresses(draft.to, domain);
   const problems = checkDraft(draft, domain, from?.display ?? null);
-  const size = mailSize({ ...draft, to: recipient }, from?.display ?? '');
+  // Which address of several a problem of "Para" is about (with one, it is plain).
+  const toAbout = recipients.length > 1 ? (recipientsProblem(draft.to, domain)?.address ?? null) : null;
+  const size = mailSize(draft, from?.display ?? '', recipients);
   // A field's problem is shown once it has been left (or after trying to send), and from then on it follows the typing.
   const [touched, setTouched] = useState<Partial<Record<ComposeField, true>>>({});
   const [submitted, setSubmitted] = useState(false);
@@ -174,12 +180,15 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
   const focusField = useCallback((field: ComposeField) => document.getElementById(ids[field])?.focus(), [ids]);
 
   function fieldError(field: ComposeField): string | null {
-    if (failure?.field === field) return describeError(failure.error);
+    if (failure?.field === field) {
+      const text = describeError(failure.error);
+      return failure.address === undefined ? text : t().screensMail.compose.aboutAddress(text, failure.address);
+    }
     const problem = problems[field];
     if (problem === undefined) return null;
     // With no address at all, the notice in place of "De" says it.
     if (field === 'from' && senders.length === 0) return null;
-    return submitted || touched[field] ? problemText(problem) : null;
+    return submitted || touched[field] ? problemText(problem, field === 'to' ? toAbout : null) : null;
   }
 
   function change(field: Exclude<ComposeField, 'from'> | 'fromKey', value: string) {
@@ -206,9 +215,16 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
     const myOp = nextOp();
     setOp(myOp);
     try {
-      const view = await api.sendMail(draft.fromKey, recipient, draft.subject, draft.body, draft.replyTo, myOp);
+      const view = await api.sendMail(draft.fromKey, recipients, draft.subject, draft.body, draft.replyTo, myOp);
       onSent(view);
     } catch (e) {
+      const refusal = recipientRefusal(e);
+      if (refusal !== null) {
+        const address = recipients.length > 1 ? recipients[refusal.position] : undefined;
+        setFailure({ error: { code: refusal.code }, field: 'to', address });
+        focusField('to');
+        return;
+      }
       const field = sendErrorField(errorCode(e));
       setFailure({ error: e, field });
       if (field !== null) focusField(field);

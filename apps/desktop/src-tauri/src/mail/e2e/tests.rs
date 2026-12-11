@@ -17,7 +17,8 @@ struct MailData {
     message_id: [u8; MESSAGE_ID_LENGTH],
     date: u64,
     sender: ([u8; 32], String),
-    recipient: ([u8; 32], String),
+    /// Leaked so `mail()` can lend them as a slice (a few short strings per test).
+    recipients: Vec<Party<'static>>,
     in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
     subject: String,
     body: String,
@@ -32,6 +33,10 @@ fn party_from(v: &Value) -> Option<([u8; 32], String)> {
     Some((hex::decode(v["addrKey"].as_str()?).ok()?.try_into().ok()?, v["address"].as_str()?.to_owned()))
 }
 
+fn leaked(owned: ([u8; 32], String)) -> Party<'static> {
+    Party { addr_key: owned.0, address: Box::leak(owned.1.into_boxed_str()) }
+}
+
 impl MailData {
     fn from_json(v: &Value) -> Option<Self> {
         let body = match v.get("body") {
@@ -42,7 +47,7 @@ impl MailData {
             message_id: hex::decode(v["messageId"].as_str()?).ok()?.try_into().ok()?,
             date: v["date"].as_u64()?,
             sender: party_from(&v["sender"])?,
-            recipient: party_from(&v["recipient"])?,
+            recipients: v["recipients"].as_array()?.iter().map(|r| party_from(r).map(leaked)).collect::<Option<_>>()?,
             in_reply_to: match v.get("inReplyTo") {
                 None | Some(Value::Null) => None,
                 Some(id) => Some(hex::decode(id.as_str()?).ok()?.try_into().ok()?),
@@ -57,7 +62,7 @@ impl MailData {
             message_id: self.message_id,
             date: self.date,
             sender: Party { addr_key: self.sender.0, address: &self.sender.1 },
-            recipient: Party { addr_key: self.recipient.0, address: &self.recipient.1 },
+            recipients: &self.recipients,
             in_reply_to: self.in_reply_to,
             subject: &self.subject,
             body: &self.body,
@@ -71,7 +76,7 @@ impl MailData {
             date: mail.date,
             sender: mail.sender.into(),
             sender_problem,
-            recipient: mail.recipient.into(),
+            recipients: self.recipients.iter().map(|&r| r.into()).collect(),
             in_reply_to: self.in_reply_to,
             subject: Zeroizing::new(self.subject.clone()),
             body: Zeroizing::new(self.body.clone()),
@@ -103,6 +108,13 @@ fn expected_problem(name: &str) -> SenderProblem {
     }
 }
 
+impl MailData {
+    /// The recipient this mail is opened as: the first of its list.
+    fn first(&self) -> Party<'static> {
+        self.recipients[0]
+    }
+}
+
 fn me(vectors: &Value) -> ([u8; 32], String) {
     party_from(&vectors["recipient"]).unwrap()
 }
@@ -116,7 +128,12 @@ fn constants_match() {
     let c = &load("e2e-mail.json")["constants"];
     assert_eq!(text(&c["magic"]).as_bytes(), MAGIC);
     assert_eq!(number(&c["version"]), usize::from(VERSION));
+    assert_eq!(number(&c["version4"]), usize::from(VERSION_4));
     assert_eq!(number(&c["version1"]), usize::from(VERSION_1));
+    assert_eq!(number(&c["maxRecipients"]), MAX_RECIPIENTS);
+    assert_eq!(number(&c["recipientPaddingUnit"]), RECIPIENT_PADDING_UNIT);
+    let tiers: Vec<usize> = items(&c["recipientTiers"]).iter().map(number).collect();
+    assert_eq!(tiers, RECIPIENT_TIERS);
     assert_eq!(text(&c["signatureDomain"]).as_bytes(), SIGNATURE_DOMAIN);
     assert_eq!(number(&c["messageIdLength"]), MESSAGE_ID_LENGTH);
     assert_eq!(number(&c["signatureLength"]), SIGNATURE_LENGTH);
@@ -150,8 +167,8 @@ fn encoding_example_is_the_first_payload() {
     let vectors = load("e2e-mail.json");
     // In layout order (serde_json does not keep the JSON order).
     let fields = [
-        "magic", "version", "messageId", "date", "senderAddrKey", "senderAddress", "recipientAddrKey",
-        "recipientAddress", "inReplyTo", "subject", "body",
+        "magic", "version", "messageId", "date", "senderAddrKey", "senderAddress", "recipientCount", "recipients",
+        "padding", "inReplyTo", "subject", "body",
     ];
     assert_eq!(vectors["encodingExample"].as_object().unwrap().len(), fields.len());
     let joined: String = fields.iter().map(|field| text(&vectors["encodingExample"][field])).collect();
@@ -182,7 +199,9 @@ fn check_valid(v: &Value, vectors: &Value) {
     // Opened from the vector's own bytes when they are stored, so this is TypeScript's output verified in Rust.
     let stored = v.get("envelope").map_or(envelope, bytes);
     let enc_secret = array(&recipient["encSecretKey"]);
-    let received = open_mail_envelope(&enc_secret, &stored, &mail.recipient, directory(vectors)).unwrap();
+    let me = party_from(&v["me"]).unwrap();
+    assert!(data.recipients.contains(&party(&me)), "{name}: opened as one of its recipients");
+    let received = open_mail_envelope(&enc_secret, &stored, &party(&me), directory(vectors)).unwrap();
     assert!(received.sender_verified(), "{name}");
     assert!(received == data.received(None), "{name}: fields");
 }
@@ -194,8 +213,25 @@ fn valid_vectors_are_reproduced_and_open_verified() {
     assert!(valid.len() >= 9);
     assert!(valid.iter().any(|v| number(&v["payloadLength"]) + SIGNATURE_LENGTH == MAX_MAIL_LENGTH));
     assert!(valid.iter().any(|v| !v["mail"]["inReplyTo"].is_null()), "a mail that answers another");
+    assert!(valid.iter().any(|v| items(&v["mail"]["recipients"]).len() == MAX_RECIPIENTS), "a mail to the most");
     for v in valid {
         check_valid(v, &vectors);
+    }
+}
+
+#[test]
+fn version_4_mail_still_opens_verified() {
+    let vectors = load("e2e-mail.json");
+    let version4 = items(&vectors["version4"]);
+    assert!(version4.len() >= 3);
+    for v in version4 {
+        let name = text(&v["name"]);
+        let data = MailData::from_json(&v["mail"]).unwrap();
+        let plaintext = bytes(&v["plaintext"]);
+        assert_eq!(plaintext[MAGIC.len()], VERSION_4, "{name}");
+        let received = open_mail(&plaintext, &data.first(), directory(&vectors)).unwrap();
+        assert!(received.sender_verified(), "{name}");
+        assert!(received == data.received(None), "{name}: fields");
     }
 }
 
@@ -209,7 +245,7 @@ fn version_1_mail_still_opens_verified_without_in_reply_to() {
         let data = MailData::from_json(&v["mail"]).unwrap();
         let plaintext = bytes(&v["plaintext"]);
         assert_eq!(plaintext[MAGIC.len()], VERSION_1, "{name}");
-        let received = open_mail(&plaintext, &data.mail().recipient, directory(&vectors)).unwrap();
+        let received = open_mail(&plaintext, &data.first(), directory(&vectors)).unwrap();
         assert!(received.sender_verified() && received.in_reply_to.is_none(), "{name}");
         assert!(received == data.received(None), "{name}: fields");
     }
@@ -226,8 +262,8 @@ fn a_reply_carries_the_id_it_answers_and_all_zeros_is_refused() {
     assert_eq!(sign_mail(&seed, &mail).err(), Some(MailBuildError::Field(MailField::InReplyTo)));
     mail.in_reply_to = None;
     let signed = sign_mail(&seed, &mail).unwrap();
-    let variable = data.sender.1.len() + data.recipient.1.len() + data.subject.len() + data.body.len();
-    assert_eq!(signed.len(), FIXED_LENGTH + variable);
+    let length = mail_length(data.sender.1.len(), &[data.first().address.len()], data.subject.len(), data.body.len());
+    assert_eq!(signed.len(), length);
     assert_eq!(decode(&signed).unwrap().in_reply_to, None);
 }
 
@@ -293,7 +329,7 @@ fn the_declared_sender_is_read_without_checking_the_signature() {
     // Same answer with a broken signature: nothing but the format is checked.
     *plaintext.last_mut().unwrap() ^= 1;
     assert_eq!(declared_sender(&plaintext), Ok(expected));
-    let received = open_mail(&plaintext, &data.mail().recipient, directory(&vectors)).unwrap();
+    let received = open_mail(&plaintext, &data.first(), directory(&vectors)).unwrap();
     assert_eq!(received.sender_problem, Some(SenderProblem::BadSignature));
 }
 
@@ -301,7 +337,7 @@ fn the_declared_sender_is_read_without_checking_the_signature() {
 fn a_resolver_that_cannot_answer_is_retried_later_not_unverified() {
     let (data, seed, _) = sample();
     let plaintext = sign_mail(&seed, &data.mail()).unwrap();
-    let me = data.mail().recipient;
+    let me = data.first();
     let unavailable = |_: &[u8; 32], _: &str| Err(SenderUnavailable);
     assert_eq!(open_mail(&plaintext, &me, unavailable).err(), Some(MailOpenError::SenderUnavailable));
     // Not asked when the mail was signed for someone else: that mail is unverified whatever the registry says.
@@ -320,9 +356,12 @@ fn oversized_mail_is_rejected() {
     let data = MailData::from_json(&v["mail"]).unwrap();
     let mail = data.mail();
     assert_eq!(check(&mail).err(), Some(MailBuildError::Field(MailField::Body)));
+    let recipients: Vec<u8> = mail.recipients.iter().map(|r| u8::try_from(r.address.len()).unwrap()).collect();
     let lengths = Lengths {
         sender: u8::try_from(mail.sender.address.len()).unwrap(),
-        recipient: u8::try_from(mail.recipient.address.len()).unwrap(),
+        padding: u16::try_from(recipient_padding(&mail.recipients.iter().map(|r| r.address.len()).collect::<Vec<_>>()))
+            .unwrap(),
+        recipients,
         subject: u16::try_from(mail.subject.len()).unwrap(),
         body: u32::try_from(mail.body.len()).unwrap(),
         total: 0,
@@ -354,7 +393,9 @@ fn encode_failures_are_refused_by_field() {
         }
         let mut repaired = v["mail"].clone();
         let source = &vectors["valid"][0]["mail"];
-        repaired[field] = source[field].clone();
+        // The `recipient` field is the list: repaired by putting back the valid list.
+        let key = if field == "recipient" { "recipients" } else { field };
+        repaired[key] = source[key].clone();
         if field == "body" {
             repaired.as_object_mut().unwrap().retain(|key, _| key != "bodyPattern" && key != "bodyLength");
         }
@@ -381,7 +422,7 @@ fn seal_mail_uses_fresh_randomness_and_opens_verified() {
     assert_ne!(a[2..46], b[2..46], "ephemeral key and nonce");
     assert_eq!(a[..2], [1, 1]);
     for envelope in [a, b] {
-        let received = open_mail_envelope(&enc_secret, &envelope, &data.mail().recipient, directory(&vectors)).unwrap();
+        let received = open_mail_envelope(&enc_secret, &envelope, &data.first(), directory(&vectors)).unwrap();
         assert!(received == data.received(None));
     }
 }
@@ -400,7 +441,7 @@ fn opening_with_another_key_or_a_mime_message_is_the_same_error() {
     let (data, seed, enc_secret) = sample();
     let enc_public = array(&vectors["recipient"]["encPublicKey"]);
     let envelope = seal_mail(&seed, &enc_public, &data.mail()).unwrap();
-    let me = data.mail().recipient;
+    let me = data.first();
     assert_eq!(open_mail_envelope(&[9; 32], &envelope, &me, directory(&vectors)).err(), Some(MailOpenError::Invalid));
     assert_eq!(open_mail_envelope(&enc_secret, &envelope[1..], &me, directory(&vectors)).err(), Some(MailOpenError::Invalid));
     let mime = seal_envelope(&enc_public, b"From: a@b\r\n\r\nhola").unwrap();
@@ -419,8 +460,8 @@ fn the_resolver_gets_the_claimed_sender_and_is_skipped_for_someone_else() {
         assert_eq!((*addr_key, address), (data.sender.0, data.sender.1.as_str()));
         directory(&vectors)(addr_key, address)
     };
-    assert!(open_mail(&plaintext, &data.mail().recipient, resolve).unwrap().sender_verified());
-    let someone_else = Party { addr_key: data.recipient.0, address: "pepe@nightmail.local" };
+    assert!(open_mail(&plaintext, &data.first(), resolve).unwrap().sender_verified());
+    let someone_else = Party { addr_key: data.first().addr_key, address: "pepe@nightmail.local" };
     let received = open_mail(&plaintext, &someone_else, resolve).unwrap();
     assert_eq!(received.sender_problem, Some(SenderProblem::WrongRecipient));
     assert_eq!(received.sender.address, data.sender.1);
@@ -432,7 +473,7 @@ fn a_resolver_returning_an_unusable_key_gives_not_verified() {
     let (data, seed, _) = sample();
     let plaintext = sign_mail(&seed, &data.mail()).unwrap();
     for key in [[0; 32], [0xff; 32]] {
-        let received = open_mail(&plaintext, &data.mail().recipient, |_, _| Ok(SenderRecord::Key(key))).unwrap();
+        let received = open_mail(&plaintext, &data.first(), |_, _| Ok(SenderRecord::Key(key))).unwrap();
         assert_eq!(received.sender_problem, Some(SenderProblem::BadSignature));
     }
 }
@@ -443,7 +484,7 @@ fn each_registry_answer_gives_its_own_verdict() {
     let vectors = load("e2e-mail.json");
     let (data, seed, _) = sample();
     let plaintext = sign_mail(&seed, &data.mail()).unwrap();
-    let me = data.mail().recipient;
+    let me = data.first();
     let real = array(&vectors["sender"]["authPublicKey"]);
     let other = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
     for (record, problem) in [
@@ -475,7 +516,7 @@ fn the_size_limit_counts_the_whole_mail() {
     let (data, seed, _) = sample();
     let mut mail = data.mail();
     mail.subject = "";
-    let overhead = FIXED_LENGTH + mail.sender.address.len() + mail.recipient.address.len();
+    let overhead = mail_length(mail.sender.address.len(), &[mail.recipients[0].address.len()], 0, 0);
     let body = "a".repeat(MAX_MAIL_LENGTH - overhead);
     mail.body = &body;
     assert_eq!(sign_mail(&seed, &mail).unwrap().len(), MAX_MAIL_LENGTH);

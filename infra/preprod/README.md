@@ -559,6 +559,14 @@ requests):
 | Level | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
 |---|---|---|---|---|---|---|---|
 | Effort (solutions tried, on average) | none | 64 | 256 | 1,024 | 4,096 | 16,384 | 65,536 |
+| Measured in the app (4 threads, average) | none | 0.1 s | 0.2 s | 1.2 s | 3.6 s | 11 s | 41 s |
+
+To force a level (to test it, or under a long attack), add `NIGHTMAIL_POW_MIN_LEVEL=<level>` to `.env` and run
+`docker compose up -d server` in `C:\nightmail-preprod`; remove the line and run it again to go back. **For a level
+above 4, raise `NIGHTMAIL_POW_MAX_LEVEL` to at least the same number too**: the maximum is 4 when the line is not
+there, and with the minimum above the maximum the server refuses to start (its log says
+`NIGHTMAIL_POW_MIN_LEVEL is above NIGHTMAIL_POW_MAX_LEVEL`; the app then says it cannot read the server's time).
+After it restarts, give it a minute before sending.
 
 Each puzzle can be used once and for 10 minutes; the server keeps at most 200,000 used ones per service, and past
 that refuses as "busy" (`limits: global cap reached, pow-<service>-seeds`). It does not protect the per-mailbox

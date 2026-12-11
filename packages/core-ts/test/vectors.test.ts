@@ -15,7 +15,7 @@ import {
 } from '../src/index.ts';
 import type { MailboxRequest } from '../src/index.ts';
 import {
-  MAIL_VERSION_1, MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, declaredSender, encodeMailPayload, isE2eMail,
+  MAIL_VERSION_1, MAIL_VERSION_4, MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, declaredSender, encodeMailPayload, isE2eMail,
   openMail, openMailEnvelope, SentCopyError, isSentCopy, openSentCopy, sealSentCopy, signMail, signSentCopy,
   isSentBatch, openSentBatch, sealSentBatch, sentBatchLength, signSentBatch,
 } from '../src/mail.ts';
@@ -179,13 +179,13 @@ test('signing: the stored time window', () => {
 
 type PartyJson = { addrKey: string; address: string };
 type MailJson = {
-  messageId: string; date: number; sender: PartyJson; recipient: PartyJson; inReplyTo: string | null; subject: string;
+  messageId: string; date: number; sender: PartyJson; recipients: PartyJson[]; inReplyTo: string | null; subject: string;
 }
   & ({ body: string } | { bodyPattern: string; bodyLength: number });
 
 const toParty = (json: PartyJson): MailParty => ({ addrKey: fromHex(json.addrKey), address: json.address });
 const toMail = (json: MailJson): OutgoingMail => ({
-  messageId: fromHex(json.messageId), date: json.date, sender: toParty(json.sender), recipient: toParty(json.recipient),
+  messageId: fromHex(json.messageId), date: json.date, sender: toParty(json.sender), recipients: json.recipients.map(toParty),
   inReplyTo: json.inReplyTo === null ? null : fromHex(json.inReplyTo), subject: json.subject,
   body: 'body' in json ? json.body : mailBodyPattern(json.bodyLength),
 });
@@ -197,15 +197,16 @@ const directory: SenderResolver = (addrKey, address) => {
 };
 
 const expectedReceived = (json: MailJson, senderVerified: boolean): ReceivedMail => {
-  const { messageId, date, sender, recipient, inReplyTo, subject, body } = toMail(json);
-  return { messageId, date, sender, recipient, inReplyTo: inReplyTo ?? null, subject, body, senderVerified };
+  const { messageId, date, sender, recipients, inReplyTo, subject, body } = toMail(json);
+  return { messageId, date, sender, recipients, inReplyTo: inReplyTo ?? null, subject, body, senderVerified };
 };
 
 const isOpenError = (e: unknown) => e instanceof MailOpenError && e.code === 'invalid' && e.message === 'invalid mail';
 
 test('e2e mail: the stored example is the first valid payload, field by field', () => {
   assert.equal(Object.values(mail.encodingExample).join(''), mail.valid[0]!.payload);
-  assert.equal(mail.constants.fixedLength, 190);
+  assert.equal(mail.constants.fixedLength, 160);
+  assert.ok(mail.valid.some((v) => v.mail.recipients.length === mail.constants.maxRecipients), 'a mail to the most recipients');
   assert.ok(mail.valid.some((v) => v.mail.inReplyTo !== null), 'there is a vector of a mail that answers another');
   assert.ok(mail.valid.some((v) => v.payloadLength + 64 === MAX_MAIL_LENGTH), 'there is a vector of the largest mail');
 });
@@ -229,8 +230,18 @@ test('e2e mail: every valid vector is reproduced and opens with the sender verif
     if (v.envelope !== undefined) assert.equal(toHex(envelope), v.envelope, v.name);
     assert.equal(envelope.length, v.envelopeLength, v.name);
     assert.equal(sha256(envelope), v.envelopeSha256, v.name);
-    const received = openMailEnvelope(encSecretKey, envelope, outgoing.recipient, directory);
+    const received = openMailEnvelope(encSecretKey, envelope, toParty(v.me), directory);
     assert.deepEqual(received, expectedReceived(v.mail, true), v.name);
+  }
+});
+
+test('e2e mail: a version 0x04 mail (one recipient, as apps 0.4.x wrote it) still opens with the sender verified', () => {
+  assert.equal(mail.constants.version4, MAIL_VERSION_4);
+  assert.ok(mail.version4.length >= 3);
+  for (const v of mail.version4) {
+    const plaintext = fromHex(v.plaintext);
+    assert.equal(plaintext[mail.constants.magic.length], MAIL_VERSION_4, v.name);
+    assert.deepEqual(openMail(plaintext, toParty(v.mail.recipients[0]!), directory), expectedReceived(v.mail, true), v.name);
   }
 });
 
@@ -238,7 +249,7 @@ test('e2e mail: a version 0x01 mail (no inReplyTo) still opens with the sender v
   assert.equal(mail.constants.version1, MAIL_VERSION_1);
   assert.ok(mail.version1.length >= 3);
   for (const v of mail.version1) {
-    const me = toParty(v.mail.recipient);
+    const me = toParty(v.mail.recipients[0]!);
     const plaintext = fromHex(v.plaintext);
     assert.equal(plaintext[mail.constants.magic.length], MAIL_VERSION_1, v.name);
     assert.deepEqual(openMail(plaintext, me, directory), expectedReceived(v.mail, true), v.name);
@@ -293,10 +304,11 @@ test('e2e mail: the encode failures are refused, naming the field, and repairing
   const valid = toMail(mail.valid[0]!.mail);
   assert.ok(mail.encodeFailures.length >= 25);
   for (const v of mail.encodeFailures) {
-    const field = v.field as keyof OutgoingMail;
+    // The `recipient` field is the list: repaired by putting back the valid list.
+    const repaired = (v.field === 'recipient' ? 'recipients' : v.field) as keyof OutgoingMail;
     const broken = toMail(v.mail);
-    assert.throws(() => encodeMailPayload(broken), (e) => e instanceof MailEncodingError && e.field === field, v.name);
-    assert.doesNotThrow(() => encodeMailPayload({ ...broken, [field]: valid[field] }), v.name);
+    assert.throws(() => encodeMailPayload(broken), (e) => e instanceof MailEncodingError && e.field === v.field, v.name);
+    assert.doesNotThrow(() => encodeMailPayload({ ...broken, [repaired]: valid[repaired] }), v.name);
   }
 });
 

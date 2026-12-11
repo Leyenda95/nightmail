@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  MAIL_FIXED_LENGTH, MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, SENDER_UNAVAILABLE, declaredSender,
+  mailLength, MAX_MAIL_LENGTH, MailEncodingError, MailOpenError, SENDER_UNAVAILABLE, declaredSender,
   encodeMailPayload, isE2eMail, openMail, openMailEnvelope, sealMail, senderResolverFor, signMail,
 } from '../src/mail.ts';
 import type { MailParty, OutgoingMail, SenderResolver } from '../src/mail.ts';
@@ -15,7 +15,7 @@ const recipientEnc = generateSecretKey();
 const sender: MailParty = { addrKey: generateSecretKey(), address: 'ana@nightmail.local' };
 const me: MailParty = { addrKey: generateSecretKey(), address: 'juan@nightmail.local' };
 const mail: OutgoingMail = {
-  messageId: generateSecretKey().subarray(0, 16), date: 1794873600, sender, recipient: me,
+  messageId: generateSecretKey().subarray(0, 16), date: 1794873600, sender, recipients: [me],
   subject: 'Hola', body: 'Cuerpo del mensaje\r\n',
 };
 
@@ -147,11 +147,13 @@ test('fields of the wrong type are refused by name', () => {
   assert.throws(() => encodeMailPayload(bad({ date: '1794873600' })), FIELD('date'));
   assert.throws(() => encodeMailPayload(bad({ messageId: 'x'.repeat(16) })), FIELD('messageId'));
   assert.throws(() => encodeMailPayload(bad({ sender: undefined })), FIELD('sender'));
-  assert.throws(() => encodeMailPayload(bad({ recipient: { addrKey: me.addrKey } })), FIELD('recipient'));
+  assert.throws(() => encodeMailPayload(bad({ recipients: [{ addrKey: me.addrKey }] })), FIELD('recipient'));
+  assert.throws(() => encodeMailPayload(bad({ recipients: me })), FIELD('recipient'));
+  assert.throws(() => encodeMailPayload(bad({ recipients: [me, null] })), FIELD('recipient'));
 });
 
 test('the size limit counts the whole encoded mail, and multi-byte text by its bytes', () => {
-  const overhead = MAIL_FIXED_LENGTH + sender.address.length + me.address.length + 4;
+  const overhead = mailLength(sender.address.length, [me.address.length], 4, 0);
   const fits = { ...mail, subject: 'Hola', body: 'a'.repeat(MAX_MAIL_LENGTH - overhead) };
   assert.equal(signMail(senderAuth, fits).length, MAX_MAIL_LENGTH);
   assert.throws(() => encodeMailPayload({ ...fits, body: `${fits.body}a` }), FIELD('body'));

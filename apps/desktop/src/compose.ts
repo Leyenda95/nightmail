@@ -18,8 +18,13 @@ import { senderOf, senderSeal, type SealFlags } from './seal.ts';
 
 /** Largest whole mail, signature included (`MAX_MAIL_LENGTH`): the same 25 MiB the server accepts. */
 export const MAIL_LIMIT = 25 * 1024 * 1024;
-/** What the mail takes besides its four variable fields (`FIXED_LENGTH` in `mail/e2e.rs`). */
-export const MAIL_FIXED = 13 + 1 + 16 + 8 + 2 * (32 + 1) + 2 + 4 + 64;
+/** What the mail takes besides its variable fields (`FIXED_LENGTH` in `mail/e2e.rs`, version `0x05`). */
+export const MAIL_FIXED = 13 + 1 + 16 + 8 + (32 + 1) + 1 + 2 + 16 + 2 + 4 + 64;
+/** Most recipients of one mail (`MAX_RECIPIENTS`). */
+export const MAX_RECIPIENTS = 10;
+/** The recipient list is padded to one of these tiers times 96 bytes (`RECIPIENT_TIERS`, `RECIPIENT_PADDING_UNIT`). */
+const RECIPIENT_TIERS = [1, 4, MAX_RECIPIENTS] as const;
+const RECIPIENT_PADDING_UNIT = 96;
 /** Longest subject, in UTF-8 bytes (`MAX_SUBJECT_LENGTH`). */
 export const SUBJECT_LIMIT = 1024;
 /** Longest local part of an address (`MAX_LOCAL_LENGTH`). */
@@ -44,6 +49,11 @@ export type ComposeField = (typeof FIELDS)[number];
 
 /** A problem of a field: a code of the core (its text is that of `errors.ts`) or the empty recipient. */
 export type Problem = SendError['code'] | 'empty';
+/** A problem of "Para" and, when it is one of its addresses, which (as written, for the message). */
+export interface RecipientsProblem {
+  problem: Problem;
+  address: string | null;
+}
 export type Problems = Partial<Record<ComposeField, Problem>>;
 
 /** `id` of "Nuevo mensaje" in the sidebar: focus returns there when a new message is discarded. */
@@ -130,8 +140,43 @@ export function recipientAddress(to: string, domain: string | null): string {
   return `${text}@${domain}`;
 }
 
-/** Does "Para" show its fixed `@domain`? With a known domain, while what is typed has no "@" of its own. */
-export const showsDomain = (to: string, domain: string | null): domain is string => domain !== null && !to.includes('@');
+/** The addresses written in "Para", in order: separated by commas, semicolons or spaces (an address has none). */
+export function splitRecipients(to: string): string[] {
+  return to.split(/[\s,;]+/).filter((part) => part !== '');
+}
+
+/** The addresses "Para" stands for (`recipientAddress` for each), in the order written. */
+export function recipientAddresses(to: string, domain: string | null): string[] {
+  return splitRecipients(to).map((part) => recipientAddress(part, domain));
+}
+
+/** Does "Para" show its fixed `@domain`? With a known domain, while what is typed is one name with no "@" of its own
+ *  (with several, each name without "@" still gets the domain, as the help says). */
+export const showsDomain = (to: string, domain: string | null): domain is string =>
+  domain !== null && !to.includes('@') && !/[,;]/.test(to) && splitRecipients(to).length <= 1;
+
+/** What is wrong with "Para" (nothing if it can be sent): no address, more than the most, one address that is not
+ *  one (the first, in order) or the same one twice (the second time). */
+export function recipientsProblem(to: string, domain: string | null): RecipientsProblem | null {
+  const list = recipientAddresses(to, domain);
+  if (list.length === 0) return { problem: 'empty', address: null };
+  if (list.length > MAX_RECIPIENTS) return { problem: 'tooManyRecipients', address: null };
+  const seen = new Set<string>();
+  for (const address of list) {
+    const problem = recipientProblem(address, domain);
+    if (problem !== null) return { problem, address };
+    const key = address.toLowerCase();
+    if (seen.has(key)) return { problem: 'recipientRepeated', address };
+    seen.add(key);
+  }
+  return null;
+}
+
+/** What "Para" holds when it opens with addresses already (a reply): each one only its name if it is of `domain` (the
+ *  field puts the domain), otherwise as it is, separated by commas. */
+export function toFieldList(addresses: readonly string[], domain: string | null): string {
+  return addresses.map((address) => toFieldText(address, domain)).join(', ');
+}
 
 /** What "Para" holds when it opens with an address already (a reply): only the name if the address is of `domain`
  *  (the field puts the domain), otherwise the address as it is. */
@@ -142,9 +187,19 @@ export function toFieldText(address: string, domain: string | null): string {
   return lower.endsWith(suffix) && lower.length > suffix.length ? address.slice(0, -suffix.length) : address;
 }
 
-/** The size of the whole mail as the core counts it: the fixed part, both addresses, the subject and the body. */
-export function mailSize(draft: Pick<Draft, 'to' | 'subject' | 'body'>, from: string): number {
-  return MAIL_FIXED + utf8Length(from) + utf8Length(draft.to.trim().toLowerCase()) + utf8Length(draft.subject) + utf8Length(draft.body);
+/** The zero bytes the core puts after a list with addresses of these lengths (`recipient_padding`). */
+function recipientPadding(lengths: readonly number[]): number {
+  const entries = lengths.reduce((n, length) => n + 33 + length, 0);
+  const tier = RECIPIENT_TIERS.find((t) => t >= lengths.length) ?? MAX_RECIPIENTS;
+  return Math.max(0, tier * RECIPIENT_PADDING_UNIT - entries);
+}
+
+/** The size of the whole mail as the core counts it (`mail_length`): the fixed part, the sender, each recipient and
+ *  the list's padding, the subject and the body. `recipients`: the addresses it goes to. */
+export function mailSize(draft: Pick<Draft, 'subject' | 'body'>, from: string, recipients: readonly string[]): number {
+  const lengths = recipients.map((r) => utf8Length(r.trim().toLowerCase()));
+  const list = lengths.reduce((n, length) => n + 33 + length, 0) + recipientPadding(lengths);
+  return MAIL_FIXED + utf8Length(from) + list + utf8Length(draft.subject) + utf8Length(draft.body);
 }
 
 /** "25 MB": the limit, as the size counter says it. */
@@ -155,11 +210,10 @@ export const limitText = (): string => `${MAIL_LIMIT / (1024 * 1024)} MB`;
 export function checkDraft(draft: Draft, domain: string | null, from: string | null): Problems {
   const problems: Problems = {};
   if (from === null) problems.from = 'senderUnavailable';
-  const recipient = recipientAddress(draft.to, domain);
-  const to = recipientProblem(recipient, domain);
-  if (to !== null) problems.to = to;
+  const to = recipientsProblem(draft.to, domain);
+  if (to !== null) problems.to = to.problem;
   if (!subjectOk(draft.subject)) problems.subject = 'subjectInvalid';
-  if (mailSize({ ...draft, to: recipient }, from ?? '') > MAIL_LIMIT) problems.body = 'messageTooLarge';
+  if (mailSize(draft, from ?? '', recipientAddresses(draft.to, domain)) > MAIL_LIMIT) problems.body = 'messageTooLarge';
   else if (!bodyOk(draft.body)) problems.body = 'bodyInvalid';
   return problems;
 }
@@ -167,9 +221,18 @@ export function checkDraft(draft: Draft, domain: string | null, from: string | n
 /** The first field with a problem, in the order they are seen. */
 export const firstProblem = (problems: Problems): ComposeField | null => FIELDS.find((f) => problems[f] !== undefined) ?? null;
 
-/** The text of a field's problem, in the current language. */
-export function problemText(problem: Problem): string {
-  return problem === 'empty' ? t().screensMail.compose.toEmpty : describeError({ code: problem });
+/** The text of a field's problem, in the current language; `address`: the one of "Para" it is about, if any. */
+export function problemText(problem: Problem, address: string | null = null): string {
+  const text = problem === 'empty' ? t().screensMail.compose.toEmpty : describeError({ code: problem });
+  return address === null ? text : t().screensMail.compose.aboutAddress(text, address);
+}
+
+/** A `send_mail` refusal about one recipient (`RecipientError`): which of those sent (`position`) and its code. */
+export function recipientRefusal(e: unknown): { position: number; code: SendError['code'] } | null {
+  if (typeof e !== 'object' || e === null) return null;
+  const { position, error } = e as { position?: unknown; error?: { code?: unknown } };
+  if (typeof position !== 'number' || typeof error?.code !== 'string') return null;
+  return { position, code: error.code as SendError['code'] };
 }
 
 /** What "Enviar" says while sending: that the recipient is being looked up again (an address created a moment ago,
@@ -188,6 +251,8 @@ export function sendErrorField(code: string | null): ComposeField | null {
     case 'recipientForeignDomain':
     case 'recipientNotFound':
     case 'recipientUnusable':
+    case 'tooManyRecipients':
+    case 'recipientRepeated':
       return 'to';
     case 'subjectInvalid':
       return 'subject';
@@ -267,12 +332,34 @@ export function replyTarget(message: SealFlags, domain: string | null): ReplyTar
 }
 
 /** What "Responder" hands over: the address that received the message (the reply goes from it, if it can still send),
- *  the sender's address, the subject with "Re:" and the message answered (its id). */
+ *  the sender's address (and, for "Responder a todos", the rest of the list after it), the subject with "Re:" and the
+ *  message answered (its id). */
 export interface ReplySeed {
   addrKey: string;
-  to: string;
+  to: string[];
   subject: string;
   replyTo: number;
+}
+
+/** Who "Responder a todos" writes to: the sender first, then the others of the message's list (`to`, as the reader
+ *  shows it, `<address>`) in their order, none twice and only NightMail addresses (the core sends nowhere else). Our
+ *  own addresses are taken out where the reply is written (`withoutOurs`): the reader does not know them. */
+export function replyAllTargets(sender: string, to: readonly string[], domain: string | null): string[] {
+  const list = [sender.toLowerCase()];
+  for (const entry of to) {
+    const address = (senderOf(entry) ?? entry).toLowerCase();
+    if (list.includes(address) || recipientProblem(address, domain) !== null) continue;
+    list.push(address);
+  }
+  return list;
+}
+
+/** A reply's addresses without any of ours (`ours`: their texts) after the first (the one who wrote): the one that
+ *  received it, and any other of ours on the list, which the others would otherwise learn is ours too. At most
+ *  `MAX_RECIPIENTS`. */
+export function withoutOurs(to: readonly string[], ours: readonly string[]): string[] {
+  const own = new Set(ours.map((a) => a.toLowerCase()));
+  return to.filter((address, i) => i === 0 || !own.has(address.toLowerCase())).slice(0, MAX_RECIPIENTS);
 }
 
 /** Why "Responder" does not work, in the current language. */
@@ -318,7 +405,10 @@ export function canRetry(view: { status: SentStatusView; retryAt: number | null 
 
 /** What can be done with a message that did not go out: wait until `retryAt` (the time if it is today, the date
  *  otherwise), retry, or nothing. */
-export function sentActionText(view: { status: SentStatusView; failure: SentFailureView | null; retryAt: number | null }, now: Date): string | null {
+export function sentActionText(
+  view: { status: SentStatusView; failure: SentFailureView | null; retryAt: number | null; to?: readonly { dueAt: number | null }[] },
+  now: Date,
+): string | null {
   const words = t().screensMail.sent;
   if (view.status === 'sent') return null;
   const nowSecs = Math.floor(now.getTime() / 1000);
@@ -328,8 +418,14 @@ export function sentActionText(view: { status: SentStatusView; failure: SentFail
     const time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
     return sameDay ? words.retryAtTime(time) : words.retryAtDate(formatDateTime(view.retryAt));
   }
-  if (view.status === 'queued') return words.queuedNote;
+  // A mail to several goes to each of the others a little after the first: that is not a delivery stuck.
+  if (view.status === 'queued') return view.to?.some((r) => r.dueAt !== null) ? words.spreadNote : words.queuedNote;
   return view.failure !== null && RETRY_HELPS.includes(view.failure) ? words.retryLater : null;
+}
+
+/** The recipients of a sent message in one line: their addresses, separated by commas. */
+export function recipientsText(to: readonly { address: string }[]): string {
+  return to.map((r) => r.address).join(', ');
 }
 
 /** The subject in the list and the reader: "(sin asunto)" if there is none. */

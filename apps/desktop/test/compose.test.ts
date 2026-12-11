@@ -20,7 +20,16 @@ import {
   limitText,
   MAIL_FIXED,
   MAIL_LIMIT,
+  MAX_RECIPIENTS,
   mailSize,
+  recipientAddresses,
+  recipientRefusal,
+  recipientsProblem,
+  recipientsText,
+  replyAllTargets,
+  splitRecipients,
+  toFieldList,
+  withoutOurs,
   pickFrom,
   problemText,
   recipientAddress,
@@ -85,11 +94,21 @@ test('the size counts UTF-8 bytes of the whole mail', () => {
   assert.equal(utf8Length('€'), 3);
   assert.equal(utf8Length('👋'), 4);
   assert.equal(utf8Length('\ud800'), 3);
-  assert.equal(MAIL_FIXED, 174);
-  assert.equal(mailSize({ to: ' Ana@NightMail.Local ', subject: 'Hola', body: 'ñ' }, 'yo@nightmail.local'), 174 + 18 + 19 + 4 + 2);
+  // As the core counts it (`FIXED_LENGTH`, `constants.fixedLength` of the e2e vectors: 160).
+  assert.equal(MAIL_FIXED, 160);
+  // One recipient: its entry (33 + 19) padded to 96 bytes.
+  assert.equal(mailSize({ subject: 'Hola', body: 'ñ' }, 'yo@nightmail.local', [' Ana@NightMail.Local ']), 160 + 18 + 96 + 4 + 2);
+  // Two or three are as long as four: the list is padded to 4 × 96.
+  const two = mailSize({ subject: '', body: '' }, 'yo@nightmail.local', ['a@nightmail.local', 'b@nightmail.local']);
+  const four = mailSize({ subject: '', body: '' }, 'yo@nightmail.local', ['a', 'b', 'c', 'd'].map((n) => `${n}@nightmail.local`));
+  assert.equal(two, 160 + 18 + 4 * 96);
+  assert.equal(two, four);
+  // A list already past its tier gets no padding.
+  const long = `${'x'.repeat(64)}@nightmail.local`;
+  assert.equal(mailSize({ subject: '', body: '' }, 'yo@nightmail.local', [long]), 160 + 18 + 33 + long.length);
   assert.equal(limitText(), '25 MB');
   const from = 'yo@nightmail.local';
-  const fits = MAIL_LIMIT - mailSize({ to: 'ana@nightmail.local', subject: '', body: '' }, from);
+  const fits = MAIL_LIMIT - mailSize({ subject: '', body: '' }, from, ['ana@nightmail.local']);
   const draft = { fromKey: 'k', to: 'ana@nightmail.local', subject: '', body: 'a'.repeat(fits) };
   assert.deepEqual(checkDraft(draft, DOMAIN, from), {});
   assert.deepEqual(checkDraft({ ...draft, body: `${draft.body}a` }, DOMAIN, from), { body: 'messageTooLarge' });
@@ -125,10 +144,12 @@ test('checkDraft reads "Para" as the address it stands for: the name alone is en
   assert.deepEqual(checkDraft(draft, DOMAIN, from), {});
   assert.deepEqual(checkDraft({ ...draft, to: 'ana@nightmail.local' }, DOMAIN, from), {});
   assert.deepEqual(checkDraft({ ...draft, to: 'ana@gmail.com' }, DOMAIN, from), { to: 'recipientForeignDomain' });
-  assert.deepEqual(checkDraft({ ...draft, to: 'an a' }, DOMAIN, from), { to: 'recipientInvalid' });
+  assert.deepEqual(checkDraft({ ...draft, to: 'an!a' }, DOMAIN, from), { to: 'recipientInvalid' });
+  // A space separates two addresses, as a comma does.
+  assert.deepEqual(checkDraft({ ...draft, to: 'an a' }, DOMAIN, from), {});
   assert.deepEqual(checkDraft({ ...draft, to: ' ' }, DOMAIN, from), { to: 'empty' });
   // The size counts the whole address, domain included, as the core does.
-  const fits = MAIL_LIMIT - mailSize({ to: 'ana@nightmail.local', subject: '', body: '' }, from);
+  const fits = MAIL_LIMIT - mailSize({ subject: '', body: '' }, from, ['ana@nightmail.local']);
   const full = { fromKey: 'k', to: 'ana', subject: '', body: 'a'.repeat(fits) };
   assert.deepEqual(checkDraft(full, DOMAIN, from), {});
   assert.deepEqual(checkDraft({ ...full, body: `${full.body}a` }, DOMAIN, from), { body: 'messageTooLarge' });
@@ -146,7 +167,9 @@ test('checkDraft: each field with its problem, and focus goes to the first one i
 
 test('send_mail errors go under their field; the rest above the buttons', () => {
   assert.equal(sendErrorField('senderUnavailable'), 'from');
-  for (const code of ['recipientInvalid', 'recipientForeignDomain', 'recipientNotFound', 'recipientUnusable']) assert.equal(sendErrorField(code), 'to', code);
+  for (const code of ['recipientInvalid', 'recipientForeignDomain', 'recipientNotFound', 'recipientUnusable', 'tooManyRecipients', 'recipientRepeated']) {
+    assert.equal(sendErrorField(code), 'to', code);
+  }
   assert.equal(sendErrorField('subjectInvalid'), 'subject');
   assert.equal(sendErrorField('bodyInvalid'), 'body');
   assert.equal(sendErrorField('messageTooLarge'), 'body');
@@ -171,7 +194,7 @@ function inBoth(fn: () => void) {
 }
 
 test('every send error has its own text in Spanish and English, never the generic one', () => {
-  assert.equal(SEND_CODES.length, 12, 'the binding was read');
+  assert.equal(SEND_CODES.length, 14, 'the binding was read');
   inBoth(() => {
     const generic = describeError({ code: 'codigoNuevo' });
     for (const code of SEND_CODES) {
@@ -339,8 +362,9 @@ test('shortcuts: Ctrl+Enter or Cmd+Enter send, Esc discards', () => {
 test('the texts of writing and "Enviados" say the same in English and carry their data', () => {
   const en = DICTIONARIES.en.screensMail;
   const es = DICTIONARIES.es.screensMail;
-  assert.equal(es.compose.toHelp(DOMAIN), 'Escribe solo el nombre. El dominio @nightmail.local ya está puesto.');
-  assert.equal(en.compose.toHelp(DOMAIN), 'Type just the name. The @nightmail.local domain is already filled in.');
+  assert.equal(es.compose.toHelp(DOMAIN), 'Escribe solo el nombre: se le pone @nightmail.local. Para varias (hasta 10), sepáralas con comas.');
+  assert.equal(en.compose.toHelp(DOMAIN), 'Type just the name: @nightmail.local is added to it. For several (up to 10), separate them with commas.');
+  assert.equal(es.compose.aboutAddress('Esa dirección está dos veces.', 'ana'), 'ana: Esa dirección está dos veces.');
   assert.equal(es.compose.size('1.2 KB', '25 MB'), 'Tamaño: 1.2 KB de 25 MB');
   assert.equal(en.compose.size('1.2 KB', '25 MB'), 'Size: 1.2 KB of 25 MB');
   assert.equal(es.sent.count(1), '1 mensaje');
@@ -361,4 +385,60 @@ test('while sending, the button says when a recipient created a moment ago is be
   // Another operation's stage never shows here.
   assert.equal(sendingText({ stage: 'proving' }), 'Enviando…');
   assert.equal(DICTIONARIES.en.screensMail.compose.checkingRecipient, 'Checking recipient…');
+});
+
+// ---------- Several recipients ----------
+
+test('"Para" takes several addresses, each a name or a whole address, separated by commas, semicolons or spaces', () => {
+  assert.deepEqual(splitRecipients(' ana, bob@nightmail.local;carol  dan ,, '), ['ana', 'bob@nightmail.local', 'carol', 'dan']);
+  assert.deepEqual(splitRecipients('  '), []);
+  assert.deepEqual(recipientAddresses('ana, Bob@NightMail.Local', DOMAIN), ['ana@nightmail.local', 'Bob@NightMail.Local']);
+  // The fixed suffix only with one name: with several it would read as the last one's alone.
+  assert.equal(showsDomain('ana', DOMAIN), true);
+  assert.equal(showsDomain('ana,', DOMAIN), false);
+  assert.equal(showsDomain('ana bob', DOMAIN), false);
+  // A reply to several opens with their names.
+  assert.equal(toFieldList(['ana@nightmail.local', 'bob@gmail.com'], DOMAIN), 'ana, bob@gmail.com');
+});
+
+test('the list in "Para" is checked as the core does, and says which address', () => {
+  assert.deepEqual(recipientsProblem(' , ', DOMAIN), { problem: 'empty', address: null });
+  assert.equal(recipientsProblem('ana, bob', DOMAIN), null);
+  const eleven = Array.from({ length: MAX_RECIPIENTS + 1 }, (_, i) => `p${i}`).join(', ');
+  assert.deepEqual(recipientsProblem(eleven, DOMAIN), { problem: 'tooManyRecipients', address: null });
+  assert.equal(recipientsProblem(eleven.split(', ').slice(0, MAX_RECIPIENTS).join(','), DOMAIN), null);
+  assert.deepEqual(recipientsProblem('ana, bob@gmail.com, c d', DOMAIN), { problem: 'recipientForeignDomain', address: 'bob@gmail.com' });
+  // The same one twice, written two ways: the second is the one pointed at.
+  assert.deepEqual(recipientsProblem('ana, bob, Ana@NightMail.local', DOMAIN), { problem: 'recipientRepeated', address: 'Ana@NightMail.local' });
+  const draft = { fromKey: 'k', to: 'ana, ana', subject: 'Hola', body: 'x', replyTo: null };
+  assert.deepEqual(checkDraft(draft, DOMAIN, 'yo@nightmail.local'), { to: 'recipientRepeated' });
+  assert.equal(problemText('recipientRepeated', 'ana@nightmail.local'), 'ana@nightmail.local: Esa dirección está dos veces. Déjala solo una vez.');
+  assert.equal(problemText('tooManyRecipients'), 'Un correo puede ir a 10 direcciones como mucho. Quita alguna dirección o envía otro correo.');
+});
+
+test('a refusal about one recipient says which one and why; any other error is not one', () => {
+  assert.deepEqual(recipientRefusal({ position: 2, error: { code: 'recipientNotFound' } }), { position: 2, code: 'recipientNotFound' });
+  assert.equal(recipientRefusal({ code: 'recipientNotFound' }), null);
+  assert.equal(recipientRefusal({ position: '2', error: { code: 'x' } }), null);
+  assert.equal(recipientRefusal(null), null);
+});
+
+test('"Responder a todos": the sender first, then the rest of the list, none twice, never ours, only NightMail', () => {
+  const to = ['<yo@nightmail.local>', '<Bob@NightMail.local>', '<ana@nightmail.local>', '<x@gmail.com>', '<otra.mia@nightmail.local>'];
+  const all = replyAllTargets('ana@nightmail.local', to, DOMAIN);
+  assert.deepEqual(all, ['ana@nightmail.local', 'yo@nightmail.local', 'bob@nightmail.local', 'otra.mia@nightmail.local']);
+  // Every address of ours goes, the one that received it and any other on the list (it would link them).
+  assert.deepEqual(withoutOurs(all, ['Yo@nightmail.local', 'otra.mia@nightmail.local']), ['ana@nightmail.local', 'bob@nightmail.local']);
+  // The one who wrote stays even if it is ours (writing to oneself).
+  assert.deepEqual(withoutOurs(['yo@nightmail.local'], ['yo@nightmail.local']), ['yo@nightmail.local']);
+  const many = Array.from({ length: 14 }, (_, i) => `p${i}@nightmail.local`);
+  assert.equal(withoutOurs(many, []).length, MAX_RECIPIENTS);
+});
+
+test('"Enviados" with several: their addresses in one line, and waiting for their moment is not a stuck delivery', () => {
+  assert.equal(recipientsText([{ address: 'ana@nightmail.local' }, { address: 'bob@nightmail.local' }]), 'ana@nightmail.local, bob@nightmail.local');
+  const now = new Date(2026, 11, 11, 12, 0);
+  const queued = { status: 'queued' as const, failure: null, retryAt: null };
+  assert.equal(sentActionText({ ...queued, to: [{ dueAt: null }, { dueAt: 1_900_000_000 }] }, now), DICTIONARIES.es.screensMail.sent.spreadNote);
+  assert.equal(sentActionText({ ...queued, to: [{ dueAt: null }] }, now), DICTIONARIES.es.screensMail.sent.queuedNote);
 });

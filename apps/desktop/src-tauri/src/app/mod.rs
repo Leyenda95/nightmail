@@ -1067,7 +1067,7 @@ impl schedule::Mailboxes for SessionMailboxes<'_> {
 fn orch_error(e: AppError) -> OrchError {
     match e {
         AppError::Orch(error) => error,
-        AppError::Core(_) | AppError::Link(_) | AppError::Send(_) => OrchError::Internal,
+        AppError::Core(_) | AppError::Link(_) | AppError::Send(_) | AppError::Recipient(_) => OrchError::Internal,
     }
 }
 
@@ -1273,6 +1273,49 @@ async fn sent_copies_loop(session: Arc<Session>) {
                     _ = stop.wait_for(|stopped| *stopped) => return,
                 }
             }
+        }
+    }
+}
+
+/// How long the recipients' loop sleeps at most between two looks ([`deliveries_loop`]).
+const DELIVERIES_POLL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The recipients of a mail to several wait for their moment (`mail::send`: each 5-60 s after the first) and go when
+/// it comes, one at a time. It starts with the session and again at each unlock (a lock stops it, and they wait);
+/// moments missed meanwhile are drawn again ahead first ([`Outbox::spread_overdue`]), so they never all go at once.
+async fn deliveries_loop(session: Arc<Session>) {
+    let mut stop = session.stop.subscribe();
+    if session.outbox.spread_overdue(local_now()).await.is_err() {
+        log::warn!("mail: the moments of recipients still waiting could not be drawn again");
+    }
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let now = local_now();
+        let wait = match session.outbox.due(now).await {
+            Ok((due, _)) if !due.is_empty() => {
+                for d in due {
+                    if *stop.borrow() {
+                        return;
+                    }
+                    if session.outbox.deliver_due(session.as_ref(), d.sent_id, d.position).await.is_err() {
+                        log::warn!("mail: a recipient's envelope did not go at its moment; it goes a little later");
+                        let later = crate::mail::send::spread_due(local_now());
+                        let _ = session.store.with(move |s| s.set_recipient_due(d.sent_id, d.position, later)).await;
+                    }
+                }
+                continue;
+            }
+            Ok((_, next)) => next.map_or(DELIVERIES_POLL, |at| {
+                std::time::Duration::from_secs(u64::try_from(at.saturating_sub(now)).unwrap_or(0)).min(DELIVERIES_POLL)
+            }),
+            Err(_) => DELIVERIES_POLL,
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = session.outbox.deliveries_changed() => {}
+            _ = stop.wait_for(|stopped| *stopped) => return,
         }
     }
 }
@@ -1642,6 +1685,7 @@ impl Session {
     fn start_background(self: &Arc<Self>, resume: bool) {
         self.spawn_kept(sync_loop(Arc::clone(self)));
         self.spawn(sent_copies_loop(Arc::clone(self)));
+        self.spawn(deliveries_loop(Arc::clone(self)));
         if resume {
             self.spawn(resume_in_background(Arc::clone(self)));
         }

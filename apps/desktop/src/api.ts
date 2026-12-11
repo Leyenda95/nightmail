@@ -80,8 +80,9 @@ export const api = {
   syncNow: () => invoke<void>('sync_now'),
   // Sending to NightMail addresses and "Enviados". `send_mail` fails (`SendError`) only when nothing was stored or sent;
   // once stored, a refused delivery is the message's state (`failed`), to retry with `retrySent`.
-  sendMail: (fromAddrKey: string, toText: string, subject: string, body: string, replyTo: number | null, op: number) =>
-    invoke<SentView>('send_mail', { fromAddrKey, toText, subject, body, replyTo, op }),
+  // `to`: 1-10 addresses in the order written; a refusal about one of them is a `RecipientError` (which and why).
+  sendMail: (fromAddrKey: string, to: string[], subject: string, body: string, replyTo: number | null, op: number) =>
+    invoke<SentView>('send_mail', { fromAddrKey, to, subject, body, replyTo, op }),
   retrySent: (id: number) => invoke<SentView>('retry_sent', { id }),
   listSent: (query: SentQuery) => invoke<SentView[]>('list_sent', { query }),
   getSent: (id: number) => invoke<SentDetail>('get_sent', { id }),

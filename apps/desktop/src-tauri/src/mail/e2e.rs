@@ -1,11 +1,12 @@
-//! End-to-end mail between NightMail addresses (`nightmail:e2e`, version `0x04`, which says which mail it answers;
-//! version `0x01`, without it, is still read). The payload is signed with the sender
-//! address's auth key (Ed25519) and sealed whole, signature included, in the mailbox envelope to the recipient's
-//! `encPk`. Byte layout in `packages/test-vectors/crypto/README.md` §4; the tests replay `e2e-mail.json`, which the
+//! End-to-end mail between NightMail addresses (`nightmail:e2e`, version `0x05`, with a list of up to
+//! [`MAX_RECIPIENTS`] recipients; versions `0x04` and `0x01`, with one, are still read). The payload is signed once with
+//! the sender address's auth key (Ed25519) and sealed whole, signature included, in a mailbox envelope of its own to
+//! each recipient's `encPk`: never the same envelope in two mailboxes, which would show the server who gets the same
+//! mail. Byte layout in `packages/test-vectors/crypto/README.md` §4; the tests replay `e2e-mail.json`, which the
 //! TypeScript implementation (`packages/core-ts/src/mail.ts`) generates.
 //!
 //! Anyone can seal to a public `encPk`, the server included, so only the signature inside says who wrote the mail.
-//! It covers the recipient too: a mail signed for one address does not verify after being re-sealed to another.
+//! It covers the recipients too: a mail signed for some addresses does not verify after being re-sealed to another.
 //!
 //! A sent copy (version `0x02`, §4.7) wraps a sent mail, whole, in a second signature and goes to the sender's own
 //! address, so that a restored profile gets its sent mail back: [`seal_sent_copy`], [`open_sent_copy`]
@@ -36,10 +37,20 @@ use crate::crypto::{
 };
 
 pub const MAGIC: &[u8; 13] = b"nightmail:e2e";
-/// The mail version written: `0x01` with `inReplyTo` (README §4.1). `0x02` and `0x03` are the sent copy and batch.
-pub const VERSION: u8 = 0x04;
-/// The first mail version, without `inReplyTo`: still read, never written.
+/// The mail version written: a list of recipients (README §4.1). `0x02` and `0x03` are the sent copy and batch.
+pub const VERSION: u8 = 0x05;
+/// The mail version with one recipient and `inReplyTo` (app 0.4.x and 6.A): still read, never written.
+pub const VERSION_4: u8 = 0x04;
+/// The first mail version, with one recipient and without `inReplyTo`: still read, never written.
 pub const VERSION_1: u8 = 0x01;
+/// Most recipients of one mail.
+pub const MAX_RECIPIENTS: usize = 10;
+/// The recipient list is padded with zeros to at least `tier × RECIPIENT_PADDING_UNIT` bytes, the tier being the
+/// first of these at or above the number of recipients, so that the size says less about how many there are. The
+/// reader only requires zeros: the table can change without a new version.
+const RECIPIENT_TIERS: [usize; 3] = [1, 4, MAX_RECIPIENTS];
+/// Bytes of one recipient entry with an address of 63 characters (`addrKey`, length, text): the padding unit.
+const RECIPIENT_PADDING_UNIT: usize = 96;
 /// Distinct from the request signing domain (`nightmail:mailbox-api:v1`), which uses the same key.
 const SIGNATURE_DOMAIN: &[u8] = b"nightmail:mail-sig:v1";
 pub const MESSAGE_ID_LENGTH: usize = 16;
@@ -49,9 +60,12 @@ pub const MAX_MAIL_LENGTH: usize = 25 * 1024 * 1024;
 const SIGNATURE_LENGTH: usize = 64;
 /// Latest date, 9999-12-31 23:59:59 UTC: any later one cannot be shown as a normal calendar date.
 pub const MAX_DATE: u64 = 253_402_300_799;
-/// Payload and signature without the four variable fields, as written ([`VERSION`]).
+/// Payload and signature without the variable fields (the sender text, the recipient list and its padding, the subject
+/// and the body), as written ([`VERSION`]).
 pub(crate) const FIXED_LENGTH: usize =
-    MAGIC.len() + 1 + MESSAGE_ID_LENGTH + 8 + 2 * (32 + 1) + MESSAGE_ID_LENGTH + 2 + 4 + SIGNATURE_LENGTH;
+    MAGIC.len() + 1 + MESSAGE_ID_LENGTH + 8 + (32 + 1) + 1 + 2 + MESSAGE_ID_LENGTH + 2 + 4 + SIGNATURE_LENGTH;
+/// One recipient entry without its address text: `addrKey` and the text's length.
+const RECIPIENT_ENTRY_OVERHEAD: usize = 32 + 1;
 /// `inReplyTo` of a mail that answers none.
 const NO_REPLY: [u8; MESSAGE_ID_LENGTH] = [0; MESSAGE_ID_LENGTH];
 
@@ -228,7 +242,9 @@ pub struct OutgoingMail<'a> {
     /// §4.3, `mail::client`), since a clock offset shared by all of a user's addresses would link them.
     pub date: u64,
     pub sender: Party<'a>,
-    pub recipient: Party<'a>,
+    /// 1 to [`MAX_RECIPIENTS`], each once, in the order written: each one gets this same signed mail, sealed for
+    /// itself, and sees all the others.
+    pub recipients: &'a [Party<'a>],
     /// The `messageId` of the mail this one answers, received at or sent from the same address (never one of another
     /// address of ours: the recipient would learn both are ours). Never all zeros, which on the wire means none.
     pub in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
@@ -247,7 +263,10 @@ pub struct ReceivedMail {
     /// `None`: the signature is valid, by the key the chain has for `sender`, and the mail was signed for this
     /// address. Otherwise why not.
     pub sender_problem: Option<SenderProblem>,
-    pub recipient: Address,
+    /// Every recipient, as the sender wrote them, in order (one for versions `0x01` and `0x04`). Only the one that is
+    /// this address was checked (it is there unless the problem is [`SenderProblem::WrongRecipient`]); the others are
+    /// the sender's word.
+    pub recipients: Vec<Address>,
     /// The `messageId` of the mail it answers, as the sender wrote it: a link to follow only within the same address
     /// and the same correspondent. `None` for a version `0x01` mail.
     pub in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
@@ -321,7 +340,9 @@ fn is_body(body: &str) -> bool {
 /// Lengths of the variable fields, already checked against their limits.
 struct Lengths {
     sender: u8,
-    recipient: u8,
+    recipients: Vec<u8>,
+    /// Zero bytes after the recipient list.
+    padding: u16,
     subject: u16,
     body: u32,
     /// Of the whole mail, signature included.
@@ -332,6 +353,31 @@ fn address_length(address: &str) -> Option<u8> {
     if is_mail_address(address) { u8::try_from(address.len()).ok() } else { None }
 }
 
+/// The padding the writer puts after a list of recipients whose address texts have these lengths
+/// ([`RECIPIENT_TIERS`]).
+fn recipient_padding(address_lengths: &[usize]) -> usize {
+    let entries: usize = address_lengths.iter().map(|length| RECIPIENT_ENTRY_OVERHEAD + length).sum();
+    let tier = RECIPIENT_TIERS.into_iter().find(|&tier| tier >= address_lengths.len()).unwrap_or(MAX_RECIPIENTS);
+    (tier * RECIPIENT_PADDING_UNIT).saturating_sub(entries)
+}
+
+/// Bytes of a mail as [`sign_mail`] writes it, signature included, from the lengths of its texts. For packing and for
+/// saying "too large" before signing.
+pub fn mail_length(sender: usize, recipients: &[usize], subject: usize, body: usize) -> usize {
+    let list = recipients.iter().map(|length| RECIPIENT_ENTRY_OVERHEAD.saturating_add(*length));
+    [sender, recipient_padding(recipients), subject, body]
+        .into_iter()
+        .chain(list)
+        .fold(FIXED_LENGTH, usize::saturating_add)
+}
+
+/// 1 to [`MAX_RECIPIENTS`] recipients, none twice (by `addrKey` or by text).
+fn is_recipient_list(recipients: &[Party<'_>]) -> bool {
+    (1..=MAX_RECIPIENTS).contains(&recipients.len())
+        && recipients.iter().enumerate().all(|(i, party)| {
+            recipients[..i].iter().all(|other| other.addr_key != party.addr_key && other.address != party.address)
+        })
+}
 /// Same rules and order as `encodeMailPayload` in TypeScript.
 fn check(mail: &OutgoingMail<'_>) -> Result<Lengths, MailBuildError> {
     let field = MailBuildError::Field;
@@ -339,7 +385,15 @@ fn check(mail: &OutgoingMail<'_>) -> Result<Lengths, MailBuildError> {
         return Err(field(MailField::Date));
     }
     let sender = address_length(mail.sender.address).ok_or(field(MailField::Sender))?;
-    let recipient = address_length(mail.recipient.address).ok_or(field(MailField::Recipient))?;
+    if !is_recipient_list(mail.recipients) {
+        return Err(field(MailField::Recipient));
+    }
+    let recipients = mail
+        .recipients
+        .iter()
+        .map(|party| address_length(party.address))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or(field(MailField::Recipient))?;
     if mail.in_reply_to == Some(NO_REPLY) {
         return Err(field(MailField::InReplyTo));
     }
@@ -351,13 +405,14 @@ fn check(mail: &OutgoingMail<'_>) -> Result<Lengths, MailBuildError> {
         return Err(field(MailField::Body));
     }
     // The body is the only field with no limit of its own.
-    let total = [usize::from(sender), usize::from(recipient), usize::from(subject), mail.body.len()]
-        .into_iter()
-        .try_fold(FIXED_LENGTH, usize::checked_add)
-        .filter(|&total| total <= MAX_MAIL_LENGTH)
-        .ok_or(field(MailField::Body))?;
+    let lengths: Vec<usize> = recipients.iter().map(|&length| usize::from(length)).collect();
+    let total = mail_length(usize::from(sender), &lengths, usize::from(subject), mail.body.len());
+    if total > MAX_MAIL_LENGTH {
+        return Err(field(MailField::Body));
+    }
     let body = u32::try_from(mail.body.len()).map_err(|_| field(MailField::Body))?;
-    Ok(Lengths { sender, recipient, subject, body, total })
+    let padding = u16::try_from(recipient_padding(&lengths)).map_err(|_| field(MailField::Recipient))?;
+    Ok(Lengths { sender, recipients, padding, subject, body, total })
 }
 
 /// Whether [`sign_mail`] would accept the mail, without signing it: the same checks, in the same order.
@@ -370,11 +425,19 @@ fn write_payload(out: &mut Vec<u8>, mail: &OutgoingMail<'_>, lengths: &Lengths) 
     out.push(VERSION);
     out.extend_from_slice(&mail.message_id);
     out.extend_from_slice(&mail.date.to_be_bytes());
-    for (party, length) in [(&mail.sender, lengths.sender), (&mail.recipient, lengths.recipient)] {
+    let write_party = |out: &mut Vec<u8>, party: &Party<'_>, length: u8| {
         out.extend_from_slice(&party.addr_key);
         out.push(length);
         out.extend_from_slice(party.address.as_bytes());
+    };
+    write_party(out, &mail.sender, lengths.sender);
+    // At most MAX_RECIPIENTS (checked), so the count fits a byte.
+    out.push(lengths.recipients.len() as u8);
+    for (party, &length) in mail.recipients.iter().zip(&lengths.recipients) {
+        write_party(out, party, length);
     }
+    out.extend_from_slice(&lengths.padding.to_be_bytes());
+    out.resize(out.len() + usize::from(lengths.padding), 0);
     out.extend_from_slice(&mail.in_reply_to.unwrap_or(NO_REPLY));
     out.extend_from_slice(&lengths.subject.to_be_bytes());
     out.extend_from_slice(mail.subject.as_bytes());
@@ -396,8 +459,8 @@ pub fn sign_mail(auth_seed: &[u8; 32], mail: &OutgoingMail<'_>) -> Result<Zeroiz
     Ok(buffer)
 }
 
-/// Signs the mail with the sender address's auth seed and seals it to the recipient's `encPk` with a fresh
-/// ephemeral key and nonce.
+/// Signs the mail with the sender address's auth seed and seals it to one recipient's `encPk` with a fresh ephemeral
+/// key and nonce. For several recipients, [`sign_mail`] once and [`seal_signed`] for each.
 pub fn seal_mail(
     auth_seed: &[u8; 32],
     recipient_enc_public: &[u8; 32],
@@ -408,7 +471,16 @@ pub fn seal_mail(
         return Err(MailBuildError::RecipientKey);
     }
     let plaintext = sign_mail(auth_seed, mail)?;
-    seal_envelope(recipient_enc_public, &plaintext).map_err(|_| MailBuildError::RecipientKey)
+    seal_signed(recipient_enc_public, &plaintext)
+}
+
+/// A mail already signed ([`sign_mail`]) sealed to one recipient's `encPk`, with a fresh ephemeral key and nonce: every
+/// recipient gets an envelope of its own, never the same bytes as another.
+pub fn seal_signed(recipient_enc_public: &[u8; 32], signed: &[u8]) -> Result<Vec<u8>, MailBuildError> {
+    if !is_usable_mailbox_public_key(recipient_enc_public) {
+        return Err(MailBuildError::RecipientKey);
+    }
+    seal_envelope(recipient_enc_public, signed).map_err(|_| MailBuildError::RecipientKey)
 }
 
 /// Does this decrypted envelope hold an end-to-end mail (of any version) rather than a MIME message?
@@ -447,7 +519,7 @@ struct Decoded<'a> {
     message_id: [u8; MESSAGE_ID_LENGTH],
     date: u64,
     sender: Party<'a>,
-    recipient: Party<'a>,
+    recipients: Vec<Party<'a>>,
     in_reply_to: Option<[u8; MESSAGE_ID_LENGTH]>,
     subject: &'a str,
     body: &'a str,
@@ -462,14 +534,24 @@ fn decode(plaintext: &[u8]) -> Option<Decoded<'_>> {
     let mut reader = Reader { rest: plaintext };
     reader.take(MAGIC.len())?;
     let [version] = reader.array()?;
-    if version != VERSION && version != VERSION_1 {
+    if ![VERSION, VERSION_4, VERSION_1].contains(&version) {
         return None;
     }
     let message_id = reader.array()?;
     let date = Some(u64::from_be_bytes(reader.array()?)).filter(|&date| date <= MAX_DATE)?;
     let sender = reader.party()?;
-    let recipient = reader.party()?;
-    let in_reply_to = if version == VERSION { Some(reader.array()?).filter(|id| *id != NO_REPLY) } else { None };
+    let recipients = if version == VERSION {
+        let [count] = reader.array()?;
+        let recipients = (0..count).map(|_| reader.party()).collect::<Option<Vec<_>>>()?;
+        let padding = usize::from(u16::from_be_bytes(reader.array()?));
+        if !reader.take(padding)?.iter().all(|&byte| byte == 0) || !is_recipient_list(&recipients) {
+            return None;
+        }
+        recipients
+    } else {
+        vec![reader.party()?]
+    };
+    let in_reply_to = if version == VERSION_1 { None } else { Some(reader.array()?).filter(|id| *id != NO_REPLY) };
     let subject_length = usize::from(u16::from_be_bytes(reader.array()?));
     let subject = reader.text(subject_length).filter(|subject| is_subject(subject))?;
     let body_length = usize::try_from(u32::from_be_bytes(reader.array()?)).ok()?;
@@ -479,7 +561,7 @@ fn decode(plaintext: &[u8]) -> Option<Decoded<'_>> {
     if !reader.rest.is_empty() {
         return None;
     }
-    Some(Decoded { message_id, date, sender, recipient, in_reply_to, subject, body, payload, signature })
+    Some(Decoded { message_id, date, sender, recipients, in_reply_to, subject, body, payload, signature })
 }
 
 /// `verify_strict`: canonical S, R compared byte for byte, neither R nor the key of low order, no cofactor. The
@@ -531,7 +613,7 @@ pub fn open_mail(
     resolve_sender: impl FnOnce(&[u8; 32], &str) -> SenderLookup,
 ) -> Result<ReceivedMail, MailOpenError> {
     let mail = decode(plaintext).ok_or(MailOpenError::Invalid)?;
-    let sender_problem = if mail.recipient == *me {
+    let sender_problem = if mail.recipients.contains(me) {
         let record = resolve_sender(&mail.sender.addr_key, mail.sender.address)
             .map_err(|SenderUnavailable| MailOpenError::SenderUnavailable)?;
         match record {
@@ -548,7 +630,7 @@ pub fn open_mail(
         date: mail.date,
         sender: mail.sender.into(),
         sender_problem,
-        recipient: mail.recipient.into(),
+        recipients: mail.recipients.iter().map(|&party| party.into()).collect(),
         in_reply_to: mail.in_reply_to,
         subject: Zeroizing::new(mail.subject.to_owned()),
         body: Zeroizing::new(mail.body.to_owned()),
@@ -654,7 +736,7 @@ fn own_mail(mail: &Decoded<'_>) -> ReceivedMail {
         date: mail.date,
         sender: mail.sender.into(),
         sender_problem: None,
-        recipient: mail.recipient.into(),
+        recipients: mail.recipients.iter().map(|&party| party.into()).collect(),
         in_reply_to: mail.in_reply_to,
         subject: Zeroizing::new(mail.subject.to_owned()),
         body: Zeroizing::new(mail.body.to_owned()),

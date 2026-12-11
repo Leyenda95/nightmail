@@ -129,6 +129,7 @@ fn the_relink_leaves_alone_a_copy_that_could_never_have_been_stored() {
             in_reply_to: None,
         },
         to_addr_key: [0xb0; 32],
+        others: vec![],
     };
     assert!(s.abandon_address(&[2; 32], 50).unwrap());
     let over = [entry(1, 1, -1)];

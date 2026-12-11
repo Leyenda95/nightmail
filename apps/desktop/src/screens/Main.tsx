@@ -15,7 +15,7 @@ import type { RecoveryReport } from '../bindings/RecoveryReport.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Sidebar } from '../components/Sidebar.tsx';
-import { afterSend, EMPTY_DRAFT, hasContent, NEW_MESSAGE_ID, pickFrom, toFieldText, type Draft, type ReplySeed } from '../compose.ts';
+import { afterSend, EMPTY_DRAFT, hasContent, NEW_MESSAGE_ID, pickFrom, toFieldList, withoutOurs, type Draft, type ReplySeed } from '../compose.ts';
 import { showSentDrawing } from '../dibujos.ts';
 import { errorParts } from '../errors.ts';
 import { mailDomain } from '../format.ts';
@@ -268,8 +268,9 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
     else show(fresh({ ...EMPTY_DRAFT, fromKey: pickFrom(addresses ?? [], nav.addrKey) }, false));
   };
   const onReply = (seed: ReplySeed) => {
-    // "Para" carries the domain fixed at its end: the reply opens with only the sender's name in it.
-    const to = toFieldText(seed.to, mailDomain(addresses ?? []));
+    // "Para" puts the domain after each name: the reply opens with only the names of its addresses in it.
+    const ours = (addresses ?? []).map((a) => a.display).filter((d) => d !== '');
+    const to = toFieldList(withoutOurs(seed.to, ours), mailDomain(addresses ?? []));
     const fromKey = pickFrom(addresses ?? [], seed.addrKey);
     const next = fresh({ fromKey, to, subject: seed.subject, body: '', replyTo: seed.replyTo }, true);
     if (written) setWaiting(next);

@@ -229,3 +229,67 @@ fn the_conversation_of_a_message_holds_its_received_and_sent_mail_in_order_and_n
     s.abandon_address(&[A; 32], 5).unwrap();
     assert_eq!(s.messages_in_thread_of(r1).unwrap(), None, "an abandoned address: hidden whole");
 }
+
+/// e2e `0x05`: each recipient of a sent mail is a correspondent of it.
+#[test]
+fn a_mail_to_several_joins_the_reply_of_any_of_them_and_what_it_answers() {
+    let (_d, s) = fresh();
+    let carol_wrote = receive(&s, A, CAROL, 0x11, None);
+    let recipients = [BOB, CAROL].map(|b| crate::store::NewRecipient {
+        address: format!("p{b:x}@nightmail.local"),
+        addr_key: [b; 32],
+        due_at: None,
+        reply_hidden: false,
+    });
+    let to_both = NewSentMessage { to_addr: recipients[0].address.clone(), ..sent(A, 0x21, Some(0x11)) };
+    let to_both = Mail::Sent(s.insert_sent_many(&to_both, &recipients).unwrap().id());
+    assert_eq!(thread(&s, to_both), thread(&s, carol_wrote), "it answers Carol, its second recipient");
+    let bob_answers = receive(&s, A, BOB, 0x12, Some(0x21));
+    let carol_answers = receive(&s, A, CAROL, 0x13, Some(0x21));
+    assert!([bob_answers, carol_answers].iter().all(|&m| thread(&s, m) == thread(&s, to_both)));
+    // Someone not on its list answering it stays apart.
+    let stranger = receive(&s, A, 0xdd, 0x14, Some(0x21));
+    assert_ne!(thread(&s, stranger), thread(&s, to_both));
+}
+
+/// Mail `id` from `from` to our address `at` with the list `to` in its MIME (as `synthesize_mime` writes it).
+fn receive_listed(s: &LocalStore, at: u8, from: u8, id: u8, answers: Option<u8>, to: &[u8]) -> Mail {
+    let to: Vec<String> = to.iter().map(|b| format!("<a{b}@nightmail.local>")).collect();
+    let raw = format!("From: <a{from}@nightmail.local>\r\nTo: {}\r\nSubject: x\r\n\r\nx", to.join(",\r\n "));
+    let message = NewMessage { raw: raw.into_bytes(), ..new_message(at, &format!("r{at}-{id}")) };
+    let stored = s.insert_e2e_message(&message, &meta(from, id, answers, None));
+    let E2eInsert::Stored { id, .. } = stored.unwrap() else { panic!("not stored") };
+    Mail::Received(id)
+}
+
+/// Bob answering Carol's mail to us both joins it, whichever arrives first.
+#[test]
+fn an_answer_from_someone_on_the_list_of_a_mail_to_several_joins_it_in_either_order() {
+    let (_d, s) = fresh();
+    let carol_wrote = receive_listed(&s, A, CAROL, 0x31, None, &[A, BOB]);
+    let bob_answers = receive_listed(&s, A, BOB, 0x41, Some(0x31), &[CAROL, A]);
+    assert_eq!(thread(&s, bob_answers), thread(&s, carol_wrote));
+
+    let bob_first = receive_listed(&s, A, BOB, 0x42, Some(0x32), &[CAROL, A]);
+    let carol_later = receive_listed(&s, A, CAROL, 0x32, None, &[A, BOB]);
+    assert_eq!(thread(&s, bob_first), thread(&s, carol_later));
+    assert_ne!(thread(&s, bob_first), thread(&s, carol_wrote));
+}
+
+#[test]
+fn an_answer_from_someone_not_on_the_list_or_at_another_address_stays_apart() {
+    let (_d, s) = fresh();
+    let carol_wrote = receive_listed(&s, A, CAROL, 0x51, None, &[A]);
+    let bob_answers = receive_listed(&s, A, BOB, 0x61, Some(0x51), &[CAROL, A]);
+    assert_ne!(thread(&s, bob_answers), thread(&s, carol_wrote), "Bob was not on Carol's list");
+    let to_a2 = receive_listed(&s, A2, CAROL, 0x52, None, &[A2, BOB]);
+    let bob_to_a = receive_listed(&s, A, BOB, 0x62, Some(0x52), &[CAROL, A]);
+    assert_ne!(thread(&s, bob_to_a), thread(&s, to_a2), "never across two addresses of ours");
+    // An unverified sender links nothing.
+    let listed = receive_listed(&s, A, CAROL, 0x53, None, &[A, BOB]);
+    let raw = format!("From: <a{BOB}@nightmail.local>\r\nTo: <a{A}@nightmail.local>\r\n\r\nx");
+    let message = NewMessage { raw: raw.into_bytes(), ..new_message(A, "forged") };
+    let forged = meta(BOB, 0x63, Some(0x53), Some(SenderProblem::KeyMismatch));
+    let E2eInsert::Stored { id, .. } = s.insert_e2e_message(&message, &forged).unwrap() else { panic!() };
+    assert_ne!(thread(&s, Mail::Received(id)), thread(&s, listed));
+}

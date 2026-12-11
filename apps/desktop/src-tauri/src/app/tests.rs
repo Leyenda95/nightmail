@@ -3134,7 +3134,7 @@ async fn a_repacked_batch_and_the_delete_mark_it_frees_go_in_the_same_turn() {
                     s.set_sent_state(sent, crate::store::SentState::Sent)?;
                     ids.push(sent);
                 }
-                let entries = [1, 2].map(|id| CopyEntry { mail: mail(id), to_addr_key: [0xb0; 32] });
+                let entries = [1, 2].map(|id| CopyEntry { mail: mail(id), to_addr_key: [0xb0; 32], others: vec![] });
                 let seen = SeenEnvelope {
                     addr_key: [7; 32],
                     server_id: &envelope,

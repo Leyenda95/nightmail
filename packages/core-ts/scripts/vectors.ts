@@ -18,8 +18,8 @@ import {
 } from '../src/request-auth.ts';
 import type { MailboxRequest } from '../src/request-auth.ts';
 import {
-  MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAIL_VERSION_1, MAX_MAIL_DATE, MAX_MAIL_LENGTH,
-  MAX_SUBJECT_LENGTH,
+  MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAIL_VERSION_1, MAIL_VERSION_4, MAX_MAIL_DATE,
+  MAX_MAIL_LENGTH, MAX_RECIPIENTS, MAX_SUBJECT_LENGTH, RECIPIENT_PADDING_UNIT, RECIPIENT_TIERS, mailLength, recipientPadding,
   MESSAGE_ID_LENGTH, MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN,
   encodeMailPayload, sealMailDeterministic, sealSentCopyDeterministic, signMail, signSentCopy,
   MAX_SENT_BATCH_ENTRIES, MAX_SENT_BATCH_LENGTH, SENT_BATCH_ENTRY_OVERHEAD, SENT_BATCH_FORMAT, SENT_BATCH_MAIL,
@@ -541,6 +541,11 @@ const mailLongSender = { ...vectorAddress('long-sender', `${'a'.repeat(64)}@${'b
 const mailRecipient = { ...vectorAddress('recipient', 'juan@nightmail.local'), encSecretKey: seed('mail:recipient:enc') };
 const mailLongRecipient = { ...vectorAddress('long-recipient', `${'c'.repeat(64)}@${'d'.repeat(190)}`), encSecretKey: mailRecipient.encSecretKey };
 const lowOrderSender = { addrKey: seed('mail:low-order:addr-key'), address: 'cero@nightmail.local', authPublicKey: ED25519_IDENTITY };
+/** Other recipients of the mails to several: only their addrKey and text matter (nobody opens as them). */
+const mailFriends = Array.from({ length: MAX_RECIPIENTS - 1 }, (_, i) => vectorAddress(`friend-${i}`, `amigo${i}@nightmail.local`));
+/** Recipients with the longest addresses, each with its own letters. */
+const mailLongFriends = ['e', 'g', 'i'].map((c, i) =>
+  vectorAddress(`long-friend-${i}`, `${c.repeat(64)}@${String.fromCharCode(c.charCodeAt(0) + 1).repeat(190)}`));
 
 const partyOf = ({ addrKey, address }: { addrKey: Uint8Array; address: string }) => ({ addrKey, address });
 const partyJson = ({ addrKey, address }: { addrKey: Uint8Array; address: string }) => ({ addrKey: toHex(addrKey), address });
@@ -549,7 +554,7 @@ const baseMail: OutgoingMail = {
   messageId: seed('mail:message-id').subarray(0, MESSAGE_ID_LENGTH),
   date: 1794873600,
   sender: partyOf(mailSender),
-  recipient: partyOf(mailRecipient),
+  recipients: [partyOf(mailRecipient)],
   subject: 'Reunión del martes',
   body: 'Hola Juan,\r\n\r\nNos vemos el martes a las 10.\r\n',
 };
@@ -559,49 +564,72 @@ export function mailBodyPattern(length: number): string {
   return Buffer.alloc(length, 'abcdefghijklmnopqrstuvwxyz').toString('latin1');
 }
 
-const variableLength = (mail: OutgoingMail) =>
-  mail.sender.address.length + mail.recipient.address.length + utf8(mail.subject).length;
+/** Bytes of the encoded mail without its body. */
+const lengthWithoutBody = (mail: OutgoingMail) =>
+  mailLength(mail.sender.address.length, mail.recipients.map(r => r.address.length), utf8(mail.subject).length, 0);
 
 /** Body length that makes the encoded mail exactly `total` bytes. */
-const bodyLengthFor = (mail: OutgoingMail, total: number) => total - MAIL_FIXED_LENGTH - variableLength(mail);
+const bodyLengthFor = (mail: OutgoingMail, total: number) => total - lengthWithoutBody(mail);
 
 /** Mail as JSON; a large body goes as `bodyPattern` + `bodyLength`. */
 function mailJson(mail: OutgoingMail, patternBody = false) {
-  const { messageId, date, sender, recipient, inReplyTo, subject, body } = mail;
+  const { messageId, date, sender, recipients, inReplyTo, subject, body } = mail;
   return {
-    messageId: toHex(messageId), date, sender: partyJson(sender), recipient: partyJson(recipient),
+    messageId: toHex(messageId), date, sender: partyJson(sender), recipients: recipients.map(partyJson),
     inReplyTo: inReplyTo == null ? null : toHex(inReplyTo), subject,
     ...(patternBody ? { bodyPattern: 'a + i mod 26', bodyLength: body.length } : { body }),
   };
 }
 
+const lengthPrefixed = (text: string) => concatBytes(uintBE(text.length, 1), utf8(text));
+/** One recipient entry: addrKey ‖ u8(length) ‖ text. */
+const recipientEntry = (party: { addrKey: Uint8Array; address: string }) => concatBytes(party.addrKey, lengthPrefixed(party.address));
+/** u16be(p) ‖ p zero bytes. */
+const paddingField = (length: number) => concatBytes(uintBE(length, 2), new Uint8Array(length));
+
 /** Fields of the payload, each already encoded (length prefix included). Used to break the rules on purpose. */
 function payloadParts(mail: OutgoingMail) {
   const subject = utf8(mail.subject), body = utf8(mail.body);
-  const address = (text: string) => concatBytes(uintBE(text.length, 1), utf8(text));
   return {
     magic: MAIL_MAGIC_BYTES,
     version: Uint8Array.of(MAIL_VERSION),
     messageId: mail.messageId,
     date: uintBE(mail.date, 8),
     senderAddrKey: mail.sender.addrKey,
-    senderAddress: address(mail.sender.address),
-    recipientAddrKey: mail.recipient.addrKey,
-    recipientAddress: address(mail.recipient.address),
+    senderAddress: lengthPrefixed(mail.sender.address),
+    recipientCount: Uint8Array.of(mail.recipients.length),
+    recipients: concatBytes(...mail.recipients.map(recipientEntry)),
+    padding: paddingField(recipientPadding(mail.recipients.map(r => r.address.length))),
     inReplyTo: mail.inReplyTo ?? new Uint8Array(MESSAGE_ID_LENGTH),
     subject: concatBytes(uintBE(subject.length, 2), subject),
     body: concatBytes(uintBE(body.length, 4), body),
   };
 }
 
+/** Fields of a version `0x04` payload (one recipient, no count and no padding), as apps 0.4.x wrote it. */
+function version4Parts(mail: OutgoingMail) {
+  const { recipientCount: _c, recipients: _r, padding: _p, inReplyTo, subject, body, ...head } = payloadParts(mail);
+  return {
+    ...head, version: Uint8Array.of(MAIL_VERSION_4), recipient: recipientEntry(mail.recipients[0]!), inReplyTo, subject, body,
+  };
+}
+
+/** `payload ‖ signature` of a version `0x04` payload, possibly changed on purpose (the signature is valid). */
+const signedVersion4 = (
+  mail: OutgoingMail, change: Partial<ReturnType<typeof version4Parts>> = {}, secretKey = mailSender.authSecretKey,
+) => {
+  const payload = concatBytes(...Object.values({ ...version4Parts(mail), ...change }));
+  return concatBytes(payload, signPayload(secretKey, payload));
+};
+
 type PayloadParts = ReturnType<typeof payloadParts>;
 
 const rawPayload = (change: Partial<PayloadParts>, mail = baseMail) =>
   concatBytes(...Object.values({ ...payloadParts(mail), ...change }));
 
-/** A version `0x01` payload: no `inReplyTo` field. Still read, no longer written. */
+/** A version `0x01` payload: one recipient, no `inReplyTo` field. Still read, no longer written. */
 function version1Payload(mail: OutgoingMail): Uint8Array {
-  const { inReplyTo: _, ...parts } = { ...payloadParts(mail), version: Uint8Array.of(MAIL_VERSION_1) };
+  const { inReplyTo: _, ...parts } = { ...version4Parts(mail), version: Uint8Array.of(MAIL_VERSION_1) };
   return concatBytes(...Object.values(parts));
 }
 
@@ -643,8 +671,23 @@ function mailValidVectors() {
     }, mailSender.authSecretKey],
     ['longest subject (1024 bytes: 512 × ñ)', { ...baseMail, subject: 'ñ'.repeat(MAX_SUBJECT_LENGTH / 2) }, mailSender.authSecretKey],
     ['longest addresses (64 + 1 + 190 bytes)', {
-      ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
+      ...baseMail, sender: partyOf(mailLongSender), recipients: [partyOf(mailLongRecipient)],
     }, mailLongSender.authSecretKey],
+    ['two recipients, this address second (tier 4)', {
+      ...baseMail, recipients: [partyOf(mailFriends[0]!), partyOf(mailRecipient)],
+    }, mailSender.authSecretKey],
+    ['four recipients (tier 4)', {
+      ...baseMail, recipients: [partyOf(mailFriends[0]!), partyOf(mailFriends[1]!), partyOf(mailRecipient), partyOf(mailFriends[2]!)],
+    }, mailSender.authSecretKey],
+    ['five recipients (tier 10)', {
+      ...baseMail, recipients: [partyOf(mailRecipient), ...mailFriends.slice(0, 4).map(partyOf)],
+    }, mailSender.authSecretKey],
+    ['ten recipients, the most', {
+      ...baseMail, recipients: [...mailFriends.slice(0, 5).map(partyOf), partyOf(mailRecipient), ...mailFriends.slice(5).map(partyOf)],
+    }, mailSender.authSecretKey],
+    ['four recipients with the longest addresses: the list is past its tier, no padding', {
+      ...baseMail, recipients: [...mailLongFriends.map(partyOf), partyOf(mailLongRecipient)],
+    }, mailSender.authSecretKey],
     ['date 0', { ...baseMail, date: 0 }, mailSender.authSecretKey],
     ['largest date (9999-12-31 23:59:59 UTC)', { ...baseMail, date: MAX_MAIL_DATE }, mailSender.authSecretKey],
     ['largest mail (25 MiB in total)', largest, mailSender.authSecretKey],
@@ -660,8 +703,12 @@ function mailValidVectors() {
     const signature = signPayload(authSecretKey, payload);
     const randomness = mailRandomness(name);
     const envelope = sealMailDeterministic(authSecretKey, x25519PublicKey(mailRecipient.encSecretKey), mail, randomness);
+    // The recipient that opens it: the one with the recipient's encryption key, in every list.
+    const me = mail.recipients.find(r => r.addrKey === mailRecipient.addrKey || r.addrKey === mailLongRecipient.addrKey);
+    if (!me) throw new Error(`${name}: the recipient is not in the list`);
     return {
       name,
+      me: partyJson(me),
       mail: mailJson(mail, !inline),
       payloadLength: payload.length,
       payloadSha256: toHex(sha256(payload)),
@@ -767,14 +814,17 @@ function mailUnverifiedVectors() {
     ['signature altered (R)', altered(payload.length), baseMail],
     ['signature altered (S)', altered(payload.length + SIGNATURE_LENGTH / 2), baseMail],
     ['subject altered after signing (R → S)', altered(subjectOffset), { ...baseMail, subject: 'Seunión del martes' }],
-    ['signed for another recipient (addrKey and address)', signedAs({ ...baseMail, recipient: partyOf(mailOther) }),
-      { ...baseMail, recipient: partyOf(mailOther) }],
+    ['signed for another recipient (addrKey and address)', signedAs({ ...baseMail, recipients: [partyOf(mailOther)] }),
+      { ...baseMail, recipients: [partyOf(mailOther)] }],
+    ['signed for several recipients, this address not among them',
+      signedAs({ ...baseMail, recipients: [partyOf(mailOther), ...mailFriends.slice(0, 3).map(partyOf)] }),
+      { ...baseMail, recipients: [partyOf(mailOther), ...mailFriends.slice(0, 3).map(partyOf)] }],
     ['signed for another addrKey with this address text',
-      signedAs({ ...baseMail, recipient: { ...partyOf(mailRecipient), addrKey: mailOther.addrKey } }),
-      { ...baseMail, recipient: { ...partyOf(mailRecipient), addrKey: mailOther.addrKey } }],
-    ['signed for this addrKey with another address text',
-      signedAs({ ...baseMail, recipient: { ...partyOf(mailRecipient), address: mailOther.address } }),
-      { ...baseMail, recipient: { ...partyOf(mailRecipient), address: mailOther.address } }],
+      signedAs({ ...baseMail, recipients: [{ ...partyOf(mailRecipient), addrKey: mailOther.addrKey }] }),
+      { ...baseMail, recipients: [{ ...partyOf(mailRecipient), addrKey: mailOther.addrKey }] }],
+    ['signed for this addrKey with another address text, among others',
+      signedAs({ ...baseMail, recipients: [partyOf(mailFriends[0]!), { ...partyOf(mailRecipient), address: mailOther.address }] }),
+      { ...baseMail, recipients: [partyOf(mailFriends[0]!), { ...partyOf(mailRecipient), address: mailOther.address }] }],
     ['forged sender: claims another registered address, signed with the real sender key',
       signedAs({ ...baseMail, sender: partyOf(mailOther) }), { ...baseMail, sender: partyOf(mailOther) }],
     ['sender not in the directory', signedAs({ ...baseMail, sender: { addrKey: seed('mail:unknown'), address: 'nadie@nightmail.local' } }),
@@ -812,11 +862,26 @@ function mailVersion1Vectors() {
     ['typical mail', baseMail, mailSender.authSecretKey],
     ['empty subject and body', { ...baseMail, subject: '', body: '' }, mailSender.authSecretKey],
     ['longest addresses (64 + 1 + 190 bytes)', {
-      ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
+      ...baseMail, sender: partyOf(mailLongSender), recipients: [partyOf(mailLongRecipient)],
     }, mailLongSender.authSecretKey],
   ];
   return cases.map(([name, mail, authSecretKey]) => ({
     name, mail: mailJson(mail), plaintext: toHex(signedVersion1(mail, authSecretKey)),
+  }));
+}
+
+/** Version `0x04` mails (one recipient, no count, no padding), as apps 0.4.x signed them: still opened, verified. */
+function mailVersion4Vectors() {
+  const cases: [string, OutgoingMail, Uint8Array][] = [
+    ['typical mail', baseMail, mailSender.authSecretKey],
+    ['empty subject and body', { ...baseMail, subject: '', body: '' }, mailSender.authSecretKey],
+    ['answers another mail (inReplyTo)', { ...baseMail, inReplyTo: replyId }, mailSender.authSecretKey],
+    ['longest addresses (64 + 1 + 190 bytes)', {
+      ...baseMail, sender: partyOf(mailLongSender), recipients: [partyOf(mailLongRecipient)],
+    }, mailLongSender.authSecretKey],
+  ];
+  return cases.map(([name, mail, authSecretKey]) => ({
+    name, mail: mailJson(mail), plaintext: toHex(signedVersion4(mail, {}, authSecretKey)),
   }));
 }
 
@@ -841,6 +906,10 @@ function mailOpenFailureVectors() {
   const body = (bytes: Uint8Array) => concatBytes(uintBE(bytes.length, 4), bytes);
   const subject = (bytes: Uint8Array) => concatBytes(uintBE(bytes.length, 2), bytes);
   const address = (text: string) => concatBytes(uintBE(utf8(text).length, 1), utf8(text));
+  const entry = (addrKey: Uint8Array, text: string) => concatBytes(addrKey, address(text));
+  const list = (...entries: Uint8Array[]) => ({ recipientCount: Uint8Array.of(entries.length), recipients: concatBytes(...entries) });
+  const me = entry(mailRecipient.addrKey, mailRecipient.address);
+  const friend = (i: number) => entry(mailFriends[i]!.addrKey, mailFriends[i]!.address);
   const otherMagic = Uint8Array.from(MAIL_MAGIC_BYTES);
   otherMagic[0] = 0x4e;
   const cases: [string, Uint8Array][] = [
@@ -848,9 +917,20 @@ function mailOpenFailureVectors() {
     ['magic only', MAIL_MAGIC_BYTES],
     ['another magic (N instead of n), signed', signedRaw({ magic: otherMagic })],
     ['unknown version 0x02, signed', signedRaw({ version: Uint8Array.of(0x02) })],
-    ['unknown version 0x05, signed', signedRaw({ version: Uint8Array.of(0x05) })],
-    ['version 0x01 with an inReplyTo field, signed', signedRaw({ version: Uint8Array.of(MAIL_VERSION_1) })],
-    ['version 0x04 without its inReplyTo field, signed', signedRaw({ inReplyTo: new Uint8Array(0) })],
+    ['unknown version 0x06, signed', signedRaw({ version: Uint8Array.of(0x06) })],
+    ['version 0x01 with an inReplyTo field (the 0x04 layout), signed', signedVersion4(baseMail, { version: Uint8Array.of(MAIL_VERSION_1) })],
+    ['version 0x04 without its inReplyTo field, signed', signedVersion4(baseMail, { inReplyTo: new Uint8Array(0) })],
+    ['version 0x04 with a recipient count and padding (the 0x05 layout), signed', signedRaw({ version: Uint8Array.of(MAIL_VERSION_4) })],
+    ['version 0x05 in the 0x04 layout (no count, no padding), signed', signedVersion4(baseMail, { version: Uint8Array.of(MAIL_VERSION) })],
+    ['no recipient (count 0), signed', signedRaw({ ...list(), padding: paddingField(RECIPIENT_PADDING_UNIT) })],
+    ['eleven recipients, signed', signedRaw({ ...list(me, ...mailFriends.map((_, i) => friend(i)), entry(mailOther.addrKey, mailOther.address)), padding: paddingField(0) })],
+    ['the same recipient twice, signed', signedRaw({ ...list(me, me), padding: paddingField(0) })],
+    ['the same addrKey twice with two texts, signed', signedRaw({ ...list(me, entry(mailRecipient.addrKey, mailOther.address)), padding: paddingField(0) })],
+    ['the same text twice with two addrKeys, signed', signedRaw({ ...list(me, entry(mailOther.addrKey, mailRecipient.address)), padding: paddingField(0) })],
+    ['count 2 with one entry, signed', signedRaw({ recipientCount: Uint8Array.of(2) })],
+    ['a non-zero byte in the padding, signed', signedRaw({ padding: concatBytes(uintBE(3, 2), Uint8Array.of(0, 1, 0)) })],
+    ['padding past the end of the mail, signed', signedRaw({ padding: uintBE(0xffff, 2) })],
+    ['recipient address without @, in a list of two, signed', signedRaw({ ...list(me, entry(mailOther.addrKey, 'juan.nightmail.local')) })],
     ['version 0x00, signed', signedRaw({ version: Uint8Array.of(0x00) })],
     ['last byte missing', good.subarray(0, good.length - 1)],
     ['signature missing', good.subarray(0, good.length - SIGNATURE_LENGTH)],
@@ -863,7 +943,7 @@ function mailOpenFailureVectors() {
     ['sender address with uppercase, signed', signedRaw({ senderAddress: address('Nube.verde.k7m2q9xa4b3c@nightmail.local') })],
     ['sender address with a non-ASCII character, signed', signedRaw({ senderAddress: address('ñu@nightmail.local') })],
     ['sender address with two @, signed', signedRaw({ senderAddress: address('a@b@nightmail.local') })],
-    ['recipient address without @, signed', signedRaw({ recipientAddress: address('juan.nightmail.local') })],
+    ['recipient address without @, signed', signedRaw({ recipients: entry(mailRecipient.addrKey, 'juan.nightmail.local') })],
     ['subject of 1025 bytes, signed', signedRaw({ subject: subject(new Uint8Array(1025).fill(0x61)) })],
     ['subject with a line break, signed', signedRaw({ subject: subject(utf8('Hola\r\nBcc: x')) })],
     ['subject with DEL, signed', signedRaw({ subject: subject(utf8('Hola\x7f')) })],
@@ -902,8 +982,8 @@ function mailOversizedVector() {
 
 function mailEncodeFailureVectors() {
   const sender = (address: string) => ({ sender: { ...partyOf(mailSender), address } });
-  const recipient = (address: string) => ({ recipient: { ...partyOf(mailRecipient), address } });
-  const cases: [string, keyof OutgoingMail, Partial<OutgoingMail>][] = [
+  const recipient = (address: string) => ({ recipients: [{ ...partyOf(mailRecipient), address }] });
+  const cases: [string, string, Partial<OutgoingMail>][] = [
     ['15-byte messageId', 'messageId', { messageId: baseMail.messageId.subarray(0, 15) }],
     ['inReplyTo all zeros (on the wire, that is no answer)', 'inReplyTo',
       { inReplyTo: new Uint8Array(MESSAGE_ID_LENGTH) }],
@@ -927,7 +1007,13 @@ function mailEncodeFailureVectors() {
     ['31-byte sender addrKey', 'sender', { sender: { ...partyOf(mailSender), addrKey: mailSender.addrKey.subarray(0, 31) } }],
     ['recipient address with uppercase', 'recipient', recipient('Juan@nightmail.local')],
     ['empty recipient address', 'recipient', recipient('')],
-    ['33-byte recipient addrKey', 'recipient', { recipient: { ...partyOf(mailRecipient), addrKey: concatBytes(mailRecipient.addrKey, new Uint8Array(1)) } }],
+    ['33-byte recipient addrKey', 'recipient', { recipients: [{ ...partyOf(mailRecipient), addrKey: concatBytes(mailRecipient.addrKey, new Uint8Array(1)) }] }],
+    ['no recipient', 'recipient', { recipients: [] }],
+    ['eleven recipients', 'recipient', { recipients: [partyOf(mailRecipient), partyOf(mailOther), ...mailFriends.map(partyOf)] }],
+    ['the same recipient twice', 'recipient', { recipients: [partyOf(mailRecipient), partyOf(mailOther), partyOf(mailRecipient)] }],
+    ['the same addrKey twice with two texts', 'recipient', { recipients: [partyOf(mailRecipient), { ...partyOf(mailOther), addrKey: mailRecipient.addrKey }] }],
+    ['the same text twice with two addrKeys', 'recipient', { recipients: [partyOf(mailRecipient), { ...partyOf(mailOther), address: mailRecipient.address }] }],
+    ['a bad address among good ones', 'recipient', { recipients: [partyOf(mailRecipient), { ...partyOf(mailOther), address: 'Ana@nightmail.local' }] }],
     ['subject of 1025 bytes', 'subject', { subject: 'a'.repeat(MAX_SUBJECT_LENGTH + 1) }],
     ['subject of 1025 bytes (ñ × 512 + a)', 'subject', { subject: `${'ñ'.repeat(512)}a` }],
     ['subject with LF', 'subject', { subject: 'Hola\nBcc: x' }],
@@ -976,16 +1062,20 @@ export function computeMailVectors() {
   const directoryEntry = (entry: { addrKey: Uint8Array; address: string }, authPublicKey: Uint8Array) =>
     ({ ...partyJson(entry), authPublicKey: toHex(authPublicKey) });
   return {
-    note: 'NightMail end-to-end mail (nightmail:e2e, version 0x04; 0x01 still read). Generated by packages/core-ts '
-      + '(npm run vectors); the specification is in README.md §4. Lowercase hex without 0x. The Rust core must '
-      + 'reproduce payload, signature and envelope of every `valid` entry, open and verify them and every `version1` '
-      + 'entry, return senderVerified = false for '
+    note: 'NightMail end-to-end mail (nightmail:e2e, version 0x05; 0x04 and 0x01 still read). Generated by '
+      + 'packages/core-ts (npm run vectors); the specification is in README.md §4. Lowercase hex without 0x. The Rust '
+      + 'core must reproduce payload, signature and envelope of every `valid` entry, open and verify them and every '
+      + '`version4` and `version1` entry, as `recipient` (which is in every list), return senderVerified = false for '
       + '`unverified` and the stored senderVerified for `mixedOrderKey`, reject `openFailures` and '
       + '`openFailureOversized`, and refuse to build `encodeFailures`.',
     constants: {
       magic: MAIL_MAGIC,
       version: MAIL_VERSION,
+      version4: MAIL_VERSION_4,
       version1: MAIL_VERSION_1,
+      maxRecipients: MAX_RECIPIENTS,
+      recipientTiers: [...RECIPIENT_TIERS],
+      recipientPaddingUnit: RECIPIENT_PADDING_UNIT,
       signatureDomain: MAIL_SIGNATURE_DOMAIN,
       messageIdLength: MESSAGE_ID_LENGTH,
       addrKeyLength: ADDR_KEY_LENGTH,
@@ -1014,6 +1104,7 @@ export function computeMailVectors() {
     ],
     encodingExample: Object.fromEntries(Object.entries(parts).map(([field, bytes]) => [field, toHex(bytes)])),
     valid: mailValidVectors(),
+    version4: mailVersion4Vectors(),
     version1: mailVersion1Vectors(),
     unverified: mailUnverifiedVectors(),
     mixedOrderKey: mailMixedOrderVectors(),
@@ -1043,8 +1134,10 @@ function sentCopyValidVectors() {
     ['empty subject and body', { ...baseMail, subject: '', body: '' }, mailSender.authSecretKey],
     ['accents and emoji', { ...baseMail, subject: 'Reunión 📅 del martes', body: '¡Gracias! 🙂' }, mailSender.authSecretKey],
     ['longest addresses (64 + 1 + 190 bytes)', {
-      ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
+      ...baseMail, sender: partyOf(mailLongSender), recipients: [partyOf(mailLongRecipient)],
     }, mailLongSender.authSecretKey],
+    ['a mail to three recipients', { ...baseMail, recipients: [partyOf(mailRecipient), ...mailFriends.slice(0, 2).map(partyOf)] },
+      mailSender.authSecretKey],
     ['largest mail (25 MiB): the copy is 78 bytes more, in the same bucket', largest, mailSender.authSecretKey],
     ['a mail that answers another (inReplyTo)', { ...baseMail, inReplyTo: replyId }, mailSender.authSecretKey],
   ];
@@ -1180,14 +1273,16 @@ function sentBatchValidVectors() {
   const largest = { ...longest, body: mailBodyPattern(bodyLengthFor(longest, MAX_MAIL_LENGTH)) };
   const cases: [string, OutgoingMail[], Uint8Array][] = [
     ['one typical mail: the batch is in the same bucket as the mail', [baseMail], mailSender.authSecretKey],
-    ['two mails to two recipients', [batchA, { ...batchB, recipient: partyOf(mailOther) }], mailSender.authSecretKey],
+    ['two mails to two recipients', [batchA, { ...batchB, recipients: [partyOf(mailOther)] }], mailSender.authSecretKey],
+    ['a mail to one and a mail to four', [batchA, { ...batchB, recipients: [partyOf(mailOther), ...mailFriends.slice(0, 3).map(partyOf)] }],
+      mailSender.authSecretKey],
     ['three mails: accents and emoji, empty subject and body, typical', [
       { ...batchMails[0]!, subject: 'Reunión 📅 del martes', body: '¡Gracias! 🙂' },
       { ...batchMails[1]!, subject: '', body: '' },
       batchMails[2]!,
     ], mailSender.authSecretKey],
     ['longest addresses (64 + 1 + 190 bytes)', [{
-      ...baseMail, sender: partyOf(mailLongSender), recipient: partyOf(mailLongRecipient),
+      ...baseMail, sender: partyOf(mailLongSender), recipients: [partyOf(mailLongRecipient)],
     }], mailLongSender.authSecretKey],
     ['largest mail (25 MiB) alone: the batch is 86 bytes more, in the same bucket', [largest], mailSender.authSecretKey],
   ];

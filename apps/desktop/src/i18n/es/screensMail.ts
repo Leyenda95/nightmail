@@ -140,6 +140,7 @@ export default {
     conversationLoading: 'Cargando…',
     conversationEmpty: '(sin texto)',
     reply: 'Responder',
+    replyAll: 'Responder a todos',
     replyExternal: 'Solo se puede responder a direcciones de NightMail.',
     replyUnknown: 'No se puede responder porque no se conoce la dirección del remitente.',
     replyForged: 'No se puede responder porque este correo no es auténtico.',
@@ -173,9 +174,12 @@ export default {
     to: 'Para',
     subject: 'Asunto',
     body: 'Mensaje',
-    toHelp: (domain: string): string => `Escribe solo el nombre. El dominio @${domain} ya está puesto.`,
-    toHelpPlain: 'Una dirección de NightMail.',
+    toHelp: (domain: string): string =>
+      `Escribe solo el nombre: se le pone @${domain}. Para varias (hasta 10), sepáralas con comas.`,
+    toHelpPlain: 'Una dirección de NightMail, o varias (hasta 10) separadas con comas.',
     toEmpty: 'Escribe la dirección de destino.',
+    /** A problem of "Para" about one of its addresses. */
+    aboutAddress: (text: string, address: string): string => `${address}: ${text}`,
     size: (used: string, limit: string): string => `Tamaño: ${used} de ${limit}`,
     send: 'Enviar',
     sending: 'Enviando…',
@@ -232,6 +236,8 @@ export default {
     retryAtTime: (time: string): string => `Podrás reintentarlo a partir de las ${time}.`,
     retryAtDate: (date: string): string => `Podrás reintentarlo a partir del ${date}.`,
     queuedNote: 'Este mensaje todavía no ha salido. Si lleva un rato así, pulsa Reintentar.',
+    /** A mail to several: each of the others gets it at its own moment, within a minute of the first. */
+    spreadNote: 'Sale a cada destinatario por separado, en el minuto siguiente al primero, para que no salgan juntos.',
     retry: 'Reintentar',
     retrying: 'Reintentando…',
     retried: 'Mensaje enviado.',

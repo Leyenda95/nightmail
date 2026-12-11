@@ -316,6 +316,19 @@ pub fn claimed_senders(raw: &[u8]) -> Vec<String> {
     catch_unwind(AssertUnwindSafe(read)).unwrap_or_default()
 }
 
+/// Every address in the top-level `To` headers, cleaned, display names left out: the same reading as
+/// [`claimed_senders`] (top-level headers only, at most [`MAX_HEADER_BYTES`]); an unreadable header gives none.
+pub fn to_addresses(raw: &[u8]) -> Vec<String> {
+    let head = &raw[..raw.len().min(MAX_HEADER_BYTES)];
+    let read = || {
+        let Some(message) = MessageParser::default().parse_headers(head) else { return Vec::new() };
+        let values = message.headers().iter().filter(|header| header.name == HeaderName::To);
+        let addresses = values.filter_map(|header| header.value.as_address()).flat_map(|address| address.iter());
+        addresses.filter_map(Addr::address).map(clean).collect()
+    };
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or_default()
+}
+
 /// Format characters (general category Cf) and variation selectors: they draw nothing, so a domain is read without
 /// them. The same list is in `seal.ts`.
 fn is_format(c: char) -> bool {

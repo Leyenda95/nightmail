@@ -561,21 +561,22 @@ pub async fn set_flags_many(state: State<'_>, ids: Vec<i64>, flags: FlagsInput) 
 
 // ---------- Sending and «Sent» ----------
 
-/// Sends a mail from one of our addresses (`fromAddrKey`, hex) to a NightMail address. An error (`SendError`, or
-/// `invalidInput`) means nothing was stored or sent; otherwise the message as stored: `sent`, or `failed` with its
-/// reason (retry it with `retry_sent`). The body is wiped from the core's memory once sent. `replyTo`: the id of the
+/// Sends a mail from one of our addresses (`fromAddrKey`, hex) to 1-10 NightMail addresses (`to`, in the order
+/// written). An error (`SendError`, `RecipientError` saying which recipient, or `invalidInput`) means nothing was
+/// stored or sent; otherwise the message as stored: `sent`, `queued` while the others wait for their moment, or
+/// `failed` with its reason (retry it with `retry_sent`). The body is wiped from the core's memory once sent. `replyTo`: the id of the
 /// received message it answers, if any.
 #[tauri::command]
 pub async fn send_mail(
     state: State<'_>,
     from_addr_key: String,
-    to_text: String,
+    to: Vec<String>,
     subject: String,
     body: Secret,
     reply_to: Option<i64>,
     op: u64,
 ) -> Reply<SentView> {
-    core(&state).await?.session().await?.send_mail(from_addr_key, to_text, subject, body, reply_to, op).await
+    core(&state).await?.session().await?.send_mail(from_addr_key, to, subject, body, reply_to, op).await
 }
 
 /// Delivers a sent message that is not `sent` again: the same mail (Message-ID and date), so the recipient keeps one.

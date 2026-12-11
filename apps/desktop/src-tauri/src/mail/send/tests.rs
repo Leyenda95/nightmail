@@ -16,6 +16,7 @@ use crate::transport::{Transport, TransportConfig, USER_AGENT};
 const DOMAIN: &str = "nightmail.local";
 const ALICE: &str = "alice@nightmail.local";
 const BOB: &str = "bob@nightmail.local";
+const CAROL: &str = "carol@nightmail.local";
 /// Far from the local clock, so a mail dated with the local clock would show.
 const SERVER_TIME: u64 = 1_900_000_000;
 
@@ -26,10 +27,11 @@ const NO_PACE: ClientConfig = ClientConfig {
     pace_jitter: Duration::ZERO,
 };
 
-/// Our keys and a registry with Bob only. `fail` makes every lookup answer that error.
+/// Our keys and a registry with Bob and Carol. `fail` makes every lookup answer that error.
 struct Ctx {
     alice: TestBox,
     bob: TestBox,
+    carol: TestBox,
     fail: Mutex<Option<DirectoryError>>,
 }
 
@@ -59,6 +61,12 @@ impl SendContext for Ctx {
         }
         match parse_address(text, DOMAIN)? {
             LocalPart::Mailbox(name) if name == "bob" => Ok(self.bob()),
+            LocalPart::Mailbox(name) if name == "carol" => Ok(Recipient {
+                address: CAROL.into(),
+                addr_key: self.carol.addr_key,
+                enc_pk: self.carol.enc_public(),
+                auth_pk: self.carol.auth_public(),
+            }),
             _ => Err(DirectoryError::NotFound),
         }
     }
@@ -126,7 +134,8 @@ async fn fixture_with(transport: TransportConfig) -> Fixture {
     let dir = TempDir::new().unwrap();
     let scope = StoreScope { network: "devnet".into(), contract: "c1".into() };
     let store = Arc::new(LocalStore::open(&dir.path().join("db"), &[5; 32], &scope).unwrap());
-    let ctx = Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), fail: Mutex::new(None) };
+    let ctx =
+        Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), carol: TestBox::new(0xc0), fail: Mutex::new(None) };
     store.insert_address(&alice_address(&ctx.alice)).unwrap();
     let script =
         Script { time: Some(SERVER_TIME), deliveries: VecDeque::new(), states_seen: Vec::new(), delay: Duration::ZERO };
@@ -151,7 +160,7 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     async fn send_to(&self, to: &str, subject: &str, body: &str) -> Result<i64> {
-        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, to, subject, Zeroizing::new(body.to_owned()), None).await
+        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, &[to.to_owned()], subject, Zeroizing::new(body.to_owned()), None).await
     }
 
     async fn send(&self) -> i64 {
@@ -176,9 +185,13 @@ impl Fixture {
 
     /// Opens a delivered envelope as Bob, with the registry's key for Alice.
     fn open_as_bob(&self, envelope: &[u8]) -> ReceivedMail {
-        let me = Party { addr_key: self.ctx.bob.addr_key, address: BOB };
+        self.open_as(&self.ctx.bob, BOB, envelope)
+    }
+
+    fn open_as(&self, who: &TestBox, address: &str, envelope: &[u8]) -> ReceivedMail {
+        let me = Party { addr_key: who.addr_key, address };
         let alice = (self.ctx.alice.addr_key, self.ctx.alice.auth_public());
-        open_mail_envelope(&self.ctx.bob.enc_secret, envelope, &me, |key, address| {
+        open_mail_envelope(&who.enc_secret, envelope, &me, |key, address| {
             Ok((*key == alice.0 && address == ALICE).then_some(alice.1).map_or(SenderRecord::Refused, SenderRecord::Key))
         })
         .unwrap()
@@ -208,7 +221,8 @@ async fn sends_a_signed_sealed_mail_dated_by_the_server_and_marks_it_sent_after_
 
     let mail = f.open_as_bob(&delivery.body);
     assert!(mail.sender_verified(), "signed by Alice's auth key, for Bob");
-    assert_eq!((mail.sender.address.as_str(), mail.recipient.address.as_str()), (ALICE, BOB));
+    assert_eq!(mail.recipients.len(), 1);
+    assert_eq!((mail.sender.address.as_str(), mail.recipients[0].address.as_str()), (ALICE, BOB));
     assert_eq!(mail.date, SERVER_TIME, "the server's time, not the local clock");
     assert_eq!((mail.subject.as_str(), mail.body.as_str()), ("Hola", "Hola, Bob.\r\nHasta luego."));
 
@@ -340,7 +354,8 @@ async fn recipient_problems_stop_it_before_anything_goes_out() {
         ("bob @nightmail.local", SendError::RecipientInvalid),
     ];
     for (to, expected) in cases {
-        assert_eq!(f.send_to(to, "Hola", "x").await.unwrap_err(), OutboxError::Send(expected), "{to}");
+        let error = OutboxError::Recipient { position: 0, error: expected };
+        assert_eq!(f.send_to(to, "Hola", "x").await.unwrap_err(), error, "{to}");
     }
     for (error, expected) in [
         (DirectoryError::Unusable, SendError::RecipientUnusable),
@@ -349,7 +364,8 @@ async fn recipient_problems_stop_it_before_anything_goes_out() {
         (DirectoryError::Clock, SendError::RegistryClock),
     ] {
         f.ctx.fail_with(Some(error));
-        assert_eq!(f.send_to(BOB, "Hola", "x").await.unwrap_err(), OutboxError::Send(expected));
+        let error = OutboxError::Recipient { position: 0, error: expected };
+        assert_eq!(f.send_to(BOB, "Hola", "x").await.unwrap_err(), error);
     }
     f.assert_nothing_went_out();
     assert!(f.server.requests().is_empty(), "not even the time is asked for");
@@ -379,11 +395,11 @@ async fn only_our_active_addresses_send() {
     let f = fixture().await;
     let stranger = TestBox::new(0x5a);
     let body = || Zeroizing::new("x".to_owned());
-    let error = f.outbox.send(&f.ctx, &stranger.addr_key, BOB, "Hola", body(), None).await.unwrap_err();
+    let error = f.outbox.send(&f.ctx, &stranger.addr_key, &[BOB.into()], "Hola", body(), None).await.unwrap_err();
     assert_eq!(error, OutboxError::Send(SendError::SenderUnavailable));
 
     f.store.abandon_address(&f.ctx.alice.addr_key, 2).unwrap();
-    let error = f.outbox.send(&f.ctx, &f.ctx.alice.addr_key, BOB, "Hola", body(), None).await.unwrap_err();
+    let error = f.outbox.send(&f.ctx, &f.ctx.alice.addr_key, &[BOB.into()], "Hola", body(), None).await.unwrap_err();
     assert_eq!(error, OutboxError::Send(SendError::SenderUnavailable));
     assert!(f.server.requests().is_empty());
 }
@@ -435,7 +451,7 @@ impl Fixture {
 
     async fn reply(&self, reply_to: i64) -> i64 {
         let body = Zeroizing::new("Respuesta".to_owned());
-        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, BOB, "Re: Hola", body, Some(reply_to)).await.unwrap()
+        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, &[BOB.into()], "Re: Hola", body, Some(reply_to)).await.unwrap()
     }
 }
 
@@ -454,7 +470,8 @@ async fn a_reply_says_which_mail_it_answers_and_a_retry_and_the_copy_say_it_agai
         assert_eq!(f.open_as_bob(&delivery.body).in_reply_to, Some([0x42; 16]));
     }
     let copy = f.copy(id).expect("its copy waits");
-    let signed = sign_copy(&f.store.get_sent(id).unwrap().unwrap(), &copy, &f.alice_target()).unwrap();
+    let list = f.store.sent_recipients(id).unwrap();
+    let signed = sign_copy(&f.store.get_sent(id).unwrap().unwrap(), &list, &copy, &f.alice_target()).unwrap();
     assert_eq!(e2e::declared_message(&signed).unwrap().1, stored.summary.message_id);
     assert_eq!(signed[e2e::MAGIC.len()], e2e::VERSION);
     let plain = crate::crypto::open_envelope(&f.ctx.bob.enc_secret, &deliveries[1].body).unwrap();
@@ -595,7 +612,8 @@ impl Drop for Child {
 async fn delivers_through_the_real_mailbox_api() {
     use std::io::BufRead;
 
-    let ctx = Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), fail: Mutex::new(None) };
+    let ctx =
+        Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), carol: TestBox::new(0xc0), fail: Mutex::new(None) };
     let boxes = serde_json::json!([{
         "addrKey": hex::encode(ctx.bob.addr_key),
         "encPk": hex::encode(ctx.bob.enc_public()),
@@ -629,7 +647,7 @@ async fn delivers_through_the_real_mailbox_api() {
     let outbox = Outbox::new(client(), store.clone());
 
     let body = Zeroizing::new("Hola, Bob.\r\nEsto va cifrado.".to_owned());
-    let id = outbox.send(&ctx, &ctx.alice.addr_key, BOB, "De Alice", body, None).await.unwrap();
+    let id = outbox.send(&ctx, &ctx.alice.addr_key, &[BOB.into()], "De Alice", body, None).await.unwrap();
     assert_eq!(store.get_sent(id).unwrap().unwrap().summary.state, SentState::Sent);
 
     let bob = client();
@@ -865,7 +883,7 @@ impl Fixture {
                 sent_at: s.sent_at,
                 in_reply_to: None,
             };
-            entries.push(crate::store::CopyEntry { mail, to_addr_key: self.ctx.bob.addr_key });
+            entries.push(crate::store::CopyEntry { mail, to_addr_key: self.ctx.bob.addr_key, others: vec![] });
         }
         let addr_key = self.ctx.alice.addr_key;
         let seen = crate::store::SeenEnvelope { addr_key, server_id, entries: &entries, opaque: false, relink: false };
@@ -972,8 +990,9 @@ async fn the_stored_size_of_a_mail_is_what_is_signed() {
     for body in ["", "Hola", &"x".repeat(5000)] {
         let id = f.send_to(BOB, "Asunto con tildes: ñandú", body).await.unwrap();
         let sent = f.store.get_sent(id).unwrap().unwrap();
-        let signed = sign_copy(&sent, &f.copy(id).unwrap(), &f.alice_target()).unwrap();
-        assert_eq!(signed_length(&sent), signed.len());
+        let list = f.store.sent_recipients(id).unwrap();
+        let signed = sign_copy(&sent, &list, &f.copy(id).unwrap(), &f.alice_target()).unwrap();
+        assert_eq!(signed_length(&sent, &list), signed.len());
     }
 }
 
@@ -1055,4 +1074,226 @@ async fn a_piece_unanswered_twice_goes_in_smaller_pieces_and_a_single_mail_is_ne
     }
     assert!(g.copy(alone).is_some(), "a single mail is never given up on a cut");
     assert!(g.store.given_up_sent_copies().unwrap().is_empty());
+}
+
+// ---------- Several recipients (e2e `0x05`) ----------
+
+impl Fixture {
+    async fn send_many(&self, to: &[&str]) -> Result<i64> {
+        let to: Vec<String> = to.iter().map(|&t| t.to_owned()).collect();
+        let body = Zeroizing::new("Hola a los dos.".to_owned());
+        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, &to, "Hola", body, None).await
+    }
+
+    fn states(&self, id: i64) -> Vec<SentState> {
+        self.store.sent_recipients(id).unwrap().iter().map(|r| r.state).collect()
+    }
+}
+
+impl Fixture {
+    /// A mail from Bob, Message-ID `[id; 16]`, received at Alice's address and stored with `to` as its `To`.
+    fn received_to(&self, id: u8, to: &[&str]) -> i64 {
+        let to: Vec<String> = to.iter().map(|a| format!("<{a}>")).collect();
+        let raw = format!("From: <{BOB}>\r\nTo: {}\r\nSubject: Hola\r\n\r\nx", to.join(",\r\n "));
+        let message = crate::store::NewMessage {
+            addr_key: self.ctx.alice.addr_key,
+            server_id: format!("recibido-{id}"),
+            received_at: 7200,
+            size_bucket: 4096,
+            raw: raw.into_bytes(),
+            parsed: Default::default(),
+        };
+        let meta = crate::store::E2eMeta {
+            sender_addr_key: self.ctx.bob.addr_key,
+            sender_message_id: [id; 16],
+            sender_date: 99,
+            sender_problem: None,
+            in_reply_to: None,
+        };
+        match self.store.insert_e2e_message(&message, &meta).unwrap() {
+            crate::store::E2eInsert::Stored { id, .. } => id,
+            other => panic!("not stored: {other:?}"),
+        }
+    }
+
+    async fn reply_many(&self, to: &[&str], reply_to: i64) -> i64 {
+        let to: Vec<String> = to.iter().map(|&t| t.to_owned()).collect();
+        let body = Zeroizing::new("Respuesta".to_owned());
+        self.outbox.send(&self.ctx, &self.ctx.alice.addr_key, &to, "Re: Hola", body, Some(reply_to)).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn someone_added_by_hand_to_a_reply_gets_it_without_the_id_of_the_mail_it_answers() {
+    let f = fixture().await;
+    // Bob wrote to Alice alone: Carol never had his mail.
+    let from_bob = f.received_to(0x61, &[ALICE]);
+    f.script.lock().unwrap().deliveries.extend([delivered(), Reply::new(500)]);
+    let id = f.reply_many(&[BOB, CAROL], from_bob).await;
+    assert_eq!(f.store.get_sent(id).unwrap().unwrap().summary.in_reply_to, Some([0x61; 16]), "Alice's own threads");
+    let hidden: Vec<bool> = f.store.sent_recipients(id).unwrap().iter().map(|r| r.reply_hidden).collect();
+    assert_eq!(hidden, [false, true]);
+    f.store.set_recipient_due(id, 1, 0).unwrap();
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    // And when a retry signs it again.
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    let deliveries = f.deliveries();
+    assert_eq!(deliveries.len(), 3);
+    assert_eq!(f.open_as_bob(&deliveries[0].body).in_reply_to, Some([0x61; 16]), "Bob wrote it");
+    for delivery in &deliveries[1..] {
+        let to_carol = f.open_as(&f.ctx.carol, CAROL, &delivery.body);
+        assert!(to_carol.sender_verified());
+        assert_eq!(to_carol.in_reply_to, None, "a new mail to Carol");
+    }
+
+    // Carol first: the first envelope is signed for her too.
+    let id = f.reply_many(&[CAROL, BOB], from_bob).await;
+    let to_carol = f.open_as(&f.ctx.carol, CAROL, &f.deliveries().pop().unwrap().body);
+    assert_eq!(to_carol.in_reply_to, None);
+    f.store.set_recipient_due(id, 1, 0).unwrap();
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    assert_eq!(f.open_as_bob(&f.deliveries().pop().unwrap().body).in_reply_to, Some([0x61; 16]));
+}
+
+#[tokio::test]
+async fn whoever_was_on_the_list_of_the_mail_answered_gets_its_id_even_without_its_sender() {
+    let f = fixture().await;
+    let to_both = f.received_to(0x62, &[ALICE, CAROL]);
+    let id = f.reply_many(&[CAROL], to_both).await;
+    assert_eq!(f.store.get_sent(id).unwrap().unwrap().summary.in_reply_to, Some([0x62; 16]));
+    let to_carol = f.open_as(&f.ctx.carol, CAROL, &f.deliveries().pop().unwrap().body);
+    assert_eq!(to_carol.in_reply_to, Some([0x62; 16]), "Carol had it too");
+    assert!(!f.store.sent_recipients(id).unwrap()[0].reply_hidden);
+}
+
+#[tokio::test]
+async fn a_mail_to_several_goes_to_the_first_now_and_to_each_other_at_its_moment() {
+    let f = fixture().await;
+    let before = local_now();
+    let id = f.send_many(&[BOB, CAROL]).await.unwrap();
+    let list = f.store.sent_recipients(id).unwrap();
+    assert_eq!(f.states(id), [SentState::Sent, SentState::Queued]);
+    let due = list[1].due_at.unwrap();
+    assert!((before + 5..=local_now() + 60).contains(&due), "{due}");
+    assert_eq!(f.store.get_sent(id).unwrap().unwrap().summary.state, SentState::Queued);
+    assert!(f.copy(id).is_some(), "its copy waits once one has it");
+    let deliveries = f.deliveries();
+    assert_eq!(deliveries.len(), 1);
+    let to_bob = f.open_as_bob(&deliveries[0].body);
+    let listed: Vec<_> = to_bob.recipients.iter().map(|r| r.address.as_str()).collect();
+    assert_eq!(listed, [BOB, CAROL], "each sees the whole list");
+    assert!(to_bob.sender_verified());
+
+    // Not yet: nothing is due before its moment.
+    assert_eq!(f.outbox.due(due - 1).await.unwrap(), (vec![], Some(due)));
+    let (now_due, _) = f.outbox.due(due).await.unwrap();
+    assert_eq!(now_due.iter().map(|d| (d.sent_id, d.position)).collect::<Vec<_>>(), [(id, 1)]);
+    // Its moment comes (the loop calls it then).
+    f.store.set_recipient_due(id, 1, 0).unwrap();
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    let deliveries = f.deliveries();
+    assert_eq!(deliveries.len(), 2);
+    let to_carol = f.open_as(&f.ctx.carol, CAROL, &deliveries[1].body);
+    assert!(to_carol.sender_verified());
+    assert!(to_carol == to_bob, "the very same mail");
+    assert_ne!(deliveries[0].body, deliveries[1].body, "an envelope of its own");
+    assert_eq!(f.store.get_sent(id).unwrap().unwrap().summary.state, SentState::Sent);
+    // Once delivered it is not due any more: a second call sends nothing.
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    assert_eq!((f.deliveries().len(), f.outbox.due(i64::MAX).await.unwrap()), (2, (vec![], None)));
+}
+
+#[tokio::test]
+async fn a_recipient_that_fails_is_retried_alone() {
+    let f = fixture().await;
+    f.script.lock().unwrap().deliveries.extend([delivered(), Reply::new(507)]);
+    let id = f.send_many(&[BOB, CAROL]).await.unwrap();
+    f.store.set_recipient_due(id, 1, 0).unwrap();
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    assert_eq!(f.states(id), [SentState::Sent, SentState::Failed(SendFailure::MailboxFull)]);
+    let state = f.store.get_sent(id).unwrap().unwrap().summary.state;
+    assert_eq!(state, SentState::Failed(SendFailure::MailboxFull));
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    let deliveries = f.deliveries();
+    assert_eq!(deliveries.len(), 3, "only Carol's goes again");
+    let to_carol = f.open_as(&f.ctx.carol, CAROL, &deliveries[2].body);
+    assert_eq!(to_carol.recipients.len(), 2);
+    assert_eq!(f.states(id), [SentState::Sent; 2]);
+    assert_eq!(f.store.get_sent(id).unwrap().unwrap().summary.state, SentState::Sent);
+}
+
+#[tokio::test]
+async fn a_retry_leaves_a_recipient_waiting_for_its_moment_alone() {
+    let f = fixture().await;
+    f.script.lock().unwrap().deliveries.push_back(Reply::new(507));
+    let id = f.send_many(&[BOB, CAROL]).await.unwrap();
+    assert_eq!(f.states(id), [SentState::Failed(SendFailure::MailboxFull), SentState::Queued]);
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    assert_eq!(f.deliveries().len(), 2, "Bob's again, not Carol's before her moment");
+    assert_eq!(f.states(id), [SentState::Sent, SentState::Queued]);
+    assert!(f.store.sent_recipients(id).unwrap()[1].due_at.is_some());
+}
+
+#[tokio::test]
+async fn a_recipient_whose_moment_was_drawn_again_does_not_go_before_it() {
+    // The loop may find it due while the first delivery holds the lock; the send draws its moment again from when
+    // the first one went, and the loop, once it gets the lock, leaves it for then.
+    let f = fixture().await;
+    let id = f.send_many(&[BOB, CAROL]).await.unwrap();
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    assert_eq!(f.deliveries().len(), 1, "not before its moment");
+    assert_eq!(f.states(id), [SentState::Sent, SentState::Queued]);
+}
+
+#[tokio::test]
+async fn a_retry_after_holds_back_only_the_recipient_it_was_for() {
+    let f = fixture().await;
+    f.script.lock().unwrap().deliveries.extend([Reply::new(429).header("Retry-After", "3600"), delivered()]);
+    let id = f.send_many(&[BOB, CAROL]).await.unwrap();
+    let wait = f.outbox.retry_at(id).expect("Bob was asked to wait");
+    f.store.set_recipient_due(id, 1, 0).unwrap();
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    assert_eq!(f.states(id), [SentState::Failed(SendFailure::RateLimited), SentState::Sent]);
+    assert_eq!(f.outbox.retry_at(id), Some(wait), "Carol's delivery does not end Bob's wait");
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    assert_eq!(f.deliveries().len(), 2, "Bob's does not go again before the server said");
+}
+
+#[tokio::test]
+async fn a_bad_list_stops_it_and_says_which() {
+    let f = fixture().await;
+    let cases: [(&[&str], OutboxError); 5] = [
+        (&[], OutboxError::Send(SendError::RecipientInvalid)),
+        (&[BOB; 11], OutboxError::Send(SendError::TooManyRecipients)),
+        (&[BOB, " Bob@NightMail.local "], OutboxError::Recipient { position: 1, error: SendError::RecipientRepeated }),
+        (&[BOB, CAROL, "nadie@nightmail.local"], OutboxError::Recipient { position: 2, error: SendError::RecipientNotFound }),
+        (&["bob@gmail.com", BOB], OutboxError::Recipient { position: 0, error: SendError::RecipientForeignDomain }),
+    ];
+    for (to, expected) in cases {
+        assert_eq!(f.send_many(to).await.unwrap_err(), expected, "{to:?}");
+    }
+    f.assert_nothing_went_out();
+}
+
+#[tokio::test]
+async fn moments_missed_while_closed_are_drawn_again_ahead() {
+    let f = fixture().await;
+    let id = f.send_many(&[BOB, CAROL]).await.unwrap();
+    let due = f.store.sent_recipients(id).unwrap()[1].due_at.unwrap();
+    let later = due + 3600;
+    f.outbox.spread_overdue(later).await.unwrap();
+    let drawn = f.store.sent_recipients(id).unwrap()[1].due_at.unwrap();
+    assert!((later + 5..=later + 60).contains(&drawn), "{drawn}");
+    // One just come is left as it is.
+    f.outbox.spread_overdue(drawn).await.unwrap();
+    assert_eq!(f.store.sent_recipients(id).unwrap()[1].due_at, Some(drawn));
+}
+
+#[tokio::test]
+async fn a_deleted_message_is_never_delivered_at_its_moment() {
+    let f = fixture().await;
+    let id = f.send_many(&[BOB, CAROL]).await.unwrap();
+    f.outbox.delete(id).await.unwrap();
+    f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
+    assert_eq!(f.deliveries().len(), 1);
 }

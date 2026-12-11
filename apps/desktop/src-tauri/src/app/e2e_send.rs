@@ -159,7 +159,7 @@ async fn send(from: &Profile, to: &str, subject: &str, body: &str) -> (SentView,
         .session
         .send_mail(
             from.mailbox.addr_key.clone(),
-            to.into(),
+            vec![to.into()],
             subject.into(),
             Secret(Zeroizing::new(body.into())),
             None,
@@ -190,7 +190,7 @@ async fn check_sent(from: &Profile, to: &Profile, subject: &str, body: &str) {
     let list = from.session.list_sent(SentQuery::default()).await.unwrap();
     let sent = list.iter().find(|m| m.subject == subject).expect("in Sent");
     assert_eq!((sent.status, sent.failure), (SentStatusView::Sent, None));
-    assert_eq!((sent.from.as_str(), sent.to.as_str()), (from.mailbox.display.as_str(), to.mailbox.display.as_str()));
+    assert_eq!((sent.from.as_str(), sent.to[0].address.as_str()), (from.mailbox.display.as_str(), to.mailbox.display.as_str()));
     assert_eq!(sent.addr_key, from.mailbox.addr_key);
     assert_eq!(from.session.get_sent(sent.id).await.unwrap().body, body);
 }
@@ -247,7 +247,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let nobody = format!("{}@{}", fresh_name(), a.app.config.mail_domain);
     let error = a
         .session
-        .send_mail(a.mailbox.addr_key.clone(), nobody, "Hola".into(), Secret(Zeroizing::new("x".into())), None, 0)
+        .send_mail(a.mailbox.addr_key.clone(), vec![nobody], "Hola".into(), Secret(Zeroizing::new("x".into())), None, 0)
         .await
         .unwrap_err();
     assert_eq!(error, AppError::Send(SendError::RecipientNotFound));
@@ -257,7 +257,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
         .session
         .send_mail(
             a.mailbox.addr_key.clone(),
-            b.mailbox.display.clone(),
+            vec![b.mailbox.display.clone()],
             "Grande".into(),
             Secret(Zeroizing::new(huge)),
             None,
@@ -302,11 +302,12 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let a_address = a.session.store.get_address(&stored.summary.addr_key).unwrap().unwrap();
     let auth_seed = SendContext::auth_seed(a.session.as_ref(), &a_address).unwrap();
     let recipient = SendContext::resolve_recipient(a.session.as_ref(), &stored.summary.to_addr).await.unwrap();
+    let recipients = [Party { addr_key: recipient.addr_key, address: &recipient.address }];
     let again = OutgoingMail {
         message_id: stored.summary.message_id,
         date: u64::try_from(stored.summary.sent_at).unwrap(),
         sender: Party { addr_key: stored.summary.addr_key, address: &stored.summary.from_addr },
-        recipient: Party { addr_key: recipient.addr_key, address: &recipient.address },
+        recipients: &recipients,
         in_reply_to: None,
         subject: &stored.summary.subject,
         body: &stored.body,

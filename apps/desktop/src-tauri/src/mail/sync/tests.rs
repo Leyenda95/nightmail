@@ -1034,7 +1034,7 @@ fn to_bob<'a>(tb: &TestBox, sender: &'a str, id: u8, subject: &'a str) -> crate:
         message_id: [id; 16],
         date: 1_900_000_000,
         sender: Party { addr_key: tb.addr_key, address: sender },
-        recipient: Party { addr_key: [0xb0; 32], address: "bob@nightmail.local" },
+        recipients: &[Party { addr_key: [0xb0; 32], address: "bob@nightmail.local" }],
         in_reply_to: None,
         subject,
         body: "Hola, Bob.",

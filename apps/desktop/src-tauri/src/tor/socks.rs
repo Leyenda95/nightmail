@@ -188,6 +188,12 @@ pub async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
             opened => break opened,
         }
     };
+    // An onion service that ended in a timeout: this key's next connection goes on a new circuit too (and so arti looks
+    // the service up again). Otherwise a key kept alive by regular use (the health check every 30 s) stays on what it
+    // knew of the service before it restarted, and times out until the app is closed, while new keys reach it.
+    if is_onion(&host) && matches!(opened, Err(ConnectFailure::TimedOut)) {
+        table().renew(&user, Instant::now());
+    }
     match opened {
         Ok(mut tor) => {
             reply(&mut socket, Reply::Succeeded).await?;
@@ -605,6 +611,25 @@ pub(crate) mod tests {
         let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("abc.onion", 80)).await;
         assert_eq!(reply_code(&answers), Reply::TtlExpired as u8);
         assert_eq!(engine.connections.lock().unwrap().len(), ONION_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn an_onion_that_timed_out_gets_a_new_circuit_on_its_next_connection() {
+        let engine = Arc::new(FakeEngine::default());
+        *engine.fail_with.lock().unwrap() = Some(ConnectFailure::TimedOut);
+        let (port, _server) = bridge(Arc::clone(&engine), true).await;
+        let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("abc.onion", 80)).await;
+        assert_eq!(reply_code(&answers), Reply::TtlExpired as u8);
+        *engine.fail_with.lock().unwrap() = None;
+        for _ in 0..2 {
+            let (_socket, answers) = client(port, &[METHOD_PASSWORD], "u", PASSWORD, &connect_to("abc.onion", 80)).await;
+            assert_eq!(reply_code(&answers), Reply::Succeeded as u8);
+        }
+        let tokens: Vec<_> = engine.connections.lock().unwrap().iter().map(|c| c.2).collect();
+        let tries = ONION_ATTEMPTS as usize;
+        assert!(tokens[..tries].iter().all(|t| *t == tokens[0]), "the tries of one opening share the circuit");
+        assert_ne!(tokens[tries], tokens[0], "after the timeout, a new circuit");
+        assert_eq!(tokens[tries], tokens[tries + 1], "which the key then keeps");
     }
 
     #[tokio::test]

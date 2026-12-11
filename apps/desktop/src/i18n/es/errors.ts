@@ -269,6 +269,9 @@ export default {
       null,
       'Vuelve a intentarlo en unos minutos.',
     ),
+    // Checked here first: the core only says it again.
+    tooManyRecipients: parts('Un correo puede ir a 10 direcciones como mucho.', null, 'Quita alguna dirección o envía otro correo.'),
+    recipientRepeated: parts('Esa dirección está dos veces.', null, 'Déjala solo una vez.'),
   },
 
   // --- Codes with data

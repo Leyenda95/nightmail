@@ -11,7 +11,7 @@ import type { SentDetail } from '../bindings/SentDetail.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
-import { canRetry, sentActionText, sentFailureText, sentSubject, statusIcon, statusText } from '../compose.ts';
+import { canRetry, recipientsText, sentActionText, sentFailureText, sentSubject, statusIcon, statusText } from '../compose.ts';
 import { describeError } from '../errors.ts';
 import { formatReceived, formatShortDate } from '../format.ts';
 import { t } from '../i18n/index.ts';
@@ -85,7 +85,7 @@ function Row({ m, current, onOpen }: { m: SentView; current: boolean; onOpen: (i
         <span className="nm-msg__de">
           <span>
             <span className="sr-only">{words.toSr}</span>
-            {m.to}
+            {recipientsText(m.to)}
           </span>
           <time className="nm-msg__hora" dateTime={new Date(m.sentAt * 1000).toISOString()} title={formatReceived(m.sentAt)}>
             {formatShortDate(m.sentAt)}
@@ -333,7 +333,18 @@ function SentReader({ id, backToList, onClose, onChanged, onDeleted }: ReaderPro
             </dd>
             <dt>{words.to}</dt>
             <dd>
-              <span className="text-monospace">{summary.to}</span>
+              {summary.to.length === 1 ? (
+                <span className="text-monospace">{summary.to[0]?.address}</span>
+              ) : (
+                <ul className="nm-destinatarios">
+                  {summary.to.map((r) => (
+                    <li key={r.address}>
+                      <span className="text-monospace">{r.address}</span> <Status view={r} className="nm-envio" />
+                      {r.status === 'failed' && <span className="nm-destinatarios__por"> · {sentFailureText(r.failure)}</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </dd>
             <dt>{words.date}</dt>
             <dd>{formatReceived(summary.sentAt)}</dd>
