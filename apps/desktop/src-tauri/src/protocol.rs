@@ -35,7 +35,8 @@ use crate::blockfrost::ProjectKey;
 /// sealed transaction for the relayer instead of submitting it, `wallet.releasePurchase` is new, `wallet.registerDust`,
 /// NIGHT and DUST (in `WalletBalance`, `WalletOpenResult` and `FundsAsset`) and `TX_REJECTED` are gone.
 /// 3.1: the sidecar goes through the app's Tor: `tor` and `withoutTor` in `initialize`, `network.route`.
-pub const PROTOCOL_VERSION: &str = "3.1";
+/// 3.2: `stamp.prove` (the send stamp of a delivery) and its reasons in `CALL_REJECTED` (`StampProblem`).
+pub const PROTOCOL_VERSION: &str = "3.2";
 
 /// Major part of a `major.minor` string.
 pub fn major(version: &str) -> &str {
@@ -697,6 +698,81 @@ pub struct StaleStateData {
     pub leaf_count: Option<u32>,
 }
 
+// --- SendStamp (`stamp.prove`, 3.2) --------------------------------------------------------------
+// The send stamp (`contracts/src/SendStamp.compact`): a proof that the sender holds a bono of the
+// registry's `bonos` tree and that this is its send number `sendIndex` of day `day`, below its plan's daily quota. The
+// mail server checks it off chain and keeps its nullifier. SendStamp is never on chain: its address and state are
+// fixed in the app (`packages/midnight/stamp/deploy.json`); the sidecar refuses any other.
+
+/// The bono a stamp is proved with: leaf `k` of bono `s`, with its plan and expiry. The sidecar neither stores nor logs
+/// these.
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StampWitnesses {
+    #[ts(type = "string")]
+    pub s: SecretHex,
+    pub k: u32,
+    pub plan: Plan,
+    /// `u32::MAX` (no expiry) for now.
+    pub valid_until: u32,
+}
+
+/// `stamp.prove`: the sidecar reads the registry's current state, takes the root of its «checkpoint» (the tree of
+/// `bonos` with only its first `m` leaves, `m` the largest multiple of 16 not above the leaf count: the same root for
+/// every bono below `m`), computes the bono's path against it, runs `sendStamp(ctx, root, day)` on the fixed SendStamp
+/// state with the transaction's TTL at the end of `day` (UTC), proves it on the local proof server and returns it.
+/// - Progress and cancellation as in `contract.proveCall`. Nothing is retried by the sidecar.
+/// - `CALL_REJECTED` with a `StampProblem` reason when no stamp can be made with this bono now.
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StampProveParams {
+    /// The registry's address (its `ctx` goes in the stamp).
+    pub contract_address: String,
+    pub witnesses: StampWitnesses,
+    /// Day D: days since 1970-01-01 UTC by the mail server's clock.
+    pub day: u32,
+    /// The send number `k` of that day (0 for the first): a number never handed to the server before.
+    pub send_index: u32,
+    /// As in `contract.proveCall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub min_leaf_count: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StampProveResult {
+    /// The proved call to SendStamp serialised as hex. It carries no secret: the core sends it, base64url, in the
+    /// `NightMail-Stamp` header of one delivery.
+    pub tx: String,
+}
+
+/// Why no stamp can be made with this bono now (`CALL_REJECTED` of `stamp.prove`).
+#[derive(Serialize, Deserialize, TS, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum StampProblem {
+    /// The bono's leaf is not in the tree.
+    NotABono,
+    /// `sendIndex` is not below the plan's daily quota.
+    NoSendsLeft,
+    /// The bono's leaf is past the last complete group of 16 leaves: no checkpoint root covers it yet.
+    CheckpointPending,
+    /// Any other contract check.
+    Other,
+}
+
+/// `data` of the `CALL_REJECTED` error of `stamp.prove`.
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StampRejectedData {
+    pub reason: StampProblem,
+}
+
 // --- Wallet (`wallet.*`; shielded only since 3.0) -----------------------------------------------
 // `wallet.close`, `wallet.sync` and `wallet.balance` take no params (`{}`) and `wallet.close` returns `{}`, so they
 // have no type of their own. The wallet never submits: what it seals goes to the relayer through the core, and the
@@ -1144,6 +1220,21 @@ mod tests {
     }
 
     #[test]
+    fn sample_stamp_prove() {
+        let (params, result): (StampProveParams, StampProveResult) = round_trip("stamp-prove.json");
+        assert_eq!((params.day, params.send_index, params.min_leaf_count), (20_433, 7, Some(48)));
+        assert!(!format!("{params:?}").contains("5151"), "the bono secret is not shown");
+        assert!(!result.tx.is_empty());
+        let raw = std::fs::read_to_string(vectors_dir().join("stamp-prove.json")).expect("stamp-prove.json");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let reasons: Vec<StampProblem> = serde_json::from_value(v["reasons"].clone()).expect("reasons");
+        let all =
+            [StampProblem::NotABono, StampProblem::NoSendsLeft, StampProblem::CheckpointPending, StampProblem::Other];
+        assert_eq!(reasons, all);
+        assert_eq!(serde_json::to_value(&reasons).unwrap(), v["reasons"]);
+    }
+
+    #[test]
     fn version_compatible_with_same_major_and_equal_or_higher_minor() {
         assert!(compatible("1.3", "1.3"));
         assert!(compatible("1.4", "1.3"), "a newer sidecar is fine");
@@ -1151,6 +1242,7 @@ mod tests {
         assert!(!compatible("1.4", "1.5"), "a 1.4 one does not provide unregisteredNight");
         assert!(!compatible("1.5", "1.6"), "a 1.5 one has no chain.head and would ignore blockTime");
         assert!(!compatible("1.6", "2.0"), "a 1.x one only knows the two-step mailbox");
+        assert!(!compatible("3.1", "3.2"), "a 3.1 one has no stamp.prove");
         assert!(!compatible("1.2", "1.3"), "an older one would ignore minLeafCount");
         assert!(!compatible("2.3", "1.3"));
         assert!(!compatible("1", "1.3"));

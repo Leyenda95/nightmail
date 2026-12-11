@@ -1,0 +1,28 @@
+[package]
+name = "stamp-verifier"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "NightMail send stamp verifier: checks a sendStamp proof off chain"
+# sysinfo 0.39 (through midnight-storage) needs rustc 1.95; build.sh builds with 1.94 for development (apps/server/README.md).
+rust-version = "1.95"
+
+# The Midnight ledger crates (crates.io, Apache-2.0) WITH the `proof-verifying` feature (on by default). The npm
+# package @midnightntwrk/ledger-v9 is built without it and accepts corrupted contract proofs: never verify with it.
+# Same version as the npm package the app proves with.
+[dependencies]
+ledger = { package = "midnight-ledger-v9", version = "=1.0.2" }
+storage = { package = "midnight-storage", version = "=3.1.0" }
+serialize = { package = "midnight-serialize", version = "=1.2.1" }
+base-crypto = { package = "midnight-base-crypto", version = "=1.1.1" }
+transient-crypto = { package = "midnight-transient-crypto", version = "=3.1.0" }
+coin-structure = { package = "midnight-coin-structure", version = "=3.0.1" }
+onchain-runtime = { package = "midnight-onchain-runtime", version = "=4.0.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+hex = "0.4"
+
+[profile.release]
+debug = false

@@ -2041,3 +2041,60 @@ async fn a_closed_channel_does_not_leave_a_buy_in_flight() {
     assert!(!h.orch.wallet_busy());
     assert_eq!(h.calls("wallet.close"), 1);
 }
+
+// --- Send stamps ---
+
+const DAY: u32 = 20_833;
+
+fn stamps_made(h: &Harness) -> Vec<(u32, u32, u32)> {
+    h.world.lock().unwrap().stamps.clone()
+}
+
+#[tokio::test]
+async fn stamps_take_the_next_number_never_handed_to_the_server_paid_bono_first() {
+    let mut h = harness().await;
+    let reserve = crate::stamp::StampReserve::default();
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::NoBono);
+    assert_eq!(h.calls("stamp.prove"), 0);
+    free_bono(&h).await;
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    assert_eq!(stamps_made(&h), [(0, DAY, 0), (0, DAY, 1)], "the free leaf, numbers 0 and 1");
+    // The paid leaf has the larger quota: it goes first from now on, from its own 0.
+    h.orch.pay_fiat().await.unwrap();
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    assert_eq!(stamps_made(&h)[2], (1, DAY, 0));
+    // After a restart (a fresh reserve) the numbers already handed to the server are skipped, not the others.
+    h.store.stamp_spent(0, 1, DAY, 6).unwrap();
+    let fresh = crate::stamp::StampReserve::default();
+    assert_eq!(h.orch.make_stamp(DAY, &fresh).await, StampMade::Made);
+    assert_eq!(stamps_made(&h)[3], (1, DAY, 7));
+    assert!(h.world.lock().unwrap().min_leaf_seen.last().unwrap().is_some(), "with the ratchet");
+    h.progress();
+    let fresh = crate::stamp::StampReserve::default();
+    h.orch.make_stamp(DAY + 1, &fresh).await;
+    assert!(h.progress().is_empty(), "nothing reaches the UI");
+}
+
+#[tokio::test]
+async fn no_stamp_with_the_quota_spent_a_group_not_complete_or_midnight_down() {
+    let h = harness().await;
+    free_bono(&h).await;
+    let reserve = crate::stamp::StampReserve::default();
+    h.store.stamp_spent(0, 0, DAY, 49).unwrap();
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Spent);
+    assert_eq!(h.calls("stamp.prove"), 0, "known spent: the sidecar is not asked");
+    assert_eq!(h.orch.make_stamp(DAY + 1, &reserve).await, StampMade::Made, "a new day, a new quota");
+    set(&h, |w| w.stamp_checkpoint = Some(0));
+    assert_eq!(h.orch.make_stamp(DAY + 2, &reserve).await, StampMade::Pending);
+    set(&h, |w| {
+        w.stamp_checkpoint = None;
+        w.script_stamp.push_back(unavailable());
+    });
+    assert_eq!(h.orch.make_stamp(DAY + 2, &reserve).await, StampMade::Unavailable, "no retries here");
+    assert_eq!(h.calls("stamp.prove"), 3);
+    // Never while an address operation holds the turn.
+    let _turn = h.orch.ops.lock().await;
+    assert_eq!(h.orch.make_stamp(DAY + 2, &reserve).await, StampMade::Busy);
+    assert_eq!(h.calls("stamp.prove"), 3);
+}

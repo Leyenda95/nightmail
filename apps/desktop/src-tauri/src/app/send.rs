@@ -54,6 +54,9 @@ pub enum SentFailureView {
     ChainUnavailable,
     /// Anything else.
     Failed,
+    /// The server asks for a send stamp and this delivery had none: the day's quota of sends is spent (or no stamp
+    /// could be made). Wait until `retryAt`.
+    DailyLimit,
 }
 
 impl From<SendFailure> for SentFailureView {
@@ -67,6 +70,7 @@ impl From<SendFailure> for SentFailureView {
             SendFailure::Network => Self::Network,
             SendFailure::ChainUnavailable => Self::ChainUnavailable,
             SendFailure::Failed => Self::Failed,
+            SendFailure::DailyLimit => Self::DailyLimit,
         }
     }
 }
@@ -151,7 +155,14 @@ impl std::fmt::Debug for ThreadView {
 impl SentView {
     /// `recipients` as the store keeps them (`LocalStore::sent_recipients`); none stands for its first one alone.
     fn new(summary: &SentSummary, recipients: &[SentRecipient], retry_at: Option<i64>) -> Self {
-        let (status, failure) = state_view(summary.state);
+        let (status, mut failure) = state_view(summary.state);
+        // The message's own column cannot say `daily-limit` (`store::sent::settle`): the first failed recipient's does.
+        if let Some(SentState::Failed(reason)) =
+            recipients.iter().map(|r| r.state).find(|state| matches!(state, SentState::Failed(_)))
+            && status == SentStatusView::Failed
+        {
+            failure = Some(reason.into());
+        }
         let to = match recipients {
             [] => vec![SentRecipientView { address: summary.to_addr.clone(), status, failure, due_at: None }],
             list => list.iter().map(SentRecipientView::from).collect(),
@@ -427,6 +438,28 @@ mod tests {
         let logged = format!("{detail:?}");
         assert!(!logged.contains("alice") && !logged.contains("bob") && !logged.contains("Hola"), "{logged}");
         assert!(!logged.contains("secreto"));
+    }
+
+    #[test]
+    fn the_daily_limit_of_a_recipient_is_the_messages_failure() {
+        let recipient = |state| SentRecipient {
+            position: 0,
+            address: "bob@nightmail.local".into(),
+            addr_key: None,
+            state,
+            due_at: None,
+            reply_hidden: false,
+        };
+        // The store keeps «rate-limited» for the message: its column does not know the daily limit.
+        let stored = summary(SentState::Failed(SendFailure::RateLimited));
+        let view = SentView::new(&stored, &[recipient(SentState::Failed(SendFailure::DailyLimit))], Some(9));
+        let json = serde_json::to_value(&view).unwrap();
+        let failures = (json["failure"].as_str(), json["to"][0]["failure"].as_str());
+        assert_eq!(failures, (Some("dailyLimit"), Some("dailyLimit")));
+        let other = SentView::new(&stored, &[recipient(SentState::Failed(SendFailure::RateLimited))], None);
+        assert_eq!(other.failure, Some(SentFailureView::RateLimited));
+        let sent = SentView::new(&summary(SentState::Sent), &[recipient(SentState::Sent)], None);
+        assert_eq!(sent.failure, None);
     }
 
     #[test]

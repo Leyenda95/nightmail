@@ -35,6 +35,7 @@ use url::{Host, Position, Url};
 
 use crate::crypto::canonical_host;
 use crate::pow::{POW_HEADER, PowHeader};
+use crate::stamp::{STAMP_HEADER, Stamp};
 use crate::tor::{IsolationKey, Route, SocksEndpoint, Tor};
 
 /// Fixed, generic value: it carries neither the app version nor the OS.
@@ -617,10 +618,8 @@ impl Transport {
         send(request, p.left, max_body).await
     }
 
-    /// `POST base ‖ path` with a binary body (`application/octet-stream`) and no header from the caller but the proof
-    /// of work: the request carries only what every request of every install carries (the fixed `User-Agent`,
-    /// `Accept`, `Host` and the length). For an anonymous delivery, so always on a circuit of its own (`path`, the
-    /// delivery's). The body is shared, not copied, if it has to go again. The response may not exceed `max_body`.
+    /// [`Self::post_delivery`] without a stamp.
+    #[cfg(test)]
     pub async fn post_bytes(
         &self,
         base: &BaseUrl,
@@ -630,8 +629,31 @@ impl Transport {
         own: &OwnPath,
         pow: Option<&PowHeader>,
     ) -> Result<HttpResponse, TransportError> {
+        self.post_delivery(base, path, body, max_body, own, pow, None).await
+    }
+
+    /// `POST base ‖ path` with a binary body (`application/octet-stream`) and no header from the caller but the proof
+    /// of work and the send stamp ([`STAMP_HEADER`]), each if there is one: the request carries only what every
+    /// request of every install carries (the fixed `User-Agent`, `Accept`, `Host` and the length). For an anonymous
+    /// delivery, so always on a circuit of its own (`path`, the delivery's). The body is shared, not copied, if it has
+    /// to go again. The response may not exceed `max_body`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_delivery(
+        &self,
+        base: &BaseUrl,
+        path: &str,
+        body: bytes::Bytes,
+        max_body: usize,
+        own: &OwnPath,
+        pow: Option<&PowHeader>,
+        stamp: Option<&Stamp>,
+    ) -> Result<HttpResponse, TransportError> {
         let p = self.prepare(base, path, Isolation::Own(own)).await?;
         let request = with_pow(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), pow);
+        let request = match stamp {
+            Some(stamp) => request.header(STAMP_HEADER, stamp.header()),
+            None => request,
+        };
         send(request, p.left, max_body).await
     }
 

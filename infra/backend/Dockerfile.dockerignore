@@ -6,6 +6,9 @@
 !apps/midnight-sidecar/package.json
 !apps/server/package.json
 !apps/server/src
+!apps/server/stamp-verifier/Cargo.toml
+!apps/server/stamp-verifier/Cargo.lock
+!apps/server/stamp-verifier/src
 !contracts/package.json
 !contracts/src
 !packages/core-ts/package.json
@@ -13,6 +16,7 @@
 !packages/core-ts/wasm
 !packages/midnight/package.json
 !packages/midnight/src
+!packages/midnight/stamp/deploy.json
 !tools/demo-mailer/package.json
 !tools/demo-seed/package.json
 !infra/backend/deploy.sh

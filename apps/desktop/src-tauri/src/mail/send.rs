@@ -17,6 +17,10 @@
 //!    [`SPREAD_MIN`]-[`SPREAD_MAX`] after the first, so the server does not see them go together.
 //!    Their moments are stored: an app closed meanwhile sends them when it opens again ([`Outbox::deliver_due`],
 //!    driven by the session).
+//!    Each envelope to a recipient carries a send stamp (`crate::stamp`) when one is ready, or comes
+//!    within a few seconds; then no proof of work is asked for first. A stamp already used (`409`) gives way to the
+//!    next, one the server does not take (`400`, or `431` from a server from before stamps) to none; with none, the
+//!    delivery goes as before.
 //! 7. The answer becomes the recipient's stored state ([`outcome`]); the message's is what they add up to. Only a
 //!    `200` makes a recipient `sent`.
 //!
@@ -47,6 +51,7 @@ use super::e2e::{
     self, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
 };
 use crate::crypto::random_bytes;
+use crate::stamp::{STAMP_WAIT, Stamp, StampReserve};
 use crate::store::{
     Address, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
     SentRecipient, SentState, StoreError,
@@ -170,6 +175,7 @@ pub trait SendContext: Sync {
 /// | `200` | `sent` |
 /// | `404` | `failed` `no-recipient` |
 /// | `429` | `failed` `rate-limited` (with `Retry-After`) |
+/// | `429` `{"error":"stamp_required"}` | `failed` `daily-limit` (with `Retry-After`): the server wants a send stamp |
 /// | `507` | `failed` `mailbox-full` |
 /// | `413` | `failed` `too-large` |
 /// | `503` | `failed` `chain-unavailable` (with `Retry-After`): the server cannot check the box now |
@@ -188,6 +194,7 @@ pub fn outcome(answer: std::result::Result<HttpResponse, TransportError>) -> (Se
     let reason = match response.status {
         200 => return (SentState::Sent, None),
         404 => SendFailure::NoRecipient,
+        429 if answer_error(&response) == Some(STAMP_REQUIRED) => SendFailure::DailyLimit,
         429 => SendFailure::RateLimited,
         507 => SendFailure::MailboxFull,
         413 => SendFailure::TooLarge,
@@ -195,8 +202,23 @@ pub fn outcome(answer: std::result::Result<HttpResponse, TransportError>) -> (Se
         502 | 504 => SendFailure::Network,
         _ => SendFailure::Failed,
     };
-    let waits = matches!(reason, SendFailure::RateLimited | SendFailure::ChainUnavailable);
+    let waits = matches!(reason, SendFailure::RateLimited | SendFailure::ChainUnavailable | SendFailure::DailyLimit);
     (SentState::Failed(reason), response.retry_after.filter(|_| waits))
+}
+
+/// `409`: the stamp's nullifier was already used (another device with the same bono): the next one is tried.
+const STAMP_USED: &str = "stamp_used";
+/// `400`: the server does not take the stamp: the envelope goes without one.
+const STAMP_INVALID: &str = "stamp_invalid";
+/// `429`: the server wants a stamp and the delivery had none (its `required` mode).
+const STAMP_REQUIRED: &str = "stamp_required";
+/// Most stamps one envelope tries when the server answers that they were used.
+pub const MAX_STAMPS_PER_ENVELOPE: u8 = 3;
+
+/// The `error` of a delivery's short JSON answer (`{"error":"…"}`), if it is one of the stamp ones.
+fn answer_error(response: &HttpResponse) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+    [STAMP_USED, STAMP_INVALID, STAMP_REQUIRED].into_iter().find(|code| value["error"] == *code)
 }
 
 /// The failure a retry stores when the recipient cannot be looked up again.
@@ -292,6 +314,8 @@ pub struct Outbox {
     asked_to_wait: Mutex<std::collections::HashSet<[u8; 32]>>,
     /// Told when a message with recipients waiting for their moment is saved ([`Self::deliveries_changed`]).
     deliveries: tokio::sync::Notify,
+    /// The profile's send stamps (`crate::stamp`): one per envelope to a recipient when there is one. None: no stamps.
+    stamps: Option<Arc<StampReserve>>,
 }
 
 /// A piece of a batch larger than this (bytes of the batch plaintext, the smallest envelope) that went without an
@@ -350,7 +374,14 @@ impl Outbox {
             piece_limits,
             asked_to_wait,
             deliveries,
+            stamps: None,
         }
+    }
+
+    /// With the profile's send stamps.
+    pub fn with_stamps(mut self, stamps: Arc<StampReserve>) -> Self {
+        self.stamps = Some(stamps);
+        self
     }
 
     /// Resolves once a message with recipients waiting for their moment has been saved since the last call (or
@@ -662,7 +693,7 @@ impl Outbox {
     /// Hands recipient `position`'s envelope to the server and stores what it answered. Once the first recipient has
     /// it, the message's copy is queued in the same store transaction.
     async fn deliver(&self, id: i64, position: u8, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<()> {
-        let (state, retry_after) = outcome(self.client.deliver(recipient, envelope).await);
+        let (state, retry_after) = outcome(self.deliver_stamped(recipient, envelope).await);
         if state == SentState::Sent {
             // Drawn and stored under the mode's guard: a switch never falls in between.
             let _mode = self.privacy.guard().await;
@@ -680,6 +711,52 @@ impl Outbox {
             None => retry.remove(&(id, position)),
         };
         Ok(())
+    }
+}
+
+impl Outbox {
+    /// A stamp for one envelope: one ready, or the one being made if it comes within [`STAMP_WAIT`]. Its number is
+    /// stored as handed to the server before it goes (never proved again); if that cannot be stored, none.
+    async fn stamp(&self) -> Option<Stamp> {
+        let stamp = self.stamps.as_ref()?.take_within(STAMP_WAIT).await?;
+        let ((n, k), day, index) = (stamp.bono(), stamp.day(), stamp.index());
+        match self.store.with(move |s| s.stamp_spent(n, k, day, index)).await {
+            Ok(()) => Some(stamp),
+            Err(_) => {
+                log::warn!("mail: a send stamp could not be noted; the delivery goes without one");
+                None
+            }
+        }
+    }
+
+    /// Delivers an envelope to a recipient's box with a send stamp if there is one ([`Self::stamp`]): a stamp already
+    /// used (`409`, another device with the same bono) gives way to the next, up to [`MAX_STAMPS_PER_ENVELOPE`]; one
+    /// the server does not take (`400`, or `431` from a server from before stamps) to none. Without a stamp, as
+    /// before (the proof of work if asked). Our own copies never come here: they go to our own box, not to someone
+    /// else's, and spend no quota.
+    async fn deliver_stamped(
+        &self,
+        recipient: &[u8; 32],
+        envelope: Vec<u8>,
+    ) -> std::result::Result<HttpResponse, TransportError> {
+        let envelope = bytes::Bytes::from(envelope);
+        let mut tries = 0;
+        loop {
+            let stamp = if tries < MAX_STAMPS_PER_ENVELOPE { self.stamp().await } else { None };
+            let Some(stamp) = stamp else { return self.client.deliver_stamped(recipient, envelope, None).await };
+            tries += 1;
+            let answer = self.client.deliver_stamped(recipient, envelope.clone(), Some(&stamp)).await?;
+            match (answer.status, answer_error(&answer)) {
+                (409, Some(STAMP_USED)) => log::info!("mail: a send stamp was already used; the next one goes"),
+                // 431: a server from before stamps (its request head is at most 8 KiB, and a stamp alone is about
+                // 7.9 KB) refuses the head; it would never take the delivery with one.
+                (400, Some(STAMP_INVALID)) | (431, _) => {
+                    log::warn!("mail: the server did not take a send stamp; the delivery goes without one");
+                    return self.client.deliver_stamped(recipient, envelope, None).await;
+                }
+                _ => return Ok(answer),
+            }
+        }
     }
 }
 

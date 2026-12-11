@@ -572,3 +572,14 @@ Each puzzle can be used once and for 10 minutes; the server keeps at most 200,00
 that refuses as "busy" (`limits: global cap reached, pow-<service>-seeds`). It does not protect the per-mailbox
 limits (they only hurt their own mailbox) nor stop someone with many computers: it makes a flood cost CPU time. The
 app does at most effort 65,536, two puzzles and 8 minutes per operation; past that it treats the server as busy.
+
+### Send stamps
+
+An app with a local proof server can send each envelope with a **stamp**: a zero-knowledge proof that it holds a
+plan and has not used up its sends of the day (50 free, 1,000 paid), without telling which plan or who. A valid stamp
+spares the proof of work. `NIGHTMAIL_STAMP` in `.env` sets the mode: `optional` (default: stamps accepted, mail
+without one works as before), `off` (stamps ignored) or `required` (mail without a stamp is refused until the next
+UTC day; only once every app sends them). The image builds the stamp verifier itself; the server log says
+`stamp verifier: ready` and `stamps: optional, N bonos roots known` at start. If the verifier cannot start the log
+says `stamps: the verifier did not start` and stamps are ignored (in `required` the server does not start). Used
+stamps are kept in the server database for two days (a few dozen bytes each).

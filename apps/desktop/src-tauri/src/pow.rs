@@ -200,6 +200,11 @@ fn search(
 /// rather than take 4 threads each, and their solving times say nothing about each other.
 static SOLVING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Whether a solve is running now: background work that also takes the CPU (send stamps) waits for it to end.
+pub fn solving() -> bool {
+    SOLVING.available_permits() == 0
+}
+
 /// The effort levels the servers use (`apps/server/src/pow.ts`): what the logs say instead of the number itself.
 const LEVEL_EFFORTS: [u32; 7] = [0, 64, 256, 1024, 4096, 16384, 65536];
 

@@ -9,9 +9,15 @@
 // The database is compacted once a day (`compact`) so the file no longer records the arrival order
 // across mailboxes of what was received up to then. Right after each compaction a consistent copy of the whole
 // database is written to `snapshots/` next to it (`snapshotFile`): that copy is what the daily backup takes.
+//
+// Send stamps (stamp/stamps.ts): unless NIGHTMAIL_STAMP=off, the Rust verifier is started as a child
+// process before the ports open and the `bonos` roots are read. In `required` mode a verifier that does not start
+// stops the startup; in `optional` mode the server starts anyway, ignores stamps (deliveries ask the proof of work as
+// before) and keeps trying to start it.
 import type { AddressInfo } from 'node:net';
 import { canonicalHost, MemoryNonceStore } from '@nightmail/core-ts';
-import { fetchRegistry, type RegistryAt } from '@nightmail/midnight';
+import { ctx, fetchRegistry, type RegistryAt, toHex } from '@nightmail/midnight';
+import type { StampConfig } from './config.ts';
 import type { DeliverLimits } from './api/deliver.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
 import { loadPowLevels, type PowLevels, PowService } from './pow.ts';
@@ -25,9 +31,20 @@ import { type ActionSource, RegistrySync, waitForHead } from './registry/sync.ts
 import type { RetryPolicy } from './retry.ts';
 import { createSmtpServer, type IngressLimits } from './smtp/ingress.ts';
 import { compact, type Database, MEMORY, openDatabase, snapshotFile, snapshotLogged } from './storage/db.ts';
+import { StampNullifiers } from './stamp/nullifiers.ts';
+import { BonoRoots, indexerBonoRoots } from './stamp/roots.ts';
+import { StampService } from './stamp/stamps.ts';
+import { ProcessStampVerifier, type StampVerifier } from './stamp/verifier.ts';
 
-/** Chain state source: the contract actions, and its state at a given height (or the latest). */
-export type ChainAccess = { source: ActionSource; fetchAt: (height?: number) => Promise<RegistryAt | null> };
+/**
+ * Chain state source: the contract actions, its state at a given height (or the latest) and, for send stamps, every
+ * root its `bonos` tree has had (absent: stamps cannot be accepted, as their roots cannot be checked).
+ */
+export type ChainAccess = {
+  source: ActionSource;
+  fetchAt: (height?: number) => Promise<RegistryAt | null>;
+  bonoRoots?: () => Promise<Iterable<string>>;
+};
 
 /** How often the database is compacted. Provisional default. */
 export const DEFAULT_COMPACT_EVERY_MS = 24 * 60 * 60 * 1000;
@@ -41,6 +58,7 @@ export function indexerChain(indexer: string, indexerWS: string, registryAddress
   return {
     source: contractActionSource(indexerWS, registryAddress),
     fetchAt: (height) => fetchRegistry(gql, registryAddress, height),
+    bonoRoots: indexerBonoRoots(gql, registryAddress),
   };
 }
 
@@ -69,6 +87,10 @@ export type MailServerOptions = {
   powLevels?: PowLevels;
   /** Tests only: a proof-of-work service of their own (cheap efforts), instead of one from `powLevels`. */
   pow?: PowService;
+  /** Send stamps (NIGHTMAIL_STAMP*; loadStampConfig). Absent: off. */
+  stamp?: StampConfig;
+  /** Tests only: a verifier of their own instead of the process of `stamp.verifierBinary`. */
+  stampVerifier?: StampVerifier;
   quotaBytes?: number;
   /** Retries of the registry sync (retry.ts). */
   syncBackoff?: RetryPolicy;
@@ -136,6 +158,43 @@ function given<K extends string, V>(key: K, value: V | undefined): { [P in K]?: 
   return (value === undefined ? {} : { [key]: value }) as { [P in K]?: V };
 }
 
+/**
+ * The send stamp service, or undefined with stamps off. `started` receives the verifier as soon as it exists, so the
+ * server's close stops it even if startup fails afterwards.
+ */
+async function startStamps(
+  options: MailServerOptions, db: Database, now: () => number, started: (verifier: StampVerifier) => void,
+): Promise<StampService | undefined> {
+  const { log, stamp } = options;
+  const mode = stamp?.mode ?? 'off';
+  if (mode === 'off' || !stamp) {
+    log.info('stamps: off (NIGHTMAIL_STAMP=off), deliveries ignore NightMail-Stamp');
+    return undefined;
+  }
+  const load = options.chain.bonoRoots;
+  if (!load) throw new Error('stamps: the chain access cannot read the bonos roots');
+  let verifier = options.stampVerifier;
+  if (!verifier) {
+    const process = new ProcessStampVerifier({ binary: stamp.verifierBinary, args: [stamp.deployFile], log });
+    verifier = process;
+    started(process);
+    try {
+      await process.start();
+    } catch (error) {
+      if (mode === 'required') throw new Error(`stamps: NIGHTMAIL_STAMP=required and the verifier ${stamp.verifierBinary} did not start (${(error as Error).message})`);
+      log.warn(`stamps: the verifier did not start (${(error as Error).message}); stamps are ignored until it runs`);
+    }
+  } else {
+    started(verifier);
+  }
+  const roots = new BonoRoots(load, log);
+  await roots.refresh(now());
+  log.info(`stamps: ${mode}, ${roots.size} bonos roots known`);
+  return new StampService({
+    mode, verifier, roots, nullifiers: new StampNullifiers(db), ctx: toHex(ctx(options.registryAddress)), log,
+  });
+}
+
 export async function startMailServer(options: MailServerOptions): Promise<RunningMailServer> {
   const { log, chain } = options;
   const now = options.now ?? Date.now;
@@ -150,11 +209,13 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
   const servers: { close(done: () => void): unknown }[] = [];
   let stopCompaction = () => {};
   let stopOnion = () => {};
+  let stampVerifier: StampVerifier | undefined;
   const close = async () => {
     stop.abort();
     stopCompaction();
     stopOnion();
     await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+    await stampVerifier?.close();
     await syncing;
     db.close();
   };
@@ -185,6 +246,10 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     if (gaveUp) throw gaveUp.error;
     started = true;
 
+    const stamps = await startStamps(options, db, now, (verifier) => {
+      stampVerifier = verifier;
+    });
+
     const settling = options.settling ?? (() => false);
     const directoryHealthy = () => sync.healthy() && !settling();
     const smtp = createSmtpServer({
@@ -197,6 +262,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),
       pow: options.pow ?? new PowService('mail', options.powLevels ?? loadPowLevels({}), log),
+      ...given('stamps', stamps),
     });
     servers.push(smtp, { close: (done) => { api.closeAllConnections(); api.close(done); } });
     await listen(smtp, options.smtpPort, options.listenHost);

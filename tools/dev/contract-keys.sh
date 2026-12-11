@@ -5,23 +5,30 @@
 # Records the sources and the compiler the contracts in contracts/managed were compiled from (written by demo.sh).
 CONTRACTS_SOURCES_FILE=contracts/managed/.sources.sha256
 
+# The contracts deployed on chain. SendStamp never is: it stays out of every fingerprint here, which
+# are therefore the same as before it existed.
+DEPLOYED_CONTRACTS='registry token'
+DEPLOYED_SOURCES='contracts/src/NightMailRegistry.compact contracts/src/TestToken.compact'
+
 # Fingerprint of the contract sources and the pinned compiler version.
 contract_sources() {
   (
     export LC_ALL=C
-    sha256sum contracts/src/*
+    # shellcheck disable=SC2086
+    sha256sum $DEPLOYED_SOURCES
     sed -n 's/.*"compact": *"+\([0-9.]*\)".*/\1/p' contracts/package.json
   ) | sha256sum | cut -d ' ' -f 1
 }
 
 # True if the contracts are compiled with their ZK keys.
-contract_keys_present() { compgen -G 'contracts/managed/*/keys/*.verifier' >/dev/null; }
+contract_keys_present() { compgen -G 'contracts/managed/registry/keys/*.verifier' >/dev/null; }
 
 # Fingerprint of the compiled contracts (their verifier keys), computed as in infra/backend/deploy.sh.
-contract_keys() { (export LC_ALL=C; cat contracts/managed/*/keys/*.verifier | sha256sum | cut -d ' ' -f 1); }
+deployed_verifiers() { local c; for c in $DEPLOYED_CONTRACTS; do printf '%s\n' contracts/managed/"$c"/keys/*.verifier; done; }
+contract_keys() { (export LC_ALL=C; deployed_verifiers | xargs cat | sha256sum | cut -d ' ' -f 1); }
 
 # Time (seconds since 1970) of the newest verifier key.
-contract_keys_time() { stat -c %Y contracts/managed/*/keys/*.verifier | sort -n | tail -n 1; }
+contract_keys_time() { deployed_verifiers | xargs stat -c %Y | sort -n | tail -n 1; }
 
 # True if the deployment in the operator folder $1 was made with the compiled contracts whose fingerprint is $2.
 # demo.sh records that fingerprint in $1/contracts-keys.sha256. A deployment made before that file existed is
@@ -47,5 +54,6 @@ contract_sources_changed() {
     [ "$(cat "$CONTRACTS_SOURCES_FILE")" != "$(contract_sources)" ]
     return
   fi
-  [ -n "$(find contracts/src -type f -newermt "@$(contract_keys_time)")" ]
+  # shellcheck disable=SC2086
+  [ -n "$(find $DEPLOYED_SOURCES -newermt "@$(contract_keys_time)")" ]
 }

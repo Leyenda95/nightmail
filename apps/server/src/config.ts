@@ -7,7 +7,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { parseChoice } from './env.ts';
 import { loadPowLevels, type PowLevels } from './pow.ts';
+import { DEFAULT_STAMP_MODE, STAMP_MODES, type StampMode } from './stamp/stamps.ts';
 
 export const NETWORKS = ['undeployed', 'preprod'] as const;
 export type NetworkName = (typeof NETWORKS)[number];
@@ -138,7 +140,30 @@ export type MailServerConfig = {
   debug: boolean;
   /** Proof-of-work levels of the three services (NIGHTMAIL_POW_MIN_LEVEL, NIGHTMAIL_POW_MAX_LEVEL; pow.ts). */
   powLevels: PowLevels;
+  /** Send stamps on deliveries (stamp/stamps.ts). */
+  stamp: StampConfig;
 };
+
+export type StampConfig = {
+  /** NIGHTMAIL_STAMP: off | optional (default) | required. */
+  mode: StampMode;
+  /** NIGHTMAIL_STAMP_VERIFIER: the stamp-verifier binary (apps/server/stamp-verifier). */
+  verifierBinary: string;
+  /** SendStamp's fixed deployment, shared with the app (not configurable: a different one would split users). */
+  deployFile: string;
+};
+
+/** Where `apps/server/stamp-verifier/build.sh` leaves the verifier; the Docker image sets NIGHTMAIL_STAMP_VERIFIER. */
+export const DEFAULT_STAMP_VERIFIER = path.join(REPO_ROOT, 'apps', 'server', 'stamp-verifier', 'target', 'release', 'stamp-verifier');
+export const STAMP_DEPLOY_FILE = path.join(REPO_ROOT, 'packages', 'midnight', 'stamp', 'deploy.json');
+
+/** NIGHTMAIL_STAMP and NIGHTMAIL_STAMP_VERIFIER (an absolute path). Throws on a malformed value. */
+export function loadStampConfig(env: Record<string, string | undefined> = process.env): StampConfig {
+  const mode = parseChoice('NIGHTMAIL_STAMP', env['NIGHTMAIL_STAMP'], STAMP_MODES, DEFAULT_STAMP_MODE);
+  const verifierBinary = env['NIGHTMAIL_STAMP_VERIFIER'] ?? DEFAULT_STAMP_VERIFIER;
+  if (!path.isAbsolute(verifierBinary)) throw new Error('NIGHTMAIL_STAMP_VERIFIER: expected an absolute path');
+  return { mode, verifierBinary, deployFile: STAMP_DEPLOY_FILE };
+}
 
 export const DEFAULT_MAIL_DOMAIN = 'nightmail.local';
 export const DEFAULT_SMTP_PORT = 2525;
@@ -228,7 +253,8 @@ export function readOnionHostname(file: string): string {
  * `http://127.0.0.1:<port>`), NIGHTMAIL_API_ONION_HOSTNAME_FILE (tor's `hostname` file of the API's onion service:
  * requests signed for that address are accepted too), NIGHTMAIL_LISTEN_HOST
  * (127.0.0.1 or 0.0.0.0, the latter only inside a container), NIGHTMAIL_DEBUG=1 and the proof-of-work levels
- * NIGHTMAIL_POW_MIN_LEVEL and NIGHTMAIL_POW_MAX_LEVEL (pow.ts loadPowLevels).
+ * NIGHTMAIL_POW_MIN_LEVEL and NIGHTMAIL_POW_MAX_LEVEL (pow.ts loadPowLevels), and the send stamps NIGHTMAIL_STAMP and
+ * NIGHTMAIL_STAMP_VERIFIER (loadStampConfig).
  */
 export function loadMailServerConfig(
   config: Pick<ServerConfig, 'network' | 'dataDir'>,
@@ -252,5 +278,6 @@ export function loadMailServerConfig(
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', config.network, `${registryAddress}.sqlite`),
     debug: env['NIGHTMAIL_DEBUG'] === '1',
     powLevels: loadPowLevels(env),
+    stamp: loadStampConfig(env),
   };
 }

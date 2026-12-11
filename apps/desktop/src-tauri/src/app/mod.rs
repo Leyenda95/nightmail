@@ -20,6 +20,7 @@ mod e2e;
 #[cfg(test)]
 mod e2e_send;
 pub mod send;
+mod stamps;
 pub mod views;
 
 use std::sync::{Arc, OnceLock};
@@ -226,6 +227,8 @@ pub struct Session {
     sync: Arc<MailSync>,
     /// Sending mail and the sent messages' delivery states ([`send`]).
     outbox: Outbox,
+    /// The send stamps kept ready for deliveries (`crate::stamp`), made by [`stamps::stamps_loop`].
+    stamps: Arc<crate::stamp::StampReserve>,
     /// The profile's privacy mode, read at every draw of the sent copies and the read marks ([`crate::mail::privacy`]).
     privacy: Arc<Privacy>,
     /// The opening (the count of comebacks, [`Session::opened`]) whose mailboxes have all been fetched once: its sent
@@ -837,6 +840,7 @@ impl App {
                 ui(event);
             }
         });
+        let stamps = Arc::new(crate::stamp::StampReserve::default());
         let session = Arc::new(Session {
             keys: Arc::new(keys),
             sync: Arc::new(
@@ -847,7 +851,9 @@ impl App {
                 MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client),
                 Arc::clone(&store),
             )
-            .with_privacy(Arc::clone(&privacy)),
+            .with_privacy(Arc::clone(&privacy))
+            .with_stamps(Arc::clone(&stamps)),
+            stamps,
             privacy,
             mail_first: watch::channel(None).0,
             copies_not_before: std::sync::atomic::AtomicI64::new(i64::MIN),
@@ -1686,6 +1692,7 @@ impl Session {
         self.spawn_kept(sync_loop(Arc::clone(self)));
         self.spawn(sent_copies_loop(Arc::clone(self)));
         self.spawn(deliveries_loop(Arc::clone(self)));
+        self.spawn(stamps::stamps_loop(Arc::clone(self)));
         if resume {
             self.spawn(resume_in_background(Arc::clone(self)));
         }

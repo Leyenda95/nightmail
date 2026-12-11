@@ -416,4 +416,30 @@ mod pow {
         assert_eq!((answer.status, answer.retry_after), (429, Some(crate::pow::BUSY_RETRY_S)), "more than the app does");
         assert!(deliveries(&server).is_empty(), "nothing sent");
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_a_stamp_no_work_is_asked_for_first_and_the_stamp_goes_in_its_header() {
+        let query = Reply::new(200).body(format!(r#"{{"pow":{}}}"#, challenge(4)));
+        let server = TestServer::start(handler(query.clone(), 0, 0)).await;
+        let stamp = crate::stamp::Stamp::new((0, 0), 20_000, 0, &[1, 2, 3]);
+        let answer = client_for(&server).deliver_stamped(&[1; 32], vec![7; 10].into(), Some(&stamp)).await.unwrap();
+        assert_eq!(answer.status, 200);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "no GET /v1/pow");
+        assert_eq!(requests[0].header("nightmail-stamp"), Some("AQID"));
+        assert_eq!(requests[0].header("nightmail-pow"), None);
+
+        // A server that ignores it and wants the work all the same gets it, with the stamp still there.
+        let server = TestServer::start(handler(query, 2, 1)).await;
+        let answer = client_for(&server).deliver_stamped(&[1; 32], vec![7; 10].into(), Some(&stamp)).await.unwrap();
+        assert_eq!(answer.status, 200);
+        let sent = deliveries(&server);
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|r| r.header("nightmail-stamp") == Some("AQID")));
+        assert!(header_pays(sent[1].header("nightmail-pow").unwrap(), SEED, 2));
+        // Without one, nothing of the kind.
+        let server = TestServer::start(handler(Reply::new(200).body(r#"{"pow":null}"#), 0, 0)).await;
+        client_for(&server).deliver(&[1; 32], vec![7; 10]).await.unwrap();
+        assert!(server.requests().iter().all(|r| r.header("nightmail-stamp").is_none()));
+    }
 }

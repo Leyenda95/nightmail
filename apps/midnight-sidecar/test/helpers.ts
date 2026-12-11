@@ -119,7 +119,7 @@ const recorded: Recorded = existsSync(FIXTURE) ? JSON.parse(readFileSync(FIXTURE
 const RECORDING = process.env.NIGHTMAIL_RECORD_PROOFS === '1';
 
 /** Fake proof server that replies with what was recorded for that circuit. */
-export function replayProver(circuit: Provable): NonNullable<FakeChain['prover']> {
+export function replayProver(circuit: Provable | 'sendStamp'): NonNullable<FakeChain['prover']> {
   return async (path, init) => {
     if (RECORDING) {
       const res = await fetch(`http://127.0.0.1:6300${path}`, { method: 'POST', body: init.body, headers: init.headers });

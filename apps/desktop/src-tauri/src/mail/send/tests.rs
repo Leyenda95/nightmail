@@ -1297,3 +1297,124 @@ async fn a_deleted_message_is_never_delivered_at_its_moment() {
     f.outbox.deliver_due(&f.ctx, id, 1).await.unwrap();
     assert_eq!(f.deliveries().len(), 1);
 }
+
+// ---------- Send stamps ----------
+
+impl Fixture {
+    /// The outbox with a reserve of `count` stamps of the server's day (send numbers 0, 1…), and that day.
+    fn with_stamps(&mut self, count: u32) -> (Arc<StampReserve>, u32) {
+        let reserve = Arc::new(StampReserve::default());
+        reserve.set_server_time(SERVER_TIME);
+        let day = crate::stamp::day_of(SERVER_TIME);
+        for index in 0..count {
+            reserve.put(Stamp::new((0, 1), day, index, &stamp_tx(index)));
+        }
+        self.outbox.stamps = Some(Arc::clone(&reserve));
+        (reserve, day)
+    }
+
+    /// The stamp header of each delivery so far.
+    fn stamps_sent(&self) -> Vec<Option<String>> {
+        self.deliveries().iter().map(|d| d.header("nightmail-stamp").map(str::to_owned)).collect()
+    }
+
+    fn pow_queries(&self) -> usize {
+        self.server.requests().iter().filter(|r| r.target == "/v1/pow").count()
+    }
+}
+
+fn stamp_tx(index: u32) -> Vec<u8> {
+    vec![0xfb, 0xff, u8::try_from(index).unwrap()]
+}
+
+fn stamp_header(index: u32) -> Option<String> {
+    use base64::Engine as _;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(stamp_tx(index)))
+}
+
+fn stamp_error(status: u16, error: &str) -> Reply {
+    Reply::new(status).header("Content-Type", "application/json").body(format!(r#"{{"error":"{error}"}}"#))
+}
+
+#[tokio::test]
+async fn each_envelope_carries_a_stamp_noted_before_it_goes_and_without_asking_for_work() {
+    let mut f = fixture().await;
+    let (_reserve, day) = f.with_stamps(2);
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent(), [stamp_header(0)]);
+    assert_eq!(f.pow_queries(), 0, "a stamp spares the proof of work: it is not even asked for");
+    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 1, "its number is never proved again");
+    // Another recipient, another envelope, another stamp; then none left: as before, with the query for work.
+    let two = f.outbox.send(&f.ctx, &f.ctx.alice.addr_key, &[BOB.into()], "x", Zeroizing::new("y".into()), None).await;
+    two.unwrap();
+    let three = f.send().await;
+    assert_eq!(f.state(three), SentState::Sent);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), stamp_header(1), None]);
+    assert_eq!(f.pow_queries(), 1);
+    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_stamp_already_used_gives_way_to_the_next_and_one_not_taken_to_none() {
+    let mut f = fixture().await;
+    let (_reserve, day) = f.with_stamps(6);
+    f.answer_next(stamp_error(409, "stamp_used"));
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), stamp_header(1)], "the same envelope with the next stamp");
+    let bodies: Vec<Vec<u8>> = f.deliveries().iter().map(|d| d.body.clone()).collect();
+    assert_eq!(bodies[0], bodies[1]);
+
+    f.answer_next(stamp_error(400, "stamp_invalid"));
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent()[2..], [stamp_header(2), None], "then without one, not with another");
+    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 3);
+
+    // Used again and again (another device spends the same numbers): a few stamps, then without.
+    for _ in 0..MAX_STAMPS_PER_ENVELOPE {
+        f.answer_next(stamp_error(409, "stamp_used"));
+    }
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent()[4..], [stamp_header(3), stamp_header(4), stamp_header(5), None]);
+}
+
+#[tokio::test]
+async fn a_server_that_wants_a_stamp_leaves_the_recipient_failed_with_the_daily_limit() {
+    let f = fixture().await;
+    f.answer_next(stamp_error(429, "stamp_required").header("Retry-After", "3600"));
+    let id = f.send().await;
+    let recipients = f.store.sent_recipients(id).unwrap();
+    assert_eq!(recipients[0].state, SentState::Failed(SendFailure::DailyLimit));
+    assert_eq!(f.state(id), SentState::Failed(SendFailure::RateLimited), "the message's own column cannot say it");
+    assert!(f.outbox.retry_at(id).is_some_and(|at| at > local_now() + 3000), "it waits as asked");
+    // A plain 429 is still «rate-limited».
+    f.answer_next(Reply::new(429).header("Retry-After", "60"));
+    let id = f.send().await;
+    assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::RateLimited));
+}
+
+#[tokio::test]
+async fn copies_of_sent_mail_to_our_own_box_never_carry_a_stamp() {
+    let mut f = fixture().await;
+    let (_reserve, day) = f.with_stamps(4);
+    f.send().await;
+    f.age(120);
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), None], "the mail with one, its copy without");
+    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_server_from_before_stamps_that_refuses_the_long_head_gets_the_envelope_without_one() {
+    let mut f = fixture().await;
+    let (_reserve, day) = f.with_stamps(2);
+    // An older server: its request head is at most 8 KiB, and a stamp alone is about 7.9 KB.
+    f.answer_next(Reply::new(431));
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), None], "the same envelope again, without the stamp");
+    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 1);
+}

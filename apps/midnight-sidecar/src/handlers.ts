@@ -16,6 +16,7 @@ import { setRoute, setWithoutTor } from './egress.ts';
 import { net, validateEndpoints, withProjectKey } from './net.ts';
 import { proveHandlers } from './prove.ts';
 import { PROJECT_KEY } from './secrets.ts';
+import { stampHandlers } from './stamp.ts';
 import { walletHandlers } from './walletHandlers.ts';
 import type { Handler } from './rpc.ts';
 import type { InitializeParams } from './protocol/InitializeParams.ts';
@@ -25,7 +26,7 @@ import type { SidecarCircuits } from './protocol/SidecarCircuits.ts';
 import type { SidecarTor } from './protocol/SidecarTor.ts';
 import type { PingResult } from './protocol/PingResult.ts';
 
-export const PROTOCOL_VERSION = '3.1';
+export const PROTOCOL_VERSION = '3.2';
 export const SIDECAR_VERSION: string = pkg.version;
 
 const major = (v: string) => v.split('.')[0];
@@ -143,6 +144,7 @@ export function createHandlers(state: SidecarState): Record<string, Handler> {
 
     ...contractHandlers(() => endpoints().indexer, { log }),
     ...proveHandlers(initialized, { log }),
+    ...stampHandlers(initialized, { log }),
     ...headHandlers(initialized),
     ...wallet.handlers,
   };

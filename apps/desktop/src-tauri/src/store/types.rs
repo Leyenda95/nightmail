@@ -71,6 +71,9 @@ sql_enum!(
         ChainUnavailable => "chain-unavailable",
         // Anything else.
         Failed => "failed",
+        // The server wants a send stamp (`429 stamp_required`) and this delivery had none: the day's quota of the
+        // bono is spent, or no stamp could be made.
+        DailyLimit => "daily-limit",
     }
 );
 

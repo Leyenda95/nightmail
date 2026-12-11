@@ -43,6 +43,7 @@ mod protocol;
 mod recovery;
 mod redact;
 mod rpc;
+mod stamp;
 // Part of the store API is only used by tests.
 #[allow(dead_code)]
 mod store;

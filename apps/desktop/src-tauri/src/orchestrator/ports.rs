@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{
     ChainHead, ContractFindBonosParams, ContractFindBonosResult, ContractHashesParams, ContractHashesResult,
     ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult, Plan,
-    WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams, WalletFaucetResult, WalletOpenParams,
+    StampProveParams, StampProveResult, WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams,
+    WalletFaucetResult, WalletOpenParams,
     WalletOpenResult, WalletReleasePurchaseParams, WalletReleasePurchaseResult,
 };
 use crate::rpc::RpcError;
@@ -58,6 +59,8 @@ pub trait Chain: Send + Sync {
         &self,
         p: &ContractProveCallParams,
     ) -> impl Future<Output = Result<ContractProveCallResult, RpcError>> + Send;
+    /// `stamp.prove`: the send stamp of one delivery (`crate::stamp`).
+    fn prove_stamp(&self, p: &StampProveParams) -> impl Future<Output = Result<StampProveResult, RpcError>> + Send;
     /// `chain.head`: the time of the node's latest block (no lag, unlike the indexer). Untrusted: see `ChainHead`.
     fn head(&self) -> impl Future<Output = Result<ChainHead, RpcError>> + Send;
     fn wallet_open(&self, p: &WalletOpenParams) -> impl Future<Output = Result<WalletOpenResult, RpcError>> + Send;

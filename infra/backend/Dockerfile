@@ -5,6 +5,8 @@
 
 # Node 24.12.0 (.nvmrc), pinned by digest.
 ARG NODE_IMAGE=node:24.12.0-bookworm-slim@sha256:7326fb2dbdce998edd72140946851be64ef4a643e8715e138ca467e8e9d92c99
+# Rust 1.95.0 (the stamp verifier), pinned by digest.
+ARG RUST_IMAGE=rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
 
 # ---------- Contracts, compiled with the compiler pinned in contracts/package.json ----------
 FROM ${NODE_IMAGE} AS contracts
@@ -49,6 +51,17 @@ RUN set -eu; \
 COPY contracts/src ./src
 RUN npm run compile
 
+# ---------- Send stamp verifier (Rust) ----------
+# The Midnight ledger crates with proof verification (the npm ledger cannot verify contract proofs). Rust >= 1.95:
+# sysinfo 0.39, pulled by midnight-storage, needs it. Same Debian release as the runtime image (glibc); RUST_IMAGE
+# is declared at the top (an ARG used in FROM must come before the first stage).
+FROM ${RUST_IMAGE} AS stamp-verifier
+WORKDIR /build
+COPY apps/server/stamp-verifier/Cargo.toml apps/server/stamp-verifier/Cargo.lock ./
+COPY apps/server/stamp-verifier/src ./src
+# Exactly the committed Cargo.lock.
+RUN cargo build --release --locked && install -m 0755 target/release/stamp-verifier /usr/local/bin/stamp-verifier
+
 # ---------- Dependencies, without dev dependencies ----------
 FROM ${NODE_IMAGE} AS deps
 WORKDIR /app
@@ -74,6 +87,9 @@ COPY packages/core-ts/src packages/core-ts/src
 # Equi-X for the proof of work (built and checked by packages/pow-wasm/build.sh; its SHA-256 is pinned in a test).
 COPY packages/core-ts/wasm packages/core-ts/wasm
 COPY packages/midnight/src packages/midnight/src
+# SendStamp's fixed local deployment (address and verifier key), shared with the app.
+COPY packages/midnight/stamp/deploy.json packages/midnight/stamp/
+COPY --from=stamp-verifier /usr/local/bin/stamp-verifier /usr/local/bin/stamp-verifier
 COPY apps/server/src apps/server/src
 COPY --from=contracts /app/contracts/managed contracts/managed
 COPY infra/backend/deploy.sh infra/backend/healthcheck.mjs infra/backend/receipt-key.mjs infra/backend/
@@ -86,3 +102,4 @@ RUN mkdir -p .data/operator .data/server \
  && chmod 700 .data .data/operator .data/server
 USER node
 ENV NODE_ENV=production
+ENV NIGHTMAIL_STAMP_VERIFIER=/usr/local/bin/stamp-verifier

@@ -1,0 +1,76 @@
+pragma language_version >= 0.28;
+import CompactStandardLibrary;
+
+// SendStamp: the anonymous daily send quota of a bono.
+//
+// Proves, without telling which bono, plan or send number: «I know a leaf of NightMailRegistry's `bonos`
+// tree whose root is `root`, and this is my send number k of day `day`, with k < sendLimit(plan)», and
+// publishes the nullifier n = H("nightmail:send:", ctx, s, day, k). The mail server checks the proof off
+// chain, that `root` is a historic root of `bonos` and that n was not used, and keeps n.
+//
+// Never deployed on chain: it is "deployed" once on a blank local ledger and its address and state are
+// fixed in the app and the server (packages/midnight/stamp/deploy.json). A per-user address would link
+// that user's stamps, so the app refuses any other.
+//
+// bonoId and bonoLeaf are literal copies of NightMailRegistry's (same structs and domains): a test pins
+// that both contracts compute the same leaf, so `root` is the registry's. The send nullifier has its own
+// domain and a 104-byte preimage, a length no registry hash uses (64, 96, 100, 101, 102, 128).
+//
+// The public values (ctx, root, day, n) are written to the `stamp` field: that write is the call's public
+// transcript, which is what binds them to the proof. The server never applies it; it reads it.
+//
+// Changing anything here (the quotas included) changes the verifier key: app and server move together.
+
+export enum Plan { free, paid }
+
+export struct StampPublic {
+  ctx: Bytes<32>;            // NightMailRegistry's address (ctxOf)
+  root: MerkleTreeDigest;    // the root of `bonos` proved against
+  day: Uint<32>;             // day D: days since 1970-01-01 UTC
+  nul: Bytes<32>;            // the send nullifier
+}
+
+export ledger stamp: StampPublic;
+
+witness bonoSecret(): Bytes<32>;
+witness bonoLeafIndex(): Uint<32>;                                 // k of the leaf (bonoId)
+witness bonoPlan(): Plan;
+witness bonoValidUntil(): Uint<32>;
+witness sendIndex(): Uint<32>;                                     // send number of the day
+witness bonoPath(leaf: Bytes<32>): MerkleTreePath<20, Bytes<32>>;
+
+// Sends a day per plan.
+export pure circuit sendLimit(plan: Plan): Uint<32> {
+  return plan == Plan.paid ? 1000 : 50;
+}
+
+// Literal copies of NightMailRegistry.bonoId / bonoLeaf.
+struct BonoIdInput { dom: Bytes<32>; ctx: Bytes<32>; s: Bytes<32>; k: Uint<32>; }
+export pure circuit bonoId(ctx: Bytes<32>, s: Bytes<32>, k: Uint<32>): Bytes<32> {
+  return persistentHash<BonoIdInput>(BonoIdInput { dom: pad(32, "nightmail:bono-id:"), ctx: ctx, s: s, k: k });
+}
+struct BonoLeafInput { dom: Bytes<32>; ctx: Bytes<32>; id: Bytes<32>; plan: Plan; validUntil: Uint<32>; }
+export pure circuit bonoLeaf(ctx: Bytes<32>, id: Bytes<32>, plan: Plan, validUntil: Uint<32>): Bytes<32> {
+  return persistentHash<BonoLeafInput>(BonoLeafInput {
+    dom: pad(32, "nightmail:bono-leaf:"), ctx: ctx, id: id, plan: plan, validUntil: validUntil });
+}
+
+struct SendInput { dom: Bytes<32>; ctx: Bytes<32>; s: Bytes<32>; day: Uint<32>; k: Uint<32>; }
+export pure circuit sendNullifier(ctx: Bytes<32>, s: Bytes<32>, day: Uint<32>, k: Uint<32>): Bytes<32> {
+  return persistentHash<SendInput>(SendInput { dom: pad(32, "nightmail:send:"), ctx: ctx, s: s, day: day, k: k });
+}
+
+// Error messages are matched by the app and tests; do not reword them.
+export circuit sendStamp(ctx: Bytes<32>, root: MerkleTreeDigest, day: Uint<32>): Bytes<32> {
+  const s = bonoSecret();
+  const plan = bonoPlan();
+  const k = sendIndex();
+  const leaf = bonoLeaf(ctx, bonoId(ctx, s, bonoLeafIndex()), plan, bonoValidUntil());
+  const path = bonoPath(leaf);
+  assert(disclose(path.leaf == leaf), "Path is for another bono");
+  assert(disclose(merkleTreePathRootNoLeafHash<20>(path) == root), "Not a bono");
+  assert(disclose(k < sendLimit(plan)), "No sends left");
+  const nul = disclose(sendNullifier(ctx, s, day, k));
+  stamp = disclose(StampPublic { ctx: ctx, root: root, day: day, nul: nul });
+  return nul;
+}

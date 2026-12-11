@@ -12,7 +12,7 @@
 #   node\node.exe                 official Node.js, pinned by SHA-256
 #   sidecar\index.mjs             the sidecar and @nightmail/midnight bundled by rolldown (kit-sidecar.rolldown.mjs)
 #   sidecar\node_modules\         the sidecar's production dependencies as installed from the lockfile, plus
-#                                 @nightmail\contracts\managed (registry and token) without the operator-only keys
+#                                 @nightmail\contracts\managed (registry, token and stamp) without the operator-only keys
 #   iniciar.ps1, Iniciar NightMail.cmd   the start script (Docker + WebView2 checks, local proof server, the app)
 #   SHA256SUMS.txt                every file of the kit (sha256sum -c format)
 #
@@ -52,7 +52,8 @@ function Step([string]$msg) { Write-Host "== $msg" }
 # Fingerprint of a managed folder's verifier keys, as tools/dev/contract-keys.sh computes it: the files of
 # managed/*/keys/*.verifier concatenated in C (ordinal) order of their paths, then SHA-256.
 function Get-ContractKeys([string]$managed) {
-    $files = @(Get-ChildItem -LiteralPath $managed -Directory | ForEach-Object {
+    # Only the contracts deployed on chain: SendStamp (managed\stamp) never is.
+    $files = @(Get-ChildItem -LiteralPath $managed -Directory | Where-Object { $_.Name -in @('registry', 'token') } | ForEach-Object {
         Get-ChildItem -LiteralPath (Join-Path $_.FullName 'keys') -Filter '*.verifier' -File -ErrorAction SilentlyContinue
     } | ForEach-Object { "$($_.Directory.Parent.Name)/keys/$($_.Name)" })
     if ($files.Count -eq 0) { return '' }
@@ -190,7 +191,7 @@ Step 'Copying the compiled contracts'
 $contracts = Join-Path $Sidecar 'node_modules\@nightmail\contracts'
 New-Item -ItemType Directory -Force $contracts | Out-Null
 Copy-Item -LiteralPath (Join-Path $Repo 'contracts\package.json') -Destination $contracts
-foreach ($c in @('registry', 'token')) {
+foreach ($c in @('registry', 'token', 'stamp')) {
     Copy-Tree (Join-Path $Managed $c) (Join-Path $contracts "managed\$c")
 }
 foreach ($k in $OperatorOnlyProvers) { Remove-Item -Force -LiteralPath (Join-Path $contracts "managed\$k") }

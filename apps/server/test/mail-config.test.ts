@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { loadMailServerConfig, readOnionHostname, readRegistryAddress, readTokenContract, TEST_NETWORKS } from '../src/config.ts';
+import {
+  DEFAULT_STAMP_VERIFIER, loadMailServerConfig, loadStampConfig, readOnionHostname, readRegistryAddress, readTokenContract, REPO_ROOT,
+  STAMP_DEPLOY_FILE, TEST_NETWORKS,
+} from '../src/config.ts';
 import { createLogger, silentLogger } from '../src/log.ts';
 
 const root = mkdtempSync(path.join(tmpdir(), 'nightmail-config-'));
@@ -33,8 +36,19 @@ test('defaults: nightmail.local, SMTP 2525 and API 8787 on 127.0.0.1, one databa
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', 'undeployed', `${REGISTRY}.sqlite`),
     debug: false,
     powLevels: { minLevel: 0, maxLevel: 4 },
+    stamp: { mode: 'optional', verifierBinary: DEFAULT_STAMP_VERIFIER, deployFile: STAMP_DEPLOY_FILE },
   });
   assert.ok(mail.databaseFile.endsWith(path.join('.data', 'server', 'undeployed', `${REGISTRY}.sqlite`)));
+});
+
+test('send stamps: optional by default, NIGHTMAIL_STAMP and NIGHTMAIL_STAMP_VERIFIER checked', () => {
+  assert.equal(DEFAULT_STAMP_VERIFIER, path.join(REPO_ROOT, 'apps/server/stamp-verifier/target/release/stamp-verifier'));
+  assert.equal(STAMP_DEPLOY_FILE, path.join(REPO_ROOT, 'packages/midnight/stamp/deploy.json'));
+  for (const mode of ['off', 'optional', 'required'] as const) assert.equal(loadStampConfig({ NIGHTMAIL_STAMP: mode }).mode, mode);
+  for (const bad of ['', 'on', 'Required', '1']) assert.throws(() => loadStampConfig({ NIGHTMAIL_STAMP: bad }), /NIGHTMAIL_STAMP: expected off, optional, required/);
+  assert.equal(loadStampConfig({ NIGHTMAIL_STAMP_VERIFIER: '/usr/local/bin/stamp-verifier' }).verifierBinary, '/usr/local/bin/stamp-verifier');
+  assert.throws(() => loadStampConfig({ NIGHTMAIL_STAMP_VERIFIER: 'stamp-verifier' }), /absolute path/);
+  assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_STAMP: 'yes' }), /NIGHTMAIL_STAMP/);
 });
 
 test('environment variables change domain, ports, base URL and debug', () => {

@@ -8,7 +8,9 @@ DIR=/app/.data/operator/undeployed
 CONTRACTS="$DIR/contracts.json"
 # Fingerprint of the compiled contracts (their verifier keys) the deployment was made with.
 KEYS_FILE="$DIR/contracts-keys.sha256"
-KEYS="$(cat /app/contracts/managed/*/keys/*.verifier | sha256sum | cut -d ' ' -f 1)"
+# Only the contracts deployed on chain: SendStamp (managed/stamp) never is, and leaving it out keeps the
+# fingerprint of every deployment made before it existed.
+KEYS="$(cat /app/contracts/managed/registry/keys/*.verifier /app/contracts/managed/token/keys/*.verifier | sha256sum | cut -d ' ' -f 1)"
 HOST="$(cat /etc/hostname)"
 
 # Locks recorded by this service (its host name) belong to an earlier run of it: no other container uses that
@@ -117,7 +119,7 @@ if [ ! -f "$KEYS_FILE" ]; then
     const [file, dir] = process.argv.slice(1);
     const at = Date.parse(JSON.parse(fs.readFileSync(file, "utf8")).deployedAt);
     if (!Number.isFinite(at)) process.exit(2);
-    const keys = fs.readdirSync(dir).flatMap((c) => {
+    const keys = ["registry", "token"].flatMap((c) => {
       const k = dir + "/" + c + "/keys";
       return fs.existsSync(k) ? fs.readdirSync(k).filter((f) => f.endsWith(".verifier")).map((f) => fs.statSync(k + "/" + f).mtimeMs) : [];
     });

@@ -422,6 +422,13 @@ CREATE INDEX sent_messages_by_answered ON sent_messages(addr_key, in_reply_to) W
 /// - `reply_hidden`: this recipient's mail goes without `in_reply_to` (the id of the mail answered), as it was not
 ///   among those who had that mail (its sender and its list): someone added by hand gets a new mail, not that id.
 /// - Backfilled with the one recipient of every message already stored.
+/// - `failure` also knows `daily-limit` (the server wants a send stamp and there is none). The message's
+///   own `sent_messages.failure` (v3) does not: it is `rate-limited` there (`store::sent::settle`), and the views read
+///   the recipients'.
+///
+/// `send_stamps`: per bono leaf `(n, k)` and day (days since 1970 UTC by the mail server's clock), the
+/// send number `next` that comes after every one already handed to the server with a send stamp. A number below it is
+/// never proved again: its nullifier may be spent. Only today's and yesterday's rows are kept.
 const MIGRATION_V14: &str = "
 CREATE TABLE sent_recipients (
   sent_id INTEGER NOT NULL REFERENCES sent_messages(id) ON DELETE CASCADE,
@@ -430,7 +437,8 @@ CREATE TABLE sent_recipients (
   addr_key BLOB CHECK(addr_key IS NULL OR length(addr_key) = 32),
   status TEXT NOT NULL CHECK(status IN ('queued','sent','failed')),
   failure TEXT CHECK(failure IS NULL OR failure IN
-    ('no-recipient','recipient-key','mailbox-full','rate-limited','too-large','network','chain-unavailable','failed')),
+    ('no-recipient','recipient-key','mailbox-full','rate-limited','too-large','network','chain-unavailable','failed',
+     'daily-limit')),
   due_at INTEGER CHECK(due_at IS NULL OR status = 'queued'),
   reply_hidden INTEGER NOT NULL DEFAULT 0 CHECK(reply_hidden IN (0, 1)),
   CHECK((status = 'failed') = (failure IS NOT NULL)),
@@ -448,6 +456,13 @@ END;
 CREATE TRIGGER sent_messages_first_recipient_key AFTER UPDATE OF to_addr_key ON sent_messages BEGIN
   UPDATE sent_recipients SET addr_key = NEW.to_addr_key WHERE sent_id = NEW.id AND position = 0;
 END;
+CREATE TABLE send_stamps (
+  n INTEGER NOT NULL,
+  k INTEGER NOT NULL,
+  day INTEGER NOT NULL CHECK(day >= 0),
+  next INTEGER NOT NULL CHECK(next >= 0),
+  PRIMARY KEY(n, k, day)
+) STRICT;
 ";
 
 pub(super) const MIGRATIONS: &[&str] = &[

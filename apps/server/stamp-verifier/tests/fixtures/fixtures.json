@@ -1,0 +1,18 @@
+{
+  "address": "8d6b98da4229b560891d3397990094b6467523a631894c35a3b1b0fe03caaf66",
+  "otherAddress": "85fd5f7547b0b192dfc78c87c9eee57af75a0374a45ec3ad3845926a372dbf7f",
+  "stamps": {
+    "valid-0.bin": {
+      "ctx": "7e5c2289879c19405f90c7a4d51baaa3a4af74dd7dbe7090537239e86d75e796",
+      "root": "6a55875ed899bb85e145db9565ab673540132aa74be9fd39dc8bbc844d4f2969",
+      "day": 20798,
+      "nul": "d0e22b577caf8756981549c48dbdd36d9ad4a2c1122704e10cee0afb7742206e"
+    },
+    "valid-1.bin": {
+      "ctx": "7e5c2289879c19405f90c7a4d51baaa3a4af74dd7dbe7090537239e86d75e796",
+      "root": "6a55875ed899bb85e145db9565ab673540132aa74be9fd39dc8bbc844d4f2969",
+      "day": 20798,
+      "nul": "f6a66eb838e68c0cc18367b542f7d92319edb75dce17af1742e1f4c2d186818b"
+    }
+  }
+}

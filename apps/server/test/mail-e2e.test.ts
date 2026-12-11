@@ -10,6 +10,7 @@ import { simpleParser } from 'mailparser';
 import { canonicalHost, encodeAuthHeaders, type MailboxRequest, openMailbox, sealMailbox, signRequest } from '@nightmail/core-ts';
 import type { RegistryAddress, RegistryAt } from '@nightmail/midnight';
 import { run } from '../../../tools/demo-mailer/src/run.ts';
+import { DEFAULT_STAMP_VERIFIER, STAMP_DEPLOY_FILE } from '../src/config.ts';
 import { type ChainAccess, type RunningMailServer, startMailServer } from '../src/mail-server.ts';
 import type { ActionNotice } from '../src/registry/sync.ts';
 import { RegistryStore, WrongContract } from '../src/registry/store.ts';
@@ -370,6 +371,23 @@ test('if there is no registry at the configured address, it does not start (and 
   const empty = path.join(dir, 'server', 'sin-registro.sqlite');
   const chain: ChainAccess = { fetchAt: async () => null, source: async function* () { /* empty */ } };
   await assert.rejects(startMailServer({ ...options(), databaseFile: empty, chain }), /no registry contract/);
+});
+
+test('send stamps: required with a verifier that does not start stops the startup; optional starts and reads the roots', async () => {
+  await server.close();
+  const stamp = { mode: 'required' as const, verifierBinary: '/nonexistent/stamp-verifier', deployFile: STAMP_DEPLOY_FILE };
+  const chain: ChainAccess = { ...net.chain, bonoRoots: async () => ['0a'.repeat(32)] };
+  await assert.rejects(startMailServer({ ...options(), chain, stamp }), /NIGHTMAIL_STAMP=required and the verifier \/nonexistent\/stamp-verifier did not start/);
+  server = await startMailServer({ ...options(), chain, stamp: { ...stamp, mode: 'optional' } });
+  assert.ok(logs.some((l) => l.startsWith('warn stamps: the verifier did not start')));
+  assert.ok(logs.includes('info stamps: optional, 1 bonos roots known'));
+  await server.close();
+  if (existsSync(DEFAULT_STAMP_VERIFIER)) {
+    server = await startMailServer({ ...options(), chain, stamp: { ...stamp, verifierBinary: DEFAULT_STAMP_VERIFIER } });
+    assert.ok(logs.includes('info stamp verifier: ready'));
+    await server.close();
+  }
+  server = await startMailServer(options());
 });
 
 test('neither the content nor the addresses appear in the server logs', () => {

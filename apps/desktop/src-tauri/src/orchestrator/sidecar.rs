@@ -13,7 +13,8 @@ use super::ports::Chain;
 use crate::protocol::{
     ChainHead, ContractFindBonosParams, ContractFindBonosResult, ContractHashesParams, ContractHashesResult,
     ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult, ProgressParams,
-    WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams, WalletFaucetResult, WalletOpenParams,
+    StampProveParams, StampProveResult, WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams,
+    WalletFaucetResult, WalletOpenParams,
     WalletOpenResult, WalletReleasePurchaseParams, WalletReleasePurchaseResult,
 };
 use crate::rpc::{RpcClient, RpcError};
@@ -27,6 +28,9 @@ const SHORT: Duration = crate::deadlines::SIDECAR_SHORT;
 const HEAD: Duration = crate::deadlines::SIDECAR_HEAD;
 const FIND: Duration = crate::deadlines::SIDECAR_FIND;
 const PROVE: Duration = Duration::from_secs(600);
+/// A stamp takes about 2 s on the local proof server, plus a read of the registry: a stamp that takes much longer is
+/// not worth waiting for (it is made in the background, and tried again later).
+const STAMP: Duration = Duration::from_secs(120);
 const WALLET_LONG: Duration = Duration::from_secs(45 * 60);
 /// `wallet.open` on preprod searches for the ledger-v9 fork (up to 30 s), reads the chain and the saved state (up to
 /// 10 s more), all on a slow link at times: well past `SHORT`. A retry after a deadline is harmless (the sidecar answers
@@ -107,6 +111,10 @@ impl Chain for SidecarChain {
 
     async fn prove_call(&self, p: &ContractProveCallParams) -> Result<ContractProveCallResult, RpcError> {
         self.call("contract.proveCall", p, PROVE).await
+    }
+
+    async fn prove_stamp(&self, p: &StampProveParams) -> Result<StampProveResult, RpcError> {
+        self.call("stamp.prove", p, STAMP).await
     }
 
     async fn head(&self) -> Result<ChainHead, RpcError> {

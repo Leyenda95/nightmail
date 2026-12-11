@@ -226,7 +226,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Stored `minLeafCount`, or `StaleState` if the `behind` streak is at its cap. The streak only resets with one of
     /// our proofs included (`prove.rs`), after 24 h without `behind`, or when the user acts (`retry_stale`, or an
     /// address operation they ask for: `sync_for_user_address_op`).
-    async fn ratchet(&self) -> Result<u32> {
+    pub(super) async fn ratchet(&self) -> Result<u32> {
         let now = self.now();
         let cursor = self
             .db(move |s| {

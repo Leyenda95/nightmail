@@ -164,6 +164,12 @@ pub struct World {
     /// Calls made (method), in order.
     pub calls: Vec<String>,
     pub script_prove: VecDeque<RpcError>,
+    /// Errors for the next `stamp.prove` calls.
+    pub script_stamp: VecDeque<RpcError>,
+    /// `stamp.prove` calls: the bono leaf's `k`, the day and the send number.
+    pub stamps: Vec<(u32, u32, u32)>,
+    /// `stamp.prove` answers `checkpoint-pending` for the leaves from this position on.
+    pub stamp_checkpoint: Option<usize>,
     pub script_find: VecDeque<RpcError>,
     pub script_snapshot: VecDeque<RpcError>,
     /// Addresses each next state read (first page) adds to the registry before answering: one created a moment ago
@@ -509,6 +515,25 @@ impl Chain for FakeChain {
         let effect = w.effect(&p.call)?;
         let tx = w.seal(effect);
         Ok(ContractProveCallResult { tx, block_height: w.block })
+    }
+
+    async fn prove_stamp(&self, p: &StampProveParams) -> Result<StampProveResult, RpcError> {
+        let mut w = self.log("stamp.prove");
+        w.min_leaf_seen.push(p.min_leaf_count);
+        if let Some(e) = w.script_stamp.pop_front() {
+            return Err(e);
+        }
+        let witnesses = &p.witnesses;
+        let own = leaf(&id_k(witnesses.s.expose(), witnesses.k), witnesses.plan);
+        let Some(position) = w.leaves.iter().position(|l| *l == own) else { return Err(rejected("not-a-bono")) };
+        if w.stamp_checkpoint.is_some_and(|from| position >= from) {
+            return Err(rejected("checkpoint-pending"));
+        }
+        if p.send_index >= if witnesses.plan == Plan::Paid { 1000 } else { 50 } {
+            return Err(rejected("no-sends-left"));
+        }
+        w.stamps.push((witnesses.k, p.day, p.send_index));
+        Ok(StampProveResult { tx: hex::encode(format!("stamp {} {} {}", witnesses.k, p.day, p.send_index)) })
     }
 
     async fn head(&self) -> Result<ChainHead, RpcError> {

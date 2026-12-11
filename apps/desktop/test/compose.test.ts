@@ -210,7 +210,7 @@ test('every send error has its own text in Spanish and English, never the generi
 });
 
 test('every delivery failure and state has its text in both languages', () => {
-  assert.equal(FAILURES.length, 8, 'the binding was read');
+  assert.equal(FAILURES.length, 9, 'the binding was read');
   inBoth(() => {
     const texts = FAILURES.map((f) => sentFailureText(f as never));
     assert.equal(new Set(texts).size, texts.length, 'one different text per reason');
@@ -220,6 +220,7 @@ test('every delivery failure and state has its text in both languages', () => {
   // A reason this version does not know reads as the generic one, never raw.
   assert.equal(sentFailureText('motivo-nuevo' as never), sentFailureText('failed'));
   assert.equal(sentFailureText(null), sentFailureText('failed'));
+  assert.equal(sentFailureText('dailyLimit'), 'Límite diario de envíos alcanzado.');
 });
 
 test('states of the list: icon and word for each, and the subject when there is none', () => {

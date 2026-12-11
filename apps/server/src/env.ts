@@ -14,3 +14,10 @@ export function parseFlag(name: string, value: string | undefined): boolean {
   if (value === '1') return true;
   throw new Error(`${name}: expected 1 or 0`);
 }
+
+/** One of `choices`; `fallback` when unset. Anything else (empty included) throws. */
+export function parseChoice<T extends string>(name: string, value: string | undefined, choices: readonly T[], fallback: T): T {
+  if (value === undefined) return fallback;
+  if (!(choices as readonly string[]).includes(value)) throw new Error(`${name}: expected ${choices.join(', ')}`);
+  return value as T;
+}

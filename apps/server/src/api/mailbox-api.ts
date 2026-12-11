@@ -29,6 +29,15 @@
 //                                                 428 pow_required (with a challenge: solve it and send the same
 //                                                 request with the NightMail-PoW header), 429 rate_limited | busy,
 //                                                 503 unavailable, 507 mailbox_full.
+//                                                 Optional header `NightMail-Stamp: <base64url without padding of the
+//                                                 serialized sendStamp transaction>` (anonymous send stamp, stamp/stamps.ts; at most 16 KiB): a valid stamp whose
+//                                                 nullifier is new is stored WITHOUT asking the proof of work, and the
+//                                                 nullifier is kept only if the envelope is stored. 400 stamp_invalid
+//                                                 (proof, shape, unknown root, other ctx, day outside today or, during
+//                                                 its first hour, yesterday UTC), 409 stamp_used (try the next send
+//                                                 number). Without it, in `NIGHTMAIL_STAMP=required` mode: 429
+//                                                 stamp_required, Retry-After until the next UTC day. In `off` mode the
+//                                                 header is ignored.
 //
 // Auth (spec in packages/test-vectors/crypto/README.md): time window, then signature, then nonce. The
 // signature covers one of the configured hosts (never the Host header), the method and the raw `req.url`, so the
@@ -48,8 +57,9 @@
 // so flooding them cannot shut out the mailboxes; deliveries have their own caps (deliver.ts). Reaching the global
 // cap raises the operator's alarm (limits.ts).
 //
-// Known risk, to be solved with the anonymous sender stamp (a zero-knowledge proof of holding a plan, limited
-// per sender and day without telling who): anyone can use up the per-box limits or
+// Known risk, to be solved with the anonymous sender stamp once it is `required` (a zero-knowledge proof of holding
+// a plan, limited per sender and day without telling who; `optional` by default, which only spares the proof of
+// work): anyone can use up the per-box limits or
 // the quota of one given box with junk, so that legitimate senders get 429 or 507 until its owner deletes mail
 // or the window passes. Delivery is anonymous, so there is no sender to block. The per-box byte limit only slows
 // it down (at least 7.5 hours to fill an empty 300 MiB box); it does not prevent it.
@@ -61,6 +71,7 @@ import { MAX_DELETES, MAX_READ_MARKS, type MailboxStore } from '../mailbox/store
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
 import type { PowService } from '../pow.ts';
+import type { StampService } from '../stamp/stamps.ts';
 import { BUSY, INTERNAL_ERROR, json, NOT_FOUND, rateLimited, type Reply, send } from './reply.ts';
 
 /** API limits. The defaults are provisional. */
@@ -136,6 +147,8 @@ export type ApiDeps = {
   directoryHealthy?: () => boolean;
   /** The mail service's proof of work, for deliveries (default: off; the server's start passes the operator's). */
   pow?: PowService;
+  /** Send stamps on deliveries (default: none, as `NIGHTMAIL_STAMP=off`). */
+  stamps?: StampService;
 };
 
 export type Route =
@@ -230,6 +243,7 @@ class MailboxApi {
       ...(deps.deliverLimits && { limits: deps.deliverLimits }),
       ...(deps.directoryHealthy && { directoryHealthy: deps.directoryHealthy }),
       ...(deps.pow && { pow: deps.pow }),
+      ...(deps.stamps && { stamps: deps.stamps }),
     });
   }
 
@@ -389,6 +403,9 @@ export function createMailboxApi(deps: ApiDeps): (req: IncomingMessage, res: Ser
   return (req, res) => api.handle(req, res);
 }
 
+/** Largest request head (the stamp header is up to MAX_STAMP_HEADER_LENGTH, 16 KiB, plus the rest). */
+export const MAX_HEADER_BYTES = 20 * 1024;
+
 /** API HTTP server; the caller runs `listen(port, '127.0.0.1')`. */
 export function createApiServer(deps: ApiDeps): http.Server {
   // The request deadline only matters for a delivery body (the other routes answer as soon as the headers are
@@ -398,7 +415,8 @@ export function createApiServer(deps: ApiDeps): http.Server {
   if (!Number.isSafeInteger(maxConnections) || maxConnections < 1) throw new RangeError('maxConnections: expected a positive integer');
   const server = http.createServer(
     // connectionsCheckingInterval: without it, header and request timeouts are only checked every 30 s.
-    { maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout, keepAliveTimeout: 5000, connectionsCheckingInterval: 1000 },
+    // maxHeaderSize: a NightMail-Stamp header alone is about 7.9 KB.
+    { maxHeaderSize: MAX_HEADER_BYTES, headersTimeout: 5000, requestTimeout, keepAliveTimeout: 5000, connectionsCheckingInterval: 1000 },
     createMailboxApi(deps),
   );
   server.maxConnections = maxConnections;

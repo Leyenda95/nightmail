@@ -109,12 +109,14 @@ export class MailboxStore {
   /**
    * Stores one envelope per mailbox, all or none. Deliveries are consumed one at a time so the caller
    * can seal lazily instead of holding every envelope in memory at once.
-   * Throws QuotaExceeded if any does not fit.
+   * Throws QuotaExceeded if any does not fit. `alsoInTransaction` runs in the same transaction once they are in
+   * (a delivery's stamp nullifier, deliver.ts): if it throws, nothing is stored and the error goes to the caller.
    */
-  deliver(deliveries: Iterable<Delivery>, nowSeconds: number): void {
+  deliver(deliveries: Iterable<Delivery>, nowSeconds: number, alsoInTransaction?: () => void): void {
     const receivedAt = nowSeconds - (nowSeconds % RECEIVED_AT_GRANULARITY_SECONDS);
     inTransaction(this.db, () => {
       for (const delivery of deliveries) this.insert(delivery, receivedAt);
+      alsoInTransaction?.();
     });
   }
 

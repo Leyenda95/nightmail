@@ -151,6 +151,8 @@ services:
       # solved it raise the level, a calm hour lowers it (README, "Limits"). Levels 0 (off) to 6, defaults 0 and 4.
       NIGHTMAIL_POW_MIN_LEVEL: ${NIGHTMAIL_POW_MIN_LEVEL:-0}
       NIGHTMAIL_POW_MAX_LEVEL: ${NIGHTMAIL_POW_MAX_LEVEL:-4}
+      # Send stamps (README, "Send stamps"): off, optional (a valid stamp spares the proof of work) or required.
+      NIGHTMAIL_STAMP: ${NIGHTMAIL_STAMP:-optional}
     # `docker compose up -d server` waits here until the payer is healthy (its first catch-up can take long). The
     # README starts the payer first and the server once the payer is ready, so no command waits for hours.
     depends_on:

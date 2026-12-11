@@ -31,6 +31,7 @@ mod schema;
 mod sent;
 mod sent_copies;
 mod slots;
+mod stamps;
 mod threads;
 mod types;
 mod upload_all;

@@ -23,6 +23,7 @@ mod resume;
 mod settle;
 mod share;
 pub mod sidecar;
+pub(crate) mod stamps;
 mod types;
 mod wallet;
 
@@ -48,6 +49,7 @@ pub use addresses::sync_target;
 #[allow(unused_imports)]
 pub use bonos::BonoInfo;
 pub use confirm::ConfirmReport;
+pub use stamps::StampMade;
 pub(crate) use bonos::NO_EXPIRY;
 #[allow(unused_imports)]
 pub use resume::{PendingSlot, ResumeReport, RetryHint, ServerParts, SlotFailure};

@@ -1823,7 +1823,10 @@ fn every_send_failure_and_status_is_accepted_by_the_schema() {
     for (i, reason) in SendFailure::ALL.iter().enumerate() {
         let id = s.insert_sent(&sent(1, i as u8, 1)).unwrap().id();
         s.set_sent_state(id, SentState::Failed(*reason)).unwrap();
-        assert_eq!(s.get_sent(id).unwrap().unwrap().summary.state, SentState::Failed(*reason));
+        assert_eq!(s.sent_recipients(id).unwrap()[0].state, SentState::Failed(*reason));
+        // The message's own column (v3) does not know the daily limit: it says «rate-limited» (`sent::settle`).
+        let message = if *reason == SendFailure::DailyLimit { SendFailure::RateLimited } else { *reason };
+        assert_eq!(s.get_sent(id).unwrap().unwrap().summary.state, SentState::Failed(message));
     }
     let conn = s.conn();
     for status in SentStatus::ALL {
@@ -2498,4 +2501,22 @@ fn a_batch_of_read_marks_mixes_messages_and_copies_in_server_id_order() {
     let ids: Vec<String> =
         s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap().into_iter().map(|mark| mark.server_id).collect();
     assert_eq!(ids, ["m1", "m2", "m5", "m9"]);
+}
+
+#[test]
+fn spent_numbers_only_go_up_and_old_days_go() {
+    let (_dir, s) = fresh();
+    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 0);
+    s.stamp_spent(0, 1, 20_000, 0).unwrap();
+    s.stamp_spent(0, 1, 20_000, 4).unwrap();
+    s.stamp_spent(0, 1, 20_000, 2).unwrap();
+    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 5, "a lower number does not take it back");
+    assert_eq!(s.stamp_next(0, 0, 20_000).unwrap(), 0, "each bono leaf counts on its own");
+    assert_eq!(s.stamp_next(0, 1, 20_001).unwrap(), 0, "and each day");
+    s.stamp_spent(0, 1, 20_001, 0).unwrap();
+    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 5, "yesterday is kept");
+    s.stamp_spent(0, 1, 20_002, 0).unwrap();
+    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 0, "the day before yesterday is gone");
+    assert_eq!(s.stamp_next(0, 1, 20_001).unwrap(), 1);
+    assert!(s.stamp_spent(0, 1, 20_002, u32::MAX).is_err());
 }

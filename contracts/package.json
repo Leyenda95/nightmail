@@ -11,8 +11,8 @@
     "compact": "+0.36.1"
   },
   "scripts": {
-    "compile": "for c in NightMailRegistry:registry TestToken:token; do compact compile ${npm_package_config_compact:?} src/${c%%:*}.compact managed/${c##*:} || exit 1; done",
-    "compile:sim": "for c in NightMailRegistry:registry TestToken:token; do compact compile ${npm_package_config_compact:?} --skip-zk src/${c%%:*}.compact managed/${c##*:}-sim || exit 1; done",
+    "compile": "for c in NightMailRegistry:registry TestToken:token SendStamp:stamp; do compact compile ${npm_package_config_compact:?} src/${c%%:*}.compact managed/${c##*:} || exit 1; done",
+    "compile:sim": "for c in NightMailRegistry:registry TestToken:token SendStamp:stamp; do compact compile ${npm_package_config_compact:?} --skip-zk src/${c%%:*}.compact managed/${c##*:}-sim || exit 1; done",
     "test": "npm run compile:sim --silent && node --test \"test/*.test.ts\"",
     "test:mutants": "npm run compile:sim --silent && node scripts/mutate.ts",
     "vectors": "npm run compile:sim --silent && node scripts/vectors.ts"

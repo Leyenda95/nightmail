@@ -223,6 +223,7 @@ export default {
       network: "The NightMail server didn't respond.",
       chainUnavailable: "The recipient's address couldn't be checked.",
       failed: "The NightMail server didn't accept the message.",
+      dailyLimit: 'Daily sending limit reached.',
     },
     retryLater: 'You can try again with the Retry button.',
     retryAtTime: (time: string): string => `You can retry from ${time}.`,

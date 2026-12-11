@@ -21,6 +21,7 @@ use serde::Deserialize;
 use super::random_between;
 use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
 use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
+use crate::stamp::Stamp;
 use crate::transport::{BaseUrl, HttpResponse, Isolation, Transport, TransportError};
 
 const TIME_PATH: &str = "/v1/time";
@@ -310,26 +311,40 @@ impl MailboxClient {
     /// delivery sent again on the same circuit. Work this delivery cannot do comes back as a `429` with
     /// [`BUSY_RETRY_S`]: «rate-limited», retried later like any other.
     pub async fn deliver(&self, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<HttpResponse, TransportError> {
+        self.deliver_stamped(recipient, bytes::Bytes::from(envelope), None).await
+    }
+
+    /// [`Self::deliver`] with a send stamp (`crate::stamp`), if there is one, in its header. With a stamp the proof of
+    /// work is not asked for first: a valid new stamp spares it. A server that wants it all the same (an older one,
+    /// which ignores the stamp) answers `428`, and it is paid as above.
+    pub async fn deliver_stamped(
+        &self,
+        recipient: &[u8; 32],
+        envelope: bytes::Bytes,
+        stamp: Option<&Stamp>,
+    ) -> Result<HttpResponse, TransportError> {
         let own = self.transport.own_path();
         let path = deliver_path(recipient);
-        let envelope = bytes::Bytes::from(envelope);
         let mut budget = PowBudget::default();
         let busy = || HttpResponse { status: 429, date: None, retry_after: Some(BUSY_RETRY_S), body: Vec::new() };
-        let mut pow = match self.transport.get(&self.base, POW_PATH, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await {
-            // Anything else (404 from an older server, an error, an odd body): go without; the delivery will tell.
-            Ok(HttpResponse { status: 200, body, .. }) => match Challenge::from_query(&body) {
-                Ok(Some(challenge)) => match budget.pay(challenge).await {
-                    Some(header) => Some(header),
-                    None => return Ok(busy()),
+        let mut pow = match stamp {
+            Some(_) => None,
+            None => match self.transport.get(&self.base, POW_PATH, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await {
+                // Anything else (404 from an older server, an error, an odd body): go without; the delivery will tell.
+                Ok(HttpResponse { status: 200, body, .. }) => match Challenge::from_query(&body) {
+                    Ok(Some(challenge)) => match budget.pay(challenge).await {
+                        Some(header) => Some(header),
+                        None => return Ok(busy()),
+                    },
+                    Ok(None) | Err(()) => None,
                 },
-                Ok(None) | Err(()) => None,
+                Ok(_) | Err(_) => None,
             },
-            Ok(_) | Err(_) => None,
         };
         loop {
             let response = self
                 .transport
-                .post_bytes(&self.base, &path, envelope.clone(), DELIVER_BODY_LIMIT, &own, pow.as_ref())
+                .post_delivery(&self.base, &path, envelope.clone(), DELIVER_BODY_LIMIT, &own, pow.as_ref(), stamp)
                 .await?;
             if response.status != 428 {
                 return Ok(response);

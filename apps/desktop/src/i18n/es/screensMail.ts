@@ -231,6 +231,7 @@ export default {
       network: 'El servidor de NightMail no ha respondido.',
       chainUnavailable: 'No se ha podido comprobar la dirección de destino.',
       failed: 'El servidor de NightMail no ha aceptado el mensaje.',
+      dailyLimit: 'Límite diario de envíos alcanzado.',
     },
     retryLater: 'Puedes volver a intentarlo con el botón Reintentar.',
     retryAtTime: (time: string): string => `Podrás reintentarlo a partir de las ${time}.`,

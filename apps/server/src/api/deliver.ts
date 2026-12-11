@@ -2,24 +2,32 @@
 // to the box's public encryption key.
 //
 // The sender is neither authenticated nor recorded. Its IP is not read at all (through the onion service every
-// sender is tor itself), and no request header other than Content-Type, Content-Length, Transfer-Encoding and
-// NightMail-PoW (a proof of work, only asked under heavy use: pow.ts) is read. The server cannot open the envelope and does not try: it only checks what is public, that its length is a bucket of
+// sender is tor itself), and no request header other than Content-Type, Content-Length, Transfer-Encoding,
+// NightMail-PoW (a proof of work, only asked under heavy use: pow.ts) and NightMail-Stamp (an anonymous send stamp:
+// stamp/stamps.ts) is read. The server cannot open the envelope and does not try: it only checks what is public, that its length is a bucket of
 // the table (62-byte header + 4 KiB..32 MiB, so the padding is already in it) and that it
 // starts with version and suite 0x01 0x01 (checked as soon as those two bytes arrive: a wrong one gets its 400
 // without waiting for the rest). It is then stored exactly like mail received by SMTP
 // (`MailboxStore.deliver`: own row, random id, date rounded to the minute, size), so the two cannot be told
 // apart afterwards.
 //
-// Checks go from the cheapest: headers (400 / 413), the proof of work when the `deliver` gate asks one (428 with a
+// Checks go from the cheapest: headers (400 / 413; a malformed stamp header is 400 stamp_invalid), then either the
+// send stamp's presence or the proof of work: with a stamp the proof of work is not asked; without one, `required`
+// stamp mode answers 429 stamp_required at once, and otherwise the `deliver` gate may ask for work (428 with a
 // challenge, sent at once without reading the body: the app asks `GET /v1/pow` before sending, so it rarely meets
-// it), the global cap on delivery attempts from everyone, the box
+// it). Then the global cap on delivery attempts from everyone, the box
 // (404, or 503 while the address index is stale; past a global number of unknown boxes those get 429 at once,
 // without reading their body), per-box limits, the global byte cap (checked, not yet counted), quota (507), upload
+// the stamp, if any (stamp/stamps.ts: shape, ctx, day, nullifier, root and, last, the proof; 400 stamp_invalid,
+// 409 stamp_used and 503 are sent after discarding the body, so the app can read them), upload
 // slots and uploads in flight to that box (429 busy, which gives back the attempt: a full server is not the
 // sender's fault). Only then is the body read into a buffer of the declared length, under a deadline that grows
 // with that length (a few seconds for a small envelope, so a client that declares one and sends nothing does not
 // hold its slot for long). Bytes, per box and from everyone, are counted only once the whole body is in: a declared
 // Content-Length that never arrives (or is refused) costs nothing, so it cannot use up the global byte cap.
+// A stamp's nullifier is recorded in the same transaction that stores the envelope: a delivery refused for any
+// reason (box limits once the body is in, a full mailbox, an upload cut) does not spend the stamp, and of two
+// deliveries racing with the same stamp only one is stored (the other gets 409 stamp_used).
 // Small envelopes, most mail, have many slots of their own; larger ones share a few, and the largest fewer still.
 // Reaching a global cap, or finding every slot of a size taken, raises the operator's alarm (limits.ts). Which boxes
 // exist is public anyway (the registry is on chain), so the unknown-box cap only bounds the work.
@@ -41,6 +49,7 @@ import type { Logger } from '../log.ts';
 import { POW_OFF, POW_HEADER, type PowChallenge, type PowGate, type PowProof, powRequiredBody, PowService } from '../pow.ts';
 import { type MailboxStore, QuotaExceeded } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
+import { secondsToNextDay, STAMP_HEADER, stampHeader, type StampService } from '../stamp/stamps.ts';
 import { BUSY, json, NOT_FOUND, rateLimited, type Reply } from './reply.ts';
 
 /** Delivery limits. The defaults are provisional. */
@@ -154,6 +163,8 @@ export type DeliverDeps = {
   directoryHealthy?: () => boolean;
   /** The mail service's proof of work (default: off; the server's start passes the operator's). */
   pow?: PowService;
+  /** Send stamps (default: none, as mode `off`). */
+  stamps?: StampService;
 };
 
 // Fixed bodies, no details.
@@ -162,6 +173,15 @@ const BAD_REQUEST = json(400, { error: 'bad_request' });
 const TOO_LARGE = json(413, { error: 'too_large' });
 const UNAVAILABLE = json(503, { error: 'unavailable' }, { 'Retry-After': '30' });
 const MAILBOX_FULL = json(507, { error: 'mailbox_full' });
+const STAMP_INVALID = json(400, { error: 'stamp_invalid' });
+const STAMP_USED = json(409, { error: 'stamp_used' });
+/** Without a stamp in `required` mode: a new UTC day brings a new quota. */
+const stampRequired = (now: number) => json(429, { error: 'stamp_required' }, { 'Retry-After': String(secondsToNextDay(now)) });
+
+/** A valid stamp's nullifier, recorded with the envelope. */
+type StampClaim = { day: number; nul: string };
+/** Thrown inside the storing transaction when the stamp was used meanwhile: rolls the envelope back. */
+class StampUsed extends Error {}
 
 const CONTENT_TYPE = 'application/octet-stream';
 const CONTENT_LENGTH = /^[1-9][0-9]{0,9}$/;
@@ -357,11 +377,28 @@ export class Deliveries {
     if (length > this.limits.maxEnvelopeBytes) return this.rejected('too-large', TOO_LARGE);
     if (!isEnvelopeLength(length)) return this.rejected('bad-length', BAD_REQUEST);
 
+    // A stamp replaces the proof of work. With stamps off the header is ignored; with the verifier not running it is
+    // ignored too in `optional` mode (the proof of work applies, as without stamps), and answered 503 in `required`.
+    const stamps = this.deps.stamps;
+    let stamp: string | undefined;
+    if (stamps && stamps.mode !== 'off' && req.headers[STAMP_HEADER] !== undefined) {
+      stamp = stampHeader(req.headers[STAMP_HEADER]);
+      if (stamp === undefined) return this.rejected('stamp-malformed', STAMP_INVALID);
+      if (!stamps.usable()) {
+        if (stamps.mode === 'required') return this.rejected('stamp-unavailable', UNAVAILABLE);
+        stamp = undefined;
+      }
+    }
+    if (stamp === undefined && stamps?.mode === 'required') return this.rejected('stamp-required', stampRequired(time));
+
     // Before any cap: a 428 costs no quota. The proof is spent here and given back below where the attempt is.
-    const proof = this.pow.check(req.headers[POW_HEADER], time);
-    const admission = this.gate.admit(proof, time);
-    if (admission === 'required') return this.rejected('pow', json(428, powRequiredBody(this.gate.challenge(time))));
-    if (admission === 'busy') return this.rejected('pow-busy', BUSY);
+    let proof: PowProof | null = null;
+    if (stamp === undefined) {
+      proof = this.pow.check(req.headers[POW_HEADER], time);
+      const admission = this.gate.admit(proof, time);
+      if (admission === 'required') return this.rejected('pow', json(428, powRequiredBody(this.gate.challenge(time))));
+      if (admission === 'busy') return this.rejected('pow-busy', BUSY);
+    }
 
     if (!this.global.hit(time)) {
       this.paidRefused(proof, time);
@@ -385,23 +422,53 @@ export class Deliveries {
       return this.rejected('global-limit', this.rateLimited);
     }
     if (!this.deps.store.hasRoomFor(box.addrKey, length)) return this.afterBody(req, addrKeyHex, length, 'quota', MAILBOX_FULL);
+    if (stamp === undefined || !stamps) return this.upload(req, box, addrKeyHex, length, proof, undefined, time);
+    return stamps.check(stamp, time).then((result) => {
+      switch (result.kind) {
+        case 'valid':
+          return this.upload(req, box, addrKeyHex, length, null, { day: result.day, nul: result.nul }, time);
+        case 'used':
+          return this.afterBody(req, addrKeyHex, length, 'stamp-used', STAMP_USED);
+        case 'invalid':
+          return this.afterBody(req, addrKeyHex, length, `stamp-invalid ${result.reason}`, STAMP_INVALID);
+        case 'busy':
+          this.global.refund(time); // not the sender's fault
+          return this.rejected('stamp-busy', BUSY);
+        case 'unavailable':
+          this.global.refund(time);
+          // In `optional` a stamp that cannot be checked now is not taken: the app sends again without one (proof of
+          // work), as with a server without stamps, instead of failing the delivery and spending the stamp.
+          if (stamps.mode === 'optional') {
+            return this.afterBody(req, addrKeyHex, length, 'stamp-unavailable', STAMP_INVALID);
+          }
+          return this.afterBody(req, addrKeyHex, length, 'stamp-unavailable', UNAVAILABLE);
+      }
+    });
+  }
+
+  /** Takes the upload slots and receives the body (or answers busy). */
+  private upload(
+    req: IncomingMessage, box: DirectoryEntry, addrKeyHex: string, length: number, proof: PowProof | null, stamp: StampClaim | undefined, time: number,
+  ): Reply | Promise<Reply | null> {
     const release = this.acquire(this.uploadKey(addrKeyHex, length), this.poolsFor(length));
     if (typeof release !== 'function') {
       // No slot of that size left for anyone: the operator is told (one sender may be holding them all).
       if (release === 'pool') this.slotsFull.raise(time, time + 60_000);
-      // Not the sender's fault: the attempt just counted, and its proof of work, are given back.
+      // Not the sender's fault: the attempt just counted, and its proof of work, are given back (a stamp is not spent).
       this.global.refund(time);
       this.pow.refund(proof);
       return this.rejected('busy', BUSY);
     }
-    return this.receive(req, box, addrKeyHex, length, proof).finally(release);
+    return this.receive(req, box, addrKeyHex, length, proof, stamp).finally(release);
   }
 
   private boxAllows(addrKeyHex: string, time: number, length: number): boolean {
     return this.perBox.allows(addrKeyHex, time) && this.bytesPerBox.allows(addrKeyHex, time, length);
   }
 
-  private async receive(req: IncomingMessage, box: DirectoryEntry, addrKeyHex: string, length: number, proof: PowProof | null): Promise<Reply | null> {
+  private async receive(
+    req: IncomingMessage, box: DirectoryEntry, addrKeyHex: string, length: number, proof: PowProof | null, stamp: StampClaim | undefined,
+  ): Promise<Reply | null> {
     const envelope = await readBody(req, length, bodyDeadlineMs(this.limits, length));
     if (envelope === 'bad-header') return this.rejected('bad-envelope', BAD_REQUEST);
     if (!envelope) {
@@ -418,12 +485,21 @@ export class Deliveries {
     }
     this.perBox.hit(addrKeyHex, time);
     this.bytesPerBox.hit(addrKeyHex, time, length);
+    // The stamp's nullifier goes in the envelope's transaction: stored together or not at all.
+    const stamps = this.deps.stamps;
+    const claim = stamp && stamps ? () => {
+      if (!stamps.claim(stamp)) throw new StampUsed();
+    } : undefined;
     try {
-      this.deps.store.deliver([{ addrKey: box.addrKey, envelope }], Math.floor(time / 1000));
+      this.deps.store.deliver([{ addrKey: box.addrKey, envelope }], Math.floor(time / 1000), claim);
     } catch (error) {
       if (error instanceof QuotaExceeded) {
         this.bytesGlobal.refund(time, length);
         return this.rejected('quota', MAILBOX_FULL);
+      }
+      if (error instanceof StampUsed) {
+        this.bytesGlobal.refund(time, length);
+        return this.rejected('stamp-used', STAMP_USED);
       }
       throw error;
     }

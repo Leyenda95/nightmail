@@ -1,0 +1,14 @@
+{
+  "note": "stamp.prove (3.2): the send stamp of one delivery. witnesses = the bono (s, leaf k, plan, validUntil; 4294967295 = noExpiry); day = days since 1970-01-01 UTC by the mail server's clock; sendIndex = the send number of that day; minLeafCount as in contract.proveCall. result.tx = the proved SendStamp call in hex (truncated here). reasons: every data.reason of its CALL_REJECTED (\"No sends left\" -> no-sends-left; a leaf past the last complete group of 16 -> checkpoint-pending).",
+  "params": {
+    "contractAddress": "adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad",
+    "witnesses": { "s": "5151515151515151515151515151515151515151515151515151515151515151", "k": 0, "plan": "free", "validUntil": 4294967295 },
+    "day": 20433,
+    "sendIndex": 7,
+    "minLeafCount": 48
+  },
+  "result": {
+    "tx": "6d69646e696768743a7472616e73616374696f6e"
+  },
+  "reasons": ["not-a-bono", "no-sends-left", "checkpoint-pending", "other"]
+}

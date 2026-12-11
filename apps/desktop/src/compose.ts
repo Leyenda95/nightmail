@@ -395,8 +395,9 @@ export function sentFailureText(failure: SentFailureView | null): string {
 }
 
 /** The reasons that may clear by themselves (the server, the network, the registry, a full mailbox, a pause asked
- *  for): only with them is retrying suggested. Retrying to an address that does not exist or with a mail too large repeats the same. */
-const RETRY_HELPS: readonly SentFailureView[] = ['mailboxFull', 'rateLimited', 'network', 'chainUnavailable', 'failed'];
+ *  for, the day's limit): only with them is retrying suggested. Retrying to an address that does not exist or with a
+ *  mail too large repeats the same. */
+const RETRY_HELPS: readonly SentFailureView[] = ['mailboxFull', 'rateLimited', 'network', 'chainUnavailable', 'failed', 'dailyLimit'];
 
 /** Is retrying worth it now? Not if it is already sent, nor while the server asked to wait (`retryAt`). */
 export function canRetry(view: { status: SentStatusView; retryAt: number | null }, nowSecs: number): boolean {
