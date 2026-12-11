@@ -220,6 +220,7 @@ For what is in progress and planned, see [Project status](#project-status).
 | [`contracts`](contracts/README.md) | The `NightMailRegistry` and `TestToken` Compact contracts. |
 | [`packages/core-ts`](packages/core-ts/README.md) | Server-side cryptography and the mail format between addresses. |
 | [`packages/midnight`](packages/midnight/README.md) | Registry utilities shared by the server and the helper process. |
+| [`packages/pow-wasm`](packages/test-vectors/pow/README.md) | Equi-X (the proof of work of Tor) compiled to WebAssembly for the server, rebuilt identically by its `build.sh`. |
 | [`packages/test-vectors`](packages/test-vectors/README.md) | Test vectors shared by Rust and TypeScript, and the protocol spec. |
 | [`infra/devnet`](infra/devnet/README.md) | The local Midnight network in Docker. |
 | [`infra/backend`](infra/backend/docker-compose.yml) | The demo backend in Docker (mail server, payer and contract deployment), used by `npm run demo:windows`. |

@@ -2,15 +2,17 @@
 // to the box's public encryption key.
 //
 // The sender is neither authenticated nor recorded. Its IP is not read at all (through the onion service every
-// sender is tor itself), and no request header other than Content-Type, Content-Length and Transfer-Encoding is
-// read. The server cannot open the envelope and does not try: it only checks what is public, that its length is a bucket of
+// sender is tor itself), and no request header other than Content-Type, Content-Length, Transfer-Encoding and
+// NightMail-PoW (a proof of work, only asked under heavy use: pow.ts) is read. The server cannot open the envelope and does not try: it only checks what is public, that its length is a bucket of
 // the table (62-byte header + 4 KiB..32 MiB, so the padding is already in it) and that it
 // starts with version and suite 0x01 0x01 (checked as soon as those two bytes arrive: a wrong one gets its 400
 // without waiting for the rest). It is then stored exactly like mail received by SMTP
 // (`MailboxStore.deliver`: own row, random id, date rounded to the minute, size), so the two cannot be told
 // apart afterwards.
 //
-// Checks go from the cheapest: headers (400 / 413), the global cap on delivery attempts from everyone, the box
+// Checks go from the cheapest: headers (400 / 413), the proof of work when the `deliver` gate asks one (428 with a
+// challenge, sent at once without reading the body: the app asks `GET /v1/pow` before sending, so it rarely meets
+// it), the global cap on delivery attempts from everyone, the box
 // (404, or 503 while the address index is stale; past a global number of unknown boxes those get 429 at once,
 // without reading their body), per-box limits, the global byte cap (checked, not yet counted), quota (507), upload
 // slots and uploads in flight to that box (429 busy, which gives back the attempt: a full server is not the
@@ -36,6 +38,7 @@ import {
 } from '@nightmail/core-ts';
 import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import type { Logger } from '../log.ts';
+import { POW_OFF, POW_HEADER, type PowChallenge, type PowGate, type PowProof, powRequiredBody, PowService } from '../pow.ts';
 import { type MailboxStore, QuotaExceeded } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
 import { BUSY, json, NOT_FOUND, rateLimited, type Reply } from './reply.ts';
@@ -149,6 +152,8 @@ export type DeliverDeps = {
   now: () => number;
   /** Whether the address index is up to date (`RegistrySync.healthy`; always true by default). */
   directoryHealthy?: () => boolean;
+  /** The mail service's proof of work (default: off; the server's start passes the operator's). */
+  pow?: PowService;
 };
 
 // Fixed bodies, no details.
@@ -244,6 +249,8 @@ export class Deliveries {
   private readonly inFlight = new Map<string, number>();
   /** Same answer for every delivery rate limit, so it does not tell which one was hit. */
   private readonly rateLimited: Reply;
+  private readonly pow: PowService;
+  private readonly gate: PowGate;
 
   constructor(deps: DeliverDeps) {
     this.deps = deps;
@@ -263,6 +270,18 @@ export class Deliveries {
     this.slotsFull = new Alarm(deps.log, 'deliver-slots', `${smallSlots} small, ${slots} general, ${largeSlots} large uploads at once`);
     const longest = Math.max(...[global, bytesGlobal, perBox, bytesPerBox, unknownBoxes].map((limit) => limit.windowMs));
     this.rateLimited = rateLimited({ limit: 1, windowMs: longest });
+    this.pow = deps.pow ?? new PowService('mail', POW_OFF, deps.log);
+    this.gate = this.pow.gate('deliver', [this.global, this.bytesGlobal, this.unknownBoxes]);
+  }
+
+  /** The challenge a delivery needs now, or null if none (`GET /v1/pow`). A fresh seed each time. */
+  powChallenge(now: number): PowChallenge | null {
+    return this.gate.effort(now) > 0 ? this.gate.challenge(now) : null;
+  }
+
+  /** A watched cap refused a request that brought its work: the gate may go up. */
+  private paidRefused(proof: PowProof | null, time: number): void {
+    if (proof?.spent) this.gate.paidRefused(time);
   }
 
   /**
@@ -338,10 +357,22 @@ export class Deliveries {
     if (length > this.limits.maxEnvelopeBytes) return this.rejected('too-large', TOO_LARGE);
     if (!isEnvelopeLength(length)) return this.rejected('bad-length', BAD_REQUEST);
 
-    if (!this.global.hit(time)) return this.rejected('global-limit', this.rateLimited);
+    // Before any cap: a 428 costs no quota. The proof is spent here and given back below where the attempt is.
+    const proof = this.pow.check(req.headers[POW_HEADER], time);
+    const admission = this.gate.admit(proof, time);
+    if (admission === 'required') return this.rejected('pow', json(428, powRequiredBody(this.gate.challenge(time))));
+    if (admission === 'busy') return this.rejected('pow-busy', BUSY);
+
+    if (!this.global.hit(time)) {
+      this.paidRefused(proof, time);
+      return this.rejected('global-limit', this.rateLimited);
+    }
     const box = this.deps.directory.box(addrKeyHex);
     if (!box) {
-      if (!this.unknownBoxes.hit(time)) return this.rejected('unknown-limit', this.rateLimited);
+      if (!this.unknownBoxes.hit(time)) {
+        this.paidRefused(proof, time);
+        return this.rejected('unknown-limit', this.rateLimited);
+      }
       return this.directoryHealthy()
         ? this.afterBody(req, undefined, length, 'unknown-box', NOT_FOUND)
         : this.afterBody(req, undefined, length, 'stale-directory', UNAVAILABLE);
@@ -349,6 +380,8 @@ export class Deliveries {
     if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit', this.rateLimited);
     if (!this.bytesGlobal.allows(time, length)) {
       this.global.refund(time); // refused for bytes, not for the attempt
+      this.paidRefused(proof, time);
+      this.pow.refund(proof);
       return this.rejected('global-limit', this.rateLimited);
     }
     if (!this.deps.store.hasRoomFor(box.addrKey, length)) return this.afterBody(req, addrKeyHex, length, 'quota', MAILBOX_FULL);
@@ -356,18 +389,19 @@ export class Deliveries {
     if (typeof release !== 'function') {
       // No slot of that size left for anyone: the operator is told (one sender may be holding them all).
       if (release === 'pool') this.slotsFull.raise(time, time + 60_000);
-      // Not the sender's fault: the attempt just counted is given back.
+      // Not the sender's fault: the attempt just counted, and its proof of work, are given back.
       this.global.refund(time);
+      this.pow.refund(proof);
       return this.rejected('busy', BUSY);
     }
-    return this.receive(req, box, addrKeyHex, length).finally(release);
+    return this.receive(req, box, addrKeyHex, length, proof).finally(release);
   }
 
   private boxAllows(addrKeyHex: string, time: number, length: number): boolean {
     return this.perBox.allows(addrKeyHex, time) && this.bytesPerBox.allows(addrKeyHex, time, length);
   }
 
-  private async receive(req: IncomingMessage, box: DirectoryEntry, addrKeyHex: string, length: number): Promise<Reply | null> {
+  private async receive(req: IncomingMessage, box: DirectoryEntry, addrKeyHex: string, length: number, proof: PowProof | null): Promise<Reply | null> {
     const envelope = await readBody(req, length, bodyDeadlineMs(this.limits, length));
     if (envelope === 'bad-header') return this.rejected('bad-envelope', BAD_REQUEST);
     if (!envelope) {
@@ -377,7 +411,11 @@ export class Deliveries {
     const time = this.deps.now();
     // Counted only once there is something to store; other uploads may have used the room meanwhile.
     if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit', this.rateLimited);
-    if (!this.bytesGlobal.hit(time, length)) return this.rejected('global-limit', this.rateLimited);
+    if (!this.bytesGlobal.hit(time, length)) {
+      this.paidRefused(proof, time);
+      this.pow.refund(proof);
+      return this.rejected('global-limit', this.rateLimited);
+    }
     this.perBox.hit(addrKeyHex, time);
     this.bytesPerBox.hit(addrKeyHex, time, length);
     try {

@@ -15,6 +15,7 @@ import type { PayerClient } from './payer-client.ts';
 import { createReceiptSigner, receiptKeyFingerprint } from './receipt.ts';
 import { IssuerStore } from './store.ts';
 import { startUpkeep } from './upkeep.ts';
+import { loadPowLevels, type PowLevels, PowService } from '../pow.ts';
 
 export type IssuerConfig = {
   port: number;
@@ -74,7 +75,9 @@ export type StartIssuerOptions = {
   host?: string;
   /** Tests only: Issuer sleep, clock and close timeout. */
   issuerOptions?: Partial<Pick<IssuerDeps, 'sleep' | 'now' | 'closeTimeoutMs'>>;
-  apiOptions?: Partial<Pick<IssuerApiDeps, 'limits'>>;
+  apiOptions?: Partial<Pick<IssuerApiDeps, 'limits' | 'pow'>>;
+  /** The operator's proof-of-work levels (NIGHTMAIL_POW_*; default 0 and 4). */
+  powLevels?: PowLevels;
 };
 
 export type RunningIssuer = { port: number; issuer: Issuer; close(): Promise<void> };
@@ -103,6 +106,7 @@ function apiDeps(options: StartIssuerOptions): Partial<IssuerApiDeps> {
       global: perHour(config.globalPerHour), free: perHour(config.freePerHour), paid: perHour(config.paidPerHour),
       maxPending: config.maxPending, ...apiOptions?.limits,
     },
+    pow: apiOptions?.pow ?? new PowService('issuer', options.powLevels ?? loadPowLevels({}), options.log),
   };
 }
 

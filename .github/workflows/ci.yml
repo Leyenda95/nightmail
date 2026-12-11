@@ -93,6 +93,15 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: cargo test --locked --lib
 
+      # The server's Equi-X module (packages/core-ts/wasm/equix.wasm) must be the reproducible build of
+      # packages/pow-wasm, and that crate's native tests check the proof-of-work vectors.
+      - name: Equi-X module (rebuild and compare, native tests, clippy)
+        run: |
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" wasm32-unknown-unknown
+          bash packages/pow-wasm/build.sh --check
+          cargo test --locked --manifest-path packages/pow-wasm/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/pow-wasm/Cargo.toml -- -D warnings
+
       # cargo test regenerates the TypeScript bindings (ts-rs). If a Rust type changed without committing them,
       # they show up here.
       - name: Committed TypeScript bindings are up to date

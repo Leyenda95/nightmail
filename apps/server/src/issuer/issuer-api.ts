@@ -6,8 +6,10 @@
 //   POST /v1/bono/status  {id}                            receipt and state of a request
 //
 // The id never goes in the URL, where proxy logs would pair it with the IP.
-// Order: validate -> known id (same receipt, skips CAPTCHA and limits; other plan: 409) -> too many pending
-// (503, so no receipt is signed that the payer cannot honor in time) -> CAPTCHA/card -> rate limits -> create.
+// Order: validate -> known id (same receipt, skips CAPTCHA and limits; other plan: 409) -> proof of work, when the
+// plan's gate asks one (428 with a challenge; the app solves it and repeats with the NightMail-PoW header, pow.ts)
+// -> too many pending (503, so no receipt is signed that the payer cannot honor in time; gives the work back)
+// -> CAPTCHA/card -> rate limits -> create.
 // A failed request is not "known": a new POST goes through CAPTCHA and limits again.
 // The limits are caps shared by every client: the server never reads client addresses (through the onion service
 // every client is tor itself). Per bono, the id is the key: asking again for a known id costs no quota. A refusal by
@@ -15,6 +17,7 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
+import { POW_OFF, POW_HEADER, type PowGate, type PowProof, powRequiredBody, PowService } from '../pow.ts';
 import { fail, json, readJsonObject, type Reply, respond } from './http.ts';
 import type { Issuer } from './issuer.ts';
 import type { IssuePlan } from './payer-client.ts';
@@ -64,6 +67,8 @@ export type IssuerApiDeps = {
   log: Logger;
   limits?: Partial<IssuerLimits>;
   now?: () => number;
+  /** The issuer's proof of work (default: off; the server's start passes the operator's). */
+  pow?: PowService;
 };
 
 type RouteKind = 'free' | 'fiat' | 'status';
@@ -105,6 +110,8 @@ class IssuerApi {
   private readonly all: GlobalCap;
   private readonly perPlan: Record<IssuePlan, { cap: GlobalCap; limit: RateLimit }>;
   private readonly global: GlobalCap;
+  private readonly pow: PowService;
+  private readonly gates: Record<IssuePlan, PowGate>;
 
   constructor(deps: IssuerApiDeps) {
     this.deps = deps;
@@ -115,6 +122,21 @@ class IssuerApi {
     const plan = (name: string, limit: RateLimit) => ({ cap: new GlobalCap(name, limit, log), limit });
     this.perPlan = { free: plan('issuer-free-signups', this.limits.free), paid: plan('issuer-paid-signups', this.limits.paid) };
     this.global = new GlobalCap('issuer-signups', this.limits.global, log);
+    this.pow = deps.pow ?? new PowService('issuer', POW_OFF, log);
+    // Each plan watches its own cap and the total: a flood of free sign-ups does not make buying harder.
+    this.gates = {
+      free: this.pow.gate('bono-free', [this.perPlan.free.cap, this.global]),
+      paid: this.pow.gate('bono-paid', [this.perPlan.paid.cap, this.global]),
+    };
+  }
+
+  /** 428 with a challenge, 503 busy (memory of used work full), or undefined (go on; the proof, if needed, spent). */
+  private work(plan: IssuePlan, proof: PowProof | null, time: number): Reply | undefined {
+    const gate = this.gates[plan];
+    const admission = gate.admit(proof, time);
+    if (admission === 'ok') return undefined;
+    if (admission === 'required') return json(428, powRequiredBody(gate.challenge(time)));
+    return json(503, { error: 'busy', retryAfterS: 30 }, { 'Retry-After': '30' });
   }
 
   private receipt(request: BonoRequest): Reply {
@@ -149,20 +171,37 @@ class IssuerApi {
     return checks.card(signup.token) ? undefined : fail(402, 'payment_failed');
   }
 
-  /** Charges the sign-up against the total and its plan's cap. A refusal consumes no quota. */
-  private admit(plan: IssuePlan, time: number): Reply | undefined {
+  /**
+   * Charges the sign-up against the total and its plan's cap. A refusal consumes no quota; refusing a request that
+   * brought its work tells the plan's gate (it may go up).
+   */
+  private admit(plan: IssuePlan, proof: PowProof | null, time: number): Reply | undefined {
     const perPlan = this.perPlan[plan];
-    if (!this.global.allows(time)) return rateLimited(this.limits.global);
-    if (!perPlan.cap.allows(time)) return rateLimited(perPlan.limit);
+    const refused = (reply: Reply) => {
+      if (proof?.spent) this.gates[plan].paidRefused(time);
+      return reply;
+    };
+    if (!this.global.allows(time)) return refused(rateLimited(this.limits.global));
+    if (!perPlan.cap.allows(time)) return refused(rateLimited(perPlan.limit));
     this.global.hit(time);
     perPlan.cap.hit(time);
     return undefined;
   }
 
-  private signup(kind: 'free' | 'fiat', body: Record<string, unknown>, time: number): Reply {
+  private signup(kind: 'free' | 'fiat', body: Record<string, unknown>, powHeader: string | string[] | undefined, time: number): Reply {
     const signup = parseSignup(kind, body);
     if (!signup) return BAD_REQUEST;
-    const reply = this.known(signup) ?? this.busy() ?? this.unpaid(signup) ?? this.admit(signup.plan, time);
+    const known = this.known(signup);
+    if (known) return known; // a retry of an admitted id does no work
+    const proof = this.pow.check(powHeader, time);
+    const work = this.work(signup.plan, proof, time);
+    if (work) return work;
+    const busy = this.busy();
+    if (busy) {
+      this.pow.refund(proof); // a full queue is not the client's fault
+      return busy;
+    }
+    const reply = this.unpaid(signup) ?? this.admit(signup.plan, proof, time);
     if (reply) return reply;
     const result = this.deps.issuer.submit(signup.id, signup.plan, null);
     return result.ok ? this.receipt(result.request) : CONFLICT;
@@ -186,7 +225,7 @@ class IssuerApi {
   private async dispatch(req: IncomingMessage, kind: RouteKind, time: number): Promise<Reply> {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
     if (!body.ok) return body.reply;
-    return kind === 'status' ? this.status(body.value) : this.signup(kind, body.value, time);
+    return kind === 'status' ? this.status(body.value) : this.signup(kind, body.value, req.headers[POW_HEADER], time);
   }
 
   handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

@@ -471,6 +471,11 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
           <div className="nm-main__avisos">
             {/* Tor first: while it is not connected, nothing reaches or leaves this profile. */}
             <TorNotice view={events.tor} notice={torNotice} />
+            {events.powSolving && (
+              <Aviso tone="info" strip>
+                <p>{t().status.pow.solving}</p>
+              </Aviso>
+            )}
             {error && (
               <Aviso tone="error" strip>
                 <p>{error}</p>

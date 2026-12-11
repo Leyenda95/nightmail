@@ -5,6 +5,9 @@
 //!   `POST /v1/bono/fiat {id, cardToken}`, `POST /v1/bono/status {id}`. The `id` never goes in the URL.
 //! - Relayer (`apps/server/src/relayer/relayer-api.ts`): `POST /v1/relay {tx}` → 202 `{ticket}` | 503 busy |
 //!   422 `{reason}`; `POST /v1/relay/status {ticket}`.
+//! - Under heavy use a request for a plan or a relay can get `428` with a proof-of-work challenge (`crate::pow`): it is
+//!   solved and the same request sent again on the same Tor circuit. If the work cannot be done (too much, or no time
+//!   left in the operation's budget) the server counts as busy.
 
 use std::sync::Arc;
 
@@ -15,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::ports::{IssueReply, IssueRequest, Issuer, IssuerError, RelayError, RelayOutcome, Relayer, Submitted};
 use super::ports::{Receipt, TicketState};
+use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget, PowHeader};
 use crate::protocol::Plan;
 use crate::transport::{BaseUrl, HttpResponse, Isolation, Transport, TransportError};
 
@@ -45,8 +49,41 @@ async fn post(
     path: &str,
     body: &Value,
     isolation: Isolation<'_>,
+    pow: Option<&PowHeader>,
 ) -> Result<HttpResponse, NoReply> {
-    transport.post_json(base, path, body.to_string().into_bytes(), MAX_REPLY, isolation).await.map_err(no_reply)
+    transport.post_json(base, path, body.to_string().into_bytes(), MAX_REPLY, isolation, pow).await.map_err(no_reply)
+}
+
+/// What a request that may need work ended with.
+enum Paid {
+    /// The server's answer (never a `428` the app could pay).
+    Answer(HttpResponse),
+    /// It asked for work this operation cannot do: the server counts as busy ([`BUSY_RETRY_S`]).
+    Unpaid,
+}
+
+/// [`post`], and on a `428` the challenge solved and the same request again, always on `isolation`'s circuit (the
+/// one the challenge came on), within one [`PowBudget`]. The challenge and the header live only here.
+async fn post_paying(
+    transport: &Transport,
+    base: &BaseUrl,
+    path: &str,
+    body: &Value,
+    isolation: Isolation<'_>,
+) -> Result<Paid, NoReply> {
+    let mut budget = PowBudget::default();
+    let mut pow = None;
+    loop {
+        let response = post(transport, base, path, body, isolation, pow.as_ref()).await?;
+        if response.status != 428 {
+            return Ok(Paid::Answer(response));
+        }
+        let Some(challenge) = Challenge::from_required(&response.body) else { return Ok(Paid::Answer(response)) };
+        match budget.pay(challenge).await {
+            Some(header) => pow = Some(header),
+            None => return Ok(Paid::Unpaid),
+        }
+    }
 }
 
 fn no_reply(error: TransportError) -> NoReply {
@@ -81,15 +118,25 @@ impl HttpIssuer {
         Self { transport, base }
     }
 
-    /// On the Tor circuit of bono `id`: its request and every later status check, never shared with another bono.
+    /// On the Tor circuit of bono `id`: its request (with the work, if the server asks for it) and every later
+    /// status check, never shared with another bono.
+    /// Only a request for a plan pays: a status check never asks for work, and is not let to make the app work.
     async fn send(&self, path: &str, id: &str, body: Value) -> Result<IssueReply, IssuerError> {
-        let posted = post(&self.transport, &self.base, path, &body, Isolation::Path("issuer", id)).await;
-        let response = posted.map_err(|e| match e {
+        let isolation = Isolation::Path("issuer", id);
+        let posted = if path == "/v1/bono/status" {
+            post(&self.transport, &self.base, path, &body, isolation, None).await.map(Paid::Answer)
+        } else {
+            post_paying(&self.transport, &self.base, path, &body, isolation).await
+        };
+        let paid = posted.map_err(|e| match e {
             NoReply::Unanswered => IssuerError::Unreachable,
             NoReply::Partial => IssuerError::Unavailable,
             NoReply::BadUrl => IssuerError::BadConfig,
         })?;
-        issuer_reply(&response)
+        match paid {
+            Paid::Answer(response) => issuer_reply(&response),
+            Paid::Unpaid => Err(IssuerError::Busy { retry_after_s: BUSY_RETRY_S }),
+        }
     }
 }
 
@@ -193,11 +240,15 @@ impl HttpRelayer {
     }
 
     async fn send(&self, path: &str, body: Value, isolation: Isolation<'_>) -> Result<HttpResponse, RelayError> {
-        post(&self.transport, &self.base, path, &body, isolation).await.map_err(|e| match e {
-            NoReply::Unanswered => RelayError::Unreachable,
-            NoReply::Partial => RelayError::Unavailable,
-            NoReply::BadUrl => RelayError::BadConfig,
-        })
+        post(&self.transport, &self.base, path, &body, isolation, None).await.map_err(relay_error)
+    }
+}
+
+fn relay_error(error: NoReply) -> RelayError {
+    match error {
+        NoReply::Unanswered => RelayError::Unreachable,
+        NoReply::Partial => RelayError::Unavailable,
+        NoReply::BadUrl => RelayError::BadConfig,
     }
 }
 
@@ -262,8 +313,15 @@ impl Relayer for HttpRelayer {
     }
 
     async fn submit(&self, tx: &str) -> Result<Submitted, RelayError> {
-        // A circuit of its own for each transaction; its status checks then share the ticket's.
-        submit_reply(&self.send("/v1/relay", json!({ "tx": tx }), Isolation::Fresh).await?)
+        // A circuit of its own for each transaction (kept for its repetition with the work, if asked); its status
+        // checks then share the ticket's.
+        let own = self.transport.own_path();
+        let body = json!({ "tx": tx });
+        match post_paying(&self.transport, &self.base, "/v1/relay", &body, Isolation::Own(&own)).await {
+            Ok(Paid::Answer(response)) => submit_reply(&response),
+            Ok(Paid::Unpaid) => Ok(Submitted::Busy { retry_after_s: BUSY_RETRY_S }),
+            Err(error) => Err(relay_error(error)),
+        }
     }
 
     async fn status(&self, ticket: &str) -> Result<TicketState, RelayError> {
@@ -536,5 +594,67 @@ mod tests {
         assert_eq!(HttpIssuer::new(transport(), base.clone()).status("aa").await, Err(IssuerError::Unreachable));
         assert!(!HttpRelayer::new(transport(), base.clone()).reachable().await);
         assert_eq!(HttpRelayer::new(transport(), base).submit("aa").await, Err(RelayError::Unreachable));
+    }
+
+    // --- Proof of work ---
+
+    const POW_SEED: &str = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+
+    fn pow_required(effort: u32) -> Reply {
+        let pow = json!({ "v": 1, "seed": POW_SEED, "effort": effort, "ttlS": 600 });
+        Reply::new(428).body(json!({ "error": "pow_required", "pow": pow }).to_string())
+    }
+
+    /// 428 until a request brings a header that pays effort 2; then `ok`. Always 428 if `never`.
+    fn paying(ok: Reply, never: bool) -> impl Fn(&crate::mail::test_server::Request) -> Reply {
+        move |r| match r.header("nightmail-pow") {
+            Some(h) if !never && crate::pow::header_pays(h, POW_SEED, 2) => ok.clone(),
+            _ => pow_required(2),
+        }
+    }
+
+    /// Through Tor: the repetition with the work goes on the circuit the challenge came on (the bono's, the
+    /// transaction's own), and a transaction's circuit is still shared with nothing else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_challenge_is_paid_back_on_the_circuit_it_came_on() {
+        let server = TestServer::start(paying(Reply::new(503), false)).await;
+        let (tor, network) = crate::tor::testing::tor(server.base.host().parse().unwrap(), true).await;
+        let transport = Arc::new(Transport::tor(Arc::clone(&tor), "profile-1", TransportConfig::TOR).unwrap());
+        let onion = BaseUrl::parse("http://nightmailtestonionaddressforthetransporttestsonlyaaaaaaa.onion").unwrap();
+        let issuer = HttpIssuer::new(Arc::clone(&transport), onion.clone());
+        let _ = issuer.request("bono-a", &IssueRequest::Free { captcha_token: "t" }).await;
+        let relayer = HttpRelayer::new(transport, onion);
+        let _ = relayer.submit("tx-1").await;
+        let _ = relayer.submit("tx-2").await;
+        let t: Vec<_> = network.connections.lock().unwrap().iter().map(|c| c.2).collect();
+        assert_eq!(t.len(), 6, "each request twice: the challenge and the work");
+        assert_eq!(t[0], t[1], "the bono's circuit both times");
+        assert_eq!(t[2], t[3], "a transaction's own circuit both times");
+        assert_eq!(t[4], t[5]);
+        assert!(t[2] != t[4] && t[2] != t[0] && t[4] != t[0], "and nothing else shares them");
+        tor.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_asked_is_done_and_unpayable_work_is_busy() {
+        let ticket = r#"{"ticket":"00000000000000000000000000000000"}"#;
+        let server = TestServer::start(paying(Reply::new(202).body(ticket), false)).await;
+        let relayer = HttpRelayer::new(transport(), server.base.clone());
+        assert_eq!(relayer.submit("ab").await, Ok(Submitted::Ticket("00000000000000000000000000000000".into())));
+        let sent = server.requests();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body, sent[1].body, "the same transaction again");
+        assert!(sent[0].header("nightmail-pow").is_none());
+
+        let never = TestServer::start(paying(Reply::new(202), true)).await;
+        let busy = Submitted::Busy { retry_after_s: crate::pow::BUSY_RETRY_S };
+        assert_eq!(HttpRelayer::new(transport(), never.base.clone()).submit("ab").await, Ok(busy));
+        assert_eq!(never.requests().len(), 3, "two challenges paid, the third not");
+        let issuer = HttpIssuer::new(transport(), never.base.clone());
+        let refused = issuer.request("aa", &IssueRequest::Free { captcha_token: "t" }).await;
+        assert_eq!(refused, Err(IssuerError::Busy { retry_after_s: crate::pow::BUSY_RETRY_S }));
+        let before = never.requests().len();
+        assert!(issuer.status("aa").await.is_err(), "a 428 to a status check is just a bad answer");
+        assert_eq!(never.requests().len(), before + 1, "and no work is done for it");
     }
 }

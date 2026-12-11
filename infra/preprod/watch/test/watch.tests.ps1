@@ -36,6 +36,10 @@ $serverLog = @'
 [mail] WARN limits: global cap reached, deliver-attempts (1200 per hour)
 [mail] WARN limits: global cap reached, issuer-free-signups (30 per hour)
 [mail] WARN limits: global cap reached, some-new-cap (5 per minute)
+[mail] WARN limits: proof of work raised, deliver (level 1, effort 64)
+[mail] WARN limits: proof of work raised, relay (level 1, effort 64)
+[mail] WARN limits: proof of work raised, deliver (level 2, effort 256)
+[mail] INFO limits: proof of work lowered, deliver (level 1, effort 64)
 '@
 $f = Get-LogFindings $payerLog $serverLog
 Check 'lost fee lines' ($f.LostFee -eq 2)
@@ -47,6 +51,8 @@ Check 'snapshot failed' ($f.SnapshotFailed -eq 1)
 Check 'registry: last count wins' ($f.Registry -eq 843)
 Check 'global caps: each name once, in order' ((@($f.GlobalCaps) -join ',') -eq 'issuer-free-signups,deliver-attempts,some-new-cap')
 Check 'no global cap in empty logs' (@((Get-LogFindings '' '').GlobalCaps).Count -eq 0)
+Check 'pow raised: each route once, highest level' ((@($f.PowRaised.Keys) -join ',') -eq 'deliver,relay' -and $f.PowRaised['deliver'] -eq 2)
+Check 'no pow in empty logs' ((Get-LogFindings '' '').PowRaised.Count -eq 0)
 $f2 = Get-LogFindings '' "[mail] registry sync: chain head is block 9 with 12 address(es), 3 to sync"
 Check 'registry from startup line' ($f2.Registry -eq 12)
 Check 'empty logs' ((Get-LogFindings '' '').LostFee -eq 0 -and $null -eq (Get-LogFindings '' '').Registry)
@@ -107,6 +113,11 @@ $capKeys = @($e.Alerts | Where-Object { $_.Key -like 'global-cap-*' } | ForEach-
 Check 'one global cap alert per cap name' (($capKeys -join ',') -eq 'global-cap-issuer-free-signups,global-cap-deliver-attempts,global-cap-some-new-cap')
 $cap = $e.Alerts | Where-Object Key -eq 'global-cap-issuer-free-signups'
 Check 'global cap alert names what, in plain words' ($cap -and $cap.Text -match '\(bonos gratis\)' -and $cap.Repeat -eq 'every6h')
+$powKeys = @($e.Alerts | Where-Object { $_.Key -like 'pow-*' } | ForEach-Object Key)
+Check 'one pow alert per route' (($powKeys -join ',') -eq 'pow-deliver,pow-relay')
+$powAlert = $e.Alerts | Where-Object Key -eq 'pow-deliver'
+Check 'pow alert says what and the level' ($powAlert.Text -match '\(envíos de correo\)' -and $powAlert.Text -match 'nivel 2' -and $powAlert.Repeat -eq 'every6h')
+Check 'no pow alert without the log line' (-not (@((Get-EventAlerts $none $null @{ lostFees = 0; earlyWrong = 0; payerStartedAt = $null } $null).Alerts | ForEach-Object Key) -like 'pow-*'))
 Check 'unknown cap name shown as is' (($e.Alerts | Where-Object Key -eq 'global-cap-some-new-cap').Text -match '\(some-new-cap\)')
 Check 'no global cap alert without the log line' (-not (@((Get-EventAlerts $none $null @{ lostFees = 0; earlyWrong = 0; payerStartedAt = $null } $null).Alerts | ForEach-Object Key) -like 'global-cap*'))
 Check 'fallible count in text' (($e.Alerts | Where-Object Key -eq 'fallible').Text -match ' 2 ')

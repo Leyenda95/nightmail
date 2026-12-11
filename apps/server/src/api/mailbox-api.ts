@@ -2,6 +2,10 @@
 // Ed25519 key. No username or password, and nothing that links two addresses.
 //
 //   GET /v1/time                                  server time (Unix seconds). Unsigned.
+//   GET /v1/pow                                   the proof of work a delivery needs now: `{"pow":null}` or
+//                                                 `{"pow":{"v":1,"seed","effort","ttlS"}}` (pow.ts), a fresh seed each
+//                                                 time. Unsigned and free like /v1/time. The app asks it just before a
+//                                                 delivery, on the same Tor path; a server without it answers 404.
 //   GET /v1/box/<addrKey>/messages[?since=<n>]    ids, size buckets, dates and read marks (once set) after cursor `since`
 //   GET /v1/box/<addrKey>/messages/<id>           the encrypted envelope, as is
 //   POST /v1/box/<addrKey>/flags?read=<ids>&unread=<ids>
@@ -22,7 +26,9 @@
 //                                                 body `application/octet-stream` with Content-Length, exactly
 //                                                 one envelope (see deliver.ts). 200 `{"status":"delivered"}`;
 //                                                 400 bad_request, 404 not_found, 413 too_large,
-//                                                 429 rate_limited | busy, 503 unavailable, 507 mailbox_full.
+//                                                 428 pow_required (with a challenge: solve it and send the same
+//                                                 request with the NightMail-PoW header), 429 rate_limited | busy,
+//                                                 503 unavailable, 507 mailbox_full.
 //
 // Auth (spec in packages/test-vectors/crypto/README.md): time window, then signature, then nonce. The
 // signature covers one of the configured hosts (never the Host header), the method and the raw `req.url`, so the
@@ -54,6 +60,7 @@ import { errorKind, type Logger } from '../log.ts';
 import { MAX_DELETES, MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
+import type { PowService } from '../pow.ts';
 import { BUSY, INTERNAL_ERROR, json, NOT_FOUND, rateLimited, type Reply, send } from './reply.ts';
 
 /** API limits. The defaults are provisional. */
@@ -127,10 +134,13 @@ export type ApiDeps = {
   now?: () => number;
   /** Whether the address index is up to date (`RegistrySync.healthy`; always true by default). */
   directoryHealthy?: () => boolean;
+  /** The mail service's proof of work, for deliveries (default: off; the server's start passes the operator's). */
+  pow?: PowService;
 };
 
 export type Route =
   | { kind: 'time' }
+  | { kind: 'pow' }
   | { kind: 'list'; addrKey: string; since: number }
   | { kind: 'message'; addrKey: string; id: string }
   | { kind: 'flags'; addrKey: string; read: string[]; unread: string[] }
@@ -138,6 +148,7 @@ export type Route =
   | { kind: 'deliver'; addrKey: string };
 
 const TIME_PATH = '/v1/time';
+const POW_PATH = '/v1/pow';
 const LIST_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages(?:\?since=(0|[1-9][0-9]{0,14}))?$/;
 const MESSAGE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages\/([0-9a-f]{32})$/;
 const FLAGS_PATH =
@@ -164,10 +175,11 @@ function deleteRoute(match: RegExpExecArray): Route | undefined {
   return { kind: 'delete', addrKey: match[1]!, ids };
 }
 
-/** Route of a request from its raw target; undefined unless it is exactly one of the six. */
+/** Route of a request from its raw target; undefined unless it is exactly one of the seven. */
 export function parseRoute(url: string | undefined): Route | undefined {
   if (url === undefined) return undefined;
   if (url === TIME_PATH) return { kind: 'time' };
+  if (url === POW_PATH) return { kind: 'pow' };
   const list = LIST_PATH.exec(url);
   if (list) return { kind: 'list', addrKey: list[1]!, since: Number(list[2] ?? 0) };
   const message = MESSAGE_PATH.exec(url);
@@ -217,6 +229,7 @@ class MailboxApi {
       directory: deps.directory, store: deps.store, log: deps.log, now: this.now,
       ...(deps.deliverLimits && { limits: deps.deliverLimits }),
       ...(deps.directoryHealthy && { directoryHealthy: deps.directoryHealthy }),
+      ...(deps.pow && { pow: deps.pow }),
     });
   }
 
@@ -338,7 +351,9 @@ class MailboxApi {
     if (route.kind === 'deliver') return req.method === 'POST' ? this.deliveries.deliver(req, route.addrKey, time) : POST_ONLY;
     if (route.kind === 'flags' || route.kind === 'delete') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
     if (req.method !== 'GET') return GET_ONLY;
-    return route.kind === 'time' ? json(200, { time: Math.floor(time / 1000) }) : this.box(req, route, time);
+    if (route.kind === 'time') return json(200, { time: Math.floor(time / 1000) });
+    if (route.kind === 'pow') return json(200, { pow: this.deliveries.powChallenge(time) });
+    return this.box(req, route, time);
   }
 
   private internalError(error: unknown): Reply {

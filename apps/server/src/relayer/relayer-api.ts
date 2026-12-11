@@ -6,6 +6,8 @@
 //                                                        32 KiB otherwise)
 //   POST /v1/relay/status  {ticket}   -> 200 {state: 'queued'} | {state: 'done', outcome, ...} | 404 {error: 'not-found'}
 //     outcome: included | rejected | unknown | failed | refused | busy | expired (never sent; prove again)
+//   428 {error: 'pow_required', pow: {v, seed, effort, ttlS}}: under heavy use, solve it (pow.ts) and send the same
+//   request again with the NightMail-PoW header
 //
 // Asynchronous because the payer queue can take minutes and proxies cut at ~60 s. The ticket never goes in the
 // URL. 409 means the same intent is already in progress with other bytes. Client addresses are never read: every
@@ -14,6 +16,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { fail, json, readJsonObject, type Reply, respond } from '../issuer/http.ts';
 import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
+import { POW_HEADER, powRequiredBody } from '../pow.ts';
 import { MAX_TX_BYTES, type Relayer, type SubmitResult } from './relayer.ts';
 
 export type RelayerApiLimits = {
@@ -67,6 +70,7 @@ function submitReply(result: SubmitResult): Reply {
     case 'not-relayable': return json(422, result);
     case 'rate-limited': return retryReply(429, 'rate-limited', result.retryAfterS, result.limit);
     case 'busy': return retryReply(503, 'busy', result.retryAfterS);
+    case 'pow-required': return json(428, powRequiredBody(result.pow));
   }
 }
 
@@ -83,10 +87,10 @@ class RelayerApi {
     this.all = new GlobalCap('relayer-requests', this.limits.all, deps.log);
   }
 
-  private submit(body: Record<string, unknown>): Reply {
+  private submit(body: Record<string, unknown>, powHeader: string | string[] | undefined): Reply {
     const tx = onlyString(body, 'tx');
     if (tx === undefined) this.deps.log.info('relayer: refused, bad-request (body)');
-    return tx === undefined ? BAD_REQUEST : submitReply(this.deps.relayer.submit(tx)); // the relayer logs its refusals
+    return tx === undefined ? BAD_REQUEST : submitReply(this.deps.relayer.submit(tx, powHeader)); // the relayer logs its refusals
   }
 
   private status(body: Record<string, unknown>): Reply {
@@ -100,7 +104,7 @@ class RelayerApi {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
     if (!body.ok && kind === 'submit') this.deps.log.info(`relayer: refused, unreadable body (HTTP ${body.reply.status})`);
     if (!body.ok) return body.reply;
-    return kind === 'status' ? this.status(body.value) : this.submit(body.value);
+    return kind === 'status' ? this.status(body.value) : this.submit(body.value, req.headers[POW_HEADER]);
   }
 
   private async route(req: IncomingMessage): Promise<Reply> {

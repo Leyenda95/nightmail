@@ -10,6 +10,7 @@
 !contracts/src
 !packages/core-ts/package.json
 !packages/core-ts/src
+!packages/core-ts/wasm
 !packages/midnight/package.json
 !packages/midnight/src
 !tools/demo-mailer/package.json

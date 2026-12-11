@@ -37,6 +37,16 @@ export class RateLimiter {
     return window && now - window.start < this.windowMs ? window.count : 0;
   }
 
+  /** Events counted for the key in its current window (0 if it has none). */
+  used(key: string, now: number): number {
+    return this.count(key, now);
+  }
+
+  /** The most events per key and window. */
+  get max(): number {
+    return this.limit;
+  }
+
   /** Whether the key still has room for an event of that `cost` (1 by default). Does not count anything. */
   allows(key: string, now: number, cost = 1): boolean {
     return this.count(key, now) + cost <= this.limit;
@@ -181,5 +191,10 @@ export class GlobalCap {
   /** Milliseconds until the current window ends (0 if there is none). */
   resetIn(now: number): number {
     return this.limiter.resetIn('all', now);
+  }
+
+  /** How full the current window is, from 0 (empty or no window) to 1 (full). The proof of work watches it. */
+  fill(now: number): number {
+    return this.limiter.used('all', now) / this.limiter.max;
   }
 }

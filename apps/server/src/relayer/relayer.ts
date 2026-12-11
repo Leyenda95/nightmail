@@ -9,12 +9,16 @@
 // the accepted quota but counts in a cap of its own, past which the relayer is busy for the rest of the hour.
 // Test-token mints (the faucet) have their own cap inside the accepted one, so the faucet cannot use the whole hour
 // of plain relays (the payer also caps their DUST per hour). Validating proofs here is required before opening the
-// service to the public; proof of work on these routes comes only under attack.
+// service to the public. Proof of work (pow.ts) comes only under heavy use: the `relay` gate is checked before the
+// attempt is counted and watches the attempts, accepted and rejected caps; the `relay-mint` gate, after
+// deserializing (only then is a mint known), watches the mint cap, so abusing the faucet does not make creating
+// addresses or buying harder. A request that needs work gets `pow-required` with a challenge (HTTP 428).
 //
 // Privacy: IPs, tickets and included transaction hashes are never logged.
 import { createHash, randomBytes } from 'node:crypto';
 import { GlobalCap } from '../limits.ts';
 import { errorKind, type Logger, silentLogger } from '../log.ts';
+import { POW_OFF, type PowChallenge, type PowGate, type PowProof, PowService } from '../pow.ts';
 import { offerKindOf, onlyCall, type TxStage } from '../chain/relayable.ts';
 import { checkRelayable, intentTtlMs, MAX_PURCHASE_TX_BYTES, type RelayContracts, type RelayRefusal } from './validate.ts';
 
@@ -47,6 +51,8 @@ export type RelayerDeps = {
   log?: Logger;
   /** Called each time a forward ends `included` (registry/settling.ts: the index may not hold its address yet). */
   onIncluded?: () => void;
+  /** The relayer's proof of work (default: off; the server's start passes the operator's). */
+  pow?: PowService;
 };
 
 export type SubmitResult =
@@ -54,6 +60,8 @@ export type SubmitResult =
   | { error: 'bad-request' | 'invalid-tx' | 'duplicate' }
   | { error: 'not-relayable'; reason: RelayRefusal }
   | { error: 'busy'; retryAfterS: number }
+  /** Solve the challenge and send the same transaction again with the NightMail-PoW header. */
+  | { error: 'pow-required'; pow: PowChallenge }
   /** `limit: 'mint'`: only the test-token mint cap (other submissions are still accepted); absent for the other caps. */
   | { error: 'rate-limited'; retryAfterS: number; limit?: 'mint' };
 
@@ -181,6 +189,9 @@ export class Relayer {
   private readonly rejected: GlobalCap;
   /** Accepted test-token mints. */
   private readonly mints: GlobalCap;
+  private readonly pow: PowService;
+  private readonly relayGate: PowGate;
+  private readonly mintGate: PowGate;
   private readonly tickets = new Map<string, Entry>();
   private readonly holds = new Map<string, Hold>();
   /** Transaction identifier -> hash of the held bytes that carry it. */
@@ -201,6 +212,22 @@ export class Relayer {
     this.attempts = perHour('relayer-attempts', limits.attemptsPerHour);
     this.rejected = perHour('relayer-rejected', limits.rejectedPerHour);
     this.mints = perHour('relayer-mints', limits.mintsPerHour);
+    this.pow = deps.pow ?? new PowService('relayer', POW_OFF, this.log);
+    this.relayGate = this.pow.gate('relay', [this.attempts, this.global, this.rejected]);
+    this.mintGate = this.pow.gate('relay-mint', [this.mints]);
+  }
+
+  /** The gate's answer as a refusal (428 or busy), or undefined to go on (the proof, if needed, spent). */
+  private work(gate: PowGate, proof: PowProof | null, time: number): Refused | undefined {
+    const admission = gate.admit(proof, time);
+    if (admission === 'ok') return undefined;
+    return admission === 'required' ? { error: 'pow-required', pow: gate.challenge(time) } : BUSY;
+  }
+
+  /** A cap refused a request that brought its work: that cap's gate may go up. */
+  private paidRefused(refused: Refused, proof: PowProof | null, time: number): Refused {
+    if (proof?.spent) (refused.error === 'rate-limited' && refused.limit === 'mint' ? this.mintGate : this.relayGate).paidRefused(time);
+    return refused;
   }
 
   /**
@@ -262,25 +289,37 @@ export class Relayer {
     return { error: 'rate-limited', retryAfterS: seconds(this.mints.resetIn(time)), limit: 'mint' };
   }
 
-  submit(txHex: string): SubmitResult {
-    const result = this.decide(txHex);
+  /** `powHeader`: the request's NightMail-PoW header, if any. */
+  submit(txHex: string, powHeader?: string | string[]): SubmitResult {
+    const result = this.decide(txHex, powHeader);
     if ('error' in result) this.log.info(`relayer: refused, ${refusalText(result)}`); // never the client or the ticket
     return result;
   }
 
-  private decide(txHex: string): SubmitResult {
+  private decide(txHex: string, powHeader: string | string[] | undefined): SubmitResult {
     const time = this.now();
     this.purge(time);
     if (!wellFormedHex(txHex)) return { error: 'bad-request' };
     const bytes = Buffer.from(txHex, 'hex');
     const hash = createHash('sha256').update(bytes).digest('hex');
     const known = this.existing(hash);
-    if (known !== undefined) return { ticket: known };
-    const inspected = this.unavailable(time) ?? this.overAttempts(time) ?? this.inspect(bytes, time);
+    if (known !== undefined) return { ticket: known }; // the same bytes again: no work
+    const unavailable = this.unavailable(time);
+    if (unavailable) return unavailable;
+    const proof = this.pow.check(powHeader, time);
+    const work = this.work(this.relayGate, proof, time);
+    if (work) return work;
+    const over = this.overAttempts(time);
+    if (over) return this.paidRefused(over, proof, time);
+    const inspected = this.inspect(bytes, time);
     if ('error' in inspected) return inspected;
+    if (inspected.mint) {
+      const mintWork = this.work(this.mintGate, proof, time);
+      if (mintWork) return mintWork;
+    }
     if (inspected.ids.some((id) => this.heldIds.has(id))) return { error: 'duplicate' };
     const refused = this.overQuota(time, inspected.mint);
-    if (refused) return refused;
+    if (refused) return this.paidRefused(refused, proof, time);
     return this.accept({ ticket: randomBytes(16).toString('hex'), hash, txHex, acceptedAt: time, ...inspected });
   }
 

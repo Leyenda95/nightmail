@@ -10,6 +10,7 @@ import { createReceiptSigner, receiptMessage, SPKI_PREFIX } from '../src/issuer/
 import { IssuerStore } from '../src/issuer/store.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 import { capturingLogger } from './smtp-helpers.ts';
+import { cheapPow, powHeader } from './pow-helpers.ts';
 
 const ID = '1a'.repeat(32);
 const CONTRACT = 'c0'.repeat(32);
@@ -318,4 +319,44 @@ test('the old test NIGHT faucet route is gone: 404 for every method', async (t) 
     const r = await call(s.port, method, '/v1/faucet/night', method === 'POST' ? { address: `mn_addr_undeployed1${'q'.repeat(58)}` } : undefined);
     assert.deepEqual([r.status, r.body], [404, { error: 'not_found' }], method);
   }
+});
+
+// Proof of work: a gate per plan, checked after "known id" and before the pending check, CAPTCHA and caps.
+const powIssuer = (minLevel: number) => cheapPow('issuer', { minLevel, maxLevel: 4 }, capturingLogger([]));
+const PoW = 'NightMail-PoW';
+
+test('pow: with work asked, a sign-up gets 428 with a challenge and passes with the header; a known id needs none', async (t) => {
+  const s = await start(t, { pow: powIssuer(2) });
+  const asked = await call(s.port, 'POST', '/v1/bono/free', free());
+  assert.equal(asked.status, 428);
+  assert.equal(asked.body.error, 'pow_required');
+  assert.equal(asked.body.pow.effort, 2);
+  assert.equal(asked.body.pow.ttlS, 600);
+  assert.deepEqual(s.checks.captcha.seen, [], 'no CAPTCHA checked before the work');
+  const header = powHeader(asked.body.pow);
+  const done = await call(s.port, 'POST', '/v1/bono/free', free(), { [PoW]: header });
+  assert.equal(done.status, 200);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free())).status, 200, 'the same id again: its receipt, no work');
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(ids(2)[1]), { [PoW]: header })).status, 428, 'a used header');
+  assert.equal((await status(s.port)).status, 200, 'status never asks for work');
+});
+
+test('pow: the plans have their own gates; a full plan cap turns only its plan on', async (t) => {
+  const s = await start(t, { pow: powIssuer(0), limits: { free: { limit: 2, windowMs: 3_600_000 } } });
+  const [a, b, c] = ids(3);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a))).status, 200);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(b))).status, 428, 'free cap at 50 %');
+  assert.equal((await call(s.port, 'POST', '/v1/bono/fiat', fiat(c))).status, 200, 'paid is not affected');
+});
+
+test('pow: a full pending queue gives the work back, so the same header works later', async (t) => {
+  let pending = 1000;
+  const s = await start(t, { pow: powIssuer(1), limits: { maxPending: 5 } });
+  const real = s.issuer.pendingCount.bind(s.issuer);
+  s.issuer.pendingCount = () => pending;
+  const header = powHeader((await call(s.port, 'POST', '/v1/bono/free', free())).body.pow);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(), { [PoW]: header })).status, 503);
+  pending = 0;
+  s.issuer.pendingCount = real;
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(), { [PoW]: header })).status, 200);
 });

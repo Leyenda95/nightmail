@@ -10,6 +10,7 @@ import { IssuerStore } from '../src/issuer/store.ts';
 import { openDatabase } from '../src/storage/db.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 import { tempDir } from './temp-dir.ts';
+import { POW_OFF } from '../src/pow.ts';
 
 const ID = '1a'.repeat(32);
 const CONTRACT = 'c0'.repeat(32);
@@ -107,7 +108,7 @@ test('startIssuer: no warning about proxies or client addresses, wherever it lis
 });
 
 test('startIssuer: the free and paid caps come from the config and are shared by every client', async (t) => {
-  const issuer = await startIssuer(options(tempDir(t), [], { config: { ...CONFIG, freePerHour: 1, paidPerHour: 1 } }));
+  const issuer = await startIssuer(options(tempDir(t), [], { config: { ...CONFIG, freePerHour: 1, paidPerHour: 1 }, powLevels: POW_OFF }));
   t.after(() => issuer.close());
   const signup = (id: string, xff: string) => post(issuer.port, '/v1/bono/free', { id, captchaToken: 'cap' }, { 'X-Forwarded-For': xff });
   assert.equal((await signup('01'.repeat(32), '203.0.113.1')).status, 200);
@@ -117,7 +118,7 @@ test('startIssuer: the free and paid caps come from the config and are shared by
 });
 
 test('startIssuer: the global and pending limits come from the configuration', async (t) => {
-  const issuer = await startIssuer(options(tempDir(t), [], { config: { ...CONFIG, globalPerHour: 1 } }));
+  const issuer = await startIssuer(options(tempDir(t), [], { config: { ...CONFIG, globalPerHour: 1 }, powLevels: POW_OFF }));
   t.after(() => issuer.close());
   assert.equal((await post(issuer.port, '/v1/bono/free', { id: '01'.repeat(32), captchaToken: 'cap' })).status, 200);
   assert.equal((await post(issuer.port, '/v1/bono/fiat', { id: '02'.repeat(32), cardToken: 'card', period: 'annual' })).status, 429);

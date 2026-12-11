@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_RELAYER_LIMITS, MAX_TX_BYTES, Relayer, refusalText, type RelayerDeps } from '../src/relayer/relayer.ts';
 import { capturingLogger } from './smtp-helpers.ts';
+import { cheapPow, powHeader } from './pow-helpers.ts';
 
 const REGISTRY = 'ab'.repeat(32);
 const HOUR = 3_600_000;
@@ -543,8 +544,8 @@ test('relayer: global hourly rejection cap → busy for everyone, without deseri
   assert.ok('ticket' in relayer.submit(tx(3)));
 });
 
-test('relayer: submit takes only the transaction: no client key exists to keep', () => {
-  assert.equal(Relayer.prototype.submit.length, 1);
+test('relayer: submit takes only the transaction and the proof-of-work header: no client key exists to keep', () => {
+  assert.equal(Relayer.prototype.submit.length, 2);
 });
 
 test('relayer: with more than maxInFlight*4 waiting → busy 60 s, without spending quota', async () => {
@@ -730,4 +731,59 @@ test('relayer: onIncluded is told of each included forward before its ticket say
   ticket = ticketOf(relayer.submit(tx(3)));
   await flush();
   assert.equal(included, 2);
+});
+
+// Proof of work: the `relay` gate before counting the attempt, the `relay-mint` gate once a mint is known.
+type Challenge = Parameters<typeof powHeader>[0];
+/** The challenge of a pow-required refusal; fails on anything else. */
+function askedFor(result: unknown): Challenge {
+  assert.ok(typeof result === 'object' && result !== null && (result as { error?: unknown }).error === 'pow-required',
+    `expected pow-required: ${JSON.stringify(result)}`);
+  return (result as { pow: Challenge }).pow;
+}
+const powSetup = (minLevel: number, over: Over = {}) =>
+  setup({ pow: cheapPow('relayer', { minLevel, maxLevel: 4 }, capturingLogger([])), ...over });
+
+test('relayer pow: off asks nothing; on, a challenge first, then the same transaction with the header is accepted', () => {
+  assert.ok('ticket' in powSetup(0).relayer.submit(tx(1)), 'level 0: nothing asked');
+
+  const { relayer, parsed, logs } = powSetup(2);
+  const challenge = askedFor(relayer.submit(tx(2)));
+  assert.equal(challenge.effort, 2);
+  assert.deepEqual(parsed, [], 'nothing deserialized before the work');
+  assert.ok(logs.includes('info relayer: refused, pow-required'));
+  const header = powHeader(challenge);
+  ticketOf(relayer.submit(tx(2), header));
+  askedFor(relayer.submit(tx(3), header)); // a used header pays for nothing else
+});
+
+test('relayer pow: too little work or garbage gets a new challenge and counts no attempt', () => {
+  const { relayer } = powSetup(3, { limits: { attemptsPerHour: 1 } });
+  const challenge = askedFor(relayer.submit(tx(1)));
+  askedFor(relayer.submit(tx(1), powHeader(challenge, 1)));
+  askedFor(relayer.submit(tx(1), 'v1.garbage'));
+  ticketOf(relayer.submit(tx(1), powHeader(challenge))); // the one attempt of the hour is still there
+});
+
+test('relayer pow: the same bytes again get their ticket without work', () => {
+  const { relayer } = powSetup(2);
+  const ticket = ticketOf(relayer.submit(tx(1), powHeader(askedFor(relayer.submit(tx(1))))));
+  assert.deepEqual(relayer.submit(tx(1)), { ticket });
+});
+
+test('relayer pow: a mint needs the mint gate\'s effort; plain relays only the relay gate\'s', () => {
+  const pow = cheapPow('relayer', { minLevel: 0, maxLevel: 4 }, capturingLogger([]));
+  const { relayer, clock } = mintSetup({ pow, limits: { mintsPerHour: 2 } });
+  ticketOf(relayer.submit(mint(1))); // nothing asked yet
+  // 1 of 2 mints: 50 %, so the relay-mint gate turns on (level 1); plain relays still ask nothing.
+  const challenge = askedFor(relayer.submit(mint(2)));
+  assert.equal(challenge.effort, 1);
+  ticketOf(relayer.submit(tx(5)));
+  ticketOf(relayer.submit(mint(2), powHeader(challenge)));
+  // The mint cap is full now: a paid mint refused by it raises the mint gate (5 min after it turned on).
+  clock.now += 5 * MIN;
+  const refused = relayer.submit(mint(3), powHeader(askedFor(relayer.submit(mint(3)))));
+  assert.ok('error' in refused && refused.error === 'rate-limited' && refused.limit === 'mint', JSON.stringify(refused));
+  assert.equal(askedFor(relayer.submit(mint(4))).effort, 2, 'raised to level 2');
+  ticketOf(relayer.submit(tx(6))); // plain relays still ask nothing
 });

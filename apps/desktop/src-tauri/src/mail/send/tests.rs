@@ -101,6 +101,10 @@ fn delivered() -> Reply {
 }
 
 fn answer(script: &Mutex<Script>, store: &LocalStore, request: &Request) -> Reply {
+    // Before each delivery the client asks whether work is needed: not here (`mail::client` tests the work).
+    if request.target == "/v1/pow" {
+        return Reply::new(200).body(r#"{"pow":null}"#);
+    }
     if request.target != "/v1/time" {
         let delay = script.lock().unwrap().delay;
         std::thread::sleep(delay);
@@ -193,11 +197,12 @@ async fn sends_a_signed_sealed_mail_dated_by_the_server_and_marks_it_sent_after_
 
     assert_eq!(f.state(id), SentState::Sent);
     let requests = f.server.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert_eq!((requests[0].method.as_str(), requests[0].target.as_str()), ("GET", "/v1/time"));
-    assert_eq!(requests[1].target, format!("/v1/box/{}/deliver", hex::encode(f.ctx.bob.addr_key)));
-    assert_eq!(f.server.connection_count(), 2, "one connection per request");
-    let delivery = &requests[1];
+    assert_eq!((requests[1].method.as_str(), requests[1].target.as_str()), ("GET", "/v1/pow"), "is work needed?");
+    assert_eq!(requests[2].target, format!("/v1/box/{}/deliver", hex::encode(f.ctx.bob.addr_key)));
+    assert_eq!(f.server.connection_count(), 3, "one connection per request");
+    let delivery = &requests[2];
     assert_eq!(delivery.header("content-type"), Some("application/octet-stream"));
     assert_eq!(delivery.header("content-length"), Some(delivery.body.len().to_string().as_str()));
 

@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { loadPowLevels, type PowLevels } from './pow.ts';
 
 export const NETWORKS = ['undeployed', 'preprod'] as const;
 export type NetworkName = (typeof NETWORKS)[number];
@@ -135,6 +136,8 @@ export type MailServerConfig = {
   /** Mail server database, one per contract (see registry/store.ts). */
   databaseFile: string;
   debug: boolean;
+  /** Proof-of-work levels of the three services (NIGHTMAIL_POW_MIN_LEVEL, NIGHTMAIL_POW_MAX_LEVEL; pow.ts). */
+  powLevels: PowLevels;
 };
 
 export const DEFAULT_MAIL_DOMAIN = 'nightmail.local';
@@ -224,7 +227,8 @@ export function readOnionHostname(file: string): string {
  * NIGHTMAIL_SMTP_PORT, NIGHTMAIL_API_PORT, NIGHTMAIL_API_URL (public API URL when it is not
  * `http://127.0.0.1:<port>`), NIGHTMAIL_API_ONION_HOSTNAME_FILE (tor's `hostname` file of the API's onion service:
  * requests signed for that address are accepted too), NIGHTMAIL_LISTEN_HOST
- * (127.0.0.1 or 0.0.0.0, the latter only inside a container) and NIGHTMAIL_DEBUG=1.
+ * (127.0.0.1 or 0.0.0.0, the latter only inside a container), NIGHTMAIL_DEBUG=1 and the proof-of-work levels
+ * NIGHTMAIL_POW_MIN_LEVEL and NIGHTMAIL_POW_MAX_LEVEL (pow.ts loadPowLevels).
  */
 export function loadMailServerConfig(
   config: Pick<ServerConfig, 'network' | 'dataDir'>,
@@ -247,5 +251,6 @@ export function loadMailServerConfig(
     // Next to the operator data but in its own folder: the mail server never touches the wallet.
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', config.network, `${registryAddress}.sqlite`),
     debug: env['NIGHTMAIL_DEBUG'] === '1',
+    powLevels: loadPowLevels(env),
   };
 }

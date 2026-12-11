@@ -38,6 +38,7 @@ mod network;
 // `faucet` and a few read paths are not wired to the UI yet.
 #[allow(dead_code)]
 mod orchestrator;
+mod pow;
 mod protocol;
 mod recovery;
 mod redact;
@@ -389,6 +390,11 @@ pub fn run() {
             app.manage(AppState::new(profile, show_accounts));
             // Needs `AppState` (the open profile's network).
             forward_tor_states(app.handle(), &tor);
+            // A proof of work that takes long is told to the UI (it belongs to the app, like Tor: one solve at a time).
+            let pow_handle = app.handle().clone();
+            pow::on_slow_solve(move |solving| {
+                let _ = pow_handle.emit(EVENT, AppEvent::Pow { solving });
+            });
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 minimized::install(&window);

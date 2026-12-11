@@ -390,6 +390,7 @@ To remove both tasks: `Unregister-ScheduledTask -TaskName 'NightMail vigilancia'
 | El servidor ha rechazado N peticiones por estar ocupado | log line `relayer: refused, busy` | Users saw "try later": watch it |
 | El pagador ha llegado a su límite de gasto por hora | log line `hourly DUST cap reached` | Heavy use or abuse |
 | El servidor ha llegado a un tope compartido por todos | log line `limits: global cap reached` (section "Limits") | Heavy use or abuse: everyone is refused for a while |
+| El servidor está muy cargado (...) y pide a las apps un trabajo de cálculo | log line `limits: proof of work raised, <route>` (section "Limits", "Proof of work") | Heavy use or abuse: users wait a few seconds more; it lowers itself |
 | El pagador ha pagado N operaciones que no se aplicaron | the payer's lost-fee count went up, or log line `lost fee:` | Should never happen: keep the payer log |
 | El pagador dio por hechos N envíos que al final no se confirmaron | log line `ANSWERED AS INCLUDED BUT` or its count | Keep the payer log |
 | El servidor ha rechazado N operaciones ... (fallible-transcript) | log line `relayer: refused, not-relayable (fallible-transcript)`, every time | Note the time, to look at it |
@@ -540,3 +541,26 @@ Per mailbox, unchanged: 120 signed requests a minute, 120 messages and 40 MiB re
 Older `.env` files may still have `NIGHTMAIL_RELAYER_*_PER_IP_PER_HOUR` lines: they are no longer used (the server
 does not even receive them) and can be deleted. When every upload slot of a size is taken the app gets "busy" and the
 log gets `limits: global cap reached, deliver-slots` too.
+
+### Proof of work
+
+Before a shared cap runs out, the servers ask the apps to solve a small puzzle (Equi-X, the one Tor's onion services
+use) before serving them. Someone flooding the server has to solve one per request; a tester sending a few messages
+barely notices. It works on its own, per route (mail sent, free plans, paid plans, relayer operations, test-token
+requests):
+
+- It turns on (level 1) when a route's shared cap passes half of its hour.
+- It goes up one level, at most every 5 minutes, when a cap refuses a request that had solved its puzzle (the flood
+  is paying), and down one level per calm hour, never outside `NIGHTMAIL_POW_MIN_LEVEL` and `NIGHTMAIL_POW_MAX_LEVEL`
+  (`.env`, defaults 0 and 4; levels 0 to 6).
+- Raising it writes `limits: proof of work raised, <route> (level N, effort E)` to the server log and the watch shows
+  an alert (W3); lowering it writes `... lowered ...` and `... off ...` (no alert).
+
+| Level | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| Effort (solutions tried, on average) | none | 64 | 256 | 1,024 | 4,096 | 16,384 | 65,536 |
+
+Each puzzle can be used once and for 10 minutes; the server keeps at most 200,000 used ones per service, and past
+that refuses as "busy" (`limits: global cap reached, pow-<service>-seeds`). It does not protect the per-mailbox
+limits (they only hurt their own mailbox) nor stop someone with many computers: it makes a flood cost CPU time. The
+app does at most effort 65,536, two puzzles and 8 minutes per operation; past that it treats the server as busy.

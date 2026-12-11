@@ -9,6 +9,7 @@ import { errorKind, type Logger } from './log.ts';
 import { payerClient, payerSocketPath } from './payer/client.ts';
 import type { RelayerDeps } from './relayer/relayer.ts';
 import { loadRelayerConfig, type RelayerConfig, startRelayer } from './relayer/start.ts';
+import { loadPowLevels, type PowLevels } from './pow.ts';
 
 type Reply = { status: number; body: unknown };
 /** The subset of the payer client (payer/client.ts) used here. */
@@ -23,14 +24,14 @@ export type PrepareOptions = {
   /** Registry address (32-byte hex). */
   registry: string;
   log: Logger;
-  /** Source of the configs (NIGHTMAIL_ISSUER_*, NIGHTMAIL_RELAYER_*). */
+  /** Source of the configs (NIGHTMAIL_ISSUER_*, NIGHTMAIL_RELAYER_*, NIGHTMAIL_POW_*). */
   env: Record<string, string | undefined>;
   /** Tests only: a different payer and timeout. */
   payer?: OperatorPayer;
   timeoutMs?: number;
 };
 
-export type OperatorSetup = { payer: OperatorPayer; issuerConfig: IssuerConfig; relayerConfig: RelayerConfig };
+export type OperatorSetup = { payer: OperatorPayer; issuerConfig: IssuerConfig; relayerConfig: RelayerConfig; powLevels?: PowLevels };
 
 export type StartOptions = {
   dataDir: string;
@@ -90,22 +91,24 @@ export async function prepareOperatorServices(options: PrepareOptions): Promise<
   const { dataDir, registry, log, env } = options;
   const issuerConfig = loadIssuerConfig(env);
   const relayerConfig = loadRelayerConfig(env);
+  const powLevels = loadPowLevels(env);
   const payer = options.payer ?? payerClient(payerSocketPath(dataDir));
   log.info('payer: checking its registry contract');
   await checkPayerContract(payer, registry, log, options.timeoutMs ?? PAYER_CHECK_TIMEOUT_MS);
-  return { payer, issuerConfig, relayerConfig };
+  return { payer, issuerConfig, relayerConfig, powLevels };
 }
 
 /** Step 2: starts the issuer and the relayer. If one cannot listen, closes the other and throws. */
 export async function startOperatorServices(options: StartOptions): Promise<RunningOperatorServices> {
   const { dataDir, registry, token, log, setup: { payer, issuerConfig, relayerConfig } } = options;
   const host = options.host === undefined ? {} : { host: options.host };
+  const pow = options.setup.powLevels === undefined ? {} : { powLevels: options.setup.powLevels };
   const issuer = await startIssuer({
-    dataDir, contract: registry, payer: adaptPayer(payer, log), log, config: issuerConfig, ...host,
+    dataDir, contract: registry, payer: adaptPayer(payer, log), log, config: issuerConfig, ...host, ...pow,
   });
   try {
     const relayer = await startRelayer({
-      dataDir, payer, registry, token: token ?? null, log, config: relayerConfig, ...host,
+      dataDir, payer, registry, token: token ?? null, log, config: relayerConfig, ...host, ...pow,
       ...(options.onRelayIncluded && { onIncluded: options.onRelayIncluded }),
     });
     return {

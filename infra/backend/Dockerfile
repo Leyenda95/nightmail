@@ -71,6 +71,8 @@ FROM ${NODE_IMAGE}
 WORKDIR /app
 COPY --from=deps /app ./
 COPY packages/core-ts/src packages/core-ts/src
+# Equi-X for the proof of work (built and checked by packages/pow-wasm/build.sh; its SHA-256 is pinned in a test).
+COPY packages/core-ts/wasm packages/core-ts/wasm
 COPY packages/midnight/src packages/midnight/src
 COPY apps/server/src apps/server/src
 COPY --from=contracts /app/contracts/managed contracts/managed

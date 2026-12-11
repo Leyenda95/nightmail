@@ -37,3 +37,8 @@ export {
   NONCE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, canonicalHost, encodeAuthHeaders, parseAuthHeaders,
 } from './transport.ts';
 export type { IncomingHeaders, RequestCredentials } from './transport.ts';
+export {
+  MAX_POW_EFFORT, POW_CHALLENGE_LENGTH, POW_DOMAIN, POW_NONCE_LENGTH, POW_SEED_LENGTH, POW_SOLUTION_LENGTH, POW_VERSION,
+  equixSolve, equixVerify, meetsEffort, powChallenge, solvePow, verifyPow,
+} from './pow.ts';
+export type { PowSolution } from './pow.ts';

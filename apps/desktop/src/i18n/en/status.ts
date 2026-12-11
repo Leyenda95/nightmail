@@ -219,6 +219,12 @@ export default {
       'a local network, start it.',
   },
 
+  pow: {
+    solving:
+      'The server is very busy and asks for a calculation before serving. Your computer is doing it, which may take a ' +
+      "little while. You don't need to do anything.",
+  },
+
   // tor.ts
   tor: {
     title: 'Tor',

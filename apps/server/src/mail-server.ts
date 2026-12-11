@@ -14,6 +14,7 @@ import { canonicalHost, MemoryNonceStore } from '@nightmail/core-ts';
 import { fetchRegistry, type RegistryAt } from '@nightmail/midnight';
 import type { DeliverLimits } from './api/deliver.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
+import { loadPowLevels, type PowLevels, PowService } from './pow.ts';
 import { errorKind, type Logger } from './log.ts';
 import { OnionHost } from './onion-host.ts';
 import { MailboxStore } from './mailbox/store.ts';
@@ -64,6 +65,10 @@ export type MailServerOptions = {
   apiLimits?: Partial<ApiLimits>;
   /** Limits of the anonymous delivery route of the API. */
   deliverLimits?: Partial<DeliverLimits>;
+  /** The operator's proof-of-work levels (NIGHTMAIL_POW_*; default 0 and 4). */
+  powLevels?: PowLevels;
+  /** Tests only: a proof-of-work service of their own (cheap efforts), instead of one from `powLevels`. */
+  pow?: PowService;
   quotaBytes?: number;
   /** Retries of the registry sync (retry.ts). */
   syncBackoff?: RetryPolicy;
@@ -191,6 +196,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       // In memory: it records its start time, so the API rejects requests that could predate it (replays).
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),
+      pow: options.pow ?? new PowService('mail', options.powLevels ?? loadPowLevels({}), log),
     });
     servers.push(smtp, { close: (done) => { api.closeAllConnections(); api.close(done); } });
     await listen(smtp, options.smtpPort, options.listenHost);

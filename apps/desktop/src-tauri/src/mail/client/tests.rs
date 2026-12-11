@@ -320,3 +320,100 @@ async fn deletes_go_signed_as_a_post_and_bad_ones_never_reach_the_network() {
     fake.set(|s| s.no_deletes = true);
     assert_eq!(client.delete(&mut session, &ids[1..2]).await, Err(MailError::NotFound), "a server without deletes");
 }
+
+// --- Proof of work on delivery ---
+
+mod pow {
+    use super::*;
+    use crate::pow::header_pays;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SEED: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+    fn challenge(effort: u32) -> String {
+        serde_json::json!({ "v": 1, "seed": SEED, "effort": effort, "ttlS": 600 }).to_string()
+    }
+
+    fn required(effort: u32) -> Reply {
+        Reply::new(428).body(format!(r#"{{"error":"pow_required","pow":{}}}"#, challenge(effort)))
+    }
+
+    /// A server whose `GET /v1/pow` answers `query` and whose delivery takes only a header that pays `effort`
+    /// (none needed at 0); every delivery answers 428 the first `refuse` times whatever it brings.
+    fn handler(query: Reply, effort: u32, refuse: usize) -> impl Fn(&crate::mail::test_server::Request) -> Reply {
+        let seen = AtomicUsize::new(0);
+        move |r| {
+            if r.target == POW_PATH {
+                return query.clone();
+            }
+            if seen.fetch_add(1, Ordering::SeqCst) < refuse {
+                return required(effort.max(1));
+            }
+            let paid = effort == 0 || r.header("nightmail-pow").is_some_and(|h| header_pays(h, SEED, effort));
+            if paid { Reply::new(200).body(r#"{"status":"delivered"}"#) } else { required(effort) }
+        }
+    }
+
+    fn deliveries(server: &TestServer) -> Vec<crate::mail::test_server::Request> {
+        server.requests().into_iter().filter(|r| r.target != POW_PATH).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_asked_one_query_then_the_delivery_without_a_header() {
+        let server = TestServer::start(handler(Reply::new(200).body(r#"{"pow":null}"#), 0, 0)).await;
+        let answer = client_for(&server).deliver(&[1; 32], vec![7; 10]).await.unwrap();
+        assert_eq!(answer.status, 200);
+        let requests = server.requests();
+        assert_eq!(requests.iter().map(|r| (r.method.as_str(), r.target == POW_PATH)).collect::<Vec<_>>(), [
+            ("GET", true),
+            ("POST", false)
+        ]);
+        assert_eq!(requests[1].header("nightmail-pow"), None);
+        assert_eq!(requests[0].header("nightmail-pow"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_server_without_the_query_is_delivered_to_as_before() {
+        let server = TestServer::start(handler(Reply::new(404).body(r#"{"error":"not_found"}"#), 0, 0)).await;
+        assert_eq!(client_for(&server).deliver(&[1; 32], vec![7; 10]).await.unwrap().status, 200);
+        assert_eq!(deliveries(&server).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_asked_by_the_query_is_done_before_sending_once() {
+        let server = TestServer::start(handler(Reply::new(200).body(format!(r#"{{"pow":{}}}"#, challenge(4))), 4, 0)).await;
+        assert_eq!(client_for(&server).deliver(&[1; 32], vec![7; 10]).await.unwrap().status, 200);
+        let sent = deliveries(&server);
+        assert_eq!(sent.len(), 1, "no 428 needed");
+        assert!(header_pays(sent[0].header("nightmail-pow").unwrap(), SEED, 4));
+        assert_eq!(sent[0].body, vec![7; 10]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_428_all_the_same_is_paid_and_the_same_envelope_sent_again() {
+        let server = TestServer::start(handler(Reply::new(200).body(r#"{"pow":null}"#), 2, 1)).await;
+        assert_eq!(client_for(&server).deliver(&[1; 32], vec![9; 20]).await.unwrap().status, 200);
+        let sent = deliveries(&server);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].header("nightmail-pow"), None);
+        assert!(header_pays(sent[1].header("nightmail-pow").unwrap(), SEED, 2));
+        assert_eq!(sent[0].body, sent[1].body);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn more_challenges_than_the_budget_or_too_much_work_is_busy_for_later() {
+        // Every delivery gets a 428: two are paid, the third is not.
+        let server = TestServer::start(handler(Reply::new(200).body(r#"{"pow":null}"#), 1, usize::MAX)).await;
+        let answer = client_for(&server).deliver(&[1; 32], vec![7; 10]).await.unwrap();
+        assert_eq!((answer.status, answer.retry_after), (429, Some(crate::pow::BUSY_RETRY_S)));
+        assert_eq!(deliveries(&server).len(), 3);
+        let state = crate::mail::send::outcome(Ok(answer)).0;
+        assert_eq!(state, crate::store::SentState::Failed(crate::store::SendFailure::RateLimited));
+
+        let too_much = format!(r#"{{"pow":{}}}"#, challenge(crate::pow::MAX_EFFORT + 1));
+        let server = TestServer::start(handler(Reply::new(200).body(too_much), 0, 0)).await;
+        let answer = client_for(&server).deliver(&[1; 32], vec![7; 10]).await.unwrap();
+        assert_eq!((answer.status, answer.retry_after), (429, Some(crate::pow::BUSY_RETRY_S)), "more than the app does");
+        assert!(deliveries(&server).is_empty(), "nothing sent");
+    }
+}

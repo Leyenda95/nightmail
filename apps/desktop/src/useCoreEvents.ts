@@ -42,6 +42,9 @@ export interface CoreState {
   /** Where Tor is, for the open profile: read on mounting (`api.torStatus`, also after switching profile) and then
    *  from each `tor` event (`null`: not known yet). Shown by `TorNotice` and the status panel (`tor.ts`). */
   tor: TorView | null;
+  /** A server asked for proof of work and this computer has been solving it for over 2 s: the notice says the server
+   *  is very busy and the computer is working (`pow` events; the core tells the end too). */
+  powSolving: boolean;
 }
 
 export interface CoreEvents extends CoreState {
@@ -72,6 +75,7 @@ export const INITIAL: CoreState = {
   exitAsk: null,
   mailArrived: 0,
   tor: null,
+  powSolving: false,
 };
 
 const step = (state: CoreState, s: PassStep): CoreState => ({ ...state, resumePass: nextPass(state.resumePass, s) });
@@ -107,6 +111,8 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
       return { ...state, syncTick: state.syncTick + 1 };
     case 'tor':
       return { ...state, tor: ev.tor };
+    case 'pow':
+      return { ...state, powSolving: ev.solving };
   }
 }
 

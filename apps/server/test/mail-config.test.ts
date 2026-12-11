@@ -32,6 +32,7 @@ test('defaults: nightmail.local, SMTP 2525 and API 8787 on 127.0.0.1, one databa
     apiBaseUrl: 'http://127.0.0.1:8787',
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', 'undeployed', `${REGISTRY}.sqlite`),
     debug: false,
+    powLevels: { minLevel: 0, maxLevel: 4 },
   });
   assert.ok(mail.databaseFile.endsWith(path.join('.data', 'server', 'undeployed', `${REGISTRY}.sqlite`)));
 });
@@ -148,4 +149,15 @@ test('NIGHTMAIL_LISTEN_HOST: 127.0.0.1 by default, 0.0.0.0 only inside a contain
   for (const value of ['', 'localhost', '192.168.1.10', '::']) {
     assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_LISTEN_HOST: value }, container), /NIGHTMAIL_LISTEN_HOST/, value);
   }
+});
+
+test('proof-of-work levels: NIGHTMAIL_POW_MIN_LEVEL and NIGHTMAIL_POW_MAX_LEVEL, 0 to 6, minimum not above maximum', () => {
+  const levels = (env: Record<string, string>) => loadMailServerConfig(deployed(), env).powLevels;
+  assert.deepEqual(levels({ NIGHTMAIL_POW_MIN_LEVEL: '3' }), { minLevel: 3, maxLevel: 4 });
+  assert.deepEqual(levels({ NIGHTMAIL_POW_MAX_LEVEL: '0' }), { minLevel: 0, maxLevel: 0 });
+  assert.deepEqual(levels({ NIGHTMAIL_POW_MIN_LEVEL: '', NIGHTMAIL_POW_MAX_LEVEL: '6' }), { minLevel: 0, maxLevel: 6 });
+  for (const bad of ['7', '-1', '1.5', 'x', ' 2', '02']) {
+    assert.throws(() => levels({ NIGHTMAIL_POW_MAX_LEVEL: bad }), /NIGHTMAIL_POW_MAX_LEVEL must be a level from 0 to 6/, bad);
+  }
+  assert.throws(() => levels({ NIGHTMAIL_POW_MIN_LEVEL: '5' }), /NIGHTMAIL_POW_MIN_LEVEL is above NIGHTMAIL_POW_MAX_LEVEL/);
 });

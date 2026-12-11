@@ -153,10 +153,10 @@ async fn an_unset_server_sends_nothing_and_never_answers() {
     let t = quick_transport();
     assert_eq!(t.get(&unset, "/v1/time", &[], 64, Isolation::Fresh).await, Err(TransportError::NoServer));
     assert_eq!(
-        t.post_json(&unset, "/v1/relay", b"{}".to_vec(), 64, Isolation::Fresh).await,
+        t.post_json(&unset, "/v1/relay", b"{}".to_vec(), 64, Isolation::Fresh, None).await,
         Err(TransportError::NoServer)
     );
-    assert_eq!(t.post_bytes(&unset, "/v1/deliver", vec![1], 64).await, Err(TransportError::NoServer));
+    assert_eq!(t.post_bytes(&unset, "/v1/deliver", vec![1].into(), 64, &own_path(), None).await, Err(TransportError::NoServer));
     assert!(!t.answers(&unset, "/v1/time", Duration::from_secs(1)).await);
     assert_eq!(BaseUrl::unset(), unset);
 }
@@ -165,12 +165,12 @@ async fn an_unset_server_sends_nothing_and_never_answers() {
 async fn post_json_sends_the_body() {
     let server = TestServer::start(|_| Reply::new(202).body("{}")).await;
     let response =
-        transport().post_json(&server.base, "/v1/relay", b"{\"a\":1}".to_vec(), 64, Isolation::Fresh).await.unwrap();
+        transport().post_json(&server.base, "/v1/relay", b"{\"a\":1}".to_vec(), 64, Isolation::Fresh, None).await.unwrap();
     assert_eq!((response.status, response.body), (202, b"{}".to_vec()));
     let request = &server.requests()[0];
     assert_eq!((request.method.as_str(), request.body.as_slice()), ("POST", &b"{\"a\":1}"[..]));
     assert_eq!(request.header("content-type"), Some("application/json"));
-    let bad = transport().post_json(&server.base, "relay", Vec::new(), 64, Isolation::Fresh).await;
+    let bad = transport().post_json(&server.base, "relay", Vec::new(), 64, Isolation::Fresh, None).await;
     assert_eq!(bad, Err(TransportError::BadUrl));
 }
 
@@ -197,7 +197,7 @@ async fn each_request_uses_its_own_connection_without_cookies_even_if_the_server
     let transport = transport();
     for _ in 0..3 {
         transport.get(&server.base, "/", &[], 64, Isolation::Fresh).await.unwrap();
-        transport.post_json(&server.base, "/", b"{}".to_vec(), 64, Isolation::Fresh).await.unwrap();
+        transport.post_json(&server.base, "/", b"{}".to_vec(), 64, Isolation::Fresh, None).await.unwrap();
     }
     assert_eq!(server.connection_count(), 6);
     assert!(server.requests().iter().all(|r| r.header("cookie").is_none() && r.header("referer").is_none()));
@@ -312,8 +312,60 @@ const QUICK_TOR: TransportConfig = TransportConfig {
     tor_wait: Duration::from_millis(200),
 };
 
+/// A path of its own, as `Transport::own_path` makes it (the transport is not needed for that).
+fn own_path() -> OwnPath {
+    OwnPath::new()
+}
+
+#[test]
+fn an_own_path_keeps_the_route_of_its_first_request() {
+    let path = own_path();
+    assert!(path.keeps(ROUTE_DIRECT));
+    assert!(path.keeps(ROUTE_DIRECT));
+    assert!(!path.keeps(ROUTE_TOR), "a seed got straight out never goes through Tor");
+    let path = own_path();
+    assert!(path.keeps(ROUTE_TOR));
+    assert!(!path.keeps(ROUTE_DIRECT));
+}
+
 fn tokens(network: &LocalNetwork) -> Vec<arti_client::IsolationToken> {
     network.connections.lock().unwrap().iter().map(|c| c.2).collect()
+}
+
+#[tokio::test]
+async fn through_tor_an_own_path_is_one_circuit_for_its_requests_and_shared_with_nothing_else() {
+    let server = TestServer::start(|_| Reply::new(200).body("{}")).await;
+    let (tor, network) = testing::tor(address_of(&server), true).await;
+    let transport = Transport::tor(Arc::clone(&tor), "profile-1", QUICK_TOR).unwrap();
+    let base = onion();
+    let (one, two) = (transport.own_path(), transport.own_path());
+    transport.get(&base, "/v1/pow", &[], 64, Isolation::Own(&one)).await.unwrap();
+    transport.post_bytes(&base, "/v1/deliver", vec![1].into(), 64, &one, None).await.unwrap();
+    transport.post_bytes(&base, "/v1/deliver", vec![1].into(), 64, &two, None).await.unwrap();
+    transport.post_json(&base, "/v1/relay", b"{}".to_vec(), 64, Isolation::Own(&one), None).await.unwrap();
+    transport.get(&base, "/v1/time", &[], 64, Isolation::Fresh).await.unwrap();
+    let t = tokens(&network);
+    assert_eq!(t.len(), 5);
+    assert_eq!((t[0], t[0]), (t[1], t[3]), "one path: the query, the delivery and anything else of it");
+    assert_ne!(t[0], t[2], "another operation's path");
+    assert!(t[4] != t[0] && t[4] != t[2], "a fresh request shares neither");
+    tor.shutdown();
+}
+
+#[tokio::test]
+async fn the_proof_of_work_header_is_the_only_one_a_caller_adds() {
+    let server = TestServer::start(|_| Reply::new(200).body("{}")).await;
+    let challenge = crate::pow::Challenge::parse(&serde_json::json!({ "v": 1, "seed": "01".repeat(32), "effort": 1, "ttlS": 600 }))
+        .unwrap();
+    let header = crate::pow::solve(challenge, Instant::now() + Duration::from_secs(30)).await.unwrap();
+    let t = transport();
+    t.post_bytes(&server.base, "/v1/deliver", vec![1].into(), 64, &own_path(), Some(&header)).await.unwrap();
+    t.post_json(&server.base, "/v1/relay", b"{}".to_vec(), 64, Isolation::Fresh, Some(&header)).await.unwrap();
+    t.post_bytes(&server.base, "/v1/deliver", vec![1].into(), 64, &own_path(), None).await.unwrap();
+    let requests = server.requests();
+    assert_eq!(requests[0].header("nightmail-pow"), Some(header.as_str()));
+    assert_eq!(requests[1].header("nightmail-pow"), Some(header.as_str()));
+    assert_eq!(requests[2].header("nightmail-pow"), None);
 }
 
 #[tokio::test]
@@ -327,7 +379,7 @@ async fn through_tor_each_mailbox_keeps_its_own_circuit_and_a_fresh_one_is_never
         let response = transport.get(&base, "/v1/time", &[], 64, isolation).await.unwrap();
         assert_eq!(response.body, b"ok");
     }
-    transport.post_bytes(&base, "/v1/deliver", vec![1], 64).await.unwrap();
+    transport.post_bytes(&base, "/v1/deliver", vec![1].into(), 64, &own_path(), None).await.unwrap();
     let t = tokens(&network);
     assert_eq!(t.len(), 6, "every request went through Tor");
     assert_eq!(t[0], t[2], "the same mailbox shares its circuit");
@@ -366,9 +418,9 @@ async fn while_tor_is_not_ready_nothing_goes_out() {
     let transport = Transport::tor(Arc::clone(&tor), "profile-1", QUICK_TOR).unwrap();
     for base in [onion(), BaseUrl::parse("https://mail.example").unwrap()] {
         assert_eq!(transport.get(&base, "/v1/time", &[], 64, Isolation::Fresh).await, Err(TransportError::NoTor));
-        let posted = transport.post_json(&base, "/v1/relay", b"{}".to_vec(), 64, Isolation::Fresh).await;
+        let posted = transport.post_json(&base, "/v1/relay", b"{}".to_vec(), 64, Isolation::Fresh, None).await;
         assert_eq!(posted, Err(TransportError::NoTor));
-        assert_eq!(transport.post_bytes(&base, "/v1/deliver", vec![1], 64).await, Err(TransportError::NoTor));
+        assert_eq!(transport.post_bytes(&base, "/v1/deliver", vec![1].into(), 64, &own_path(), None).await, Err(TransportError::NoTor));
         assert!(!transport.answers(&base, "/v1/time", Duration::from_secs(5)).await);
     }
     assert!(network.connections.lock().unwrap().is_empty());

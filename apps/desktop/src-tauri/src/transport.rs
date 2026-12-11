@@ -10,7 +10,7 @@
 //!   by its clearnet name ([`BaseUrl::with_clearnet`]) only when its profile goes without Tor, and not at all if it has
 //!   none. Signed requests are signed for the name actually used ([`Transport::get_signed`]).
 //! - Every request says which Tor circuit it may share ([`Isolation`]): one per profile and mailbox for its signed
-//!   reads, a new one for each delivery, and so on. One HTTP client per isolation key (the key is the SOCKS user name,
+//!   reads, a new one for each delivery (kept for the few requests of that one delivery: [`OwnPath`]), and so on. One HTTP client per isolation key (the key is the SOCKS user name,
 //!   part of the client's proxy URL).
 //! - One connection per request, so two addresses never share a connection. HTTP/1.1 only, with no redirects,
 //!   cookies, `Referer`, environment proxies or decompression.
@@ -20,7 +20,8 @@
 //!   Tor. The platform verifier only for direct connections (loopback, or without Tor by the user's choice).
 //! - A total deadline per request, including the body, and a body cap checked before reading (`Content-Length`) and
 //!   while reading (missing or lying length).
-//! - A fixed `User-Agent`, identical across installs and versions.
+//! - A fixed `User-Agent`, identical across installs and versions. The only header a caller can add to an unsigned
+//!   request is the proof of work ([`crate::pow::PowHeader`], made only by solving a server's challenge).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -33,6 +34,7 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use url::{Host, Position, Url};
 
 use crate::crypto::canonical_host;
+use crate::pow::{POW_HEADER, PowHeader};
 use crate::tor::{IsolationKey, Route, SocksEndpoint, Tor};
 
 /// Fixed, generic value: it carries neither the app version nor the OS.
@@ -89,6 +91,46 @@ pub enum Isolation<'a> {
     Path(&'static str, &'a str),
     /// A circuit of its own, for this request only.
     Fresh,
+    /// A circuit of its own for the requests of one operation ([`Transport::own_path`]): a delivery's query of the
+    /// proof of work, the delivery and its repetition with the work done. Nothing else shares it.
+    Own(&'a OwnPath),
+}
+
+/// A new Tor circuit that only one operation uses, for as long as it holds it: a fresh isolation key that is never
+/// stored or shown. A challenge from the server goes back on the path it came from, never on another: the path keeps
+/// the route of its first request (Tor or, by the user's choice, without it), and a later request that would take the
+/// other one fails instead ([`TransportError::NoTor`]), so a seed got with the computer's address never goes out
+/// through Tor, nor the other way round.
+#[derive(Debug)]
+pub struct OwnPath(IsolationKey, std::sync::atomic::AtomicU8);
+
+/// One path is only ever itself.
+impl PartialEq for OwnPath {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for OwnPath {}
+
+/// [`OwnPath`]'s route: not yet chosen, through Tor, or straight out.
+const ROUTE_UNSET: u8 = 0;
+const ROUTE_TOR: u8 = 1;
+const ROUTE_DIRECT: u8 = 2;
+
+impl OwnPath {
+    fn new() -> Self {
+        Self(IsolationKey::fresh(), std::sync::atomic::AtomicU8::new(ROUTE_UNSET))
+    }
+
+    /// Whether a request may take `route` (the first one sets it).
+    fn keeps(&self, route: u8) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.1.compare_exchange(ROUTE_UNSET, route, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => true,
+            Err(taken) => taken == route,
+        }
+    }
 }
 
 impl Isolation<'static> {
@@ -371,6 +413,8 @@ impl TorPaths {
         let key = match isolation {
             Isolation::Path(function, detail) => IsolationKey::scoped(&[&self.profile, function, detail]),
             Isolation::Fresh => return self.make(endpoint, &IsolationKey::fresh()),
+            // Not kept either: a new client with the same SOCKS user name, so the same circuit (the bridge's table).
+            Isolation::Own(OwnPath(key, _)) => return self.make(endpoint, key),
         };
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((client, used)) = clients.get_mut(&key) {
@@ -441,22 +485,44 @@ impl Transport {
         isolation: Isolation<'_>,
         wait: Duration,
     ) -> Result<(reqwest::Client, &'b Origin), TransportError> {
+        let (client, origin, through_tor) = self.route(base, isolation, wait).await?;
+        if let Isolation::Own(own) = isolation
+            && !own.keeps(if through_tor { ROUTE_TOR } else { ROUTE_DIRECT })
+        {
+            log::info!("transport: the route changed within one operation; its request is not sent");
+            return Err(TransportError::NoTor);
+        }
+        Ok((client, origin))
+    }
+
+    /// [`Self::target`], and whether it goes through Tor.
+    async fn route<'b>(
+        &self,
+        base: &'b BaseUrl,
+        isolation: Isolation<'_>,
+        wait: Duration,
+    ) -> Result<(reqwest::Client, &'b Origin, bool), TransportError> {
         let main = base.main.as_ref().ok_or(TransportError::NoServer)?;
-        let Some(paths) = &self.tor else { return Ok((self.direct.clone(), main)) };
+        let Some(paths) = &self.tor else { return Ok((self.direct.clone(), main, false)) };
         if main.place == Place::Loopback {
-            return Ok((self.direct.clone(), main));
+            return Ok((self.direct.clone(), main, false));
         }
         match paths.tor.wait_route(&paths.profile, wait).await {
             // Through Tor always the usual address: never the clearnet name.
-            Ok(Route::Tor(endpoint)) => Ok((paths.client(&endpoint, isolation)?, main)),
+            Ok(Route::Tor(endpoint)) => Ok((paths.client(&endpoint, isolation)?, main, true)),
             // An onion address only exists inside Tor: without it, the server's clearnet name or nothing.
             Ok(Route::Direct) if main.place == Place::Onion => match &base.clearnet {
-                Some(clearnet) if clearnet.place == Place::Public => Ok((self.direct.clone(), clearnet)),
+                Some(clearnet) if clearnet.place == Place::Public => Ok((self.direct.clone(), clearnet, false)),
                 _ => Err(TransportError::NoTor),
             },
-            Ok(Route::Direct) => Ok((self.direct.clone(), main)),
+            Ok(Route::Direct) => Ok((self.direct.clone(), main, false)),
             Err(_) => Err(TransportError::NoTor),
         }
+    }
+
+    /// A Tor circuit for one operation's requests only ([`Isolation::Own`]).
+    pub fn own_path(&self) -> OwnPath {
+        OwnPath::new()
     }
 
     /// How long a request may wait for Tor to be ready.
@@ -535,8 +601,8 @@ impl Transport {
         send(request, left, max_body).await.map_err(E::from)
     }
 
-    /// `POST base ‖ path` with an already serialised JSON body (Issuer and relayer), on `isolation`'s circuit; the
-    /// response may not exceed `max_body` bytes.
+    /// `POST base ‖ path` with an already serialised JSON body (Issuer and relayer), on `isolation`'s circuit, with
+    /// the proof of work if one was asked; the response may not exceed `max_body` bytes.
     pub async fn post_json(
         &self,
         base: &BaseUrl,
@@ -544,24 +610,29 @@ impl Transport {
         body: Vec<u8>,
         max_body: usize,
         isolation: Isolation<'_>,
+        pow: Option<&PowHeader>,
     ) -> Result<HttpResponse, TransportError> {
         let p = self.prepare(base, path, isolation).await?;
-        send(p.client.post(p.url).header(CONTENT_TYPE, "application/json").body(body), p.left, max_body).await
+        let request = with_pow(p.client.post(p.url).header(CONTENT_TYPE, "application/json").body(body), pow);
+        send(request, p.left, max_body).await
     }
 
-    /// `POST base ‖ path` with a binary body (`application/octet-stream`) and no header from the caller: the request
-    /// carries only what every request of every install carries (the fixed `User-Agent`, `Accept`, `Host` and the
-    /// length). For an anonymous delivery, so always on a circuit of its own. The response may not exceed `max_body`
-    /// bytes.
+    /// `POST base ‖ path` with a binary body (`application/octet-stream`) and no header from the caller but the proof
+    /// of work: the request carries only what every request of every install carries (the fixed `User-Agent`,
+    /// `Accept`, `Host` and the length). For an anonymous delivery, so always on a circuit of its own (`path`, the
+    /// delivery's). The body is shared, not copied, if it has to go again. The response may not exceed `max_body`.
     pub async fn post_bytes(
         &self,
         base: &BaseUrl,
         path: &str,
-        body: Vec<u8>,
+        body: bytes::Bytes,
         max_body: usize,
+        own: &OwnPath,
+        pow: Option<&PowHeader>,
     ) -> Result<HttpResponse, TransportError> {
-        let p = self.prepare(base, path, Isolation::Fresh).await?;
-        send(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), p.left, max_body).await
+        let p = self.prepare(base, path, Isolation::Own(own)).await?;
+        let request = with_pow(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), pow);
+        send(request, p.left, max_body).await
     }
 
     /// Whether the server answers `GET base ‖ path` within `within` (through Tor, at least [`TOR_ANSWER_WAIT`],
@@ -588,6 +659,14 @@ struct Prepared<'b> {
     url: Url,
     host: &'b str,
     left: Option<Duration>,
+}
+
+/// Adds the proof-of-work header when there is one.
+fn with_pow(request: reqwest::RequestBuilder, pow: Option<&PowHeader>) -> reqwest::RequestBuilder {
+    match pow {
+        Some(pow) => request.header(POW_HEADER, pow.as_str()),
+        None => request,
+    }
 }
 
 /// Sends `request`, within `left` if given (else the client's own total deadline).

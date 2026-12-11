@@ -87,3 +87,12 @@ test('Tor: the state read on mounting fills in only what no event has said yet (
   const heard = run([ready]);
   assert.equal(withTorRead(heard, read), heard, 'an event came first: the older read is dropped');
 });
+
+test('proof of work: the notice shows while the core says it is solving, and goes with its end', () => {
+  assert.equal(INITIAL.powSolving, false);
+  const on: AppEvent = { kind: 'pow', solving: true };
+  const off: AppEvent = { kind: 'pow', solving: false };
+  assert.equal(run([on]).powSolving, true);
+  assert.equal(run([on, off]).powSolving, false);
+  assert.equal(run([on, off, on]).powSolving, true, 'another slow solve later');
+});

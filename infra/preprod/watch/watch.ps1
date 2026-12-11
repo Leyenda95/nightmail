@@ -89,6 +89,18 @@ $GlobalCapNames = @{
   'relayer-attempts' = 'intentos de operación'
   'relayer-rejected' = 'operaciones rechazadas por la red'
   'relayer-mints' = 'peticiones de tokens de prueba'
+  'pow-mail-seeds' = 'retos de trabajo resueltos en el correo'
+  'pow-issuer-seeds' = 'retos de trabajo resueltos en el emisor de bonos'
+  'pow-relayer-seeds' = 'retos de trabajo resueltos en el servicio de direcciones'
+}
+
+# The routes that can ask the apps for proof of work (apps/server/src/pow.ts), in plain words.
+$PowGateNames = @{
+  'deliver' = 'envíos de correo'
+  'bono-free' = 'bonos gratis'
+  'bono-paid' = 'bonos de pago'
+  'relay' = 'operaciones'
+  'relay-mint' = 'peticiones de tokens de prueba'
 }
 
 # What the payer and server logs say since the last run.
@@ -97,6 +109,12 @@ function Get-LogFindings([string]$PayerLog, [string]$ServerLog) {
   $registry = $null
   foreach ($m in [regex]::Matches([string]$ServerLog, '(?m)registry sync: (?:block \d+, \d+ new address\(es\), (\d+) in total|chain head is block \d+ with (\d+) address\(es\))')) {
     $registry = [int]($m.Groups[1].Value + $m.Groups[2].Value)
+  }
+  # Proof of work raised: each route once, with the highest level it reached.
+  $pow = [ordered]@{}
+  foreach ($m in [regex]::Matches([string]$ServerLog, 'limits: proof of work raised, ([a-z-]+) \(level (\d+),')) {
+    $level = [int]$m.Groups[2].Value
+    if (-not $pow.Contains($m.Groups[1].Value) -or $pow[$m.Groups[1].Value] -lt $level) { $pow[$m.Groups[1].Value] = $level }
   }
   $caps = New-Object System.Collections.ArrayList
   foreach ($m in [regex]::Matches([string]$ServerLog, 'limits: global cap reached, ([a-z-]+)')) {
@@ -110,6 +128,7 @@ function Get-LogFindings([string]$PayerLog, [string]$ServerLog) {
     Busy           = & $count $ServerLog 'relayer: refused, busy'
     SnapshotFailed = & $count $ServerLog 'storage: snapshot to .* failed'
     GlobalCaps     = @($caps)
+    PowRaised      = $pow
     Registry       = $registry
   }
 }
@@ -228,6 +247,10 @@ function Get-EventAlerts($Findings, $Health, $State, [string]$PayerStartedAt) {
   foreach ($name in @($Findings.GlobalCaps)) {
     $what = if ($GlobalCapNames.ContainsKey($name)) { $GlobalCapNames[$name] } else { $name }
     $alerts += New-Alert "global-cap-$name" "El servidor ha llegado a un tope compartido por todos los usuarios ($what) y durante un rato rechaza esas peticiones a todos. Puede ser mucho uso o un abuso."
+  }
+  foreach ($gate in @($Findings.PowRaised.Keys)) {
+    $what = if ($PowGateNames.ContainsKey($gate)) { $PowGateNames[$gate] } else { $gate }
+    $alerts += New-Alert "pow-$gate" "El servidor está muy cargado ($what) y pide a las apps un trabajo de cálculo antes de atenderlas (nivel $($Findings.PowRaised[$gate])). Los usuarios legítimos esperan unos segundos más. Baja solo, un nivel por hora tranquila. Puede ser mucho uso o un abuso."
   }
   if ($Findings.SnapshotFailed -gt 0) {
     $alerts += New-Alert 'snapshot-failed' 'El servidor no ha podido guardar su copia diaria de los buzones. Vea el motivo con: docker compose logs server'

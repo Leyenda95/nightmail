@@ -230,6 +230,13 @@ export default {
       'arráncala.',
   },
 
+  // A server under heavy use asks for proof of work, and solving it is taking more than 2 s (Main's notice strip).
+  pow: {
+    solving:
+      'El servidor está muy ocupado y pide un cálculo antes de atender. Tu ordenador lo está haciendo, puede tardar un ' +
+      'poco. No hace falta que hagas nada.',
+  },
+
   // tor.ts: what the person sees about Tor. Tor is always on: there is no setting, only the choice for one profile,
   // and only until Tor connects, of going without it.
   tor: {

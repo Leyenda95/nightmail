@@ -7,6 +7,7 @@ import type { Logger } from '../log.ts';
 import { payerClient, payerSocketPath } from '../payer/client.ts';
 import { createRelayerServer, type RelayerApiDeps } from './relayer-api.ts';
 import { DEFAULT_RELAYER_LIMITS, type ParsedTx, Relayer, type RelayerDeps, type RelayerLimits } from './relayer.ts';
+import { loadPowLevels, type PowLevels, PowService } from '../pow.ts';
 
 /** The RelayerLimits defaults (DEFAULT_RELAYER_LIMITS) are provisional. */
 export type RelayerConfig = RelayerLimits & {
@@ -46,7 +47,9 @@ export type StartRelayerOptions = {
   onIncluded?: () => void;
   /** Tests only: alternative deserialization, and the service's clock. */
   parse?: RelayerDeps['parse'];
-  relayerOptions?: Partial<Pick<RelayerDeps, 'now'>>;
+  relayerOptions?: Partial<Pick<RelayerDeps, 'now' | 'pow'>>;
+  /** The operator's proof-of-work levels (NIGHTMAIL_POW_*; default 0 and 4). */
+  powLevels?: PowLevels;
   apiOptions?: Partial<Pick<RelayerApiDeps, 'limits' | 'now'>>;
 };
 
@@ -59,7 +62,8 @@ export async function startRelayer(options: StartRelayerOptions): Promise<Runnin
   const { port: _port, maxInFlight, ...limits } = config;
   const relayer = new Relayer({
     payer: options.payer ?? payerClient(payerSocketPath(options.dataDir)),
-    registry, token: options.token ?? null, parse: options.parse ?? parseTransaction, log, limits, maxInFlight, ...options.relayerOptions,
+    registry, token: options.token ?? null, parse: options.parse ?? parseTransaction, log, limits, maxInFlight,
+    pow: new PowService('relayer', options.powLevels ?? loadPowLevels({}), log), ...options.relayerOptions,
     ...(options.onIncluded && { onIncluded: options.onIncluded }),
   });
   const server = createRelayerServer({ relayer, log, ...options.apiOptions });

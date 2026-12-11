@@ -20,9 +20,13 @@ use serde::Deserialize;
 
 use super::random_between;
 use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
+use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
 use crate::transport::{BaseUrl, HttpResponse, Isolation, Transport, TransportError};
 
 const TIME_PATH: &str = "/v1/time";
+/// The proof of work a delivery needs now (unsigned, like the time).
+const POW_PATH: &str = "/v1/pow";
+const POW_BODY_LIMIT: usize = 1024;
 const API_VERSION: u8 = 1;
 const TIME_BODY_LIMIT: usize = 1024;
 /// The delivery answers are short fixed JSON bodies.
@@ -299,8 +303,43 @@ impl MailboxClient {
     /// Anonymous: no session, no signature and nothing else that says who sends ([`Transport::post_bytes`]), on a
     /// connection and a Tor circuit of its own. The answer is returned as is (`mail::send` reads it); a `429` is not
     /// waited out here.
+    ///
+    /// Proof of work (`crate::pow`): first `GET /v1/pow` on the delivery's own circuit (a server without it answers
+    /// 404: nothing asked); if it asks, the work is done before sending, since a `428` to a large upload comes before
+    /// the body is read and may be missed. A `428` all the same (the level went up meanwhile) is paid and the
+    /// delivery sent again on the same circuit. Work this delivery cannot do comes back as a `429` with
+    /// [`BUSY_RETRY_S`]: «rate-limited», retried later like any other.
     pub async fn deliver(&self, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<HttpResponse, TransportError> {
-        self.transport.post_bytes(&self.base, &deliver_path(recipient), envelope, DELIVER_BODY_LIMIT).await
+        let own = self.transport.own_path();
+        let path = deliver_path(recipient);
+        let envelope = bytes::Bytes::from(envelope);
+        let mut budget = PowBudget::default();
+        let busy = || HttpResponse { status: 429, date: None, retry_after: Some(BUSY_RETRY_S), body: Vec::new() };
+        let mut pow = match self.transport.get(&self.base, POW_PATH, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await {
+            // Anything else (404 from an older server, an error, an odd body): go without; the delivery will tell.
+            Ok(HttpResponse { status: 200, body, .. }) => match Challenge::from_query(&body) {
+                Ok(Some(challenge)) => match budget.pay(challenge).await {
+                    Some(header) => Some(header),
+                    None => return Ok(busy()),
+                },
+                Ok(None) | Err(()) => None,
+            },
+            Ok(_) | Err(_) => None,
+        };
+        loop {
+            let response = self
+                .transport
+                .post_bytes(&self.base, &path, envelope.clone(), DELIVER_BODY_LIMIT, &own, pow.as_ref())
+                .await?;
+            if response.status != 428 {
+                return Ok(response);
+            }
+            let Some(challenge) = Challenge::from_required(&response.body) else { return Ok(response) };
+            match budget.pay(challenge).await {
+                Some(header) => pow = Some(header),
+                None => return Ok(busy()),
+            }
+        }
     }
 
     /// Opens an address's session for this round (fetches its own server time).

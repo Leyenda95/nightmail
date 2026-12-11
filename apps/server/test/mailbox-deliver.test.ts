@@ -17,6 +17,7 @@ import { AddressDirectory } from '../src/registry/directory.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
 import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
+import { cheapPow, powHeader } from './pow-helpers.ts';
 
 const HOST = 'mail.nightmail.test';
 const T0 = 1_794_873_600; // seconds, a whole hour
@@ -692,4 +693,66 @@ test('the default delivery limits, and inconsistent ones are refused', () => {
   }
   assert.equal(deliverLimitsOf({ slots: 3 }).slots, 3);
   assert.equal(deliverLimitsOf({ slots: 2, largeSlots: 2 }).largeSlots, 2, 'all general slots may be large ones');
+});
+
+// Proof of work: GET /v1/pow says what a delivery needs; a delivery without it gets 428 before any cap.
+const withPow = (minLevel: number, limits?: Partial<DeliverLimits>): Options => ({
+  ...(limits && { limits }),
+  override: (deps) => ({ ...deps, pow: cheapPow('mail', { minLevel, maxLevel: 4 }, deps.log) }),
+});
+const getPow = async (api: Api) => JSON.parse((await request(api, { path: '/v1/pow', method: 'GET' })).body) as { pow: Parameters<typeof powHeader>[0] | null };
+
+test('pow: GET /v1/pow is null with nothing asked, unsigned and free; parseRoute knows it', async () => {
+  assert.deepEqual(parseRoute('/v1/pow'), { kind: 'pow' });
+  assert.equal(parseRoute('/v1/pow/'), undefined);
+  const api = await apiWith([mailbox('juan.perez')], withPow(0));
+  const answer = await request(api, { path: '/v1/pow', method: 'GET' });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(JSON.parse(answer.body), { pow: null });
+  assert.equal(answer.headers['cache-control'], 'no-store');
+  assert.equal((await request(api, { path: '/v1/pow', method: 'POST' })).status, 405);
+});
+
+test('pow: with work asked, a delivery without it gets 428 at once (body unread, no cap spent), with it is stored', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], withPow(2, { global: { limit: 1, windowMs: 3_600_000 } }));
+  const { pow } = await getPow(api);
+  assert.ok(pow);
+  assert.equal(pow.effort, 2);
+  assert.notEqual((await getPow(api)).pow!.seed, pow.seed, 'a fresh seed each time');
+
+  const envelope = envelopeFor(juan, 'hola');
+  const refused = await headOnly(api, deliverPath(juan), octets(envelope.length));
+  assert.equal(refused.status, 428);
+  assert.equal(JSON.parse(refused.body).error, 'pow_required');
+
+  const header = powHeader(pow);
+  const stored = await request(api, { path: deliverPath(juan), body: envelope, headers: { 'NightMail-PoW': header } });
+  assert.equal(stored.status, 200, 'the one attempt of the hour was not spent by the 428');
+  const again = await request(api, { path: deliverPath(juan), body: envelope, headers: { 'NightMail-PoW': header } });
+  assert.equal(again.status, 428, 'a used header');
+});
+
+test('pow: refused for full upload slots, the work is given back and the same header works afterwards', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], withPow(1, { smallSlots: 1 }));
+  const envelope = envelopeFor(juan, 'hola');
+  const holder = await rawSocket(api, head(deliverPath(juan), { ...octets(envelope.length), 'NightMail-PoW': powHeader((await getPow(api)).pow!) }));
+  await delay(50); // the first upload holds the only small slot
+  const header = powHeader((await getPow(api)).pow!);
+  const busy = await request(api, { path: deliverPath(juan), body: envelope, headers: { 'NightMail-PoW': header } });
+  assert.equal(busy.status, 429);
+  assert.equal(JSON.parse(busy.body).error, 'busy');
+  holder.socket.destroy();
+  await holder.answer;
+  await delay(50);
+  assert.equal((await request(api, { path: deliverPath(juan), body: envelope, headers: { 'NightMail-PoW': header } })).status, 200);
+});
+
+test('pow: half of the attempts cap turns the deliver gate on by itself', async () => {
+  const juan = mailbox('juan.perez');
+  const api = await apiWith([juan], withPow(0, { global: { limit: 4, windowMs: 3_600_000 } }));
+  for (const text of ['uno', 'dos']) assert.equal((await deliver(api, juan, envelopeFor(juan, text))).status, 200);
+  assert.equal((await getPow(api)).pow?.effort, 1);
+  assert.ok(api.logs.includes('warn limits: proof of work raised, deliver (level 1, effort 1)'));
 });

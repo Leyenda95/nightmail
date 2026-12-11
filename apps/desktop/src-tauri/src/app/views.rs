@@ -674,6 +674,9 @@ pub enum AppEvent {
     WalletBackgroundSynced { wallet: WalletView },
     /// Tor changed (connecting, ready, failed, stopped): the whole view, as the `tor_status` command gives it.
     Tor { tor: crate::tor::TorView },
+    /// A server asked for proof of work and solving it has taken over 2 s (`solving`: true), or that solve ended
+    /// (false). The UI says the server is very busy and this computer is working before it is let in.
+    Pow { solving: bool },
 }
 
 #[cfg(test)]

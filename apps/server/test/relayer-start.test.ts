@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadRelayerConfig, startRelayer, type RelayerConfig } from '../src/relayer/start.ts';
 import { capturingLogger } from './smtp-helpers.ts';
+import { POW_OFF } from '../src/pow.ts';
 
 const REGISTRY = 'ab'.repeat(32);
 const goodTx = () => ({
@@ -71,11 +72,28 @@ test('startRelayer: serves the API, forwards to the payer and closes', async () 
 test('startRelayer: the configured limits reach the service (attempts per hour)', async () => {
   const relayer = await startRelayer({
     dataDir: '/nonexistent', payer: { relay: () => new Promise(() => {}) }, registry: REGISTRY, log: capturingLogger([]),
-    config: { ...CONFIG, attemptsPerHour: 1 }, parse: () => { throw new Error('not a tx'); },
+    config: { ...CONFIG, attemptsPerHour: 1 }, parse: () => { throw new Error('not a tx'); }, powLevels: POW_OFF,
   });
-  assert.equal((await post(relayer.port, '/v1/relay', { tx: 'aa01' })).status, 422);
-  assert.equal((await post(relayer.port, '/v1/relay', { tx: 'aa02' })).status, 429);
-  await relayer.close();
+  try {
+    assert.equal((await post(relayer.port, '/v1/relay', { tx: 'aa01' })).status, 422);
+    assert.equal((await post(relayer.port, '/v1/relay', { tx: 'aa02' })).status, 429);
+  } finally {
+    await relayer.close();
+  }
+});
+
+test('startRelayer: the operator\'s proof-of-work levels reach the service', async () => {
+  const relayer = await startRelayer({
+    dataDir: '/nonexistent', payer: { relay: () => new Promise(() => {}) }, registry: REGISTRY, log: capturingLogger([]),
+    config: CONFIG, parse: () => { throw new Error('not a tx'); }, powLevels: { minLevel: 1, maxLevel: 4 },
+  });
+  try {
+    const answer = await post(relayer.port, '/v1/relay', { tx: 'aa01' });
+    assert.equal(answer.status, 428);
+    assert.equal(answer.body.pow.effort, 64, 'the real table: level 1 is effort 64');
+  } finally {
+    await relayer.close();
+  }
 });
 
 test('startRelayer: with a transaction malformed for the production parse → 422 invalid-tx', async () => {
