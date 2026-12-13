@@ -28,7 +28,12 @@ export function indexerBonoRoots(gql: GraphQL, registryAddress: string): () => P
   };
 }
 
-export type RootCheck = 'known' | 'unknown' | 'unavailable';
+/**
+ * `known`; `unknown` (not a root as of a read made for it); `unavailable` (unknown, and that read failed); or, for a
+ * root unknown while the last read is too recent to read again, in how many milliseconds it may be read again: the
+ * root may be newer than that read (a bono issued since), so it is not taken as invalid (the sender can come back).
+ */
+export type RootCheck = 'known' | 'unknown' | 'unavailable' | { readableInMs: number };
 
 export class BonoRoots {
   private readonly load: () => Promise<Iterable<string>>;
@@ -71,11 +76,12 @@ export class BonoRoots {
 
   /**
    * Whether `root` is a root of the tree: read again if unknown and the last read is older than `minRefreshMs`
-   * (or one is in flight). `unavailable`: unknown, and that read failed.
+   * (or one is in flight). `unavailable`: unknown, and that read failed. `{ readableInMs }`: unknown, and too soon
+   * to read again.
    */
   async check(root: string, now: number): Promise<RootCheck> {
     if (this.roots.has(root)) return 'known';
-    if (!this.loading && now - this.lastAttempt < this.minRefreshMs) return 'unknown';
+    if (!this.loading && now - this.lastAttempt < this.minRefreshMs) return { readableInMs: this.lastAttempt + this.minRefreshMs - now };
     const ok = await this.refresh(now);
     if (this.roots.has(root)) return 'known';
     return ok ? 'unknown' : 'unavailable';

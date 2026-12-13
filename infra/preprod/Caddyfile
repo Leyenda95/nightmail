@@ -10,8 +10,18 @@
 # Cloudflare token is read from a mounted file by the container's command and passed in CF_API_TOKEN.
 #
 # reverse_proxy keeps the Host header the client sent (Caddy's default, never overridden here): the mail server
-# checks signed requests against its own host. The X-Forwarded-For header Caddy adds is not read by the servers:
-# their limits never look at client addresses (they are caps shared by everyone).
+# checks signed requests against its own host. The client's address never reaches the servers: the X-Forwarded-*
+# headers Caddy would add (and any such header a client sends) are removed (proxy_defaults below).
+#
+# Logs: Caddy writes no access log here, but by default it logs every request
+# whose handler fails (a 502 while the server is stopped or cuts a connection) with the whole request: client
+# address, path (/v1/box/<address>/...) and headers. Those loggers, the proxy's own and Go's (TLS handshake errors
+# carry the client address) are excluded from the only log there is, so it keeps certificates and start-up only.
+#
+# One connection per request: the servers close each connection after its answer, since one connection
+# serving two addresses would link them, but that only closes Caddy's connection to them. So Caddy speaks HTTP/1.1
+# only (HTTP/2 multiplexes) and every answer carries `Connection: close`, which makes it close the client's
+# connection too.
 
 {
 	# `email <address>` when ACME_EMAIL is set in .env (Let's Encrypt expiry warnings), nothing otherwise. Built by
@@ -21,21 +31,37 @@
 	admin off
 	# Only HTTPS is published (port 443); the HTTP redirect listener is not needed.
 	auto_https disable_redirects
-	# HTTP/1.1 and HTTP/2 over TCP only: HTTP/3 would need UDP 443, which is not published.
+	# HTTP/1.1 only, over TCP: HTTP/2 would keep one connection for several requests (see above), and HTTP/3 would
+	# need UDP 443, which is not published.
 	servers {
-		protocols h1 h2
+		protocols h1
+	}
+	# No request data in the log (see above): handler errors, access logs, the proxy's and Go's own messages.
+	log default {
+		output stderr
+		exclude http.log.error http.log.access http.handlers.reverse_proxy http.stdlib
 	}
 }
 
 # Certificates by the DNS challenge; the challenge record is checked with a public resolver, not the local
-# network's one. No access log (it would record client addresses and paths) and no compression (keeps streamed
-# answers as they are).
+# network's one. No access log (it would record client addresses and paths), no compression (keeps streamed
+# answers as they are) and one connection per request (see above).
 (server_defaults) {
 	tls {
 		dns cloudflare {env.CF_API_TOKEN}
 		resolvers 1.1.1.1 1.0.0.1
 	}
 	header -Server
+	header Connection close
+}
+
+# Every proxy: the client's address is not passed on, whatever header it comes in.
+(proxy_defaults) {
+	header_up -X-Forwarded-For
+	header_up -X-Forwarded-Proto
+	header_up -X-Forwarded-Host
+	header_up -X-Real-IP
+	header_up -Forwarded
 }
 
 {$PREPROD_BASE_DOMAIN} {
@@ -45,17 +71,23 @@
 
 correo.{$PREPROD_BASE_DOMAIN} {
 	import server_defaults
-	reverse_proxy server:8787
+	reverse_proxy server:8787 {
+		import proxy_defaults
+	}
 }
 
 emisor.{$PREPROD_BASE_DOMAIN} {
 	import server_defaults
-	reverse_proxy server:8788
+	reverse_proxy server:8788 {
+		import proxy_defaults
+	}
 }
 
 direcciones.{$PREPROD_BASE_DOMAIN} {
 	import server_defaults
-	reverse_proxy server:8789
+	reverse_proxy server:8789 {
+		import proxy_defaults
+	}
 }
 
 # Onion services. The tor container (tor/torrc) shares this container's network namespace and sends each onion
@@ -68,17 +100,26 @@ direcciones.{$PREPROD_BASE_DOMAIN} {
 http://:8081 {
 	bind 127.0.0.1
 	header -Server
-	reverse_proxy server:8787
+	header Connection close
+	reverse_proxy server:8787 {
+		import proxy_defaults
+	}
 }
 
 http://:8082 {
 	bind 127.0.0.1
 	header -Server
-	reverse_proxy server:8788
+	header Connection close
+	reverse_proxy server:8788 {
+		import proxy_defaults
+	}
 }
 
 http://:8083 {
 	bind 127.0.0.1
 	header -Server
-	reverse_proxy server:8789
+	header Connection close
+	reverse_proxy server:8789 {
+		import proxy_defaults
+	}
 }

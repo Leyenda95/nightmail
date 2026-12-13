@@ -638,6 +638,7 @@ copySignature = Ed25519(auth seed of the sending address, "nightmail:sent-copy-s
 envelope  = §1.4 envelope (copy), to the sender's own encPk
 ```
 
+- The inner mail is read under the rules of §4.2, so it may be version `0x05`, `0x04` or `0x01` (the three versions of §4.1); a copy is written with the version of the mail it holds, which is `0x05` for any mail signed today. Any other inner version is **invalid**.
 - The copy keeps the original recipients (they are inside the signed mail). It is 78 bytes longer than the mail (`constants.overhead`), so its largest size (25 MiB + 78) still fits the 32 MiB bucket.
 - **Opening**, at the address `me` it arrived at, with that address's own `authPk` (no registry lookup):
   1. it starts with the magic and `0x02`, and the inner mail decodes under the rules of §4.2 (otherwise: **invalid**);
@@ -672,6 +673,7 @@ batchSignature = Ed25519(auth seed of the sending address, "nightmail:sent-batch
 envelope  = §1.4 envelope (batch), to the sender's own encPk
 ```
 
+- Each kind `0x01` entry holds a mail of version `0x05`, `0x04` or `0x01`, read under the rules of §4.2 (not only `0x01` or `0x04`: a batch written today holds `0x05` mails). Any other inner version makes the entry undecodable, so it is skipped and the batch is **opaque**.
 - 81 bytes of batch (`constants.overhead`) and 5 per entry (`constants.entryOverhead`): a batch of one mail is 86 bytes longer than the mail. Largest batch: the largest plaintext of an envelope (`constants.maxLength`, §1.3). The largest mail always fits alone.
 - **Padding**: the ordinary buckets of §1.3, with no floor of its own. A batch of a few short mails is a 4 KiB envelope, like almost every incoming mail.
 - Its own signature over the whole batch: without it, a recipient could seal one of our mails back to us and bring a deleted sent mail back on a restore.

@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createPublicKey, verify } from 'node:crypto';
+import { createPublicKey, randomBytes, verify } from 'node:crypto';
 import { createIssuerServer, DEFAULT_ISSUER_LIMITS, type IssuerApiDeps } from '../src/issuer/issuer-api.ts';
 import { Issuer } from '../src/issuer/issuer.ts';
 import type { IssueOutcome, PayerClient } from '../src/issuer/payer-client.ts';
@@ -70,6 +70,7 @@ function call(port: number, method: string, path: string, body?: string | object
 const free = (id = ID, captchaToken = CAPTCHA) => ({ id, captchaToken });
 const fiat = (id = ID, cardToken = CARD) => ({ id, cardToken });
 const status = (port: number, id = ID) => call(port, 'POST', '/v1/bono/status', { id });
+const randomId = () => randomBytes(32).toString('hex');
 const ids = (n: number) => Array.from({ length: n }, (_, i) => (i + 1).toString(16).padStart(2, '0').repeat(32));
 
 test('POST free: returns the signed v2 receipt (contract and period included), which verifies, status returns the same and ends up issued', async (t) => {
@@ -268,16 +269,28 @@ test('too many pending: 503 busy with retryAfterS BEFORE signing a receipt, char
   assert.equal((await status(s.port, a)).status, 200);
 });
 
-test('cap on all requests from everyone: also applies to status, with one alarm; unknown routes and other methods are free', async (t) => {
-  const s = await start(t, { limits: { all: { limit: 2, windowMs: 60_000 } } });
+test('cap on requests that lead nowhere (malformed, unknown id, failed CAPTCHA): 429 past it, with one alarm; unknown routes and other methods are free', async (t) => {
+  const s = await start(t, { limits: { all: { limit: 3, windowMs: 60_000 } } });
   for (let i = 0; i < 5; i++) {
     assert.equal((await call(s.port, 'POST', '/v1/nada', {})).status, 404);
     assert.equal((await call(s.port, 'GET', '/v1/bono/free')).status, 405);
   }
   assert.equal((await status(s.port)).status, 404);
-  assert.equal((await status(s.port)).status, 404);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/status', { id: 'x' })).status, 400);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(ID, 'malo'))).status, 403);
   assert.equal((await status(s.port)).status, 429);
-  assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, issuer-requests (2 per minute)']);
+  assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, issuer-requests (3 per minute)']);
+});
+
+test('regression: junk cannot stop an app from following its request, nor a new sign-up', async (t) => {
+  const s = await start(t, { limits: { all: { limit: 2, windowMs: 60_000 } } });
+  const [a, b] = ids(2);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a))).status, 200);
+  for (let i = 0; i < 10; i++) await status(s.port, randomId());
+  assert.equal((await status(s.port, randomId())).status, 429, 'junk is refused');
+  assert.equal((await status(s.port, a)).status, 200, 'the status of a known id is never refused');
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(a))).status, 200, 'nor a repeat of it');
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(b))).status, 200, 'a new sign-up has its own caps');
 });
 
 test('a request that used up its retries is requeued with another POST, which goes through CAPTCHA and limit again', async (t) => {

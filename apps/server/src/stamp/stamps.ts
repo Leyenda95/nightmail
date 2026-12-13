@@ -11,9 +11,12 @@
 //
 // Checks, from the cheapest: the header's length and alphabet; then the verifier process without the proof
 // (`inspect`: shape, fixed SendStamp address, the transcript, TTL = end of day D); then here: ctx = the registry's,
-// D = today (UTC, server time) or yesterday during the first hour of today, n not used yet, the root a historic root
-// of `bonos` (roots.ts); and only then the proof (`verify`, ~5 ms). The nullifier is recorded by the delivery, in
-// the same transaction as the stored envelope (deliver.ts), so a stamp is spent only by mail really stored.
+// D = today (UTC, server time) or yesterday during the first hour of today, the root a historic root of `bonos`
+// (roots.ts); then the proof (`verify`, ~5 ms); and only then whether n was used. «Used» is answered only for a
+// stamp whose proof holds, so nobody but its holder learns whether a nullifier was spent. A root not known yet while
+// the last read of the roots is too recent is `later` (the sender may come back once they can be read again), not
+// `invalid`. The nullifier is recorded by the delivery, in the same transaction as the stored envelope (deliver.ts),
+// so a stamp is spent only by mail really stored. Checks that do not end valid have a cap of their own (deliver.ts).
 import type { Logger } from '../log.ts';
 import type { BonoRoots } from './roots.ts';
 import type { StampNullifiers } from './nullifiers.ts';
@@ -53,13 +56,15 @@ export function stampHeader(value: string | string[] | undefined): string | unde
 
 /**
  * What a stamp is worth: `valid` (unused n, to be recorded with the delivery), `used`, `invalid` (any check failed;
- * `reason` only reaches the debug log), `busy` (too many waiting for the verifier) or `unavailable` (the verifier or
- * the roots cannot be checked now).
+ * `reason` only reaches the debug log), `later` (its root is not known yet and the roots cannot be read again for
+ * `retryAfterS` seconds), `busy` (too many waiting for the verifier) or `unavailable` (the verifier or the roots
+ * cannot be checked now).
  */
 export type StampCheck =
   | { kind: 'valid'; day: number; nul: string }
   | { kind: 'used' }
   | { kind: 'invalid'; reason: string }
+  | { kind: 'later'; retryAfterS: number }
   | { kind: 'busy' }
   | { kind: 'unavailable' };
 
@@ -101,6 +106,8 @@ export class StampService {
       if (inspected.ok && (verified.nul !== inspected.nul || verified.day !== inspected.day || verified.root !== inspected.root || verified.ctx !== inspected.ctx)) {
         return { kind: 'invalid', reason: 'mismatch' };
       }
+      // Only now: whether a nullifier was spent is told only to whoever holds a stamp with a valid proof for it.
+      if (this.deps.nullifiers.has(cheap.nul)) return { kind: 'used' };
       return cheap;
     } catch (error) {
       return error instanceof VerifierBusy ? { kind: 'busy' } : { kind: 'unavailable' };
@@ -111,10 +118,10 @@ export class StampService {
     if (!answer.ok) return { kind: 'invalid', reason: answer.reason };
     if (answer.ctx !== this.deps.ctx) return { kind: 'invalid', reason: 'ctx' };
     if (!acceptedDays(now).includes(answer.day)) return { kind: 'invalid', reason: 'day' };
-    if (this.deps.nullifiers.has(answer.nul)) return { kind: 'used' };
     const root = await this.deps.roots.check(answer.root, now);
     if (root === 'unavailable') return { kind: 'unavailable' };
     if (root === 'unknown') return { kind: 'invalid', reason: 'root' };
+    if (root !== 'known') return { kind: 'later', retryAfterS: Math.max(1, Math.ceil(root.readableInMs / 1000)) };
     return { kind: 'valid', day: answer.day, nul: answer.nul };
   }
 

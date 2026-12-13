@@ -10,18 +10,38 @@ Log notice stdout
 # Only for `onion check` inside this container (loopback of the shared namespace; no other container reaches it).
 SocksPort 127.0.0.1:9050
 
+# Each service also limits what one client can do: at most 16 streams open at once
+# per rendezvous circuit, and a circuit that asks for more is closed (the app sends one request at a time on each of
+# its circuits, so it never gets near it); and the introduction points refuse introductions past 25 a second (bursts
+# of 200), tor's own figures written out, so a flood of new circuits stops there before it reaches the service.
+
 # Mailbox API (server:8787, the same as https://correo.<base>).
 HiddenServiceDir /var/lib/tor/onion/correo
 HiddenServicePort 80 127.0.0.1:8081
 # Proof of work for clients only when the service is under attack (effort 0 otherwise).
 HiddenServicePoWDefensesEnabled 1
+HiddenServiceMaxStreams 16
+HiddenServiceMaxStreamsCloseCircuit 1
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200
 
 # Issuer, bonos (server:8788, the same as https://emisor.<base>).
 HiddenServiceDir /var/lib/tor/onion/emisor
 HiddenServicePort 80 127.0.0.1:8082
 HiddenServicePoWDefensesEnabled 1
+HiddenServiceMaxStreams 16
+HiddenServiceMaxStreamsCloseCircuit 1
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200
 
 # Relayer, address creation (server:8789, the same as https://direcciones.<base>).
 HiddenServiceDir /var/lib/tor/onion/direcciones
 HiddenServicePort 80 127.0.0.1:8083
 HiddenServicePoWDefensesEnabled 1
+HiddenServiceMaxStreams 16
+HiddenServiceMaxStreamsCloseCircuit 1
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200

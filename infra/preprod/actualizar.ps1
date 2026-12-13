@@ -29,6 +29,7 @@ $SameFolder = [string]::Equals([IO.Path]::GetFullPath($Source).TrimEnd('\'), $Ta
 $PayerContainer = 'nightmail-preprod-payer'
 $ServerContainer = 'nightmail-preprod-server'
 $TorContainer = 'nightmail-preprod-tor'
+$CaddyContainer = 'nightmail-preprod-caddy'
 $WatchTask = 'NightMail vigilancia'
 
 $results = New-Object System.Collections.ArrayList
@@ -197,6 +198,20 @@ if (-not $precheckOk) { Stop-Update 'No se han podido arrancar el generador de p
 Write-Step 'Arrancando tor (direcciones .onion)'
 $torOk = (Invoke-DockerVisible @('compose', 'up', '-d', '--force-recreate', 'tor')) -eq 0
 Add-Result 'tor arrancado' $torOk $(if ($torOk) { '' } else { "vea por qué con  docker compose logs --tail 50 tor  en $Target" })
+
+# 6c. Caddy must not write request data (client address, path, headers) to its log, not even for a 502.
+# The server is still stopped, so a request for a mailbox through Caddy gets a 502 now:
+# exactly the case that used to be logged with the whole request. Then its log must hold no request at all. If it
+# does (lines from before this Caddyfile, or a Caddyfile that logs again), the log is emptied by recreating caddy.
+Write-Step 'Comprobando que caddy no guarda datos de las peticiones'
+$probeUrl = ($MailboxUrl -replace '/v1/time$', '') + '/v1/box/' + ('0' * 64) + '/messages'
+try { Invoke-WebRequest -UseBasicParsing -Uri $probeUrl -TimeoutSec 20 | Out-Null } catch { }
+Start-Sleep -Seconds 2
+$caddyLog = Invoke-DockerCapture @('logs', $CaddyContainer)
+$caddyLeaks = "$($caddyLog.Out)$($caddyLog.Err)" -match '"(remote_ip|client_ip|remote_addr|uri)"|/v1/box/|handshake error from'
+$caddyLogOk = ($caddyLog.Code -eq 0) -and -not $caddyLeaks
+Add-Result 'Registro de caddy sin datos de las peticiones' $caddyLogOk $(if ($caddyLogOk) { '' } elseif ($caddyLog.Code -ne 0) { "no se ha podido leer con  docker logs $CaddyContainer" } else {
+  "su registro guarda direcciones o rutas de peticiones. Vacíelo con  docker compose up -d --force-recreate caddy tor  en $Target  y vuelva a ejecutar este programa; si vuelve a fallar, el Caddyfile no es el de este paquete" })
 
 # 7. Wait for the payer to be healthy.
 Write-Step "Esperando a que el pagador esté listo (como mucho $PayerTimeoutMin minutos)"

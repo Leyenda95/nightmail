@@ -33,3 +33,53 @@ Out of scope:
 - Limits the project already states (for example, that the operator sees the plans it issues, or that without Tor the operator can see the IP address of connections).
 - Vulnerabilities in third-party dependencies that do not affect NightMail in a concrete way. Report those to their project.
 - Volume-based denial-of-service attacks against the test network.
+
+## What we see and what we don't
+
+NightMail is built so that the operator cannot join your addresses and cannot read your mail. That is a design goal, and this section says where it holds and where it does not today. It is alpha software: this list will change.
+
+### What the server sees
+
+- **Between NightMail addresses:** per mailbox, how many messages it holds, their size band, the minute each arrived, whether it was read, and when the mailbox is checked and when mail is deleted. It does not see the content (encrypted on your device) nor who wrote it.
+- **Which mailboxes are checked in the same sessions.** Each mailbox is checked on its own Tor circuit, but the app starts and stops checking all of them together. Over days, the server could notice that several mailboxes are always active at the same hours and infer that they belong to one person. This is a known limit and it is not fixed yet.
+- **Sent copies.** The delivery to the recipient and, some minutes or hours later, your own copy of the sent mail arrive at the server. A server that looks at times could tie sender and recipient. The copy goes to your own address and is encrypted.
+- **Mail from outside NightMail** (SMTP) reaches the server in plain text before it is encrypted for you. We see and could copy it at that moment. Only end-to-end mail between NightMail addresses is protected from us.
+- **Your IP address**, only if you connect without Tor. With the built-in Tor, the server sees Tor, not you. The app has a "no Tor this time" button, and a free plan requested without Tor is rate limited by IP.
+
+### What the indexer (Blockfrost or the operator's) sees
+
+When each Tor circuit reads the chain, the indexer sees that something connects at that moment. The app reads the whole state, so it does not reveal which mailbox it is looking for. But the app trusts what the indexer answers: a dishonest indexer could serve stale or false data, and there is no second source yet.
+
+### What the operator sees and keeps
+
+- Their database and logs: everything in the server list above.
+- The issuer: it sees the IP of a free-plan request made without Tor (for the per-IP limit) and, once payments are real, who paid. That ties a person to "has a plan", never to any address. The requests it stores carry no IP and are purged after 7 days.
+- Backups: a deleted message can survive in backups for up to 14 days, and in the database journal until the daily compaction [these periods may change].
+- Spent-stamp nullifiers for 2 days. They identify nobody.
+
+### What nobody sees
+
+- The content of a mail between NightMail addresses (the operator, the indexer and Midnight's validators only see an encrypted envelope).
+- Who sent it: the sender is inside the encrypted message, and its signature is checked by the recipient.
+- Which addresses belong together, from the chain alone. Each address spends a slot with a zero-knowledge proof and the contract never learns which plan it was.
+
+### What we could be forced to hand over today
+
+- The encrypted envelopes and the per-mailbox figures above, and backups up to 14 days old.
+- What the issuer and the relayer hold (see above), and the relayer's transactions.
+- We could be ordered, for the future, to copy outside mail before it is encrypted, or to log IP addresses (with Tor we would only see Tor nodes).
+- We **cannot** hand over the content of end-to-end mail, nor a list of the addresses of a person, except by the timing inference described above.
+
+### Powers the operator keeps
+
+- The operator issues the free plans, is the only relayer, sets prices and rounds, and holds the maintenance authority of the contract, which lets it change the contract's circuits (quotas, or stop accepting proofs). It cannot read old mail or recover past secrets with it.
+- It can refuse or delay delivery, keep what it says it deletes, and issue a plan only to one person to isolate them.
+- It publishes the app: a modified app would be able to read your keys. Releases are not signed yet and the prebuilt app is a debug build. Check `SHA256SUMS.txt`.
+
+### Other limits
+
+- Chosen mailbox names can be tested against the chain with a dictionary, and the chain cannot be erased. Random aliases do not have this problem.
+- There is no forward secrecy and no post-quantum cryptography yet: someone who stored encrypted mail today and later breaks X25519 or gets your 24 words could read it.
+- The signature of a mail proves who wrote it to the recipient, who can show it to others.
+- The zk prover must run on your computer. A remote prover would see the secret of your plan and so could list your addresses.
+- No external audit has been done. Do not trust the word "private" more than this page.

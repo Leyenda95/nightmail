@@ -172,7 +172,12 @@ services:
     image: ${CADDY_IMAGE:-nightmail-caddy:preprod}
     pull_policy: never
     container_name: nightmail-preprod-caddy
-    logging: *logging
+    # A smaller log than the others: it only holds certificates and start-up, never a request (Caddyfile). Changing this also recreates caddy at the next update, which empties the log it had before.
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: '2'
     # The token file holds the token alone; spaces and line ends (Notepad) are dropped. It reaches Caddy only
     # through this process's environment, never through the compose file or `docker inspect`.
     entrypoint: ['/bin/sh', '-c']

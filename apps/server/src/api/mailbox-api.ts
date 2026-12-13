@@ -34,8 +34,12 @@
 //                                                 nullifier is new is stored WITHOUT asking the proof of work, and the
 //                                                 nullifier is kept only if the envelope is stored. 400 stamp_invalid
 //                                                 (proof, shape, unknown root, other ctx, day outside today or, during
-//                                                 its first hour, yesterday UTC), 409 stamp_used (try the next send
-//                                                 number). Without it, in `NIGHTMAIL_STAMP=required` mode: 429
+//                                                 its first hour, yesterday UTC; also, in `optional`, a stamp that
+//                                                 cannot be checked now: send again without it), 409 stamp_used (try
+//                                                 the next send number), 503 root_unknown with Retry-After (`required`:
+//                                                 its root is not known yet; the same stamp may come back then), 428
+//                                                 (many failed stamps lately: the proof of work is asked as well).
+//                                                 Without it, in `NIGHTMAIL_STAMP=required` mode: 429
 //                                                 stamp_required, Retry-After until the next UTC day. In `off` mode the
 //                                                 header is ignored.
 //
@@ -51,11 +55,14 @@
 // reader cannot pin memory. `since` is a per-mailbox cursor, not a date (stored dates are rounded).
 //
 // No limit looks at the client's IP (the server never reads it): through the onion service every client arrives
-// from tor itself. What holds is a cap from everyone on signed requests, counted before the signature check (the
-// expensive step) so it bounds that work, the per-address limits of signed requests, and the slots, connections and
-// quotas. Cheap requests (`/v1/time`, unknown paths, a request without signature headers) do not count against it,
-// so flooding them cannot shut out the mailboxes; deliveries have their own caps (deliver.ts). Reaching the global
-// cap raises the operator's alarm (limits.ts).
+// from tor itself. What holds is a cap from everyone on authenticated requests, the per-address limits of those, and
+// the slots, connections and quotas. Both caps count a request only once its signature has been checked and holds:
+// a forged request costs one Ed25519 check (tens of microseconds, about what accepting its connection and reading
+// its head already cost), so counting it earlier bounded nothing that matters, while it let anyone shut out every
+// mailbox with random signatures. Requests that fail authentication count in a cap of their own that refuses
+// nothing and only raises the operator's alarm. Cheap requests (`/v1/time`, unknown paths, a request without
+// signature headers) count nowhere; deliveries have their own caps (deliver.ts). Reaching a global cap raises the
+// operator's alarm (limits.ts).
 //
 // Known risk, to be solved with the anonymous sender stamp once it is `required` (a zero-knowledge proof of holding
 // a plan, limited per sender and day without telling who; `optional` by default, which only spares the proof of
@@ -76,8 +83,13 @@ import { BUSY, INTERNAL_ERROR, json, NOT_FOUND, rateLimited, type Reply, send } 
 
 /** API limits. The defaults are provisional. */
 export type ApiLimits = {
-  /** Signed requests from everyone, counted before the signature check: bounds signature verification work. */
+  /** Authenticated requests from everyone (counted once the signature holds): bounds the work of serving them. */
   global: RateLimit;
+  /**
+   * Signed requests that fail authentication, from everyone. Refuses nothing: past it, the operator's alarm goes off
+   * (someone is sending forged or stale requests).
+   */
+  authFailures: RateLimit;
   /** Authenticated requests per address: only the key holder can use them up. */
   perAddress: RateLimit;
   /** Messages per listing page. */
@@ -109,6 +121,8 @@ export const DEFAULT_API_LIMITS: ApiLimits = {
   // Ten times the old per-IP limit (600 a minute): a profile polls each mailbox every 10-30 s (two signed requests at
   // most), so this serves a few hundred mailboxes polling at once, while signature checks stay around 100 a second.
   global: { limit: 6000, windowMs: 60_000 },
+  // An app's failures are rare (a clock far off, a request repeated after a lost answer).
+  authFailures: { limit: 600, windowMs: 60_000 },
   perAddress: { limit: 120, windowMs: 60_000 },
   pageSize: 500,
   largeDownloadBytes: 1024 * 1024,
@@ -221,6 +235,7 @@ class MailboxApi {
   private readonly limits: ApiLimits;
   private readonly now: () => number;
   private readonly global: GlobalCap;
+  private readonly authFailures: GlobalCap;
   private readonly perAddress: RateLimiter;
   private readonly downloads: Slots;
   private readonly newAddressWaiters: Slots;
@@ -234,6 +249,7 @@ class MailboxApi {
     this.limits = { ...DEFAULT_API_LIMITS, ...deps.limits };
     this.now = deps.now ?? Date.now;
     this.global = new GlobalCap('api-requests', this.limits.global, deps.log);
+    this.authFailures = new GlobalCap('api-auth-failures', this.limits.authFailures, deps.log);
     this.perAddress = new RateLimiter(this.limits.perAddress);
     this.downloads = new Slots(this.limits.largeDownloadSlots);
     this.newAddressWaiters = new Slots(this.limits.newAddressWaiters);
@@ -340,7 +356,6 @@ class MailboxApi {
       this.deps.log.debug('api: unauthorized (bad-headers)');
       return UNAUTHORIZED;
     }
-    if (!this.global.hit(time)) return rateLimited(this.limits.global);
     const known = this.deps.directory.box(route.addrKey);
     if (known) return this.authorized(req, route, time, credentials, known);
     return this.newAddress(route.addrKey).then((box) => {
@@ -350,9 +365,16 @@ class MailboxApi {
     });
   }
 
-  /** Authenticates against `box` with the time the request arrived, then counts it and serves it. */
+  /**
+   * Authenticates against `box` with the time the request arrived, then counts it (from everyone, then for its
+   * address) and serves it. A request that fails is counted only for the operator's alarm.
+   */
   private authorized(req: IncomingMessage, route: BoxRoute, time: number, credentials: Credentials, box: DirectoryEntry): Reply {
-    if (!this.authenticate(req, box, credentials, Math.floor(time / 1000))) return UNAUTHORIZED;
+    if (!this.authenticate(req, box, credentials, Math.floor(time / 1000))) {
+      this.authFailures.hit(time);
+      return UNAUTHORIZED;
+    }
+    if (!this.global.hit(time)) return rateLimited(this.limits.global);
     if (!this.perAddress.hit(route.addrKey, time)) return rateLimited(this.limits.perAddress);
     return this.serve(box, route);
   }

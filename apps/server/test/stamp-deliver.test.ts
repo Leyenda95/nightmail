@@ -17,7 +17,8 @@ import type { RootCheck } from '../src/stamp/roots.ts';
 import { DAY_MS, type StampMode, StampService } from '../src/stamp/stamps.ts';
 import { type StampAnswer, type StampVerifier, VerifierBusy } from '../src/stamp/verifier.ts';
 import { mailbox, type TestAddress } from './mail-fixtures.ts';
-import { cheapPow } from './pow-helpers.ts';
+import type { DeliverLimits } from '../src/api/deliver.ts';
+import { cheapPow, powHeader } from './pow-helpers.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 
 const HOST = 'mail.nightmail.test';
@@ -72,6 +73,7 @@ type Answer = { status: number; headers: http.IncomingHttpHeaders; body: string 
 
 type Options = {
   mode?: StampMode; stamps?: FakeStamp[]; powMinLevel?: number; quotaBytes?: number; roots?: (root: string) => RootCheck; at?: number;
+  deliverLimits?: Partial<DeliverLimits>;
 };
 
 const open: Api[] = [];
@@ -101,6 +103,7 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   const deps: ApiDeps = {
     hosts: () => [HOST], directory: new AddressDirectory(index), store, nonceStore: new MemoryNonceStore(0), log, now: () => clock.ms,
     pow: cheapPow('mail', { minLevel: options.powMinLevel ?? 1, maxLevel: 4 }, log), stamps,
+    ...(options.deliverLimits && { deliverLimits: options.deliverLimits }),
   };
   const server = createApiServer(deps);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -114,10 +117,11 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
 
 const envelopeFor = (address: TestAddress, text: string) => Buffer.from(sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from(text)));
 
-function deliver(api: Api, address: TestAddress, body: Uint8Array, stampHeader?: string): Promise<Answer> {
+function deliver(api: Api, address: TestAddress, body: Uint8Array, stampHeader?: string, pow?: string): Promise<Answer> {
   return new Promise((resolve, reject) => {
     const headers = {
       'content-type': 'application/octet-stream', 'content-length': String(body.length), ...(stampHeader !== undefined && { 'NightMail-Stamp': stampHeader }),
+      ...(pow !== undefined && { 'NightMail-PoW': pow }),
     };
     const req = http.request({ host: '127.0.0.1', port: api.port, path: `/v1/box/${address.entry.addrKey}/deliver`, method: 'POST', headers, agent: false }, (res) => {
       const chunks: Buffer[] = [];
@@ -167,16 +171,19 @@ test('a valid stamp with a new nullifier is stored without the proof of work; it
   assert.ok(!api.logs.some((l) => l.includes('AAAA')), 'the stamp never reaches the log');
 });
 
-test('the same stamp again is 409 stamp_used, before the proof is checked; nothing more is stored', async () => {
+test('the same stamp again is 409 stamp_used, only once its proof is checked; nothing more is stored', async () => {
   const juan = mailbox('juan.perez');
   const good = stamp('AAAA');
-  const api = await apiWith([juan], { stamps: [good] });
+  // The same nullifier as AAAA with a proof that does not hold: whoever does not hold the stamp learns nothing.
+  const forged = stamp('ABBB', { nul: (good.inspect as { nul: string }).nul }, { ok: false, reason: 'proof' });
+  const api = await apiWith([juan], { stamps: [good, forged] });
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'uno'), good.header)).status, 200);
   api.verifier.calls.length = 0;
   const again = await deliver(api, juan, envelopeFor(juan, 'dos'), good.header);
   assert.equal(again.status, 409);
   assert.equal(error(again), 'stamp_used');
-  assert.deepEqual(api.verifier.calls, ['inspect AAAA']);
+  assert.deepEqual(api.verifier.calls, ['inspect AAAA', 'verify AAAA']);
+  assert.equal(error(await deliver(api, juan, envelopeFor(juan, 'tres'), forged.header)), 'stamp_invalid', 'not stamp_used');
   assert.equal(stored(api, juan), 1);
 });
 
@@ -308,4 +315,85 @@ test('roots cannot be read (indexer down): optional does not take the stamp (400
   assert.equal(answer.status, 429);
   assert.equal(error(answer), 'busy');
   assert.equal(down.nullifiers.count() + busy.nullifiers.count(), 0);
+});
+
+/** The header that pays the challenge of a 428 answer. */
+const paying = (answer: Answer) => powHeader((JSON.parse(answer.body) as { pow: Parameters<typeof powHeader>[0] }).pow);
+
+test('regression: made-up stamps never use up the delivery caps nor skip the proof of work for long', async () => {
+  const juan = mailbox('juan.perez');
+  const ana = mailbox('ana.garcia');
+  const good = stamp('GOOD');
+  // The production caps and proof-of-work levels (minimum 0), with cheap efforts so the test can solve one.
+  const api = await apiWith([juan, ana], { stamps: [good], powMinLevel: 0 });
+  const seen = new Map<number, number>();
+  for (let i = 0; i < 1200; i++) {
+    const { status } = await deliver(api, juan, envelopeFor(juan, 'x'), 'AAAA');
+    seen.set(status, (seen.get(status) ?? 0) + 1);
+  }
+  assert.deepEqual(Object.fromEntries(seen), { 400: 300, 428: 900 }, 'past half of the failure cap, a stamp is looked at only with the proof of work');
+  assert.ok(!api.logs.some((l) => l.includes('deliver-attempts')), 'the delivery cap was never reached');
+  const honest = await deliver(api, ana, envelopeFor(ana, 'hola'));
+  assert.equal(honest.status, 200, 'a sender without a stamp is not refused (nor asked for work: the delivery caps are empty)');
+  const stamped = await deliver(api, ana, envelopeFor(ana, 'hola'), good.header);
+  assert.equal(error(stamped), 'pow_required', 'a valid stamp pays the work too while failures pile up');
+  assert.equal((await deliver(api, ana, envelopeFor(ana, 'hola'), good.header, paying(stamped))).status, 200);
+  assert.equal(stored(api, ana), 2);
+  assert.ok(api.logs.some((l) => l.startsWith('warn limits: proof of work raised, deliver-stamp')));
+});
+
+test('a stamp that fails costs a delivery cap nothing; failures have their own cap: once full, optional sends without a stamp and required is 429', async () => {
+  const juan = mailbox('juan.perez');
+  const valid = ['GAAA', 'HAAA', 'IAAA', 'JAAA', 'KAAA'].map((header) => stamp(header));
+  const good = valid[0]!;
+  const limits = { global: { limit: 20, windowMs: HOUR_MS }, stampFailures: { limit: 4, windowMs: HOUR_MS } };
+  const optional = await apiWith([juan], { stamps: valid, powMinLevel: 0, deliverLimits: limits });
+  for (const s of valid) assert.equal((await deliver(optional, juan, envelopeFor(juan, 'x'), s.header)).status, 200, 'valid stamps give their failure back');
+  optional.clock.ms += HOUR_MS;
+  assert.equal(error(await deliver(optional, juan, envelopeFor(juan, 'x'), 'BBBB')), 'stamp_invalid');
+  assert.equal(error(await deliver(optional, juan, envelopeFor(juan, 'x'), 'BBBB')), 'stamp_invalid');
+  const asked = await deliver(optional, juan, envelopeFor(juan, 'x'), 'BBBB');
+  assert.equal(error(asked), 'pow_required', 'half of the failure cap: work asked');
+  assert.equal(error(await deliver(optional, juan, envelopeFor(juan, 'x'), 'BBBB', paying(asked))), 'stamp_invalid');
+  const again = await deliver(optional, juan, envelopeFor(juan, 'x'), 'BBBB');
+  assert.equal(error(await deliver(optional, juan, envelopeFor(juan, 'x'), 'BBBB', paying(again))), 'stamp_invalid');
+  const full = await deliver(optional, juan, envelopeFor(juan, 'x'), good.header);
+  const paid = await deliver(optional, juan, envelopeFor(juan, 'x'), good.header, paying(full));
+  assert.equal(error(paid), 'stamp_invalid', 'failure cap full: optional does not take stamps (the app goes without)');
+  assert.ok(optional.logs.includes('warn limits: global cap reached, deliver-stamp-failures (4 per hour)'));
+  for (let i = 0; i < 5; i++) assert.equal((await deliver(optional, juan, envelopeFor(juan, 'x'))).status, 200, 'the delivery caps are untouched');
+
+  const required = await apiWith([juan], { mode: 'required', stamps: [good], powMinLevel: 0, deliverLimits: { stampFailures: { limit: 1, windowMs: HOUR_MS } } });
+  assert.equal(error(await deliver(required, juan, envelopeFor(juan, 'x'), 'BBBB')), 'stamp_invalid');
+  const asked2 = await deliver(required, juan, envelopeFor(juan, 'x'), good.header);
+  const limited = await deliver(required, juan, envelopeFor(juan, 'x'), good.header, paying(asked2));
+  assert.equal(limited.status, 429);
+  assert.equal(error(limited), 'rate_limited');
+});
+
+test('regression: a root not known yet while the roots were just read is not invalid: required asks to come back (503 root_unknown), optional sends without; nothing spent', async () => {
+  const juan = mailbox('juan.perez');
+  const fresh = stamp('AAAA', { root: 'ee'.repeat(32) });
+  let readable = false;
+  const roots = (root: string): RootCheck => (root === ROOT || readable ? 'known' : { readableInMs: 12_500 });
+  const required = await apiWith([juan], { mode: 'required', stamps: [fresh], roots });
+  const later = await deliver(required, juan, envelopeFor(juan, 'hola'), fresh.header);
+  assert.equal(later.status, 503);
+  assert.equal(error(later), 'root_unknown');
+  assert.equal(later.headers['retry-after'], '13');
+  assert.equal(required.nullifiers.count(), 0);
+  assert.ok(!required.verifier.calls.includes('verify AAAA'), 'no proof checked before the root is known');
+  const optional = await apiWith([juan], { stamps: [fresh], roots });
+  assert.equal(error(await deliver(optional, juan, envelopeFor(juan, 'hola'), fresh.header)), 'stamp_invalid');
+  readable = true;
+  assert.equal((await deliver(required, juan, envelopeFor(juan, 'hola'), fresh.header)).status, 200, 'the same stamp, once the roots are read again');
+  assert.equal(stored(required, juan), 1);
+});
+
+test('operator minimum level: deliveries without a stamp pay the work, a valid stamp still does not', async () => {
+  const juan = mailbox('juan.perez');
+  const good = stamp('AAAA');
+  const api = await apiWith([juan], { stamps: [good], powMinLevel: 2 });
+  assert.equal(error(await deliver(api, juan, envelopeFor(juan, 'hola'))), 'pow_required');
+  assert.equal((await deliver(api, juan, envelopeFor(juan, 'hola'), good.header)).status, 200);
 });

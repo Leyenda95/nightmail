@@ -103,19 +103,27 @@ test('415 without JSON, 413 with a large body (a 64 KiB purchase in hex fits), 4
   assert.equal((await call(s.port, 'POST', '/v1/nada', {})).status, 404);
 });
 
-test('request cap from everyone → 429 with Retry-After, whatever client each one claims to be, and one alarm', async (t) => {
+test('cap on requests that lead nowhere → 429 with Retry-After, whatever client each one claims to be, and one alarm', async (t) => {
   const s = await start(t, undefined, { limits: { all: { limit: 2, windowMs: 60_000 } } });
   for (let i = 0; i < 5; i++) {
     assert.equal((await call(s.port, 'POST', '/v1/nada', {})).status, 404, 'unknown routes are free');
     assert.equal((await call(s.port, 'GET', '/v1/relay')).status, 405, 'other methods are free');
   }
-  await call(s.port, 'POST', '/v1/relay', { tx: 'aa' }, { 'X-Forwarded-For': '203.0.113.1' });
-  await call(s.port, 'POST', '/v1/relay/status', { ticket: TICKET }, { 'X-Forwarded-For': '203.0.113.2' });
-  const third = await call(s.port, 'POST', '/v1/relay', { tx: 'aa' }, { 'X-Forwarded-For': '198.51.100.7' });
+  await call(s.port, 'POST', '/v1/relay', { nada: 'aa' }, { 'X-Forwarded-For': '203.0.113.1' });
+  await call(s.port, 'POST', '/v1/relay/status', { ticket: '22'.repeat(16) }, { 'X-Forwarded-For': '203.0.113.2' });
+  const third = await call(s.port, 'POST', '/v1/relay/status', { ticket: '33'.repeat(16) }, { 'X-Forwarded-For': '198.51.100.7' });
   assert.equal(third.status, 429);
   assert.equal(third.headers['retry-after'], '60');
   assert.deepEqual(s.logs.filter((l) => l.startsWith('warn ')), ['warn limits: global cap reached, relayer-requests (2 per minute)']);
   assert.equal(DEFAULT_RELAYER_API_LIMITS.all.limit, 3000);
+});
+
+test('regression: junk cannot stop an app from following its ticket, nor a new submission', async (t) => {
+  const s = await start(t, undefined, { limits: { all: { limit: 2, windowMs: 60_000 } } });
+  for (let i = 0; i < 10; i++) await call(s.port, 'POST', '/v1/relay/status', { ticket: '22'.repeat(16) });
+  assert.equal((await call(s.port, 'POST', '/v1/relay/status', { ticket: '22'.repeat(16) })).status, 429, 'junk is refused');
+  assert.equal((await call(s.port, 'POST', '/v1/relay/status', { ticket: TICKET })).status, 200, 'a known ticket is never refused');
+  assert.equal((await call(s.port, 'POST', '/v1/relay', { tx: 'aa' })).status, 202, 'submissions have their own caps (relayer.ts)');
 });
 
 test('an internal failure → fixed 500 and a warn with only the error class', async (t) => {

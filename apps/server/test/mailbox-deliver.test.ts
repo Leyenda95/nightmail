@@ -663,6 +663,7 @@ test('the default delivery limits, and inconsistent ones are refused', () => {
     perBox: { limit: 120, windowMs: 3_600_000 },
     bytesPerBox: { limit: 40 * 1024 * 1024, windowMs: 3_600_000 },
     unknownBoxes: { limit: 120, windowMs: 60_000 },
+    stampFailures: { limit: 600, windowMs: 3_600_000 },
     maxEnvelopeBytes: 62 + 32 * 1024 * 1024,
     smallEnvelopeBytes: 62 + 64 * 1024,
     smallSlots: 64,

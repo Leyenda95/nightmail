@@ -269,7 +269,9 @@ powershell -ExecutionPolicy Bypass -File C:\paquete\actualizar.ps1
 
 It pauses the watch, stops the server, copies the new files into `C:\nightmail-preprod` (never `.env` or
 `C:\nightmail-secrets`), loads the images, starts the payer, tor and then the server, checks the HTTPS name and the
-three .onion addresses through Tor, prints OK or FALLO for each step and, at the end, the .onion addresses. The precheck runs again on every start and refuses an image whose contracts are not the
+three .onion addresses through Tor, prints OK or FALLO for each step and, at the end, the .onion addresses. While
+the server is still stopped it also asks Caddy for a mailbox (a 502) and checks that Caddy's log holds no request
+data (client address, path or headers); if it does, it says how to empty it. The precheck runs again on every start and refuses an image whose contracts are not the
 deployed ones.
 
 Changed `Caddyfile`: copy the new file over `C:\nightmail-preprod\Caddyfile` (compose mounts it from that folder, it

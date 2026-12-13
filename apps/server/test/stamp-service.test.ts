@@ -67,7 +67,7 @@ test('a nullifier claimed in the delivery transaction is undone with it, and a c
   assert.equal(roomy.list(addrKey, 0, 10).messages.length, before);
 });
 
-test('bonos roots: read again for an unknown root at most once per minRefreshMs, one read at a time; failures are unavailable', async () => {
+test('bonos roots: read again for an unknown root at most once per minRefreshMs (until then, when it may be read), one read at a time; failures are unavailable', async () => {
   const logs: string[] = [];
   let reads = 0;
   let current = [rootHex(1n)];
@@ -83,7 +83,7 @@ test('bonos roots: read again for an unknown root at most once per minRefreshMs,
   assert.equal(await roots.refresh(0), true);
   assert.equal(await roots.check(rootHex(1n), 1000), 'known');
   current = [rootHex(1n), rootHex(2n)];
-  assert.equal(await roots.check(rootHex(2n), 1000), 'unknown', 'too soon after the last read');
+  assert.deepEqual(await roots.check(rootHex(2n), 1000), { readableInMs: 29_000 }, 'too soon after the last read: not invalid, read again later');
   assert.equal(reads, 1);
   assert.equal(await roots.check(rootHex(2n), 30_000), 'known');
   assert.equal(reads, 2);

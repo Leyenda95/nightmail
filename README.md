@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center"><b>Even we can't connect the dots.</b></p>
+<p align="center"><b>Built so that even we can't connect the dots.</b><br><sub>It is a design goal, not a guarantee: see <a href="SECURITY.md#what-we-see-and-what-we-dont">what we see and what we don't</a>.</sub></p>
 
 ## What NightMail is
 
@@ -24,12 +24,14 @@ With Proton and Tuta, your data and your keys sit on their server and you have t
 |---|---|---|---|
 | **Who controls your keys** | **You, on your device** | Them, on their server | Them, on their server |
 | **Getting started** | **24 words. No account** | Create an account | Create an account |
-| **Your addresses** | **Independent: nothing links them** | A pack under one account | A pack under one account |
-| **What the server sees** | **Only which mailbox it goes to** | Sender, recipient, subject, time and IP | Sender, recipient and dates |
-| **Paying** | **No account to tie it to** | Tied to your account | Redeemed in your account |
+| **Your addresses** | **Independent: no key, record or payment on the chain links them** | A pack under one account | A pack under one account |
+| **What the server sees** | **Between NightMail addresses: which mailbox a message goes to, when, and its size band, but not who wrote it nor what it says. Mail from outside: we see it when it arrives, then store it encrypted** | Sender, recipient, subject, time and IP | Sender, recipient and dates |
+| **Paying** | **No account to tie it to (a card, once real, would still identify the buyer, but not the addresses)** | Tied to your account | Redeemed in your account |
 | **Hidden IP** | **By default: built-in Tor, one circuit per address** | Optional: external Tor, set up on your own | Optional: external Tor, set up on your own |
 
 **Your mail, your keys.**
+
+The server cannot join your addresses by what is stored, but it can still **guess** at it from habits: mailboxes that are checked in the same sessions look like one person's (see [what we see and what we don't](SECURITY.md#what-we-see-and-what-we-dont)).
 
 Data on Proton and Tuta was taken from their official pages on 15 November 2026 and may change.
 
@@ -38,7 +40,7 @@ Data on Proton and Tuta was taken from their official pages on 15 November 2026 
 Private providers protect what your mail says. Midnight lets NightMail also protect who is behind it.
 
 - **No account.** Elsewhere, you create one. In NightMail, you start from 24 words, and each new address carries a zero-knowledge proof, made on your computer, that you are allowed to create it, without revealing who you are.
-- **Nothing links your addresses.** With other providers, your addresses and aliases sit together under one account. In NightMail, each address spends a slot of your plan through a one-time nullifier, so the contract enforces your quota without knowing which addresses belong together.
+- **Nothing on the chain links your addresses.** With other providers, your addresses and aliases sit together under one account. In NightMail, each address spends a slot of your plan through a one-time nullifier, so the contract enforces your quota without knowing which addresses belong together.
 - **Paying with no account behind it.** Other providers tie the payment to your account. NightMail is paid with a Midnight shielded token that hides which wallet paid, and the contract registers the plan in the same transaction.
 - **Keys only you hold.** Proton and Tuta keep your keys on their servers. Here, everything comes from your 24 words, and you keep them wherever you like. Public keys are registered on Midnight, and NightMail reads them from there.
 
@@ -49,7 +51,8 @@ Private providers protect what your mail says. Midnight lets NightMail also prot
 
 - Create a profile (24 words and a password) and restore it on a clean computer: mailboxes, aliases and received mail are recovered.
 - Get a plan: free (1 mailbox and 2 aliases) or Night Plus, the paid one (5 mailboxes and 20 aliases in total). Payment is simulated or made with the NightMail token, a shielded token on the Midnight network. Your wallet holds only that token: it has no NIGHT and no DUST, and you do not request or wait for any. NightMail's sponsor pays the network fee of the purchase.
-- Create mailboxes (with a custom name) and random aliases, **with no way to link them to each other**.
+- Create mailboxes (with a custom name) and random aliases, **with no link between them in the keys, the chain or the payment** (the server could still infer a link from timing habits, see [SECURITY.md](SECURITY.md#what-we-see-and-what-we-dont)).
+- **Chosen mailbox names are public.** The chain keeps a fingerprint of a mailbox name for ever, and anyone can test guesses (`juan.perez`) against it with a dictionary. A random alias has no name to guess, so it does not have this problem: prefer an alias if the name itself is sensitive.
 - **Receive mail:** it is downloaded per address and read safely (sanitized and isolated HTML, remote images blocked, links checked before they are opened).
 - **Send mail** between NightMail addresses, end-to-end encrypted. On arrival, the app checks that the message was signed by the address shown as sender and marks it with a badge (verified sender). This way nobody can impersonate another NightMail address.
 - **Several profiles on the same computer.**
@@ -67,7 +70,7 @@ Private providers protect what your mail says. Midnight lets NightMail also prot
 - Protection against timing correlation, so that addresses created close together cannot be grouped: random waits and decoy traffic.
 - Sending to outside addresses, to several recipients per message and with attachments. Today sending is only possible between NightMail addresses, to one recipient and without attachments.
 - Abandoning an address: today it is only hidden in your app. Deleting it from the server will come later.
-- **Proof server in the cloud.** Today the zk proofs are generated by a Midnight proof server running on your own computer. We will host one in the cloud and let you choose between a local one and one hosted by a third party.
+- **Local prover without Docker.** Today the zk proofs are generated by a Midnight proof server running on your own computer, in Docker. We will replace it with a native local prover that needs no Docker. We do not plan a prover in the cloud: whoever builds your proofs sees the secret of your plan, and with it could list all your addresses.
 - A redesign of aliases and post-quantum cryptography.
 
 ## Get started
@@ -204,7 +207,7 @@ For what is in progress and planned, see [Project status](#project-status).
 - **Payer:** the separate process that holds the operator wallet and pays the network fees. It only adds the DUST fee and never signs what the user sealed.
 - **Sponsor:** the relayer and the payer together, when they pay the fee of a plan purchase or a test-token request.
 - **Sidecar:** the Midnight helper process the app launches (`apps/midnight-sidecar`).
-- **Proof server:** the Midnight service that builds the zero-knowledge proofs. Here it runs on your computer, in Docker.
+- **Proof server:** the Midnight service that builds the zero-knowledge proofs. Here it runs on your computer, in Docker. It sees the secret of your plan, so it must stay on your computer.
 - **NIGHT and DUST:** NIGHT is Midnight's token. DUST is the resource that pays Midnight fees, generated by the NIGHT a wallet holds. Only the operator's wallet holds them: a user's wallet has neither. On test networks both have no value.
 - **NightMail token:** the test token (`TestToken`) used to pay for Night Plus. It has no value.
 

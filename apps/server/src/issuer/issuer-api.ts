@@ -14,6 +14,10 @@
 // The limits are caps shared by every client: the server never reads client addresses (through the onion service
 // every client is tor itself). Per bono, the id is the key: asking again for a known id costs no quota. A refusal by
 // a full cap raises the operator's alarm (limits.ts). Errors have a fixed body.
+// Requests that lead nowhere (an unreadable or malformed body, the status of an unknown id, a failed CAPTCHA or card)
+// count against the `all` cap once the body is read; past it they get 429. Nothing else counts against it: an id
+// is 32 random bytes, so junk can never touch the status of a real request, and new sign-ups have their own caps and
+// proof of work. Junk can then no longer stop an app from following the plan it is waiting for.
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
@@ -26,7 +30,10 @@ import type { BonoRequest } from './store.ts';
 
 /** Limits. The defaults are provisional. */
 export type IssuerLimits = {
-  /** Requests to a real route from everyone, status polls included, counted before the body is read (404/405 are free). */
+  /**
+   * Requests to a real route that lead nowhere (unreadable or malformed body, unknown id, failed CAPTCHA or card),
+   * from everyone, counted once the body is read; past it those get 429. A known id and new sign-ups never count.
+   */
   all: RateLimit;
   /** Free-plan sign-ups from everyone. */
   free: RateLimit;
@@ -188,9 +195,14 @@ class IssuerApi {
     return undefined;
   }
 
+  /** A request that led nowhere: its answer, or 429 once too many did (see `all`). */
+  private miss(reply: Reply, time: number): Reply {
+    return this.all.hit(time) ? reply : rateLimited(this.limits.all);
+  }
+
   private signup(kind: 'free' | 'fiat', body: Record<string, unknown>, powHeader: string | string[] | undefined, time: number): Reply {
     const signup = parseSignup(kind, body);
-    if (!signup) return BAD_REQUEST;
+    if (!signup) return this.miss(BAD_REQUEST, time);
     const known = this.known(signup);
     if (known) return known; // a retry of an admitted id does no work
     const proof = this.pow.check(powHeader, time);
@@ -201,16 +213,18 @@ class IssuerApi {
       this.pow.refund(proof); // a full queue is not the client's fault
       return busy;
     }
-    const reply = this.unpaid(signup) ?? this.admit(signup.plan, proof, time);
+    const unpaid = this.unpaid(signup);
+    if (unpaid) return this.miss(unpaid, time);
+    const reply = this.admit(signup.plan, proof, time);
     if (reply) return reply;
     const result = this.deps.issuer.submit(signup.id, signup.plan, null);
     return result.ok ? this.receipt(result.request) : CONFLICT;
   }
 
-  private status(body: Record<string, unknown>): Reply {
-    if (!hasExactly(body, ['id']) || !ID_RE.test(body['id'] as string)) return BAD_REQUEST;
+  private status(body: Record<string, unknown>, time: number): Reply {
+    if (!hasExactly(body, ['id']) || !ID_RE.test(body['id'] as string)) return this.miss(BAD_REQUEST, time);
     const request = this.deps.issuer.lookup(body['id'] as string);
-    return request ? this.receipt(request) : NOT_FOUND;
+    return request ? this.receipt(request) : this.miss(NOT_FOUND, time);
   }
 
   private route(req: IncomingMessage): Promise<Reply> | Reply {
@@ -218,14 +232,14 @@ class IssuerApi {
     const kind = parseRoute(req.url);
     if (!kind) return NOT_FOUND;
     if (req.method !== 'POST') return METHOD_NOT_ALLOWED;
-    if (!this.all.hit(time)) return rateLimited(this.limits.all);
     return this.dispatch(req, kind, time);
   }
 
+  /** The body is small (`maxBodyBytes`) and has a deadline; the server caps its connections. */
   private async dispatch(req: IncomingMessage, kind: RouteKind, time: number): Promise<Reply> {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
-    if (!body.ok) return body.reply;
-    return kind === 'status' ? this.status(body.value) : this.signup(kind, body.value, req.headers[POW_HEADER], time);
+    if (!body.ok) return this.miss(body.reply, time);
+    return kind === 'status' ? this.status(body.value, time) : this.signup(kind, body.value, req.headers[POW_HEADER], time);
   }
 
   handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

@@ -473,7 +473,7 @@ export function openMailEnvelope(
 // ---------- Sent copies (README §4.7) ----------
 //
 //   copy      = "nightmail:e2e" (13) ‖ 0x02 ‖ mail ‖ signature (64)
-//   mail      = a mail (payload ‖ signature, version 0x01 or 0x04) exactly as signed for its recipient
+//   mail      = a mail (payload ‖ signature, version 0x01, 0x04 or 0x05) exactly as signed for its recipient
 //   signature = Ed25519(sender auth key, "nightmail:sent-copy-sig:v1" ‖ "nightmail:e2e" ‖ 0x02 ‖ mail)
 //
 // Sealed to the sender's own encPk and delivered to its own address, so that a restore with the 24
@@ -567,7 +567,7 @@ export function openSentCopy(plaintext: Uint8Array, me: Uint8Array, authPublicKe
 // ---------- Sent batches (README §4.8) ----------
 //
 //   batch     = "nightmail:e2e" (13) ‖ 0x03 ‖ format (1) = 0x01 ‖ u16be(count ≥ 1) ‖ entry × count ‖ signature (64)
-//   entry     = kind (1) ‖ u32be(length) ‖ body; kind 0x01: a mail (version 0x01 or 0x04) exactly as
+//   entry     = kind (1) ‖ u32be(length) ‖ body; kind 0x01: a mail (version 0x01, 0x04 or 0x05) exactly as
 //               signed for its recipient
 //   signature = Ed25519(sender auth key, "nightmail:sent-batch-sig:v1" ‖ everything before it)
 //

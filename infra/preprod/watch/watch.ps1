@@ -75,11 +75,13 @@ function ConvertTo-WholeDust([string]$BaseUnits) {
 # What each cap shared by every client protects, by the name the server logs (apps/server/src/limits.ts).
 $GlobalCapNames = @{
   'api-requests' = 'peticiones al correo'
+  'api-auth-failures' = 'peticiones al correo con firma falsa o caducada'
   'new-address-waiters' = 'direcciones nuevas en espera'
   'deliver-attempts' = 'envíos de correo'
   'deliver-bytes' = 'tamaño de los envíos de correo'
   'deliver-unknown-boxes' = 'envíos a direcciones que no existen'
   'deliver-slots' = 'envíos de correo a la vez'
+  'deliver-stamp-failures' = 'sellos de envío rechazados'
   'issuer-requests' = 'peticiones al emisor de bonos'
   'issuer-signups' = 'bonos'
   'issuer-free-signups' = 'bonos gratis'
@@ -97,6 +99,7 @@ $GlobalCapNames = @{
 # The routes that can ask the apps for proof of work (apps/server/src/pow.ts), in plain words.
 $PowGateNames = @{
   'deliver' = 'envíos de correo'
+  'deliver-stamp' = 'envíos de correo con sello'
   'bono-free' = 'bonos gratis'
   'bono-paid' = 'bonos de pago'
   'relay' = 'operaciones'

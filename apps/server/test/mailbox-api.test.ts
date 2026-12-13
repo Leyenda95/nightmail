@@ -435,7 +435,7 @@ test('per-address limit: counts only authenticated requests, so nobody else can 
   assert.equal((await call(api, path, signed(juan, path, { timestamp: T0 + 60 }))).status, 200, 'after the window, it gets in again');
 });
 
-test('global request cap: counts signed requests before the signature check, the same for every client; cheap requests are free; one alarm', async () => {
+test('global request cap: counts only requests whose signature holds, the same for every client; cheap requests are free; one alarm', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
   const api = await apiWith([juan, ana], { limits: { global: { limit: 3, windowMs: 30_000 } } });
@@ -444,12 +444,13 @@ test('global request cap: counts signed requests before the signature check, the
     assert.equal((await call(api, '/v1/time')).status, 200, '/v1/time is not counted');
     assert.equal((await call(api, '/v1/nada', { 'X-Forwarded-For': '203.0.113.9' })).status, 404, 'unknown paths are not counted');
     assertUnauthorized(await call(api, path), 'no signature headers: not counted');
+    assertUnauthorized(await call(api, path, signed(ana, path)), 'a signature that does not match: not counted');
   }
   assert.equal((await call(api, path, signed(juan, path))).status, 200);
-  assertUnauthorized(await call(api, path, signed(ana, path)), 'a signature that does not match still cost a check');
   assert.equal((await call(api, listPath(ana), signed(ana, listPath(ana)))).status, 200);
+  assert.equal((await call(api, path, signed(juan, path))).status, 200);
   const limited = await call(api, path, signed(juan, path));
-  assert.equal(limited.status, 429, 'fourth signed request of the window');
+  assert.equal(limited.status, 429, 'fourth authenticated request of the window');
   assert.equal(limited.headers['retry-after'], '30');
   assert.equal((await call(api, '/v1/time')).status, 200, 'cheap requests still served');
   assert.deepEqual(api.logs.filter((line) => line.startsWith('warn ')), ['warn limits: global cap reached, api-requests (3 per 30 s)'], 'one alarm per window');
@@ -457,8 +458,23 @@ test('global request cap: counts signed requests before the signature check, the
   assert.equal((await call(api, path, signed(juan, path, { timestamp: T0 + 30 }))).status, 200, 'the next window lets requests in again');
 });
 
+test('regression: forged signatures cannot shut out the mailboxes; they only raise the operator alarm', async () => {
+  const juan = mailbox('juan.perez');
+  const ana = mailbox('ana.garcia');
+  const api = await apiWith([juan, ana], { limits: { global: { limit: 5, windowMs: 60_000 }, authFailures: { limit: 10, windowMs: 60_000 } } });
+  const path = listPath(ana);
+  const junk = () => ({
+    'NightMail-Timestamp': String(T0), 'NightMail-Nonce': randomBytes(16).toString('hex'), 'NightMail-Signature': randomBytes(64).toString('hex'),
+  });
+  for (let i = 0; i < 60; i++) assertUnauthorized(await call(api, path, junk()), 'a forged signature');
+  assert.equal((await call(api, listPath(juan), signed(juan, listPath(juan)))).status, 200, 'another mailbox is served');
+  assert.equal((await call(api, path, signed(ana, path))).status, 200, 'the attacked mailbox too');
+  assert.deepEqual(api.logs.filter((line) => line.startsWith('warn ')), ['warn limits: global cap reached, api-auth-failures (10 per minute)']);
+});
+
 test('global request cap: 6000 a minute by default; one waiting place per address twice, 32 in all', () => {
   assert.deepEqual(DEFAULT_API_LIMITS.global, { limit: 6000, windowMs: 60_000 });
+  assert.deepEqual(DEFAULT_API_LIMITS.authFailures, { limit: 600, windowMs: 60_000 });
   assert.equal(DEFAULT_API_LIMITS.newAddressWaitersPerAddress, 2);
   assert.equal(DEFAULT_API_LIMITS.newAddressWaiters, 32);
   assert.equal('perIp' in DEFAULT_API_LIMITS, false);

@@ -11,7 +11,11 @@
 //
 // Asynchronous because the payer queue can take minutes and proxies cut at ~60 s. The ticket never goes in the
 // URL. 409 means the same intent is already in progress with other bytes. Client addresses are never read: every
-// limit is a cap shared by every client (relayer.ts).
+// limit is a cap shared by every client (relayer.ts). Requests that lead nowhere (an unreadable or malformed body,
+// an unknown ticket) count against the `all` cap once the body is read; past it they get 429. Nothing else counts
+// against it: a ticket is 16 random bytes, so junk can never touch the status of a real relay, and submissions have
+// their own caps and proof of work (relayer.ts, counted before deserializing). Junk can then no longer stop an app
+// from following the address it is creating.
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { fail, json, readJsonObject, type Reply, respond } from '../issuer/http.ts';
 import { GlobalCap, type RateLimit } from '../limits.ts';
@@ -20,7 +24,10 @@ import { POW_HEADER, powRequiredBody } from '../pow.ts';
 import { MAX_TX_BYTES, type Relayer, type SubmitResult } from './relayer.ts';
 
 export type RelayerApiLimits = {
-  /** Requests to a real route from everyone, status polls included, counted before the body is read (404/405 are free). */
+  /**
+   * Requests to a real route that lead nowhere (unreadable or malformed body, unknown ticket), from everyone, counted
+   * once the body is read; past it those get 429. A known ticket and submissions never count.
+   */
   all: RateLimit;
   maxConnections: number;
   /** Hex of a MAX_TX_BYTES transaction (twice the length) plus the JSON around it. */
@@ -87,23 +94,35 @@ class RelayerApi {
     this.all = new GlobalCap('relayer-requests', this.limits.all, deps.log);
   }
 
+  /** A request that led nowhere: its answer, or 429 once too many did (see `all`). */
+  private miss(reply: Reply): Reply {
+    if (this.all.hit(this.now())) return reply;
+    this.deps.log.info('relayer: refused, rate-limited (requests that lead nowhere)');
+    return retryReply(429, 'rate-limited', Math.ceil(this.limits.all.windowMs / 1000));
+  }
+
   private submit(body: Record<string, unknown>, powHeader: string | string[] | undefined): Reply {
     const tx = onlyString(body, 'tx');
-    if (tx === undefined) this.deps.log.info('relayer: refused, bad-request (body)');
-    return tx === undefined ? BAD_REQUEST : submitReply(this.deps.relayer.submit(tx, powHeader)); // the relayer logs its refusals
+    if (tx === undefined) {
+      this.deps.log.info('relayer: refused, bad-request (body)');
+      return this.miss(BAD_REQUEST);
+    }
+    const result = this.deps.relayer.submit(tx, powHeader); // the relayer logs its refusals
+    return 'error' in result && result.error === 'bad-request' ? this.miss(BAD_REQUEST) : submitReply(result);
   }
 
   private status(body: Record<string, unknown>): Reply {
     const ticket = onlyString(body, 'ticket');
-    if (ticket === undefined || !TICKET_RE.test(ticket)) return BAD_REQUEST;
+    if (ticket === undefined || !TICKET_RE.test(ticket)) return this.miss(BAD_REQUEST);
     const status = this.deps.relayer.status(ticket);
-    return status ? json(200, status) : TICKET_NOT_FOUND;
+    return status ? json(200, status) : this.miss(TICKET_NOT_FOUND);
   }
 
+  /** The body is bounded (`maxBodyBytes`) and has a deadline; the server caps its connections. */
   private async dispatch(req: IncomingMessage, kind: RouteKind): Promise<Reply> {
     const body = await readJsonObject(req, this.limits.maxBodyBytes);
     if (!body.ok && kind === 'submit') this.deps.log.info(`relayer: refused, unreadable body (HTTP ${body.reply.status})`);
-    if (!body.ok) return body.reply;
+    if (!body.ok) return this.miss(body.reply);
     return kind === 'status' ? this.status(body.value) : this.submit(body.value, req.headers[POW_HEADER]);
   }
 
@@ -111,10 +130,6 @@ class RelayerApi {
     const kind = ROUTES.get(req.url ?? '');
     if (!kind) return NOT_FOUND;
     if (req.method !== 'POST') return METHOD_NOT_ALLOWED;
-    if (!this.all.hit(this.now())) {
-      this.deps.log.info('relayer: refused, rate-limited (all requests)');
-      return retryReply(429, 'rate-limited', Math.ceil(this.limits.all.windowMs / 1000));
-    }
     return this.dispatch(req, kind);
   }
 

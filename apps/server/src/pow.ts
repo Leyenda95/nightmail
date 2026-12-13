@@ -114,9 +114,13 @@ export class PowService {
     this.full = new Alarm(log, `pow-${name}-seeds`, `${maxUsed} solutions in ${POW_TTL_S} s`);
   }
 
-  /** A gate for one route, watching these caps (a gate with no caps only follows the operator's minimum). */
-  gate(name: string, caps: readonly GlobalCap[]): PowGate {
-    return new PowGate(this, name, caps, this.log);
+  /**
+   * A gate for one route, watching these caps (a gate with no caps only follows the operator's minimum). With
+   * `loadOnly` the gate ignores the operator's minimum and only follows its caps (still within the maximum): for work
+   * that is normally exempt, such as checking a send stamp, which the manual "under attack" switch must not tax.
+   */
+  gate(name: string, caps: readonly GlobalCap[], { loadOnly = false }: { loadOnly?: boolean } = {}): PowGate {
+    return new PowGate(this, name, caps, this.log, loadOnly);
   }
 
   private mac(salt: Uint8Array, expiry: Uint8Array): Buffer {
@@ -207,13 +211,15 @@ export class PowService {
 /**
  * One route's level. Evaluated when a request arrives (no timers): on when a watched cap passes POW_ON_FILL, one up
  * (at most every POW_RAISE_EVERY_MS) when a watched cap refuses a request that brought its work, one down per
- * POW_CALM_MS with every watched cap below POW_ON_FILL. Always within the operator's minimum and maximum.
+ * POW_CALM_MS with every watched cap below POW_ON_FILL. Always within the operator's minimum (unless built
+ * `loadOnly`) and maximum.
  */
 export class PowGate {
   readonly name: string;
   private readonly service: PowService;
   private readonly caps: readonly GlobalCap[];
   private readonly log: Pick<Logger, 'info' | 'warn'>;
+  private readonly loadOnly: boolean;
   /** The level the load asks for, before the operator's minimum and maximum. */
   private loadLevel = 0;
   private lastRaise = Number.NEGATIVE_INFINITY;
@@ -222,17 +228,18 @@ export class PowGate {
   /** The level last announced in the log. Starts at 0, so an operator minimum above 0 is logged at the first request. */
   private shown = 0;
 
-  constructor(service: PowService, name: string, caps: readonly GlobalCap[], log: Pick<Logger, 'info' | 'warn'>) {
+  constructor(service: PowService, name: string, caps: readonly GlobalCap[], log: Pick<Logger, 'info' | 'warn'>, loadOnly = false) {
     if (!/^[a-z][a-z-]*$/.test(name)) throw new RangeError('proof of work: the gate name is lowercase words and dashes');
     this.service = service;
     this.name = name;
     this.caps = caps;
     this.log = log;
+    this.loadOnly = loadOnly;
   }
 
   private clamp(level: number): number {
     const { minLevel, maxLevel } = this.service.levels;
-    return Math.min(maxLevel, Math.max(minLevel, level));
+    return Math.min(maxLevel, Math.max(this.loadOnly ? 0 : minLevel, level));
   }
 
   private busy(now: number): boolean {
