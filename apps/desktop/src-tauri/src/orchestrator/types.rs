@@ -23,6 +23,9 @@ pub enum OrchError {
     SidecarTooOld,
     /// The app and the deployed contract do not match (neutral wording: "check for an update").
     ContractMismatch,
+    /// The deployed contract runs circuits or verifier keys this build does not know, or was changed without notice
+    /// (`CONTRACT_UNTRUSTED`): nothing is read from it, proved or sent until an app update knows the change.
+    ContractUntrusted,
     /// The block is ahead of the system clock: check the time.
     Clock,
     /// The indexer is behind what was already seen or contradicts the contract. With the `behind` streak at its cap

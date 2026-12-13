@@ -14,6 +14,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "pretest": "node scripts/require-compiled.ts",
+    "circuits": "node scripts/registry-circuits.ts",
     "test": "node --test \"test/*.test.ts\""
   },
   "dependencies": {

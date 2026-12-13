@@ -109,6 +109,12 @@ pub mod codes {
     /// `wallet.buyBono`: not enough token to pay (`Insufficient funds`). `data.asset` (`InsufficientFundsData`) is
     /// `token` (the fee is the sponsor's).
     pub const INSUFFICIENT_FUNDS: i64 = -32014;
+    /// Every method that reads the registry (`contract.snapshot`, `contract.findBonos`, `contract.proveCall`,
+    /// `stamp.checkpoint`, `wallet.buyBono`): the deployed contract runs a circuit or a verifier key that this build
+    /// does not know, or its maintenance authority changed it without notice (`Contract not trusted`).
+    /// Such a circuit can rewrite any address's keys, so nothing is read from that contract, proved against it or
+    /// paid to it. Not fixed by retrying: an announced change comes with an app update that knows it.
+    pub const CONTRACT_UNTRUSTED: i64 = -32015;
 }
 
 #[derive(Serialize, Deserialize, TS, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1014,6 +1020,7 @@ mod tests {
             ("CONTRACT_MISMATCH", codes::CONTRACT_MISMATCH),
             ("WALLET_UNAVAILABLE", codes::WALLET_UNAVAILABLE),
             ("INSUFFICIENT_FUNDS", codes::INSUFFICIENT_FUNDS),
+            ("CONTRACT_UNTRUSTED", codes::CONTRACT_UNTRUSTED),
         ];
         assert_eq!(v.as_object().unwrap().len(), expected.len(), "the vectors have extra or missing codes");
         for (name, code) in expected {

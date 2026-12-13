@@ -1,0 +1,33 @@
+{
+  "circuits": {
+    "advancePeriod": [
+      "dacf9296298e585f6b24a201e4ef8ab0bfa5182f55f398ed8fef4021d5f11550"
+    ],
+    "buyBono": [
+      "aba56d514186cf1688a04d9bbf8b3e0bef62a49b5dc5201e8c670962bf97431c",
+      "96c267155676995bfd1fbd438ace0b405070a4f8679797406cb43f33207972b2"
+    ],
+    "createAlias": [
+      "f1fa0996f4be527ac46ec09137ed574a4a8bea684a3911d1a0b47841a229283a"
+    ],
+    "issueBono": [
+      "55732668696361352626a908a137754486c329d3e3e2c549c1b843625c990a52",
+      "9d58f3027684bfe9a5c736d49f7a22b665b93ba9ba929f578861adb661d696ab"
+    ],
+    "registerMailbox": [
+      "3c6446ec99b72917e741a6d34e555d1f1ab5ff3f748fd760bd95353bc06ac0ae"
+    ],
+    "setPrice": [
+      "6a13f8c80b51fb32676fb24b13b31825c0f3e5f823da522adaaf8e9594751fa3"
+    ]
+  },
+  "deployments": {
+    "e542c23883df32b115a200e6b4bc25c097f86b0c1853838f8cc739c46a35d2d1": {
+      "network": "preprod",
+      "counters": [
+        0,
+        1
+      ]
+    }
+  }
+}

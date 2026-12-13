@@ -268,6 +268,25 @@ the move. Keep the newer file by hand and delete the other.
 
 The images must be rebuilt for this (`.data` must be crossable by the server's user, Dockerfile).
 
+### The keys that should not be on this PC
+
+Two keys in the operator volume can do more than this server needs them to, and on a public network neither stays
+on the machine that serves:
+
+- **The contract's maintenance key** (`maintenance-key-registry`) can change the contract's circuits. The payer never
+  uses it. On preprod it is one key and it stays in the key backup; for mainnet the authority is handed to a
+  committee of keys made and kept on other machines (2 of 3), every change is announced before it is signed, and
+  the file is deleted from the volume. The procedure and its commands are in `contracts/README.md`, "Maintenance":
+  the proposal is prepared on the Main PC, signed where each key lives and sent from the machine that holds the
+  operator wallet. The watch reports any maintenance update it did not expect (W3).
+- **The operator secret** (`operator-sk`) is what `issueBono` and `advancePeriod` are proved with. It is the preimage
+  of a hash inside a zero-knowledge proof, not a signature key, so no HSM can hold it: the process that proves must
+  read it. What can be done is to keep that process, the payer, on a machine of its own. The mail server only needs
+  the payer's Unix socket and its copy of `contracts.json` (the `payer-shared` volume), so the payer, its volume and
+  the proof server can run on a second machine that accepts no connections from the internet, with the socket
+  brought over by an SSH tunnel that the payer's machine opens (OpenSSH forwards Unix sockets: `ssh -N -R <socket on the
+  server>:<the payer's socket> server-host`, with `StreamLocalBindUnlink yes` on the server host). This split has not been set up or tried: it has to be done before mainnet.
+
 ### Hardened containers
 
 Every container runs with a read-only root filesystem (it writes only to its volumes and to a `/tmp` in memory),
@@ -438,6 +457,8 @@ To remove both tasks: `Unregister-ScheduledTask -TaskName 'NightMail vigilancia'
 | El servidor está muy cargado (...) y pide a las apps un trabajo de cálculo | log line `limits: proof of work raised, <route>` (section "Limits", "Proof of work") | Heavy use or abuse: users wait a few seconds more; it lowers itself |
 | El pagador ha pagado N operaciones que no se aplicaron | the payer's lost-fee count went up, or log line `lost fee:` | Should never happen: keep the payer log |
 | El pagador dio por hechos N envíos que al final no se confirmaron | log line `ANSWERED AS INCLUDED BUT` or its count | Keep the payer log |
+| Se ha aplicado una actualización de mantenimiento al contrato | log line `registry: MAINTENANCE UPDATE of the contract`, every time | Nothing if you sent it (`maintenance submit`). If not, someone holds the maintenance keys: keep the server log and tell the team |
+| El contrato del registro tiene circuitos o claves que este servidor no conoce | log line `registry: THE CONTRACT IS NOT THE KNOWN ONE`, every time | Apps refuse the contract. If you did not change it, stop the server, keep its log and tell the team (`contracts/README.md`, "Maintenance") |
 | El servidor ha rechazado N operaciones ... (fallible-transcript) | log line `relayer: refused, not-relayable (fallible-transcript)`, every time | Note the time, to look at it |
 | El registro ya tiene N direcciones, más de 800 | last address count in the server log | Capacity to review (reminded once a day) |
 | El servidor no ha podido guardar su copia diaria de los buzones | log line `storage: snapshot to ... failed` | Read the server log (often a full disk) |

@@ -66,6 +66,7 @@ pub(crate) fn remote_error(code: i64, data: &Option<Value>) -> OrchError {
     let internal = OrchError::Internal;
     match code {
         codes::CONTRACT_MISMATCH => OrchError::ContractMismatch,
+        codes::CONTRACT_UNTRUSTED => OrchError::ContractUntrusted,
         codes::NAME_REJECTED => {
             data_of::<NameRejectedData>(data).map_or(internal, |d| OrchError::NameRejected { reason: d.reason })
         }

@@ -118,6 +118,14 @@ export default {
       null,
       "Check whether there's a new version of NightMail.",
     ),
+    // The contract runs something this version was never told about. Not "update and carry on" only:
+    // if there is no new version, the change was not announced and the service must not be used. No "nothing was
+    // paid": it can also arrive while waiting for a payment already sent.
+    contractUntrusted: parts(
+      "The NightMail service on Midnight has changed in a way this version doesn't recognise.",
+      null,
+      "NightMail has stopped using it for your safety. Check whether there's a new version of NightMail. If there isn't one, don't use the service until NightMail explains the change.",
+    ),
     clock: parts(
       "This device's time doesn't match Midnight's.",
       null,

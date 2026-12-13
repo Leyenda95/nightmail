@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { type RegistryAddress, type RegistryAt, ResolutionIndex } from '@nightmail/midnight';
 import { silentLogger } from '../src/log.ts';
 import {
-  type ActionNotice, type ActionSource, CIRCUITS_NOT_READ, contradictions, REGISTRY_CONTRADICTION_ALARM, RegistrySync, sleep, waitForHead,
+  type ActionNotice, type ActionSource, checkCircuits, CIRCUITS_NOT_READ, contradictions, REGISTRY_CIRCUITS_ALARM, REGISTRY_CONTRADICTION_ALARM,
+  REGISTRY_MAINTENANCE_ALARM, RegistrySync, sleep, waitForHead,
 } from '../src/registry/sync.ts';
 import { DEFAULT_RETRY_POLICY } from '../src/retry.ts';
 import { alias, blockHashOf as hashOf, mailbox, registryAt, sameSuffixKey } from './mail-fixtures.ts';
@@ -526,4 +527,40 @@ test('contradictions counts only indexed addresses, and waitForHead checks the h
     sleep: async () => { index.addBlock(2, [b.entry]); },
   });
   assert.deepEqual(logs, [`${REGISTRY_CONTRADICTION_ALARM}: block 2, 1 address(es) missing and 0 with other keys; the index keeps what it saw first`]);
+});
+
+test('a maintenance update is announced in the log and its block is read; unknown circuits raise the alarm there and at the head', async () => {
+  const [juan, ana] = [mailbox('juan.perez'), mailbox('ana')];
+  const h = harness({ 5: [juan.entry], 9: [ana.entry] });
+  const update: ActionNotice = { height: 7, hash: hashOf(7), entryPoint: null, update: true };
+  // The update at block 7 added a circuit: every state from then on carries it.
+  const tampered = (height: number) => ({
+    ...h.net.stateAt(height), circuits: { unknown: ['rekey'], changed: [], authority: { committee: ['aa'.repeat(32)], threshold: 1, counter: 1 }, counterKnown: true },
+  });
+  h.net.failNext(7, tampered(7));
+  h.net.failNext(9, tampered(9));
+  await h.run([call(3, null), call(5, 'registerMailbox'), update, call(9, 'registerMailbox')]);
+  assert.deepEqual(h.net.fetches, [5, 7, 9], 'the deployment (3) is not read, the update (7) is');
+  assert.deepEqual(h.logs.filter((l) => l.startsWith('warn')), [
+    `warn ${REGISTRY_MAINTENANCE_ALARM}: block 7; if the operator did not send it, the maintenance keys are compromised`,
+    `warn ${REGISTRY_CIRCUITS_ALARM}: block 7, unknown circuit(s) rekey; apps refuse to use it`,
+    `warn ${REGISTRY_CIRCUITS_ALARM}: block 9, unknown circuit(s) rekey; apps refuse to use it`,
+  ]);
+  assert.deepEqual(h.index.resolve('ana'), ana.entry, 'the index goes on: the alarm is for the operator');
+
+  // An update that leaves only known circuits is still announced (it may not have been the operator's), with no second alarm.
+  const calm = harness({ 5: [juan.entry] });
+  await calm.run([call(5, 'registerMailbox'), update]);
+  assert.deepEqual(calm.logs.filter((l) => l.startsWith('warn')), [
+    `warn ${REGISTRY_MAINTENANCE_ALARM}: block 7; if the operator did not send it, the maintenance keys are compromised`,
+  ]);
+
+  const logs: string[] = [];
+  const log = { info: () => {}, warn: (m: string) => logs.push(m), debug: () => {} };
+  const index = new ResolutionIndex();
+  await waitForHead(index, async () => ({ ...chain({}).stateAt(2), circuits: { ...tampered(2).circuits, unknown: [], counterKnown: false } }), {
+    signal: new AbortController().signal, log,
+  });
+  assert.deepEqual(logs, [`${REGISTRY_CIRCUITS_ALARM}: block 2, maintenance counter 1 is not an expected one; apps refuse to use it`]);
+  assert.equal(checkCircuits(chain({}).stateAt(2), log), false);
 });

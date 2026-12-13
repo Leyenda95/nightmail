@@ -76,6 +76,7 @@ export default {
       staleState: 'datos de Midnight atrasados',
       clock: 'la hora del dispositivo no coincide',
       contractMismatch: 'hace falta una versión nueva de la app',
+      contractUntrusted: 'el servicio ha cambiado sin aviso',
       sidecarTooOld: 'hace falta volver a instalar la app',
     },
     stopCall: {

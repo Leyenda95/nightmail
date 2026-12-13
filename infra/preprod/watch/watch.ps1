@@ -133,6 +133,8 @@ function Get-LogFindings([string]$PayerLog, [string]$ServerLog) {
     Busy           = & $count $ServerLog 'relayer: refused, busy'
     SnapshotFailed = & $count $ServerLog 'storage: snapshot to .* failed'
     IndexerLies    = & $count $ServerLog 'registry: the indexer contradicts the index'
+    Maintenance    = & $count $ServerLog 'registry: MAINTENANCE UPDATE of the contract'
+    UnknownCircuit = & $count $ServerLog 'registry: THE CONTRACT IS NOT THE KNOWN ONE'
     GlobalCaps     = @($caps)
     PowRaised      = $pow
     Registry       = $registry
@@ -242,6 +244,11 @@ function Get-EventAlerts($Findings, $Health, $State, [string]$PayerStartedAt) {
   }
   if ($Findings.IndexerLies -gt 0) {
     $alerts += New-Alert 'indexer-lies' 'El indexador ha dado claves distintas para direcciones que ya tenía, o ha dejado de darlas. El servidor sigue usando las primeras. Guarde el registro con docker compose logs server y avise al equipo.' -Repeat 'always'
+  }
+  if ($Findings.UnknownCircuit -gt 0) {
+    $alerts += New-Alert 'unknown-circuit' 'El contrato del registro tiene circuitos o claves que este servidor no conoce, o se ha cambiado sin aviso. Las apps se niegan a usarlo. Si usted no ha hecho ese cambio, alguien tiene las claves de mantenimiento: pare el servidor, guarde el registro con docker compose logs server y avise al equipo.' -Repeat 'always'
+  } elseif ($Findings.Maintenance -gt 0) {
+    $alerts += New-Alert 'maintenance' 'Se ha aplicado una actualización de mantenimiento al contrato del registro. Si la ha hecho usted, no hay nada que hacer. Si no, alguien tiene las claves de mantenimiento: guarde el registro con docker compose logs server y avise al equipo.' -Repeat 'always'
   }
   if ($Findings.Fallible -gt 0) {
     $alerts += New-Alert 'fallible' "El servidor ha rechazado $($Findings.Fallible) operaciones de un tipo que no debería llegar (fallible-transcript). Anote la hora para revisarlo." -Repeat 'always'

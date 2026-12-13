@@ -10,8 +10,12 @@ export {
 } from './names.ts';
 export { aliasAddress, aliasSuffix, aliasWords, isAliasShaped, SUFFIX_CHARS, suffixOf } from './alias.ts';
 export {
+  type CircuitsManifest, circuitsProblem, circuitsTrusted, type CircuitsVerdict, inspectCircuits, REGISTRY_CIRCUITS, requireKnownCircuits,
+  UntrustedCircuits,
+} from './circuits.ts';
+export {
   bonoPositions, decodeActionState, decodeRegistry, decodeState, newAddressesBetween, NotRegistryState, type OldPrice, page,
-  readRegistry, type RegistryAddress, type RegistrySnapshot,
+  readRegistry, type RegistryAddress, registryOf, type RegistrySnapshot,
 } from './snapshot.ts';
 export {
   acquireLock, currentProcessId, ensurePrivateDir, FILE_NAME_RE, fileMode, fsyncDir, hasUnixModes, InsecurePermissionsError,

@@ -1400,6 +1400,7 @@ fn resume_retries_alone_only_what_can_clear_up_by_itself() {
         OrchError::NameRejected { reason: NameProblem::Reserved },
         OrchError::BadConfig,
         OrchError::ContractMismatch,
+        OrchError::ContractUntrusted,
         OrchError::SidecarTooOld,
         OrchError::Clock,
         OrchError::Internal,
@@ -1736,6 +1737,21 @@ async fn contract_mismatch_is_neutral_and_saves_nothing() {
     assert_eq!(h.orch.create_alias().await, Err(OrchError::ContractMismatch));
     assert!(slot(&h, SlotKind::Alias, 0).is_none(), "nothing proved or submitted: the slot is released");
     assert_eq!(h.calls("relay"), 0);
+    assert!(h.orch.create_alias().await.is_ok(), "checked again on every attempt");
+}
+
+/// A contract with circuits the app was never told about is refused wherever it is read, and nothing is
+/// proved, relayed or spent on it. It is checked again on each attempt (the sidecar decides, the core stores nothing).
+#[tokio::test]
+async fn an_untrusted_contract_stops_the_operation_and_saves_nothing() {
+    let h = harness().await;
+    free_bono(&h).await;
+    set(&h, |w| w.script_prove.push_back(remote(codes::CONTRACT_UNTRUSTED, serde_json::Value::Null)));
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::ContractUntrusted));
+    assert!(slot(&h, SlotKind::Alias, 0).is_none(), "nothing proved or submitted: the slot is released");
+    assert_eq!(h.calls("relay"), 0);
+    assert!(!OrchError::ContractUntrusted.may_clear_by_itself(), "waiting does not fix it: an app update does");
+    assert_eq!(super::chain::remote_error(codes::CONTRACT_UNTRUSTED, &None), OrchError::ContractUntrusted);
     assert!(h.orch.create_alias().await.is_ok(), "checked again on every attempt");
 }
 

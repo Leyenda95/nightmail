@@ -66,7 +66,12 @@ export class NotRegistryState extends InvalidInput {}
  * InvalidInput if it is not a contract state, NotRegistryState if it is another contract.
  */
 export function decodeRegistry(stateHex: string): RegistrySnapshot {
-  return asRegistry(decodeState(stateHex), (state) => readRegistry(ledger(state.data)));
+  return registryOf(decodeState(stateHex));
+}
+
+/** Model of an already decoded contract state. NotRegistryState if it is another contract. */
+export function registryOf(state: ContractState): RegistrySnapshot {
+  return asRegistry(state, (s) => readRegistry(ledger(s.data)));
 }
 
 /** Contract state from its hex serialization. InvalidInput if it is not one. */

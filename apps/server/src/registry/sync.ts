@@ -14,12 +14,21 @@
 // ignores entries it already has) and the server logs REGISTRY_CONTRADICTION_ALARM, which the preprod watch reports.
 // This cannot catch a lie about an address the server sees for the first time; an indexer of our own (before mainnet)
 // and the app checking that its own mail is sealed to its key cover that.
-import type { RegistryAddress, RegistryAt, ResolutionIndex } from '@nightmail/midnight';
+//
+// The contract's circuits are watched too: its maintenance authority can add a circuit that rewrites
+// addresses. A maintenance update logs REGISTRY_MAINTENANCE_ALARM whoever made it (the operator knows whether it was
+// theirs: bin/maintenance.ts), and a state whose circuits or verifier keys this build does not know, or whose
+// maintenance counter is not an expected one, logs REGISTRY_CIRCUITS_ALARM (@nightmail/midnight circuits.ts). The
+// preprod watch reports both.
+import { circuitsProblem, circuitsTrusted, type RegistryAddress, type RegistryAt, type ResolutionIndex } from '@nightmail/midnight';
 import type { Logger } from '../log.ts';
 import { DEFAULT_RETRY_POLICY, durationText, GaveUpError, giveUpMessage, RetryClock, type RetryPolicy } from '../retry.ts';
 
-/** A contract action: the block holding its resulting state and the circuit called (null: deploy or maintenance). */
-export type ActionNotice = { height: number; hash: string; entryPoint: string | null };
+/**
+ * A contract action: the block holding its resulting state and the circuit called (null: deploy or maintenance).
+ * `update` marks a maintenance update (the indexer's ContractUpdate).
+ */
+export type ActionNotice = { height: number; hash: string; entryPoint: string | null; update?: true };
 /**
  * Contract actions from block `fromHeight` (inclusive) onwards, in order; never ends on its own.
  * `alive` is called whenever there is evidence the connection is still alive (each indexer pong).
@@ -42,6 +51,18 @@ export const CIRCUITS_NOT_READ: ReadonlySet<string> = new Set(['issueBono', 'buy
 
 /** Logged (warn) when the indexer's registry state contradicts the index: see the header. */
 export const REGISTRY_CONTRADICTION_ALARM = 'registry: the indexer contradicts the index';
+
+/** Logged (warn) for every maintenance update of the contract: circuits or authority changed at that block. */
+export const REGISTRY_MAINTENANCE_ALARM = 'registry: MAINTENANCE UPDATE of the contract';
+/** Logged (warn) when the contract runs something this build does not know, or was maintained without notice. */
+export const REGISTRY_CIRCUITS_ALARM = 'registry: THE CONTRACT IS NOT THE KNOWN ONE';
+
+/** Logs the alarm if the state's circuits or maintenance counter are not the known ones; returns whether it did. */
+export function checkCircuits(at: Pick<RegistryAt, 'circuits' | 'blockHeight'>, log: Logger): boolean {
+  if (circuitsTrusted(at.circuits)) return false;
+  log.warn(`${REGISTRY_CIRCUITS_ALARM}: block ${at.blockHeight}, ${circuitsProblem(at.circuits)}; apps refuse to use it`);
+  return true;
+}
 
 const sameEntry = (a: RegistryAddress, b: RegistryAddress) =>
   a.encPk === b.encPk && a.authPk === b.authPk && a.kind === b.kind && a.nameCipher === b.nameCipher && a.slotNul === b.slotNul;
@@ -67,7 +88,9 @@ export function checkAgainstIndex(index: ResolutionIndex, addresses: readonly Re
   return true;
 }
 
-const needsState = (notice: ActionNotice) => notice.entryPoint !== null && !CIRCUITS_NOT_READ.has(notice.entryPoint);
+// A maintenance update is read as well: it may have added a circuit, and what it did to the state is unknown.
+const needsState = (notice: ActionNotice) =>
+  notice.update === true || (notice.entryPoint !== null && !CIRCUITS_NOT_READ.has(notice.entryPoint));
 
 const isHeight = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
 
@@ -217,6 +240,7 @@ export class RegistrySync {
   async process(notice: ActionNotice): Promise<boolean> {
     if (!isHeight(notice.height)) throw new Error('registry sync: action without a valid block height');
     if (needsState(notice) && notice.height > this.fetched) {
+      if (notice.update) this.deps.log.warn(`${REGISTRY_MAINTENANCE_ALARM}: block ${notice.height}; if the operator did not send it, the maintenance keys are compromised`);
       await this.readBlock(notice);
       return true;
     }
@@ -237,6 +261,7 @@ export class RegistrySync {
     if (!at) throw new Error('registry sync: the indexer has no registry at that block');
     if (at.blockHash !== notice.hash) throw new Error('registry sync: the block changed between the action and its state');
     checkAgainstIndex(index, at.snapshot.addresses, notice.height, log);
+    checkCircuits(at, log);
     const before = index.size;
     index.addBlock(notice.height, at.snapshot.addresses); // already-seen entries are ignored, leaving this block's
     const cursor = Math.max(this.cursor, notice.height);
@@ -276,6 +301,7 @@ export async function waitForHead(index: ResolutionIndex, fetchHead: () => Promi
   const head = await fetchHead();
   if (!head) throw new Error('There is no registry contract at the configured address');
   checkAgainstIndex(index, head.snapshot.addresses, head.blockHeight, log);
+  checkCircuits(head, log);
   const missing = () => head.snapshot.addresses.filter((a) => !index.get(a.addrKey)).length;
   log.info(`registry sync: chain head is block ${head.blockHeight} with ${head.snapshot.addresses.length} address(es), ${missing()} to sync`);
   const pollsPerReport = Math.max(1, Math.round(reportEveryMs / pollMs));

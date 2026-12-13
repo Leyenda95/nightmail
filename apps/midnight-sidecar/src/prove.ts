@@ -9,7 +9,9 @@
 // - Freshness: no proving against a state older than MAX_STATE_AGE_MS, nor with a block more than
 //   MAX_CLOCK_BEHIND_MS ahead of the local clock, nor with fewer bono leaves than the core has already seen
 //   (`minLeafCount`): STALE_STATE with the reason.
-// - With a usable state, the on-chain verifier key of the circuit must be the app's (otherwise CONTRACT_MISMATCH).
+// - With a usable state, the contract must run only circuits and verifier keys this build knows (otherwise
+//   CONTRACT_UNTRUSTED) and the on-chain verifier key of the circuit must be the app's (otherwise
+//   CONTRACT_MISMATCH).
 // - Retries (gas margin): if the node rejects the transaction on cost, or is slow, the core asks for another
 //   proveCall (fresh path and proof). Nothing is retried here.
 // - Witnesses live only during the call: they are neither stored nor logged. What we own is wiped at the end (the
@@ -32,7 +34,7 @@ import {
 import { AppError, codes } from './codes.ts';
 import {
   b32, type ContractHandlerOptions, contractAddress, indexerGql, invalid, isObject, latestStates, MAX_INDEXER_RESPONSE_BYTES,
-  minLeafCountOf, oneOf, type Params, PLANS, publicErrors, requireLeaves, staleState, text,
+  minLeafCountOf, oneOf, type Params, PLANS, publicErrors, requireLeaves, requireTrustedRegistry, staleState, text,
 } from './contract.ts';
 import { proveTransaction } from './prover.ts';
 import type { Handler, HandlerContext } from './rpc.ts';
@@ -251,12 +253,14 @@ export function requireSameCircuit(states: CallStates, circuit: string): void {
 }
 
 /** Runs the circuit locally against that state and returns the unproven transaction. */
-async function build(network: string, address: string, circuit: string, call: Call, states: CallStates) {
+async function build(network: string, address: string, circuit: string, call: Call, states: CallStates, log?: (message: string) => void) {
   // The index is always read: if the state is not a NightMailRegistry's, it fails here (CONTRACT_NOT_FOUND).
   const { positions, leafCount } = bonoPositions(states.state);
   // Check for a lagging state first: its verifier key says nothing then (a replica from before a
   // maintenance would give CONTRACT_MISMATCH, which is terminal, instead of the retryable behind).
   requireLeaves(leafCount, call.minLeafCount, states.blockTimestamp);
+  // The whole contract first (a circuit nobody announced), then the circuit that is about to be proved.
+  requireTrustedRegistry(states, address, log);
   requireSameCircuit(states, circuit);
   const privateState: PrivateState = call.bono && { bono: call.bono, position: positionOf(call.bono, address, positions) };
   const spec: CallSpec = {
@@ -302,7 +306,7 @@ async function proveCall(init: InitializeParams, params: unknown, context: Handl
     const states = await latestStates(indexerGql(init.endpoints.indexer, context.signal, options.maxIndexerResponseBytes), address);
     requireFresh(states.blockTimestamp);
     stage(context, 'building');
-    const unproven = await build(init.network, address, circuit, call, states);
+    const unproven = await build(init.network, address, circuit, call, states, options.log);
     stage(context, 'proving');
     const log = (message: string) => options.log(`contract.proveCall: ${message}`);
     const tx = await proveTransaction(unproven, zk, { origin: init.endpoints.proofServer, signal: context.signal, log });

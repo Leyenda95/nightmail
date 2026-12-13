@@ -59,9 +59,14 @@ export function snapshotOf(addresses: RegistryAddress[]): RegistrySnapshot {
 /** Made-up hash of the block at that height in the tests' fake chains. */
 export const blockHashOf = (height: number): string => height.toString(16).padStart(64, '0');
 
+/** The circuits watch's verdict for a contract that runs nothing unknown (@nightmail/midnight circuits.ts). */
+export const KNOWN_CIRCUITS: RegistryAt['circuits'] = { unknown: [], changed: [], authority: { committee: ['aa'.repeat(32)], threshold: 1, counter: 0 }, counterKnown: true };
+
 /** What `fetchRegistry` returns for a block with those addresses in the registry. */
 export function registryAt(height: number, addresses: RegistryAddress[]): RegistryAt {
-  return { blockHeight: height, blockHash: blockHashOf(height), blockTimestamp: 0, stateBytes: 1000, snapshot: snapshotOf(addresses) };
+  return {
+    blockHeight: height, blockHash: blockHashOf(height), blockTimestamp: 0, stateBytes: 1000, snapshot: snapshotOf(addresses), circuits: KNOWN_CIRCUITS,
+  };
 }
 
 /** Low-order X25519 key (u = 0): nothing can be encrypted to it. */

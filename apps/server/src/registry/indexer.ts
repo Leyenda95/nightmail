@@ -76,7 +76,8 @@ export function toNotice(result: unknown): ActionNotice {
   if (body?.errors !== undefined) throw new IndexerUnavailable('indexer: GraphQL errors');
   const action = body?.data?.contractActions;
   if (!action) throw bad();
-  return { ...blockOf(action.stateAt), entryPoint: entryPointOf(action) };
+  const notice = { ...blockOf(action.stateAt), entryPoint: entryPointOf(action) };
+  return action.__typename === 'ContractUpdate' ? { ...notice, update: true } : notice;
 }
 
 export type ActionSourceOptions = {

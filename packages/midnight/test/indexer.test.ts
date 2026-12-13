@@ -11,6 +11,8 @@ import { hex, registryState } from './helpers.ts';
 const ADDRESS = 'ad'.repeat(32);
 const hashAt = (h: number) => h.toString(16).padStart(64, '0');
 const timeAt = (h: number) => 1_800_000_000_000 + h * 6000;
+/** What the circuits watch says of a simulator state: no circuits, no maintenance authority, never maintained. */
+const PLAIN = { unknown: [], changed: [], authority: { committee: [], threshold: 1, counter: 0 }, counterKnown: true };
 
 /** Fake indexer: latest block `tip`; the contract exists from height `since` with that state. */
 function fakeIndexer(tip: number, since: number, stateHex: unknown) {
@@ -30,7 +32,7 @@ test('without height: pins the latest block and reads the state at it, with the 
   const { stateHex, expected } = await registryState();
   const { gql, calls } = fakeIndexer(120, 10, stateHex);
   const r = await fetchRegistry(gql, ADDRESS);
-  assert.deepEqual(r, { blockHeight: 120, blockHash: hashAt(120), blockTimestamp: timeAt(120), stateBytes: stateHex.length / 2, snapshot: expected });
+  assert.deepEqual(r, { blockHeight: 120, blockHash: hashAt(120), blockTimestamp: timeAt(120), stateBytes: stateHex.length / 2, snapshot: expected, circuits: PLAIN });
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1].variables, { address: ADDRESS, offset: { height: 120 } });
   assert.match(calls[1].query, /block\(offset: \$offset\) \{ height hash timestamp \}/);
@@ -41,7 +43,7 @@ test('with height: reads the state at that height, without asking for the latest
   const { stateHex, expected } = await registryState();
   const { gql, calls } = fakeIndexer(120, 10, stateHex);
   assert.deepEqual(await fetchRegistry(gql, ADDRESS, 50),
-    { blockHeight: 50, blockHash: hashAt(50), blockTimestamp: timeAt(50), stateBytes: stateHex.length / 2, snapshot: expected });
+    { blockHeight: 50, blockHash: hashAt(50), blockTimestamp: timeAt(50), stateBytes: stateHex.length / 2, snapshot: expected, circuits: PLAIN });
   assert.deepEqual(await fetchRegistry(gql, ADDRESS, 0), null, 'does not exist before the deployment');
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0].variables.offset, { height: 50 });

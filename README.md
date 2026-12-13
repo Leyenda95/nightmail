@@ -316,7 +316,7 @@ cp .env.example .env
 | Contracts | Deployed with `deploy-contracts` | Deployed as a rehearsal |
 | Desktop app | Yes | Yes (a Preprod profile) |
 
-The operator data of each network (wallet seed, keys and state) is kept in `.data/operator/<network>/`, outside git. **Back up** from that folder `seed` (the operator wallet), `maintenance-key-registry` (without it, circuits cannot be added to the contract later) and `operator-sk` (without it, plans cannot be issued).
+The operator data of each network (wallet seed, keys and state) is kept in `.data/operator/<network>/`, outside git. **Back up** from that folder `seed` (the operator wallet), `maintenance-key-registry` (without it, circuits cannot be added to the contract later; on a public network it is replaced by a committee of keys kept off the server, see [contracts/README.md](contracts/README.md), "Maintenance") and `operator-sk` (without it, plans cannot be issued).
 
 ## Project resources
 

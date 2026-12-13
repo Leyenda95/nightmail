@@ -112,6 +112,7 @@ test('pendingParts: the stopped row says the reason the core gives', () => {
   assert.equal(state({ code: 'staleState' }), 'detenido: datos de Midnight atrasados');
   assert.equal(state({ code: 'clock' }), 'detenido: la hora del dispositivo no coincide');
   assert.equal(state({ code: 'contractMismatch' }), 'detenido: hace falta una versión nueva de la app');
+  assert.equal(state({ code: 'contractUntrusted' }), 'detenido: el servicio ha cambiado sin aviso');
   assert.equal(state({ code: 'sidecarTooOld' }), 'detenido: hace falta volver a instalar la app');
   assert.equal(state({ code: 'attemptsExhausted' }), 'detenido: tras varios intentos sin éxito');
   assert.equal(state({ code: 'needsName' }), 'detenido: falta el nombre');
@@ -150,6 +151,7 @@ test('stopReasonText: short texts, without ";", "//" or "—"', () => {
     { code: 'staleState' },
     { code: 'clock' },
     { code: 'contractMismatch' },
+    { code: 'contractUntrusted' },
     { code: 'sidecarTooOld' },
     { code: 'callRejected', reason: 'not-a-bono' },
     { code: 'callRejected', reason: 'no-slots-left' },
@@ -234,7 +236,7 @@ test('resumeNotice: an empty report clears the notice, the `busy` of the bonos i
   assert.equal(resumeNotice(null, { code: 'midnightUnavailable' }).show, true);
 });
 
-test('resumeNotice: with `staleState` it offers "Volver a sincronizar" (L2)', () => {
+test('resumeNotice: with `staleState` it offers "Volver a sincronizar"', () => {
   assert.equal(resumeNotice(report({ failed: [failure({ code: 'serviceUnavailable' })] }), null).stale, false);
   assert.equal(resumeNotice(report({ failed: [failure({ code: 'staleState' })] }), null).stale, true);
   assert.equal(resumeNotice(report({ bonosError: { code: 'staleState' } }), null).stale, true);

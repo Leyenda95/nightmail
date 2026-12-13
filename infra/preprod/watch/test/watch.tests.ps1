@@ -53,6 +53,13 @@ Check 'fallible lines' ($f.Fallible -eq 2)
 Check 'busy lines (not rate-limited)' ($f.Busy -eq 1)
 Check 'snapshot failed' ($f.SnapshotFailed -eq 1)
 Check 'indexer contradiction' ($f.IndexerLies -eq 1 -and (Get-LogFindings '' '').IndexerLies -eq 0)
+Check 'no maintenance in ordinary logs' ($f.Maintenance -eq 0 -and $f.UnknownCircuit -eq 0)
+$fm = Get-LogFindings '' @'
+[mail] warn registry: MAINTENANCE UPDATE of the contract: block 1300; if the operator did not send it, the maintenance keys are compromised
+[mail] warn registry: THE CONTRACT IS NOT THE KNOWN ONE: block 1300, unknown circuit(s) rekey; apps refuse to use it
+[mail] warn registry: THE CONTRACT IS NOT THE KNOWN ONE: block 1301, unknown circuit(s) rekey; apps refuse to use it
+'@
+Check 'maintenance update and unknown circuits' ($fm.Maintenance -eq 1 -and $fm.UnknownCircuit -eq 2)
 Check 'registry: last count wins' ($f.Registry -eq 843)
 Check 'global caps: each name once, in order' ((@($f.GlobalCaps) -join ',') -eq 'issuer-free-signups,deliver-attempts,some-new-cap')
 Check 'no global cap in empty logs' (@((Get-LogFindings '' '').GlobalCaps).Count -eq 0)
@@ -107,6 +114,14 @@ Check 'queue 15: no alert' (-not (@($e.Alerts | ForEach-Object Key) -contains 'q
 $h.lostFees.count = 2
 $e = Get-EventAlerts $none $h @{ lostFees = 3; earlyWrong = 0; payerStartedAt = 'T1' } 'T1'
 Check 'counter lower, same start: no alert' (-not (@($e.Alerts | ForEach-Object Key) -contains 'lost-fee'))
+$em = Get-EventAlerts $fm $null @{ lostFees = 0; earlyWrong = 0; payerStartedAt = $null } $null
+Keep $em.Alerts | Out-Null
+$mkeys = @($em.Alerts | ForEach-Object Key)
+Check 'unknown circuits: one alert, the stronger one' (($mkeys -contains 'unknown-circuit') -and -not ($mkeys -contains 'maintenance'))
+$fo = Get-LogFindings '' '[mail] warn registry: MAINTENANCE UPDATE of the contract: block 1300; if the operator did not send it, the maintenance keys are compromised'
+$eo = Get-EventAlerts $fo $null @{ lostFees = 0; earlyWrong = 0; payerStartedAt = $null } $null
+Keep $eo.Alerts | Out-Null
+Check 'a maintenance update alone is reported as such' (@($eo.Alerts | ForEach-Object Key) -contains 'maintenance')
 $e = Get-EventAlerts $f $null @{ lostFees = 0; earlyWrong = 0; payerStartedAt = $null } $null
 Keep $e.Alerts | Out-Null
 $keys = @($e.Alerts | ForEach-Object Key)

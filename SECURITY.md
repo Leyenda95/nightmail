@@ -72,7 +72,7 @@ When each Tor circuit reads the chain, the indexer sees that something connects 
 
 ### Powers the operator keeps
 
-- The operator issues the free plans, is the only relayer, sets prices and rounds, and holds the maintenance authority of the contract, which lets it change the contract's circuits (quotas, or stop accepting proofs). It cannot read old mail or recover past secrets with it.
+- The operator issues the free plans, is the only relayer, sets prices and rounds, and holds the maintenance authority of the contract, which lets it change the contract's circuits. That is more than quotas: a circuit added that way could replace the keys of an address, so that new mail to it is sealed for someone else. It cannot read old mail or recover past secrets with it. On the test networks that authority is a single key kept in the operator folder; for mainnet it is a committee (2 of 3) whose keys are not on the server, and every change is announced before it is signed (`contracts/README.md`, "Maintenance"). The chain enforces the signatures but not the wait, so the app checks it: it knows every circuit and verifier key of the contract and how many times the contract was maintained, and refuses to use a contract with anything it was not told about.
 - It can refuse or delay delivery, keep what it says it deletes, and issue a plan only to one person to isolate them.
 - It publishes the app: a modified app would be able to read your keys. Releases are not signed yet and the prebuilt app is a debug build. Check `SHA256SUMS.txt`.
 

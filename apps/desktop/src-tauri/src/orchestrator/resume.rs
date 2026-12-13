@@ -140,6 +140,7 @@ impl OrchError {
             OrchError::CallRejected { .. }
             | OrchError::SidecarTooOld
             | OrchError::ContractMismatch
+            | OrchError::ContractUntrusted
             | OrchError::Clock
             | OrchError::StaleState
             | OrchError::AlreadyHasPlan

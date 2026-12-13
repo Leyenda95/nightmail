@@ -1,7 +1,8 @@
 // Operator deployment of the NightMail contracts (TestToken and NightMailRegistry).
 //
 // All keys are written to disk (mode 0600) before deploying; back them up, since without the registry's
-// maintenance key no circuit can ever be added. A resend mints a new address, so each in-flight deploy
+// maintenance key no circuit can ever be added. That key is the deployment's only: on a public network the authority
+// is handed to a committee kept off the server right after (chain/maintenance.ts). A resend mints a new address, so each in-flight deploy
 // (address, tx hash, inclusion deadline) is recorded durably before sending; on resume it is adopted if
 // on chain, redeployed if it can no longer land, otherwise the run stops and says how long to wait.
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync } from 'node:fs';

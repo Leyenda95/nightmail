@@ -30,7 +30,7 @@ import {
 } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
 import {
-  b32, contractAddress, indexerGql, invalid, isObject, latestStates, MAX_INDEXER_RESPONSE_BYTES, publicErrors,
+  b32, contractAddress, indexerGql, invalid, isObject, latestStates, MAX_INDEXER_RESPONSE_BYTES, publicErrors, requireTrustedRegistry,
 } from './contract.ts';
 import { registryContract, requireFresh, requireSameCircuit } from './prove.ts';
 import type { HandlerContext } from './rpc.ts';
@@ -96,6 +96,7 @@ function realDeps(wallet: OpenWallet, init: InitializeParams, context: HandlerCo
     read: (order) => publicErrors(async () => {
       const states: CallStates = await latestStates(gql(), order.address);
       requireFresh(states.blockTimestamp);
+      requireTrustedRegistry(states, order.address);
       const included = purchased(order, states);
       return { blockHeight: states.blockHeight, blockTimestamp: states.blockTimestamp, included };
     }),
@@ -109,7 +110,10 @@ function realDeps(wallet: OpenWallet, init: InitializeParams, context: HandlerCo
           { nonce: new Uint8Array(randomBytes(32)), color: ledger(states.state.data).paymentColor, value: order.amount }, order.id,
         ],
         walletKeys: false,
-        check: (states) => requireSameCircuit(states, 'buyBono'),
+        check: (states) => {
+          requireTrustedRegistry(states, order.address);
+          requireSameCircuit(states, 'buyBono');
+        },
       });
       const paid = await payAndSeal(wallet, init, withSignal, call, registryContract.zk);
       return { ...paid, ttl: call.ttl.getTime() };

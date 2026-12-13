@@ -39,6 +39,11 @@ export const codes = {
   WALLET_UNAVAILABLE: -32013,
   /** wallet.buyBono: not enough token to pay (`Insufficient funds`); `data.asset` is `token` (the sponsor pays the fee). */
   INSUFFICIENT_FUNDS: -32014,
+  /**
+   * Every method that reads the registry: the deployed contract runs a circuit or a verifier key this build does not
+   * know, or was maintained without notice (`Contract not trusted`). Nothing was read from it, proved or sent.
+   */
+  CONTRACT_UNTRUSTED: -32015,
 } as const;
 
 /** Error with a code, a fixed public message and, if needed, structured data (never sensitive). */

@@ -13,6 +13,7 @@
     "fund-night": "node --max-old-space-size=4096 src/bin/fund-night.ts",
     "send-night": "node --max-old-space-size=4096 src/bin/send-night.ts",
     "advance-period": "node src/bin/advance-period.ts",
+    "maintenance": "node --max-old-space-size=4096 src/bin/maintenance.ts",
     "mail-server": "node src/bin/mail-server.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/*.test.ts\"",

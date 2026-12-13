@@ -81,6 +81,7 @@ export default {
       staleState: 'Midnight data out of date',
       clock: "the device time doesn't match",
       contractMismatch: 'a new version of the app is needed',
+      contractUntrusted: 'the service changed without notice',
       sidecarTooOld: 'the app needs to be reinstalled',
     },
     stopCall: {

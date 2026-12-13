@@ -17,7 +17,7 @@ const result = (contractActions: unknown) => ({ data: { contractActions } });
 test('toNotice: a call carries its circuit, a deploy or an update gives null', () => {
   assert.deepEqual(toNotice(result(action(7))), { height: 7, hash: HASH, entryPoint: 'createAlias' });
   assert.deepEqual(toNotice(result(action(0, 'ContractDeploy', null))), { height: 0, hash: HASH, entryPoint: null });
-  assert.deepEqual(toNotice(result(action(9, 'ContractUpdate', null))), { height: 9, hash: HASH, entryPoint: null });
+  assert.deepEqual(toNotice(result(action(9, 'ContractUpdate', null))), { height: 9, hash: HASH, entryPoint: null, update: true });
 });
 
 test('toNotice: rejects anything without the expected shape', () => {

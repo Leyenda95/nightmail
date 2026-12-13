@@ -2,9 +2,9 @@
 // circuits, mailbox names, state reading) lives in @nightmail/midnight, shared with the server; this file only
 // validates parameters, maps to the protocol and talks to the indexer through net.ts.
 import {
-  addrKey, aliasAddrKey, aliasAddress, bonoPositions, type CallStates, ctx, fetchCallStates, fetchRegistry, fromHex,
-  type GraphQL, idK, IndexerError, IndexerUnavailable, InvalidInput, Kind, leaf, mailboxName, NameRejected,
-  NotRegistryState, page, Plan, readJsonCapped, type RegistryAt, registryPeriod, slotNul, toHex, uint,
+  addrKey, aliasAddrKey, aliasAddress, bonoPositions, type CallStates, circuitsProblem, circuitsTrusted, type CircuitsVerdict, ctx,
+  fetchCallStates, fetchRegistry, fromHex, type GraphQL, idK, IndexerError, IndexerUnavailable, inspectCircuits, InvalidInput, Kind, leaf,
+  mailboxName, NameRejected, NotRegistryState, page, Plan, readJsonCapped, type RegistryAt, registryPeriod, slotNul, toHex, uint,
 } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
 import { INDEXER_TIMEOUT_MS } from './deadlines.ts';
@@ -185,9 +185,27 @@ function snapshotHandler(indexerUrl: () => string, maxBytes: number, log: (messa
     const state = await fetchRegistry(indexerGql(url, signal, maxBytes), address);
     if (!state) throw new AppError(codes.CONTRACT_NOT_FOUND, 'Contract not found');
     log(`contract.snapshot: state of ${state.stateBytes} bytes at block ${state.blockHeight}`);
+    requireTrusted(state.circuits, log);
     last = { url, address, state };
     return snapshotPage(state, at, limit);
   });
+}
+
+/**
+ * The registry must run nothing but the circuits and verifier keys this build knows, and must not have been
+ * maintained without notice (@nightmail/midnight circuits.ts): otherwise CONTRACT_UNTRUSTED, and nothing
+ * is read from it, proved against it or paid to it. A circuit added by the maintenance authority can rewrite any
+ * address's keys, so not even the directory of such a contract is believed.
+ */
+export function requireTrusted(verdict: CircuitsVerdict, log: (message: string) => void = () => {}): void {
+  if (circuitsTrusted(verdict)) return;
+  log(`contract not trusted: ${circuitsProblem(verdict)}`);
+  throw new AppError(codes.CONTRACT_UNTRUSTED, 'Contract not trusted');
+}
+
+/** `requireTrusted` for the registry state of a call (`latestStates`). */
+export function requireTrustedRegistry(states: CallStates, address: string, log?: (message: string) => void): void {
+  requireTrusted(inspectCircuits(states.state, address), log);
 }
 
 /** Contract address from the parameters (32-byte hex), unchanged. */
@@ -211,14 +229,16 @@ export async function latestStates(gql: GraphQL, address: string): Promise<CallS
  * (never stored: a position is only valid together with that state's root). The requested leaves never leave
  * the sidecar: the whole state is downloaded and searched locally.
  */
-async function findBonos(params: unknown, gql: GraphQL): Promise<ContractFindBonosResult> {
+async function findBonos(params: unknown, gql: GraphQL, log: (message: string) => void): Promise<ContractFindBonosResult> {
   if (!isObject(params) || !Array.isArray(params.leaves)) throw invalid();
   if (params.leaves.length === 0 || params.leaves.length > MAX_FIND_LEAVES) throw invalid();
   const leaves = params.leaves.map((l) => toHex(b32(l, 'leaf')));
   const minLeafCount = minLeafCountOf(params);
-  const states = await latestStates(gql, contractAddress(params));
+  const address = contractAddress(params);
+  const states = await latestStates(gql, address);
   const { positions, leafCount } = bonoPositions(states.state);
   requireLeaves(leafCount, minLeafCount, states.blockTimestamp);
+  requireTrustedRegistry(states, address, log);
   return {
     blockHeight: states.blockHeight, leafCount, positions: leaves.map((l) => positions.get(l) ?? null), period: registryPeriod(states.state),
   };
@@ -262,6 +282,6 @@ export function contractHandlers(
     }),
     'contract.snapshot': snapshotHandler(indexerUrl, maxIndexerResponseBytes, log),
     'contract.findBonos': async (params, { signal }) =>
-      publicErrors(async () => findBonos(params, indexerGql(indexerUrl(), signal, maxIndexerResponseBytes))),
+      publicErrors(async () => findBonos(params, indexerGql(indexerUrl(), signal, maxIndexerResponseBytes), log)),
   };
 }

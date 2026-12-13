@@ -378,26 +378,28 @@ test('minLeafCount: if the tree has fewer leaves than already seen, STALE_STATE 
   }
 });
 
-test('the on-chain circuit verifier key is not the app one (or is missing): CONTRACT_MISMATCH, without proving anything', async () => {
+test('a circuit missing on chain is CONTRACT_MISMATCH and one with a key nobody announced CONTRACT_UNTRUSTED, without proving anything', async () => {
   const c = await deploy();
   const bono: Bono = await c.issue(Plan.free);
+  // A contract without that circuit (disabled by the operator, or an app ahead of the contract).
+  const bare = await prove(c, aliasCall(c, bono, 0), { state: hex(contractStateOf(c).serialize()) });
+  assert.deepEqual(await appError(bare.result), { code: codes.CONTRACT_MISMATCH, message: 'Contract version mismatch' });
+  assert.equal(proverRequests(bare.requests).length, 0);
+  // Another valid key (that of another circuit), as if createAlias had been replaced: no build of the app knows that
+  // key for it, so the whole contract is not trusted any more.
   const state = contractStateOf(c);
   deployedState(state); // the real keys of every circuit
-  // Another valid key (that of another circuit): as if the operator had changed createAlias.
   state.setOperation('createAlias', state.operation('registerMailbox')!);
   const changed = hex(state.serialize());
   const { requests, result } = await prove(c, aliasCall(c, bono, 0), { state: changed });
-  assert.deepEqual(await appError(result), { code: codes.CONTRACT_MISMATCH, message: 'Contract version mismatch' });
+  assert.deepEqual(await appError(result), { code: codes.CONTRACT_UNTRUSTED, message: 'Contract not trusted' });
   assert.equal(proverRequests(requests).length, 0);
-  // With a lagging state its verifier key says nothing: behind first (retryable), not the mismatch.
+  // With a lagging state its circuits say nothing: behind first (retryable).
   const late = await prove(c, { ...aliasCall(c, bono, 0), minLeafCount: 99 }, { state: changed });
   assert.equal((await appError(late.result)).code, codes.STALE_STATE);
-  // A contract without that circuit is no good either.
-  const bare = await prove(c, aliasCall(c, bono, 0), { state: hex(contractStateOf(c).serialize()) });
-  assert.deepEqual(await appError(bare.result), { code: codes.CONTRACT_MISMATCH, message: 'Contract version mismatch' });
-  // The other circuits still pass: the check is per circuit.
+  // Not even the circuits that were left alone are proved against that contract.
   const m = c.mailbox('ana', bono, 0n);
-  await (await prove(c, registerCall(c, m, 'ana'), { state: changed })).result;
+  assert.equal((await appError((await prove(c, registerCall(c, m, 'ana'), { state: changed })).result)).code, codes.CONTRACT_UNTRUSTED);
 });
 
 test('no contract at that address, or another contract: CONTRACT_NOT_FOUND', async () => {

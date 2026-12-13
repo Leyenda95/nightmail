@@ -35,6 +35,8 @@ try {
   console.log(`[deploy] recorded in ${config.dataDir}/contracts.json`);
   console.log('[deploy] BACK UP maintenance-key-registry and operator-sk from that folder:');
   console.log('[deploy] without them the remaining circuits cannot be added and bonos cannot be issued.');
+  console.log('[deploy] On a public network, hand the maintenance authority to a committee of keys kept off this machine and delete');
+  console.log('[deploy] maintenance-key-registry (`npm run maintenance -w apps/server`, contracts/README.md "Maintenance").');
   process.exitCode = 0;
 } catch (err) {
   if (err instanceof WalletInUseError) {

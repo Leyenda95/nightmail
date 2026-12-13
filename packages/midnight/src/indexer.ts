@@ -7,7 +7,8 @@
 // blocks). This way every page of a snapshot reads the same state.
 import { fromHex, InvalidInput } from './input.ts';
 import type { ContractState } from '@midnight-ntwrk/compact-runtime';
-import { decodeRegistry, decodeState, NotRegistryState, type RegistrySnapshot } from './snapshot.ts';
+import { type CircuitsVerdict, inspectCircuits } from './circuits.ts';
+import { decodeState, NotRegistryState, registryOf, type RegistrySnapshot } from './snapshot.ts';
 
 export type GraphQL = (query: string, variables: Record<string, unknown>) => Promise<unknown>;
 
@@ -26,6 +27,8 @@ export type RegistryAt = {
   blockTimestamp: number;
   stateBytes: number;
   snapshot: RegistrySnapshot;
+  /** The contract's circuits and maintenance authority next to what this build knows (circuits.ts). */
+  circuits: CircuitsVerdict;
 };
 
 const LATEST = '{ block { height } }';
@@ -62,9 +65,10 @@ function blockOf(block: Block, at: number) {
   return { blockHeight: at, blockHash: block.hash, blockTimestamp: count(block.timestamp, 'block timestamp') };
 }
 
-function snapshotOf(state: unknown): RegistrySnapshot {
+function registryStateOf(state: unknown, address: string): Pick<RegistryAt, 'snapshot' | 'circuits'> {
   try {
-    return decodeRegistry(state as string);
+    const decoded = decodeState(state as string);
+    return { snapshot: registryOf(decoded), circuits: inspectCircuits(decoded, address) };
   } catch (e) {
     if (e instanceof NotRegistryState) throw e; // another contract: for the caller there is no registry
     throw new IndexerError('indexer: bad contract state');
@@ -94,8 +98,7 @@ async function contractAt(gql: GraphQL, query: string, address: string, height?:
 export async function fetchRegistry(gql: GraphQL, address: string, height?: number): Promise<RegistryAt | null> {
   const { block, contract } = await contractAt(gql, STATE_AT, address, height);
   if (!contract) return null;
-  const snapshot = snapshotOf(contract.state);
-  return { ...block, stateBytes: (contract.state as string).length / 2, snapshot };
+  return { ...block, stateBytes: (contract.state as string).length / 2, ...registryStateOf(contract.state, address) };
 }
 
 /**

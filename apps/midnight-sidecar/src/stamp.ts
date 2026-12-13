@@ -42,7 +42,7 @@ import deploy from '../../../packages/midnight/stamp/deploy.json' with { type: '
 import { AppError, codes } from './codes.ts';
 import {
   b32, type ContractHandlerOptions, contractAddress, indexerGql, invalid, isObject, latestStates, MAX_INDEXER_RESPONSE_BYTES,
-  minLeafCountOf, oneOf, PLANS, publicErrors, requireLeaves, text,
+  minLeafCountOf, oneOf, PLANS, publicErrors, requireLeaves, requireTrustedRegistry, text,
 } from './contract.ts';
 import { bytes, requireFresh, stage, withTtl } from './prove.ts';
 import { proveTransaction } from './prover.ts';
@@ -177,6 +177,7 @@ async function readCheckpoint(init: InitializeParams, params: unknown, context: 
   requireFresh(states.blockTimestamp);
   const { positions, leafCount } = bonoPositions(states.state);
   requireLeaves(leafCount, minLeafCount, states.blockTimestamp);
+  requireTrustedRegistry(states, address, options.log);
   return checkpointOf(address, states.state, positions, leafCount, performance.now());
 }
 
