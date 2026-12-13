@@ -71,7 +71,7 @@ async function keysOf(wallet: OpenWallet, useWallet: boolean) {
 export async function buildAndProve(wallet: OpenWallet, init: InitializeParams, context: HandlerContext, call: WalletCall): Promise<Proven> {
   const keys = await keysOf(wallet, call.walletKeys ?? true);
   stage(context, 'reading-state');
-  const states = await latestStates(indexerGql(init.endpoints.indexer, context.signal, MAX_INDEXER_RESPONSE_BYTES), call.address);
+  const states = await latestStates(indexerGql(init.endpoints.indexer, context.signal, MAX_INDEXER_RESPONSE_BYTES, 'pay'), call.address);
   requireFresh(states.blockTimestamp);
   call.check?.(states);
   stage(context, 'building');

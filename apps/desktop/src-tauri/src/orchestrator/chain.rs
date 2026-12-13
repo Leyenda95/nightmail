@@ -377,11 +377,19 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     }
 
     /// The whole state (one walk at a time: the sidecar only keeps the latest). An expired cursor starts over, with a
-    /// cap.
+    /// cap. A state that contradicts what this device saw before is never returned (`RegistryChanged`, [`pins`]).
+    ///
+    /// [`pins`]: super::pins
     pub(crate) async fn chain_view(&self) -> Result<ChainView> {
+        self.chain_view_growth().await.map(|(view, _)| view)
+    }
+
+    /// [`Self::chain_view`], saying also whether the state is behind one already seen.
+    pub(crate) async fn chain_view_growth(&self) -> Result<(ChainView, super::pins::Growth)> {
         for _ in 0..MAX_VIEW_WALKS {
             if let Some(view) = self.try_chain_view().await? {
-                return Ok(view);
+                let growth = self.check_growth(&view).await?;
+                return Ok((view, growth));
             }
         }
         Err(OrchError::MidnightUnavailable)

@@ -79,6 +79,7 @@ export default {
       relayerRefused: 'refused by the sending service',
       callRejected: 'rejected by Midnight',
       staleState: 'Midnight data out of date',
+      registryChanged: 'the Midnight data contradicts what was seen before',
       clock: "the device time doesn't match",
       contractMismatch: 'a new version of the app is needed',
       contractUntrusted: 'the service changed without notice',
@@ -113,6 +114,16 @@ export default {
     bonoTitle: (paid: boolean): string => `${paid ? PAID_PLAN : 'Free'} voucher`,
     confirmed: 'Confirmed.',
     pending: 'pending',
+    expired: 'expired',
+    renewal: {
+      title: (paid: boolean): string => `Your ${paid ? PAID_PLAN : 'free'} plan has expired.`,
+      note: "Your addresses are still yours and you still receive mail. What changes is sending: until you renew the plan, the server may limit or reject the mail you send.",
+      howFree: 'Renewing it is free: press “Renew the free plan”.',
+      howPaid: `To renew it, pay for ${PAID_PLAN} again below.`,
+      open: 'Renew',
+      offer: (paid: boolean): string => `Renew the ${paid ? PAID_PLAN : 'free'} plan`,
+      free: 'Renew the free plan',
+    },
     cancel: 'Cancel',
     cancelPaid: {
       label: (title: string): string => `Cancel the pending payment for the ${bonoInSentence(title)}`,
@@ -170,6 +181,33 @@ export default {
     bonosLabel: 'Pending vouchers',
     unchecked: 'not checked.',
     uncheckedWith: (text: string): string => `not checked: ${text}`,
+    keyAlarm: {
+      title: "Security notice: the keys of an address don't add up.",
+      registry:
+        'The NightMail registry data this app received contradicts what it had already seen. In the registry the keys ' +
+        'of an address never change and no address ever disappears, so someone between this app and Midnight may be ' +
+        "trying to impersonate somebody or read their mail.",
+      registrySafe:
+        "The app hasn't used that data: it encrypted no mail with the new keys and accepted no sender with them. " +
+        'It will carry on by itself once the data matches what it saw the first time.',
+      changed: 'These arrived with other keys:',
+      missing: 'These are no longer listed:',
+      serverSeal:
+        "The mail server stored mail in your mailbox encrypted with a key that isn't that mailbox's, so it can't be " +
+        'opened. It may be damaged mail, or the server may hold another key for your address and somebody else ' +
+        'could read what reaches you from outside NightMail.',
+      serverSealOf: 'Mailboxes with mail encrypted with another key:',
+      serverAuth:
+        'The mail server has been refusing the signature of one of your mailboxes for over half an hour. If the ' +
+        "address was already created and this computer's time is right, the server holds another key for that " +
+        'address (or none), and whoever has that key may be reading its mail.',
+      serverAuthOf: 'Mailboxes the server refuses:',
+      own: 'yours',
+      others: (count: number): string =>
+        plural(count, { one: 'Another address of the registry', other: `${count} other addresses of the registry` }, 'en'),
+      next: "If it happens again, don't write anything sensitive to those addresses and tell whoever runs the service.",
+      dismiss: 'Dismiss notice',
+    },
     lost: {
       title: (count: number): string =>
         plural(count, { one: "One address wasn't created.", other: `${count} addresses weren't created.` }, 'en'),

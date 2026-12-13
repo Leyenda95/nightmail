@@ -271,6 +271,18 @@ pub struct BonoView {
     pub paid: bool,
     /// Already in the contract's tree.
     pub included: bool,
+    /// In the tree, but its period ran out (the registry is past the last period it is good in): it gives no send
+    /// stamps until its plan is renewed. Its addresses are not affected.
+    pub expired: bool,
+}
+
+/// The plan to renew ([`PlanView::renew`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub enum PlanRenewal {
+    Free,
+    Paid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -284,12 +296,26 @@ pub struct PlanView {
     pub mailboxes_abandoned: u32,
     /// Abandoned aliases; already counted in `aliases.used`.
     pub aliases_abandoned: u32,
+    /// The plan in force has expired and can be renewed by asking for it again (the orchestrator then requests the
+    /// same bono's next leaf): the paid one if there ever was one and none of its leaves is good now, otherwise the
+    /// free one likewise. `null`: nothing to renew, or the registry's period is not known yet.
+    pub renew: Option<PlanRenewal>,
 }
 
 impl PlanView {
     /// Quota: for each included bono, that of its best leaf (the paid one if any). Used: addresses that exist,
-    /// including abandoned ones (their key is never freed).
-    pub fn build(bonos: &[BonoLeaf], addresses: &[Address], abandoned: &[Address]) -> Self {
+    /// including abandoned ones (their key is never freed). `period`: the registry's period as last read (0 if never),
+    /// which tells the leaves that have expired; the quota of addresses does not depend on it.
+    pub fn build(bonos: &[BonoLeaf], addresses: &[Address], abandoned: &[Address], period: u32) -> Self {
+        let included = |plan| bonos.iter().any(|b| b.plan == plan && b.status == BonoStatus::Included);
+        let live = |plan| bonos.iter().any(|b| b.plan == plan && crate::orchestrator::is_live(b, period));
+        let renew = if included(Plan::Paid) {
+            (!live(Plan::Paid)).then_some(PlanRenewal::Paid)
+        } else if included(Plan::Free) {
+            (!live(Plan::Free)).then_some(PlanRenewal::Free)
+        } else {
+            None
+        };
         let mut best: std::collections::BTreeMap<u32, Plan> = Default::default();
         for b in bonos.iter().filter(|b| b.status == BonoStatus::Included) {
             let plan = best.entry(b.n).or_insert(b.plan);
@@ -308,12 +334,14 @@ impl PlanView {
                     k: b.k,
                     paid: b.plan == Plan::Paid,
                     included: b.status == BonoStatus::Included,
+                    expired: b.status == BonoStatus::Included && b.valid_until < period,
                 })
                 .collect(),
             mailboxes: Quota { used: used(SlotKind::Mailbox), limit: limit(SlotKind::Mailbox) },
             aliases: Quota { used: used(SlotKind::Alias), limit: limit(SlotKind::Alias) },
             mailboxes_abandoned: count(abandoned, SlotKind::Mailbox),
             aliases_abandoned: count(abandoned, SlotKind::Alias),
+            renew,
         }
     }
 }
@@ -446,6 +474,10 @@ pub struct MessageView {
     /// shows its real age next to `received_at`. `null` on any other mail: its date is only a claim.
     #[ts(type = "number | null")]
     pub signed_at: Option<i64>,
+    /// Only on mail that is not `e2e`: it was handed to the server's anonymous delivery, not taken on its SMTP
+    /// entrance, so nothing at all stands behind its `from`: shown as "sender not checked". `false` on
+    /// mail stored before this was known.
+    pub sender_unchecked: bool,
 }
 
 impl std::fmt::Debug for MessageView {
@@ -477,6 +509,7 @@ impl From<&MessageSummary> for MessageView {
                 .map(SenderProblemView::from),
             thread_id: m.thread_id,
             signed_at: m.sender_date.filter(|_| m.e2e && m.sender_verified),
+            sender_unchecked: !m.e2e && m.via_smtp == Some(false),
         }
     }
 }
@@ -628,6 +661,64 @@ impl From<SyncReport> for SyncView {
     }
 }
 
+/// What a key alarm is about, for the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub enum KeyAlarmKindView {
+    /// The registry showed other keys for an address than the ones this device had seen.
+    Changed,
+    /// The registry no longer showed an address this device had seen.
+    Missing,
+    /// The mail server sealed mail for one of our mailboxes with a key that is not that mailbox's.
+    ServerSeal,
+    /// The mail server keeps refusing the signature of one of our mailboxes: it holds another key for it, or none.
+    ServerAuth,
+}
+
+/// An alarm about the keys of an address (`key_alarms`), until the user closes the notice. `Debug` omits the address.
+#[derive(Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub struct KeyAlarmView {
+    /// What closing the notice passes back (`dismiss_key_alarms`).
+    #[ts(type = "number")]
+    pub id: i64,
+    pub kind: KeyAlarmKindView,
+    /// The address, when this device knows it as text (one of ours, or one written to or received from); `null`
+    /// for any other address of the registry.
+    pub address: Option<String>,
+    /// One of this profile's own addresses.
+    pub own: bool,
+    /// Unix seconds.
+    #[ts(type = "number")]
+    pub first_at: i64,
+}
+
+impl std::fmt::Debug for KeyAlarmView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyAlarmView").field("id", &self.id).field("kind", &self.kind).finish_non_exhaustive()
+    }
+}
+
+impl From<&crate::store::KeyAlarm> for KeyAlarmView {
+    fn from(a: &crate::store::KeyAlarm) -> Self {
+        use crate::store::KeyAlarmKind;
+        Self {
+            id: a.id,
+            kind: match a.kind {
+                KeyAlarmKind::Changed => KeyAlarmKindView::Changed,
+                KeyAlarmKind::Missing => KeyAlarmKindView::Missing,
+                KeyAlarmKind::ServerSeal => KeyAlarmKindView::ServerSeal,
+                KeyAlarmKind::ServerAuth => KeyAlarmKindView::ServerAuth,
+            },
+            address: a.address.clone(),
+            own: a.own,
+            first_at: a.first_at,
+        }
+    }
+}
+
 /// An address that was shown as created and never reached the chain (`lost_addresses`). `Debug` omits the address.
 #[derive(Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -688,6 +779,8 @@ pub enum AppEvent {
     /// The address list changed (one was abandoned, or one shown as created never reached the chain): re-read
     /// addresses, plan, messages and the lost addresses.
     AddressesChanged,
+    /// An alarm about the keys of an address was written down (`list_key_alarms`): read them again.
+    KeyAlarm,
     /// The wallet sync started in the background when the session opened is running: `percent` (0-100) once the
     /// sidecar knows it. Apart from the operations the UI starts (`Progress`).
     WalletBackgroundSync { percent: Option<u8> },
@@ -738,12 +831,13 @@ mod tests {
 
     #[test]
     fn plan_quota_uses_the_best_included_leaf_of_each_bono() {
-        let free_only = PlanView::build(&[leaf(0, 0, Plan::Free, BonoStatus::Included)], &[], &[]);
+        let free_only = PlanView::build(&[leaf(0, 0, Plan::Free, BonoStatus::Included)], &[], &[], 0);
         assert_eq!((free_only.mailboxes.limit, free_only.aliases.limit), (1, 2));
         let upgraded = PlanView::build(
             &[leaf(0, 0, Plan::Free, BonoStatus::Included), leaf(0, 1, Plan::Paid, BonoStatus::Included)],
             &[address(SlotKind::Mailbox, 0), address(SlotKind::Alias, 0), address(SlotKind::Alias, 1)],
             &[],
+            0,
         );
         assert_eq!((upgraded.mailboxes, upgraded.aliases), (Quota { used: 1, limit: 5 }, Quota { used: 2, limit: 20 }));
         assert_eq!((upgraded.mailboxes_abandoned, upgraded.aliases_abandoned), (0, 0));
@@ -752,11 +846,37 @@ mod tests {
             &[leaf(0, 0, Plan::Free, BonoStatus::Included)],
             &[address(SlotKind::Alias, 0)],
             &[address(SlotKind::Mailbox, 1), address(SlotKind::Alias, 2), address(SlotKind::Alias, 3)],
+            0,
         );
         assert_eq!((abandoned.mailboxes, abandoned.aliases), (Quota { used: 1, limit: 1 }, Quota { used: 3, limit: 2 }));
         assert_eq!((abandoned.mailboxes_abandoned, abandoned.aliases_abandoned), (1, 2));
-        let pending = PlanView::build(&[leaf(1, 0, Plan::Paid, BonoStatus::Requested)], &[], &[]);
+        let pending = PlanView::build(&[leaf(1, 0, Plan::Paid, BonoStatus::Requested)], &[], &[], 0);
         assert_eq!((pending.mailboxes.limit, pending.bonos[0].included), (0, false));
+    }
+
+    /// A plan whose leaf ran out says so and offers its renewal (the paid one if there was one), and stops once the
+    /// renewal's leaf is in. The quota of addresses stays: they do not need a good leaf.
+    #[test]
+    fn an_expired_plan_is_shown_expired_and_offers_its_renewal() {
+        let until = |n, k, plan, valid_until| BonoLeaf { valid_until, ..leaf(n, k, plan, BonoStatus::Included) };
+        let free = [until(0, 0, Plan::Free, 3)];
+        let good = PlanView::build(&free, &[], &[], 3);
+        assert_eq!((good.renew, good.bonos[0].expired), (None, false), "good in its last period");
+        assert_eq!(PlanView::build(&free, &[], &[], 0).renew, None, "period not read yet: nothing is claimed");
+        let over = PlanView::build(&free, &[], &[], 4);
+        assert_eq!((over.renew, over.bonos[0].expired), (Some(PlanRenewal::Free), true));
+        assert_eq!((over.mailboxes.limit, over.aliases.limit), (1, 2), "the addresses' quota stays");
+        // The renewal asked for and not issued yet: still to renew; once in, done.
+        let asked = [free[0].clone(), leaf(0, 1, Plan::Free, BonoStatus::Requested)];
+        assert_eq!(PlanView::build(&asked, &[], &[], 4).renew, Some(PlanRenewal::Free));
+        let renewed = [free[0].clone(), until(0, 1, Plan::Free, 5)];
+        let view = PlanView::build(&renewed, &[], &[], 4);
+        assert_eq!((view.renew, view.bonos[0].expired, view.bonos[1].expired), (None, true, false));
+        // A paid plan that ran out is the one to renew, even with a free leaf still good.
+        let paid = [until(0, 0, Plan::Free, 9), until(0, 1, Plan::Paid, 3)];
+        assert_eq!(PlanView::build(&paid, &[], &[], 4).renew, Some(PlanRenewal::Paid));
+        // Leaves from before periods never expire.
+        assert_eq!(PlanView::build(&[leaf(0, 0, Plan::Free, BonoStatus::Included)], &[], &[], 400).renew, None);
     }
 
     #[test]
@@ -806,6 +926,7 @@ mod tests {
             sender_verified: false,
             sender_problem: None,
             sender_checking: false,
+            via_smtp: None,
             thread_id: 7,
             sender_date: None,
         }

@@ -8,6 +8,7 @@ import {
 } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
 import { INDEXER_TIMEOUT_MS } from './deadlines.ts';
+import { indexerCircuits, type IndexerUse, type OwnCircuit } from './egress.ts';
 import { net } from './net.ts';
 import type { Handler } from './rpc.ts';
 import type { ContractFindBonosResult } from './protocol/ContractFindBonosResult.ts';
@@ -136,8 +137,11 @@ export function snapshotPage(state: RegistryAt, at: Offsets, limit: number): Con
  * GraphQL against the indexer, only through net.ts. Network errors, timeouts, 429 and 5xx map to IndexerUnavailable;
  * any other response that cannot be understood (4xx, oversized, invalid JSON) maps to IndexerError. If the core
  * cancels the request, the error is rethrown as is and rpc.ts replies `Cancelled`.
+ *
+ * `circuit`: the Tor circuit of these reads (`indexerCircuits`), one operation's own or the shared one of
+ * a use (looked up at each request, as it is replaced often). Never one circuit for every read of the profile.
  */
-export function indexerGql(url: string, signal: AbortSignal, maxBytes: number): GraphQL {
+export function indexerGql(url: string, signal: AbortSignal, maxBytes: number, circuit: OwnCircuit | IndexerUse): GraphQL {
   return async (query, variables) => {
     try {
       const res = await net.fetch('indexer', url, {
@@ -145,7 +149,7 @@ export function indexerGql(url: string, signal: AbortSignal, maxBytes: number): 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query, variables }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(INDEXER_TIMEOUT_MS)]),
-      });
+      }, typeof circuit === 'string' ? indexerCircuits.shared(circuit) : circuit);
       if (res.status >= 500 || res.status === 429) throw new IndexerUnavailable(`indexer: HTTP ${res.status}`);
       if (!res.ok) throw new IndexerError(`indexer: HTTP ${res.status}`);
       return await readJsonCapped(res, maxBytes);
@@ -182,7 +186,7 @@ function snapshotHandler(indexerUrl: () => string, maxBytes: number, log: (messa
       }
       return snapshotPage(last.state, at, limit);
     }
-    const state = await fetchRegistry(indexerGql(url, signal, maxBytes), address);
+    const state = await fetchRegistry(indexerGql(url, signal, maxBytes, 'registry'), address);
     if (!state) throw new AppError(codes.CONTRACT_NOT_FOUND, 'Contract not found');
     log(`contract.snapshot: state of ${state.stateBytes} bytes at block ${state.blockHeight}`);
     requireTrusted(state.circuits, log);
@@ -282,6 +286,6 @@ export function contractHandlers(
     }),
     'contract.snapshot': snapshotHandler(indexerUrl, maxIndexerResponseBytes, log),
     'contract.findBonos': async (params, { signal }) =>
-      publicErrors(async () => findBonos(params, indexerGql(indexerUrl(), signal, maxIndexerResponseBytes), log)),
+      publicErrors(async () => findBonos(params, indexerGql(indexerUrl(), signal, maxIndexerResponseBytes, 'bonos'), log)),
   };
 }

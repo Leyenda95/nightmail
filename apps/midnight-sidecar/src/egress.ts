@@ -4,7 +4,9 @@
 //   `initialize`), which hands it to Tor: the name travels to Tor as a name (SOCKS5 "domain", resolved by the exit or
 //   the onion service), never through this machine's DNS. The SOCKS user name is the isolation key the core chose
 //   for each kind of traffic (`SidecarCircuits`): the wallet, the indexer reads, the node and the health check never
-//   share a circuit, and no two profiles do either.
+//   share a circuit, and no two profiles do either. The reads of the registry through the indexer do not all share
+//   one either (`indexerCircuits` below): each proof of an address and each stamp checkpoint reads on a
+//   circuit of its own, and the other reads on circuits that are replaced often.
 // - The local proof server and the local test network (literal 127.0.0.0/8 or ::1 only, never `localhost`) are
 //   reached directly: that traffic never leaves this machine.
 // - Straight out only while the profile's user chose to connect without Tor this time (`withoutTor`, set by the core
@@ -21,6 +23,7 @@
 //
 // Must load before any dependency that might keep a dispatcher or a WebSocket from loading time (index.ts imports
 // it right after stdio.ts).
+import { randomBytes } from 'node:crypto';
 import dns from 'node:dns';
 import { syncBuiltinESMExports } from 'node:module';
 import tcp, { type Socket } from 'node:net';
@@ -288,8 +291,11 @@ function secure(socket: Socket, host: string, servername: string | undefined, de
 type ConnectOptions = { hostname: string; port?: string | number; protocol?: string; servername?: string | null };
 type Connected = (error: Error | null, socket: Socket | null) => void;
 
-/** Opens a connection for `circuit` ('local': only to this machine) by the route in force now. */
-export async function open(circuit: Circuit | 'local', options: ConnectOptions): Promise<Socket> {
+/**
+ * Opens a connection for `circuit` ('local': only to this machine) by the route in force now. With `own`, on a
+ * circuit apart from the kind's: the isolation key is the kind's followed by it.
+ */
+export async function open(circuit: Circuit | 'local', options: ConnectOptions, own?: string): Promise<Socket> {
   const host = options.hostname.replace(/^\[|\]$/g, '');
   const https = options.protocol === 'https:' || options.protocol === 'wss:';
   const port = Number(options.port) || (https ? 443 : 80);
@@ -299,20 +305,23 @@ export async function open(circuit: Circuit | 'local', options: ConnectOptions):
   if (how === 'local') socket = await plain(host, port, false, deadline);
   else if (circuit === 'local') throw new Error('Not an address on this machine');
   else if (how === 'direct') socket = await plain(host, port, true, deadline);
-  else if (how === 'tor' && route.tor !== null) socket = await throughTor(route.tor, route.tor.circuits[circuit], host, port, deadline);
+  else if (how === 'tor' && route.tor !== null) socket = await throughTor(route.tor, isolationKey(route.tor.circuits[circuit], own), host, port, deadline);
   else throw new Error('No way out: Tor is not set');
   socket.setNoDelay(true);
   socket.setKeepAlive(true, 60_000);
   return https ? secure(socket, host, options.servername ?? undefined, deadline) : socket;
 }
 
-function connector(circuit: Circuit | 'local') {
+/** The SOCKS user name of a kind's circuit, or of one apart from it (`own`). */
+export const isolationKey = (kind: string, own?: string): string => (own === undefined ? kind : `${kind}.${own}`);
+
+function connector(circuit: Circuit | 'local', own?: string) {
   return (options: ConnectOptions, callback: Connected) => {
-    open(circuit, options).then((socket) => callback(null, socket), (e: Error) => callback(e, null));
+    open(circuit, options, own).then((socket) => callback(null, socket), (e: Error) => callback(e, null));
   };
 }
 
-const agent = (circuit: Circuit | 'local') => new Agent({ connect: connector(circuit) as never });
+const agent = (circuit: Circuit | 'local', own?: string) => new Agent({ connect: connector(circuit, own) as never });
 
 /** One dispatcher per kind of traffic, and one that only reaches this machine (the proof server). */
 export const dispatchers: Record<Circuit | 'local', Dispatcher> = {
@@ -325,3 +334,53 @@ export const dispatchers: Record<Circuit | 'local', Dispatcher> = {
 
 // The wallet SDK (and anything else) uses the global fetch and WebSocket: they go through the wallet's circuit.
 setGlobalDispatcher(dispatchers.wallet);
+
+// --- the indexer's circuits ---------------------------------------------------------------------------
+
+/** A circuit of its own: the dispatcher of its requests, and `close` once they are done. */
+export type OwnCircuit = { dispatcher: Dispatcher; own: string; close: () => void };
+
+/** A shared indexer circuit is replaced when this old... */
+export const INDEXER_CIRCUIT_MAX_AGE_MS = 10 * 60_000;
+/** ...or when unused for this long: what is read later is not tied to what was read before the pause. */
+export const INDEXER_CIRCUIT_MAX_IDLE_MS = 2 * 60_000;
+
+/** What the registry is read for, each on circuits of its own. */
+export type IndexerUse = 'registry' | 'bonos' | 'pay';
+
+function ownCircuit(label: string): OwnCircuit {
+  const own = `${label}-${randomBytes(12).toString('hex')}`;
+  const made = agent('indexer', own);
+  // Closed once its requests in flight are done: nothing is cut.
+  return { dispatcher: made, own, close: () => void made.close().catch(() => {}) };
+}
+
+const shared = new Map<IndexerUse, { circuit: OwnCircuit; born: number; used: number }>();
+
+/**
+ * The Tor circuits of the reads of the registry. They all read the whole state, so the indexer never sees which leaf
+ * or address matters, but on one circuit it would see that they come from the same profile, and when: a read, and
+ * seconds later an address on chain, again and again, ties that profile's addresses together.
+ * - `once`: a circuit for one operation (each `contract.proveCall`, each `stamp.checkpoint`), closed after it.
+ * - `shared`: the circuit of the other reads of one use, replaced when it is INDEXER_CIRCUIT_MAX_AGE_MS old or was
+ *   idle for INDEXER_CIRCUIT_MAX_IDLE_MS, and whenever a proof of an address starts or ends (`retire`): the reads
+ *   that lead to one address and those that lead to the next do not share one unless they are moments apart.
+ */
+export const indexerCircuits = {
+  once: (label: string): OwnCircuit => ownCircuit(label),
+  shared(use: IndexerUse, now = Date.now()): OwnCircuit {
+    const held = shared.get(use);
+    if (held && now - held.born <= INDEXER_CIRCUIT_MAX_AGE_MS && now - held.used <= INDEXER_CIRCUIT_MAX_IDLE_MS) {
+      held.used = now;
+      return held.circuit;
+    }
+    held?.circuit.close();
+    const circuit = ownCircuit(use);
+    shared.set(use, { circuit, born: now, used: now });
+    return circuit;
+  },
+  retire(): void {
+    for (const held of shared.values()) held.circuit.close();
+    shared.clear();
+  },
+};

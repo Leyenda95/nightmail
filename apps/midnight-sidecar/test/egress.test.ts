@@ -13,6 +13,7 @@ import https from 'node:https';
 import tcp from 'node:net';
 import {
   CONNECT_TIMEOUT_MS, isLoopbackHost, refusedConnections, refusedDnsLookups, routeFor, setRoute, setWithoutTor, trustRootForTests,
+  INDEXER_CIRCUIT_MAX_AGE_MS, INDEXER_CIRCUIT_MAX_IDLE_MS, indexerCircuits, isolationKey,
 } from '../src/egress.ts';
 import { net } from '../src/net.ts';
 import { CERT, KEY } from './fixtures/indexer-tls.ts';
@@ -130,6 +131,45 @@ test('the wallet SDK\'s global fetch and WebSocket go through Tor on the wallet\
   assert.equal(await firstMessage(`ws://${INDEXER}/api/v4/graphql/ws`), 'hello');
   assert.ok(stub.hits.length >= 2);
   for (const hit of stub.hits) assert.deepEqual(hit, { user: CIRCUITS.wallet, atyp: 3, host: INDEXER, port: 80 });
+  nothingEscaped();
+});
+
+test('the reads of the registry do not share one circuit: one per proof or checkpoint, and the rest replaced often', async () => {
+  const users = async (run: () => Promise<unknown>) => {
+    stub.hits.length = 0;
+    await run();
+    return stub.hits.map((h) => h.user);
+  };
+  const read = async (circuit: Parameters<typeof net.fetch>[3]) => (await net.fetch('indexer', `http://${INDEXER}/q`, {}, circuit)).text();
+  // One operation's own circuit: under the profile's indexer key, never the same twice.
+  const [one, two] = [indexerCircuits.once('prove'), indexerCircuits.once('prove')];
+  const seen = await users(async () => { await read(one); await read(one); await read(two); });
+  assert.equal(seen[0], seen[1], 'the requests of one operation share its circuit');
+  assert.notEqual(seen[0], seen[2], 'another operation, another circuit');
+  for (const user of seen) assert.match(user, new RegExp(`^${CIRCUITS.indexer}\\.prove-[0-9a-f]{24}$`));
+  one.close();
+  two.close();
+  // The shared circuit of a use: kept while young and in use, apart from the other uses and from the plain key.
+  const t0 = 1_000_000;
+  const registry = indexerCircuits.shared('registry', t0);
+  assert.equal(indexerCircuits.shared('registry', t0 + INDEXER_CIRCUIT_MAX_IDLE_MS), registry);
+  assert.notEqual(indexerCircuits.shared('bonos', t0).own, registry.own);
+  assert.notEqual(isolationKey(CIRCUITS.indexer, registry.own), CIRCUITS.indexer);
+  // Replaced after a pause, when old (however busy), and when a proof of an address starts or ends.
+  const lastUse = t0 + INDEXER_CIRCUIT_MAX_IDLE_MS;
+  const afterPause = indexerCircuits.shared('registry', lastUse + INDEXER_CIRCUIT_MAX_IDLE_MS + 1);
+  assert.notEqual(afterPause.own, registry.own);
+  let [held, now] = [afterPause, lastUse + INDEXER_CIRCUIT_MAX_IDLE_MS + 1];
+  const born = now;
+  while (now + 60_000 - born <= INDEXER_CIRCUIT_MAX_AGE_MS) {
+    now += 60_000;
+    assert.equal(indexerCircuits.shared('registry', now), held, 'in use and young: kept');
+  }
+  held = indexerCircuits.shared('registry', now + 60_000);
+  assert.notEqual(held.own, afterPause.own, 'too old');
+  indexerCircuits.retire();
+  assert.notEqual(indexerCircuits.shared('registry', now + 60_000).own, held.own, 'retired');
+  indexerCircuits.retire();
   nothingEscaped();
 });
 

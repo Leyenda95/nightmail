@@ -35,6 +35,7 @@ pub(crate) struct CachedRegistry {
 fn registry_error(error: OrchError) -> DirectoryError {
     match error {
         OrchError::StaleState => DirectoryError::RegistryStale,
+        OrchError::RegistryChanged => DirectoryError::RegistryChanged,
         OrchError::Clock => DirectoryError::Clock,
         _ => DirectoryError::RegistryUnavailable,
     }
@@ -61,6 +62,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             Err(DirectoryError::NotFound) => self.registry(RECHECK_AFTER_S).await?.lookup(target),
             other => other,
         }?;
+        self.note_correspondent(found.addr_key, &format!("{local}@{domain}")).await;
         Ok(Recipient {
             address: format!("{local}@{domain}"),
             addr_key: found.addr_key,
@@ -174,7 +176,11 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         {
             return Ok(cached.registry.clone());
         }
-        let view = self.chain_view().await.map_err(registry_error)?;
+        let (view, growth) = self.chain_view_growth().await.map_err(registry_error)?;
+        // Below a read this device already pinned (in this session or an earlier one): it may miss addresses.
+        if growth == super::pins::Growth::Behind {
+            return Err(DirectoryError::RegistryStale);
+        }
         let aliases: Vec<String> =
             view.addresses.iter().filter(|a| a.kind == AddressKind::Alias).map(|a| a.addr_key.clone()).collect();
         let texts = self.alias_texts(aliases.clone()).await.map_err(registry_error)?;

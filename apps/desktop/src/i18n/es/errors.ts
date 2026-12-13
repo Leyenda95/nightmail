@@ -159,6 +159,12 @@ export default {
       null,
       'Vuelve a sincronizar y repite la operación.',
     ),
+    // The registry read contradicts what this device saw before: never "try again and it will work".
+    registryChanged: parts(
+      'Los datos que llegan de Midnight contradicen lo que esta app ya había visto: las claves de alguna dirección han cambiado o una dirección ha desaparecido.',
+      'Eso no puede pasar en el registro de NightMail, así que la app no usa esos datos: no cifra correo con ellos ni da por bueno ningún remitente.',
+      'Mira el aviso de seguridad para ver a qué direcciones afecta. No hay nada que debas aceptar: la app seguirá sola cuando los datos vuelvan a cuadrar.',
+    ),
     // --- Plan and bonos
     alreadyHasPlan: parts(
       'Ya tienes el plan gratis. Solo hay uno por frase semilla.',
@@ -177,6 +183,12 @@ export default {
       'El pago con tarjeta no se ha aceptado.',
       'Este intento no ha cobrado nada.',
       'Vuelve a intentarlo, o cancela el pago pendiente para pagar de otra forma.',
+    ),
+    // The server has the paid plan switched off and refuses before anything else (402 payment_unavailable).
+    paymentUnavailable: parts(
+      'El pago con tarjeta no está disponible ahora mismo.',
+      'Este intento no ha cobrado nada.',
+      'Vuelve a intentarlo más adelante, o cancela el pago pendiente para pagar de otra forma.',
     ),
     // Here the service DID accept the request: nothing is claimed about what was charged.
     issueFailed: parts('El servicio no ha podido emitir el bono.', null, 'Vuelve a pedirlo.'),
@@ -204,11 +216,12 @@ export default {
       null,
       'Para crear más, mira las opciones de «Plan y cartera».',
     ),
-    // The bono is on chain (confirmed), but the core requires other bonos to land after it before spending it.
+    // The bono is on chain (confirmed), but its first address waits until other bonos landed after it and a random
+    // moment passed. The address stays reserved under "En proceso" and the app finishes it.
     bonoNotReady: parts(
-      'Tu bono aún no se puede usar.',
-      'El bono está confirmado. Solo falta esperar.',
-      'Vuelve a intentarlo más tarde.',
+      'La dirección queda reservada y se creará sola dentro de un rato.',
+      'Para que nadie pueda relacionar la dirección con el momento en que conseguiste tu plan, la app espera a que entren más planes de otras personas después del tuyo. Puede tardar desde unos minutos hasta algo más de una hora.',
+      'No tienes que hacer nada: deja la app abierta y la verás en «En proceso» hasta que esté creada.',
     ),
     // No "agotado". What happened and what to do: "Reintentar ahora" does not fix it.
     attemptsExhausted: parts(
@@ -331,6 +344,8 @@ export default {
       'no-slots-left': 'no quedan huecos en tu plan',
       'slot-already-used': 'ese hueco ya se había usado',
       'address-taken': 'el nombre ya es de otra dirección',
+      // Normally the core turns it into `bonoNotReady` (it waits by itself); this is the text if it ever shows.
+      'checkpoint-pending': 'tu plan todavía no se puede usar para crear direcciones',
       'wrong-token': 'el token no es el que se pide',
       'wrong-amount': 'el importe no es el precio actual',
       'old-price-expired': 'el precio que aceptaste ya ha caducado',

@@ -106,6 +106,7 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
       return { ...state, walletSync: null };
     case 'walletBackgroundSynced':
       return { ...state, walletRead: ev.wallet };
+    case 'keyAlarm':
     case 'addressesChanged':
       // They re-read the inbox and the plan, as with a sync round.
       return { ...state, syncTick: state.syncTick + 1 };

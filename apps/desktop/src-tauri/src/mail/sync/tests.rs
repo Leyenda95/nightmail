@@ -4,6 +4,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
+use crate::crypto::random_bytes;
+use crate::crypto::tests::seal;
 use crate::mail::client::ClientConfig;
 use crate::mail::fake_mailbox::{FakeMailbox, TestBox};
 use crate::mail::inbox::tests::NoRegistry;
@@ -507,7 +509,7 @@ async fn the_round_deadline_is_respected() {
 
 #[test]
 fn cursor_after_a_partial_page() {
-    let entry = |i: u8| ListedMessage { id: format!("{i:032}"), size: 4096, received_at: 0, read: None };
+    let entry = |i: u8| ListedMessage { id: format!("{i:032}"), size: 4096, received_at: 0, read: None, origin: None };
     let page = |next| MessagePage { messages: (0..3).map(entry).collect(), next, bulletin: None };
     assert_eq!(cursor_after(10, &page(13), 3), 13);
     assert_eq!(cursor_after(10, &page(13), 1), 11);
@@ -1510,4 +1512,66 @@ async fn an_envelope_to_relink_out_of_attempts_is_left_as_it_is() {
     assert!(f.store.relink_ids(&tb.addr_key, std::slice::from_ref(&deleted)).unwrap().is_empty());
     assert_eq!(f.skip_reason(tb, &deleted), None);
     assert!(f.store.pending_delete_marks(&tb.addr_key, i64::MAX, 10).unwrap().is_empty());
+}
+
+// --- Where mail came in by, and the server's seal --------------------------------------------
+
+#[tokio::test]
+async fn mail_that_did_not_come_by_the_servers_smtp_is_marked_so() {
+    let f = fixture(1, SyncConfig::default()).await;
+    let tb = &f.boxes[0];
+    let by_smtp = f.fake.deliver(tb, plain("por smtp", "x").as_bytes());
+    let by_deliver = f.fake.deliver(tb, plain("por deliver", "x").as_bytes());
+    f.fake.set(|s| {
+        s.smtp.insert(by_smtp.clone());
+    });
+    assert_eq!(f.run().await, report(2, 0, 0, 0));
+    let filter = MessageFilter { addr_key: Some(tb.addr_key), ..MessageFilter::default() };
+    let stored = f.store.list_messages(&filter).unwrap();
+    let origin = |id: &str| stored.iter().find(|m| m.server_id == id).unwrap().via_smtp;
+    assert_eq!(origin(&by_smtp), Some(true));
+    assert_eq!(origin(&by_deliver), Some(false), "anyone can hand this one in, with any sender");
+    assert!(f.store.key_alarms().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mail_the_server_sealed_with_another_key_raises_an_alarm() {
+    let f = fixture(1, SyncConfig::default()).await;
+    let tb = &f.boxes[0];
+    // Sealed for another key. Handed in by anyone: only rubbish, skipped as before.
+    let other = TestBox::new(9);
+    let sealed = |text: &str| seal(other.enc_public(), plain(text, "x").as_bytes(), random_bytes(), &random_bytes::<12>()).unwrap().envelope;
+    let anyone = f.fake.deliver_envelope(tb, sealed("de cualquiera"));
+    assert_eq!(f.run().await, report(0, 1, 0, 0));
+    assert_eq!(f.skip_reason(tb, &anyone), Some(SkipReason::Undecryptable));
+    assert!(f.store.key_alarms().unwrap().is_empty(), "anyone can deliver rubbish");
+    // The server says it sealed this one itself: it holds another key for this mailbox.
+    let by_server = f.fake.deliver_envelope(tb, sealed("del servidor"));
+    f.fake.set(|s| {
+        s.smtp.insert(by_server.clone());
+    });
+    assert_eq!(f.run().await, report(0, 1, 0, 0));
+    let alarms = f.store.key_alarms().unwrap();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!((alarms[0].kind, alarms[0].addr_key, alarms[0].own), (crate::store::KeyAlarmKind::ServerSeal, tb.addr_key, true));
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_refusing_a_mailbox_raises_an_alarm_only_after_a_while() {
+    let f = fixture(1, SyncConfig { backoff_base: Duration::ZERO, backoff_cap: Duration::ZERO, ..SyncConfig::default() }).await;
+    let tb = &f.boxes[0];
+    f.fake.set(|s| s.reject_next = u32::MAX);
+    for _ in 0..5 {
+        assert_eq!(f.run().await.failed, 1);
+    }
+    assert!(f.store.key_alarms().unwrap().is_empty(), "a new address, or a server rebuilding its index");
+    // The same refusals, going on for over half an hour.
+    f.sync.refusals.lock().unwrap().get_mut(&tb.addr_key).unwrap().0 = Instant::now() - Duration::from_secs(31 * 60);
+    assert_eq!(f.run().await.failed, 1);
+    let alarms = f.store.key_alarms().unwrap();
+    assert_eq!((alarms.len(), alarms[0].kind), (1, crate::store::KeyAlarmKind::ServerAuth));
+    // Once it accepts the signature again, the count starts over.
+    f.fake.set(|s| s.reject_next = 0);
+    assert_eq!(f.run().await.failed, 0);
+    assert!(f.sync.refusals.lock().unwrap().is_empty());
 }

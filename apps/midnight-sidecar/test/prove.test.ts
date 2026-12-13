@@ -6,7 +6,7 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ContractState, CostModel, QueryContext } from '@midnight-ntwrk/compact-runtime';
 import { Transaction } from '@midnightntwrk/ledger-v9';
-import { aliasAddrKey, decodeState, Kind, ledger, Plan } from '@nightmail/midnight';
+import { aliasAddrKey, bonoPositions, CHECKPOINT_LEAVES, checkpointRoot, decodeState, Kind, ledger, Plan } from '@nightmail/midnight';
 import { createHandlers } from '../src/handlers.ts';
 import { setFetchForTests } from '../src/net.ts';
 import { AppError, codes } from '../src/codes.ts';
@@ -39,8 +39,18 @@ const registerCall = (c: Sim, m: any, name: string) => ({
   witnesses: witnessesOf(m.bono, Number(m.j)),
 });
 
-/** The simulator contract's state as the indexer would serve it. */
-const stateOf = async (c: Sim) => deployedState(contractStateOf(c));
+/**
+ * The simulator contract's state as the indexer would serve it, with its last group of leaves completed (other
+ * people's bonos): an address is proved against the last checkpoint, so every bono issued so far is under it.
+ */
+const stateOf = async (c: Sim) => {
+  await closeGroup(c);
+  return deployedState(contractStateOf(c));
+};
+/** Issues leaves until the tree has a multiple of CHECKPOINT_LEAVES. */
+async function closeGroup(c: Sim) {
+  while (bonoPositions(contractStateOf(c)).leafCount % CHECKPOINT_LEAVES !== 0) await c.issue(Plan.free);
+}
 
 /** Serves that state with a proof server that replies with what was recorded for the circuit, and calls proveCall. */
 async function prove(c: Sim, call: { circuit: string } & Record<string, unknown>, chain: Partial<FakeChain> = {}, sent: Notification[] = [], signal?: AbortSignal) {
@@ -105,18 +115,31 @@ test('createAlias: the proved transaction spends the bono slot and registers the
   assert.deepEqual(sent, ['reading-state', 'building', 'proving'].map((stage) => ({ method: 'progress', params: { requestId: 7, stage, percent: null } })));
 });
 
-test('the path is computed against the root of the state read: the transaction publishes it and the contract knows it', async () => {
+test('the root published is the last checkpoint of the state read, not its current root', async () => {
   const c = await deploy();
   const bono: Bono = await c.issue(Plan.free);
-  const first = await prove(c, aliasCall(c, bono, 0));
-  const rootOf = (tx: string, state: string) => JSON.stringify(applied(c, state, tx).call.guaranteedTranscript.program, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
-  const before = rootOf((await first.result).tx, first.state!);
-  await c.issue(Plan.paid); // another leaf: the root changes, and so does the path of the same leaf
-  const second = await prove(c, aliasCall(c, bono, 0));
-  const after = rootOf((await second.result).tx, second.state!);
-  assert.notEqual(before, after, 'each proof uses the current root, not a stored one');
-  const again = await prove(c, aliasCall(c, bono, 0), { state: second.state });
-  assert.equal(rootOf((await again.result).tx, second.state!), after, 'with the same state, the same transcript');
+  const programOf = (tx: string, state: string) => JSON.stringify(applied(c, state, tx).call.guaranteedTranscript.program, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+  const exact = async () => deployedState(contractStateOf(c));
+  // Its group of leaves is still open: nothing is proved, whatever the current root.
+  await rejected(c, aliasCall(c, bono, 0), 'checkpoint-pending', { state: await exact() });
+  for (let i = 1; i < CHECKPOINT_LEAVES - 1; i++) await c.issue(Plan.free);
+  await rejected(c, aliasCall(c, bono, 0), 'checkpoint-pending', { state: await exact() });
+  // The 16th leaf closes it. The transcript applies to the state: the registry knows that root.
+  await c.issue(Plan.paid);
+  const first = await prove(c, aliasCall(c, bono, 0), { state: await exact() });
+  const atFirst = programOf((await first.result).tx, first.state!);
+  // More leaves change the current root, not the checkpoint: the same transcript, so nothing in it says which
+  // leaves came after. The newest leaf itself has to wait for its own group.
+  const newest: Bono = await c.issue(Plan.free);
+  await c.issue(Plan.free);
+  const later = await prove(c, aliasCall(c, bono, 0), { state: await exact() });
+  assert.equal(programOf((await later.result).tx, later.state!), atFirst, 'the checkpoint root, not the current one');
+  await rejected(c, aliasCall(c, newest, 0), 'checkpoint-pending', { state: await exact() });
+  assert.notEqual(checkpointRoot(contractStateOf(c), CHECKPOINT_LEAVES), ledger(contractStateOf(c).data).bonos.root().field);
+  // The next checkpoint: another root, and the newest leaf is under it.
+  const next = await prove(c, aliasCall(c, bono, 0));
+  assert.notEqual(programOf((await next.result).tx, next.state!), atFirst, 'each proof uses the last checkpoint of the state read');
+  await (await prove(c, aliasCall(c, newest, 0))).result;
 });
 
 test('the TTL is the time of the block read + 30 min, rounded down to 10 min: neither the local clock nor the exact block', async (t) => {
@@ -188,8 +211,8 @@ test('the result has the shape of the RPC vector shared with Rust, and its examp
 // --- The circuit fails locally ----------------------------------------------------------------------
 
 /** proveCall must reject the call with that reason, without reaching the proof server. */
-async function rejected(c: Sim, call: { circuit: string }, reason: string) {
-  const { requests, result } = await prove(c, call);
+async function rejected(c: Sim, call: { circuit: string }, reason: string, chain: Partial<FakeChain> = {}) {
+  const { requests, result } = await prove(c, call, chain);
   assert.deepEqual(await appError(result), { code: codes.CALL_REJECTED, message: 'Call rejected', data: { reason } });
   assert.equal(proverRequests(requests).length, 0, 'nothing is proved');
 }
@@ -365,13 +388,13 @@ test('the freshness limits are exact: up to MAX_STATE_AGE_MS old and MAX_CLOCK_B
 test('minLeafCount: if the tree has fewer leaves than already seen, STALE_STATE behind without proving anything', async (t) => {
   const c = await deploy();
   const bono: Bono = await c.issue(Plan.free);
-  await c.issue(Plan.paid); // two leaves
+  await closeGroup(c); // 16 leaves
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now });
-  const behind = await prove(c, { ...aliasCall(c, bono, 0), minLeafCount: 3 }, { timestamp: now - 1000 });
-  assert.deepEqual(await appError(behind.result), stale('behind', 1000, 2));
+  const behind = await prove(c, { ...aliasCall(c, bono, 0), minLeafCount: CHECKPOINT_LEAVES + 1 }, { timestamp: now - 1000 });
+  assert.deepEqual(await appError(behind.result), stale('behind', 1000, CHECKPOINT_LEAVES));
   assert.equal(proverRequests(behind.requests).length, 0);
-  for (const minLeafCount of [2, 0]) await (await prove(c, { ...aliasCall(c, bono, 0), minLeafCount })).result;
+  for (const minLeafCount of [CHECKPOINT_LEAVES, 0]) await (await prove(c, { ...aliasCall(c, bono, 0), minLeafCount })).result;
   for (const bad of [-1, 1.5, '2', null, 2 ** 32]) {
     const { result } = await prove(c, { ...aliasCall(c, bono, 0), minLeafCount: bad });
     assert.equal((await appError(result)).code, codes.INVALID_PARAMS, String(bad));
@@ -381,6 +404,7 @@ test('minLeafCount: if the tree has fewer leaves than already seen, STALE_STATE 
 test('a circuit missing on chain is CONTRACT_MISMATCH and one with a key nobody announced CONTRACT_UNTRUSTED, without proving anything', async () => {
   const c = await deploy();
   const bono: Bono = await c.issue(Plan.free);
+  await closeGroup(c);
   // A contract without that circuit (disabled by the operator, or an app ahead of the contract).
   const bare = await prove(c, aliasCall(c, bono, 0), { state: hex(contractStateOf(c).serialize()) });
   assert.deepEqual(await appError(bare.result), { code: codes.CONTRACT_MISMATCH, message: 'Contract version mismatch' });

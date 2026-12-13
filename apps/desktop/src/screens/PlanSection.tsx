@@ -16,7 +16,7 @@ import { Progreso } from '../components/Progreso.tsx';
 import { Tag } from '../components/Tag.tsx';
 import { refusedPaymentText } from '../errors.ts';
 import { useMidnightGate, type Needs } from '../health.ts';
-import { bonoParts, cannotPay, offerTitle, planKind, shownBonos, type BonoParts, type PlanKind } from '../payment.ts';
+import { bonoParts, cannotPay, offerTitle, planKind, renewalParts, shownBonos, type BonoParts, type PlanKind } from '../payment.ts';
 import { stillPendingText } from '../pending.ts';
 import { progressParts } from '../progress.ts';
 import { quotaPercent } from '../sidebar.ts';
@@ -118,12 +118,23 @@ const kindTag = (kind: PlanKind): string | null => (kind === 'none' ? null : kin
 /** "Tu plan": the quota and the bonos (shown if there is any, even a pending one). */
 function PlanCard({ plan, kind, disabled, onChanged }: { plan: PlanView; kind: PlanKind; disabled: boolean; onChanged: () => void }) {
   const tag = kindTag(kind);
+  // The plan in force has expired: said here, with what still works and how to renew it (the options are below).
+  const renewal = renewalParts(plan);
   return (
     <section className="nm-tarjeta">
       <div className="nm-tarjeta__cab">
         <h2 className="nm-tarjeta__titulo">{t().screensPlan.plan.title}</h2>
         {tag && <Tag>{tag}</Tag>}
+        {renewal && <Tag tone="atencion">{t().status.payment.expired}</Tag>}
       </div>
+      {renewal && (
+        <Aviso tone="atencion">
+          <p>
+            <strong>{renewal.title}</strong> {renewal.note}
+          </p>
+          <p>{renewal.how}</p>
+        </Aviso>
+      )}
       <div className="nm-cupos">
         <QuotaFigure label={t().screensMail.sidebar.mailboxes} q={plan.mailboxes} abandoned={plan.mailboxesAbandoned} />
         <QuotaFigure label={t().screensMail.sidebar.aliases} q={plan.aliases} abandoned={plan.aliasesAbandoned} />
@@ -232,7 +243,7 @@ function PaidOption({ quote, busy, disabled, onAskPrice, onConfirm, onCancel, on
 }
 
 /** The free plan. `status` (progress and error) is shown here only when the free plan is the one requested. */
-function FreeOption({ disabled, onFree, status }: { disabled: boolean; onFree: () => void; status: ReactNode }) {
+function FreeOption({ disabled, onFree, status, renew = false }: { disabled: boolean; onFree: () => void; status: ReactNode; renew?: boolean }) {
   return (
     <div className="nm-opcion">
       <div className="nm-opcion__cab">
@@ -240,7 +251,7 @@ function FreeOption({ disabled, onFree, status }: { disabled: boolean; onFree: (
       </div>
       <div className="nm-fila">
         <button type="button" className={`${MEDIUM} button-outline-weak`} disabled={disabled} onClick={onFree}>
-          {t().screensPlan.plan.requestFree}
+          {renew ? t().status.payment.renewal.free : t().screensPlan.plan.requestFree}
         </button>
       </div>
       {status}
@@ -250,8 +261,9 @@ function FreeOption({ disabled, onFree, status }: { disabled: boolean; onFree: (
 
 /** The purchase according to the plan: choose (no plan), move to the paid one (free) or "Comprar otro bono" folded (paid).
  *  `status` (progress and error) is always in view: folded, it sits below the fold. */
-function Offer({ kind, status, children }: { kind: PlanKind; status: ReactNode; children: ReactNode }) {
-  const title = offerTitle(kind);
+function Offer({ kind, renew, status, children }: { kind: PlanKind; renew: PlanView['renew']; status: ReactNode; children: ReactNode }) {
+  // With a plan to renew the options are in view under "Renovar…", never folded away.
+  const title = offerTitle(kind, renew);
   if (title === null) {
     return (
       <>
@@ -411,13 +423,20 @@ export function PlanSection({ events, onChanged, reloadKey, otherBusy, onBusy }:
     </>
   );
   // Under the free plan only while it is on screen (with no plan yet); otherwise where the paid plan's status goes.
-  const underFree = kind === 'none' && requested === 'free';
+  const renew = plan?.renew ?? null;
+  const freeOffered = kind === 'none' || renew === 'free';
+  const underFree = freeOffered && requested === 'free';
   return (
     <>
       {plan && plan.bonos.length > 0 && <PlanCard plan={plan} kind={kind} disabled={disabled} onChanged={load} />}
-      <Offer kind={kind} status={underFree ? null : status}>
-        {kind === 'none' && (
-          <FreeOption disabled={disabled} onFree={() => buy((o) => api.getFreePlan(o), 'red', 'free')} status={underFree ? status : null} />
+      <Offer kind={kind} renew={renew} status={underFree ? null : status}>
+        {freeOffered && (
+          <FreeOption
+            disabled={disabled}
+            renew={renew === 'free'}
+            onFree={() => buy((o) => api.getFreePlan(o), 'red', 'free')}
+            status={underFree ? status : null}
+          />
         )}
         <PaidOption
           quote={quote}

@@ -136,6 +136,12 @@ export default {
       null,
       'Sync again and repeat the operation.',
     ),
+    // The registry read contradicts what this device saw before: never "try again and it will work".
+    registryChanged: parts(
+      'The data coming from Midnight contradicts what this app had already seen: the keys of some address have changed, or an address has disappeared.',
+      "That can't happen in the NightMail registry, so the app doesn't use that data: it encrypts no mail with it and accepts no sender from it.",
+      "See the security notice for the addresses affected. There is nothing for you to accept: the app will carry on by itself once the data adds up again.",
+    ),
     // --- Plan and bonos
     alreadyHasPlan: parts(
       "You already have the free plan. There's only one per recovery phrase.",
@@ -150,6 +156,11 @@ export default {
       "The card payment wasn't accepted.",
       "This attempt hasn't charged anything.",
       'Try again, or cancel the pending payment to pay another way.',
+    ),
+    paymentUnavailable: parts(
+      "Card payment isn't available right now.",
+      "This attempt hasn't charged anything.",
+      'Try again later, or cancel the pending payment to pay another way.',
     ),
     issueFailed: parts("The service couldn't issue the voucher.", null, 'Request it again.'),
     badReceipt: parts(
@@ -173,9 +184,9 @@ export default {
       'To create more, see the options in “Plan & wallet”.',
     ),
     bonoNotReady: parts(
-      "Your voucher can't be used yet.",
-      'The voucher is confirmed. You only need to wait.',
-      'Try again later.',
+      'The address is reserved and will be created by itself in a while.',
+      'So that nobody can relate the address to the moment you got your plan, the app waits until more plans from other people come in after yours. It can take from a few minutes to a little over an hour.',
+      "You don't need to do anything: leave the app open and you'll see it under “In progress” until it is created.",
     ),
     attemptsExhausted: parts(
       'The address has stopped after several attempts.',
@@ -285,6 +296,7 @@ export default {
       'no-slots-left': 'there are no slots left in your plan',
       'slot-already-used': 'that slot had already been used',
       'address-taken': 'the name already belongs to another address',
+      'checkpoint-pending': "your plan can't be used to create addresses yet",
       'wrong-token': "the token isn't the one required",
       'wrong-amount': "the amount isn't the current price",
       'old-price-expired': 'the price you accepted has already expired',

@@ -26,7 +26,7 @@ import type { SidecarCircuits } from './protocol/SidecarCircuits.ts';
 import type { SidecarTor } from './protocol/SidecarTor.ts';
 import type { PingResult } from './protocol/PingResult.ts';
 
-export const PROTOCOL_VERSION = '3.3';
+export const PROTOCOL_VERSION = '3.4';
 export const SIDECAR_VERSION: string = pkg.version;
 
 const major = (v: string) => v.split('.')[0];

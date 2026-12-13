@@ -168,6 +168,8 @@ pub enum IssuerError {
     },
     CaptchaFailed,
     PaymentFailed,
+    /// 402 `payment_unavailable`: the server has the paid plan switched off; refused before anything else.
+    PaymentUnavailable,
     /// 409: that `id` is already requested with the other plan.
     IdConflict,
     /// 404 on `status`.

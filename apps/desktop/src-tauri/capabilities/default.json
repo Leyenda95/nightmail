@@ -56,6 +56,8 @@
     "allow-list-pending-slots",
     "allow-list-lost-addresses",
     "allow-dismiss-lost-addresses",
+    "allow-list-key-alarms",
+    "allow-dismiss-key-alarms",
     "allow-resume-now",
     "allow-inspect-link",
     "allow-open-link",

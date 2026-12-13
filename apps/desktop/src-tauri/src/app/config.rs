@@ -60,6 +60,9 @@ pub struct AppConfig {
     /// When read marks and the copies of sent mail go up to the mail server, in each privacy mode
     /// ([`crate::mail::privacy`]; the profile's mode is in its store).
     pub privacy: PrivacyPresets,
+    /// How long the first recipient's envelope of a mail waits before it goes ([`crate::mail::send::FIRST_DELAY`];
+    /// tests shorten it).
+    pub first_send_delay: (std::time::Duration, std::time::Duration),
     /// When each mailbox goes at a «Subir todo ahora» ([`super::backup`]): 10 seconds to 1 minute after the press.
     pub upload_all: super::backup::UploadWindow,
     /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
@@ -191,6 +194,7 @@ impl AppConfig {
             // Random moments, never as the user acts, in the windows of each privacy mode; the same on every
             // network.
             privacy: PrivacyPresets::DEFAULT,
+            first_send_delay: crate::mail::send::FIRST_DELAY,
             upload_all: super::backup::UploadWindow::DEFAULT,
             test_token,
         })

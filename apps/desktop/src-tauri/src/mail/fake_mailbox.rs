@@ -69,6 +69,8 @@ pub struct State {
     pub listed_size: HashMap<String, u32>,
     /// Read marks by id, as the owner set them (`POST …/flags`); the list shows `read` only for these.
     pub read: HashMap<String, bool>,
+    /// Ids the listing marks `origin: "smtp"`: taken on the server's own SMTP entrance.
+    pub smtp: HashSet<String>,
     /// The read-marks requests received, as sent (path with its query).
     pub read_requests: Vec<String>,
     /// Answer `POST …/delete` with 404, like a server older than deletions.
@@ -169,6 +171,7 @@ impl FakeMailbox {
             broken: HashMap::new(),
             listed_size: HashMap::new(),
             read: HashMap::new(),
+            smtp: HashSet::new(),
             read_requests: Vec::new(),
             no_deletes: false,
             delete_requests: Vec::new(),
@@ -360,10 +363,14 @@ fn serve_box(state: &State, addr: &str, rest: &str) -> Option<Reply> {
         .iter()
         .map(|(_, (id, at))| {
             let size = state.listed_size.get(id).copied().unwrap_or_else(|| bucket_of(&state.envelopes[id]));
-            match state.read.get(id.as_str()) {
+            let mut entry = match state.read.get(id.as_str()) {
                 Some(read) => json!({ "id": id, "size": size, "receivedAt": at, "read": read }),
                 None => json!({ "id": id, "size": size, "receivedAt": at }),
+            };
+            if state.smtp.contains(id.as_str()) {
+                entry["origin"] = json!("smtp");
             }
+            entry
         })
         .collect();
     Some(json_reply(match &state.tag_key {

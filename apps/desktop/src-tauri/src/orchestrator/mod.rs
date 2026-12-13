@@ -17,6 +17,7 @@ pub(crate) mod chain;
 mod confirm;
 mod directory;
 pub mod http;
+mod pins;
 pub mod ports;
 mod prove;
 mod resume;
@@ -50,7 +51,7 @@ pub use addresses::sync_target;
 pub use bonos::BonoInfo;
 pub use confirm::ConfirmReport;
 pub use stamps::StampMade;
-pub(crate) use bonos::NO_EXPIRY;
+pub(crate) use bonos::{NO_EXPIRY, is_live};
 #[allow(unused_imports)]
 pub use resume::{PendingSlot, ResumeReport, RetryHint, ServerParts, SlotFailure};
 #[allow(unused_imports)]
@@ -136,23 +137,37 @@ impl RetryPolicy {
     }
 }
 
-/// Pacing, the same on every network (what is tested is what runs). Address operations start at once: there is no
-/// random delay before them, and a bono can be used as soon as it is included.
+/// Pacing, the same on every network (what is tested is what runs).
+///
+/// **First use of a bono leaf.** An address is proved against the registry's last checkpoint root (the
+/// tree of its first multiple of `checkpoint_leaves` leaves; the sidecar does it, `contract.proveCall`), never the
+/// root right after the leaf was issued, which would point at it. So a leaf pays for an address only once its group
+/// of leaves is complete (the server completes a quiet group after an hour with filler leaves), and then after a
+/// random wait of its own (`first_use_delay`), drawn once per leaf and kept in the store: the leaves of one group do
+/// not all register their first address at the moment their checkpoint appears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pacing {
-    /// Insertions after the leaf the tree must have before the leaf is spent.
+    /// Extra insertions after the leaf the tree must have before the leaf is spent, on top of the checkpoint rule.
+    /// 0: the checkpoint already hides the leaf among its group, and a fixed number could wait for ever on a quiet
+    /// network (the last leaf of a group has no later one until someone else joins).
     pub later_issuances: u32,
+    /// The checkpoint step ([`crate::stamp`]'s, the sidecar's `CHECKPOINT_LEAVES`): a leaf at `position` is covered
+    /// when the tree has at least `(position / step + 1) * step` leaves. Tests of other things use 1 (covered at
+    /// once); the sidecar enforces the real one whatever this says.
+    pub checkpoint_leaves: u32,
+    /// The random wait, `[min, max]`, after the checkpoint first covers a leaf.
+    pub first_use_delay: (Duration, Duration),
     /// Polling interval (ticket, block time, issuance, block) and maximum polls per wait.
     pub poll: Duration,
     pub max_polls: u32,
 }
 
 impl Default for Pacing {
-    /// The values the devnet used so far. `later_issuances` (which keeps a payment from being linked to the first
-    /// address it pays for) is still provisional for a public network.
     fn default() -> Self {
         Self {
             later_issuances: 0,
+            checkpoint_leaves: 16,
+            first_use_delay: (Duration::from_secs(60), Duration::from_secs(10 * 60)),
             poll: Duration::from_secs(2),
             max_polls: 150,
         }
@@ -201,6 +216,8 @@ pub struct Orchestrator<C, I, R> {
     pub(crate) alias_texts: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The last registry read for looking addresses up ([`directory`]); its lock makes those reads one at a time.
     pub(crate) directory: tokio::sync::Mutex<Option<directory::CachedRegistry>>,
+    /// Every registry record this device has seen ([`pins`]), loaded from the store at the first whole read.
+    pub(crate) pins: tokio::sync::Mutex<Option<pins::Pins>>,
     /// One bono operation at a time (free plan, payments, abandon, faucet, shutdown): `try_lock` → `Busy`.
     pub(crate) bono_ops: tokio::sync::Mutex<()>,
     /// What the operation holding `bono_ops` is (a [`BusyKind`] as `u8`, set by `bono_lock`). Back to `Payment`, the
@@ -252,6 +269,7 @@ impl<C: ports::Chain, I: ports::Issuer, R: ports::Relayer> Orchestrator<C, I, R>
             ops: tokio::sync::Mutex::new(()),
             alias_texts: Default::default(),
             directory: Default::default(),
+            pins: Default::default(),
             bono_ops: tokio::sync::Mutex::new(()),
             bono_kind: std::sync::atomic::AtomicU8::new(BusyKind::Payment as u8),
             wallet_share: Default::default(),

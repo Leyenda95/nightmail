@@ -851,8 +851,11 @@ impl App {
             let now = self.restore_time().await;
             store.with(move |s| s.set_meta(RECOVERY_PENDING, b"1").and_then(|()| s.mark_restored(now))).await?;
         }
+        // The server's time as heard on requests that name no mailbox (the bulletin), for dating sent mail.
+        let server_clock = Arc::new(crate::mail::client::ServerClock::default());
         let client =
-            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client);
+            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
+                .with_clock(Arc::clone(&server_clock));
         let (events, mut received) = mpsc::unbounded_channel();
         let (stop, stopped) = watch::channel(false);
         let ui = Arc::clone(&self.sink);
@@ -869,9 +872,11 @@ impl App {
                     .with_privacy(Arc::clone(&privacy)),
             ),
             outbox: Outbox::new(
-                MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client),
+                MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
+                    .with_clock(Arc::clone(&server_clock)),
                 Arc::clone(&store),
             )
+            .with_first_delay(self.config.first_send_delay)
             .with_privacy(Arc::clone(&privacy))
             .with_stamps(Arc::clone(&stamps)),
             stamps,
@@ -1507,6 +1512,7 @@ fn app_event(event: OrchEvent) -> Option<AppEvent> {
         },
         OrchEvent::Progress(event) => AppEvent::Progress { event },
         OrchEvent::PendingChanged => AppEvent::PendingChanged,
+        OrchEvent::KeyAlarm => AppEvent::KeyAlarm,
         OrchEvent::Ended(BACKGROUND_OP) => AppEvent::WalletBackgroundSyncEnded,
         OrchEvent::Ended(_) => return None,
     })
@@ -2035,7 +2041,12 @@ impl Session {
         let _op = self.enter("plan")?;
         let (bonos, addresses, abandoned) =
             self.store.with(|s| Ok((s.list_bonos()?, s.list_addresses()?, s.list_abandoned_addresses()?))).await?;
-        Ok(PlanView::build(&bonos, &addresses, &abandoned))
+        // The registry's period as last read for the send stamps (kept in the store for the next opening).
+        let read = self.stamps.checkpoint().map(|c| c.period);
+        let kept = self.store.with(|s| s.get_meta(crate::stamp::PERIOD_KEY)).await?;
+        let kept = kept.and_then(|v| <[u8; 4]>::try_from(v.as_slice()).ok()).map(u32::from_le_bytes);
+        let period = read.or(kept).unwrap_or(0);
+        Ok(PlanView::build(&bonos, &addresses, &abandoned, period))
     }
 
     pub async fn price(&self) -> Result<String> {

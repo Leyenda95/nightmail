@@ -89,7 +89,14 @@ pub struct ResumeReport {
     #[serde(skip)]
     #[ts(skip)]
     pub retry: RetryHint,
+    /// A slot waits for its bono's leaf to be usable ([`super::Pacing`]): nothing failed, look again in a while.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub bono_wait: bool,
 }
+
+/// How often a slot waiting for its bono's moment is looked at again.
+const BONO_WAIT_POLL_S: u64 = 120;
 
 impl ResumeReport {
     /// Is it worth retrying on our own (in the background)? Yes if something failed for a reason that may clear by
@@ -143,6 +150,7 @@ impl OrchError {
             | OrchError::ContractUntrusted
             | OrchError::Clock
             | OrchError::StaleState
+            | OrchError::RegistryChanged
             | OrchError::AlreadyHasPlan
             | OrchError::BadConfig
             | OrchError::NameRejected { .. }
@@ -157,6 +165,7 @@ impl OrchError {
             | OrchError::RelayerRefused
             | OrchError::CaptchaFailed
             | OrchError::PaymentFailed
+            | OrchError::PaymentUnavailable
             | OrchError::IssueFailed
             | OrchError::BadReceipt
             | OrchError::PriceChanged
@@ -309,7 +318,11 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         let now = self.now();
         let buys = self.journal_buys().await?;
         let due_in_s = buys.iter().map(|t| secs_until(now, t + BUY_CLEANUP_S + CLEANUP_MARGIN_S)).min();
-        let pending = !buys.is_empty() || self.receipt_in_window(now).await?;
+        let pending = report.bono_wait || !buys.is_empty() || self.receipt_in_window(now).await?;
+        let due_in_s = match (report.bono_wait, due_in_s) {
+            (true, due) => Some(due.unwrap_or(BONO_WAIT_POLL_S).clamp(1, BONO_WAIT_POLL_S)),
+            (false, due) => due,
+        };
         Ok(RetryHint { pending, not_before_s: report.not_before_s(), due_in_s, server: report.server_down() })
     }
 
@@ -351,6 +364,8 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         match self.drive(slot.key).await {
             Ok(_) => report.addresses += 1,
             Err(OrchError::NeedsName) => report.needs_name.push(slot.key.into()),
+            // Not a failure: it waits for its bono's moment, and the loop looks again soon.
+            Err(OrchError::BonoNotReady) => report.bono_wait = true,
             Err(error) => report.failed.push(SlotFailure { slot: slot.key.into(), error }),
         }
     }

@@ -199,9 +199,11 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     }
 
     /// `drive` and, if it fails without spending anything (still `reserving` with no attempts), release the slot.
+    /// Not when it only waits for its bono (`BonoNotReady`).
     async fn run_slot(&self, key: SlotKey) -> Result<AddressView> {
         let result = self.drive(key).await;
-        if result.is_err() {
+        // A slot that waits for its bono's moment stays reserved (with its name): the background retry finishes it.
+        if result.as_ref().is_err_and(|e| *e != OrchError::BonoNotReady) {
             self.release_untouched(key).await;
         }
         result.map(|a| AddressView::from(&a))
@@ -311,8 +313,9 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok(key)
     }
 
-    /// The first free slot of the kind (lowest `n` first) in a bono with the required later insertions. If none:
-    /// `BonoNotReady` (insertions missing) or `NoFreeSlot`.
+    /// The first free slot of the kind (lowest `n` first) in a bono whose leaf can be used now ([`Self::bono_ready`]);
+    /// if none can yet, the first free one all the same: it is reserved and waits for its leaf (`BonoNotReady` when
+    /// driven, and the background retry finishes it). No free slot: `NoFreeSlot`.
     async fn pick_slot(&self, kind: SlotKind) -> Result<SlotKey> {
         let bonos = self.db(|s| s.list_bonos()).await?;
         let mut candidates = Vec::new();
@@ -325,25 +328,38 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             }
         }
         candidates.sort_by_key(|(key, _)| key.n);
-        if candidates.is_empty() {
-            return Err(OrchError::NoFreeSlot);
-        }
+        let Some(first) = candidates.first().map(|(key, _)| *key) else { return Err(OrchError::NoFreeSlot) };
         for (key, leaf) in candidates {
-            if self.later_issuances_ok(&leaf).await? {
+            if self.bono_ready(&leaf).await? {
                 return Ok(key);
             }
         }
-        Err(OrchError::BonoNotReady)
+        Ok(first)
     }
 
-    /// Do not spend a bono until the tree has N insertions after its leaf (so the spend is not linked to the purchase).
-    async fn later_issuances_ok(&self, leaf: &BonoLeaf) -> Result<bool> {
-        let wanted = self.d.config.pacing.later_issuances;
-        if wanted == 0 {
-            return Ok(true);
-        }
-        let (count, found) = self.find_bono_leaves(&[(hex::encode(leaf.id), leaf.plan)]).await?;
-        Ok(found[0].is_some_and(|(position, _)| count.saturating_sub(position + 1) >= wanted))
+    /// May this leaf pay for an address now (see [`super::Pacing`])? Only once the registry's last
+    /// checkpoint covers it (and `later_issuances` more leaves came after it), and then after a random wait drawn the
+    /// first time it is seen covered and kept in the store.
+    pub(crate) async fn bono_ready(&self, leaf: &BonoLeaf) -> Result<bool> {
+        let (n, k) = (leaf.n, leaf.k);
+        let usable_at = match self.db(move |s| s.bono_usable_at(n, k)).await? {
+            Some(at) => at,
+            None => {
+                let pacing = self.d.config.pacing;
+                let (count, found) = self.find_bono_leaves(&[(hex::encode(leaf.id), leaf.plan)]).await?;
+                let step = pacing.checkpoint_leaves.max(1);
+                let covered = found[0].is_some_and(|(position, _)| {
+                    position < count / step * step && count.saturating_sub(position + 1) >= pacing.later_issuances
+                });
+                if !covered {
+                    return Ok(false);
+                }
+                let wait = crate::mail::random_between(pacing.first_use_delay.0, pacing.first_use_delay.1);
+                let at = self.now().saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX));
+                self.db(move |s| s.set_bono_usable_at(n, k, at)).await?
+            }
+        };
+        Ok(self.now() >= usable_at)
     }
 
     pub(crate) fn slot_nul_op(&self, key: SlotKey) -> Result<HashOp> {
@@ -360,6 +376,10 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         let spend = spend_for(&bonos, key)?;
         // The leaf's hash includes its expiry; the circuit of an address does not check it against the period.
         let leaf = bonos.iter().find(|b| b.n == spend.n && b.k == spend.k).ok_or(OrchError::Internal)?;
+        // Nothing is proved with a leaf before its moment: the slot stays reserved and is driven again later.
+        if !self.bono_ready(leaf).await? {
+            return Err(OrchError::BonoNotReady);
+        }
         Ok(SlotWitnesses {
             s: self.bono_secret(key.n),
             k: spend.k,
@@ -418,6 +438,8 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
                 self.settle_used(slot, Some(&addr_key)).await.map(|()| None)
             }
             Relayed::Rejected(CallProblem::AddressTaken) => self.name_taken(slot).await,
+            // The sidecar read a tree whose checkpoint does not cover the leaf (an indexer behind ours): later.
+            Relayed::Rejected(CallProblem::CheckpointPending) => Err(OrchError::BonoNotReady),
             Relayed::Rejected(reason) => Err(OrchError::CallRejected { reason }),
         }
     }
@@ -512,6 +534,8 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             Relayed::Included => self.finish(slot, bytes32(&addr_key)?, None).await.map(Some),
             Relayed::Retry => Ok(None),
             Relayed::Rejected(CallProblem::SlotAlreadyUsed) => self.settle_used(slot, None).await.map(|()| None),
+            // The sidecar read a tree whose checkpoint does not cover the leaf (an indexer behind ours): later.
+            Relayed::Rejected(CallProblem::CheckpointPending) => Err(OrchError::BonoNotReady),
             Relayed::Rejected(reason) => Err(OrchError::CallRejected { reason }),
         }
     }

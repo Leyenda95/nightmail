@@ -74,6 +74,7 @@ export default {
       relayerRefused: 'rechazado por el servicio de envío',
       callRejected: 'rechazado por Midnight',
       staleState: 'datos de Midnight atrasados',
+      registryChanged: 'los datos de Midnight contradicen lo ya visto',
       clock: 'la hora del dispositivo no coincide',
       contractMismatch: 'hace falta una versión nueva de la app',
       contractUntrusted: 'el servicio ha cambiado sin aviso',
@@ -112,6 +113,17 @@ export default {
     bonoTitle: (paid: boolean): string => `Bono ${paid ? PAID_PLAN : 'gratis'}`,
     confirmed: 'Confirmado.',
     pending: 'pendiente',
+    expired: 'caducado',
+    // A plan lasts until the registry's next period; then it is renewed by asking for it again (same bono).
+    renewal: {
+      title: (paid: boolean): string => `Tu plan ${paid ? PAID_PLAN : 'gratis'} ha caducado.`,
+      note: 'Tus direcciones siguen siendo tuyas y sigues recibiendo correo. Lo que cambia es el envío: mientras no renueves el plan, el servidor puede limitar o rechazar los correos que mandes.',
+      howFree: 'Renovarlo es gratis: pulsa «Renovar el plan gratis».',
+      howPaid: `Para renovarlo, vuelve a pagar ${PAID_PLAN} aquí abajo.`,
+      open: 'Renovar',
+      offer: (paid: boolean): string => `Renovar el plan ${paid ? PAID_PLAN : 'gratis'}`,
+      free: 'Renovar el plan gratis',
+    },
     cancel: 'Cancelar',
     cancelPaid: {
       label: (title: string): string => `Cancelar el pago pendiente del ${bonoInSentence(title)}`,
@@ -171,6 +183,37 @@ export default {
     bonosLabel: 'Bonos pendientes',
     unchecked: 'sin comprobar.',
     uncheckedWith: (text: string): string => `sin comprobar: ${text}`,
+    // An alarm about the keys of an address (`keyAlarmNotice`). Serious: never softened.
+    keyAlarm: {
+      title: 'Aviso de seguridad: las claves de una dirección no cuadran.',
+      // The registry showed other keys, or dropped an address.
+      registry:
+        'Los datos del registro de NightMail que ha recibido esta app contradicen lo que ya había visto. En el registro ' +
+        'las claves de una dirección son siempre las mismas y ninguna dirección desaparece, así que alguien entre esta app y ' +
+        'Midnight puede estar intentando suplantar a alguien o leer su correo.',
+      registrySafe:
+        'La app no ha usado esos datos: no ha cifrado correo con las claves nuevas ni ha dado por bueno ningún ' +
+        'remitente con ellas. Seguirá sola cuando los datos vuelvan a cuadrar con lo que vio la primera vez.',
+      changed: 'Han llegado con otras claves:',
+      missing: 'Han dejado de aparecer:',
+      // The mail server sealed with a key that is not the mailbox's.
+      serverSeal:
+        'El servidor de correo ha guardado en tu buzón correo cifrado con una clave que no es la de ese buzón, así ' +
+        'que no se puede abrir. Puede ser correo estropeado, o que el servidor tenga apuntada otra clave para tu ' +
+        'dirección y otra persona pueda leer lo que te llega de fuera de NightMail.',
+      serverSealOf: 'Buzones con correo cifrado con otra clave:',
+      // The mail server keeps answering "not yours" to the mailbox's own signature.
+      serverAuth:
+        'El servidor de correo lleva más de media hora rechazando la firma de un buzón tuyo. Si la dirección ya ' +
+        'estaba creada y la hora de este equipo es correcta, el servidor tiene apuntada otra clave para esa ' +
+        'dirección (o ninguna), y quien tenga esa clave puede estar leyendo su correo.',
+      serverAuthOf: 'Buzones que el servidor rechaza:',
+      own: 'tuya',
+      others: (count: number): string =>
+        plural(count, { one: 'Otra dirección del registro', other: `Otras ${count} direcciones del registro` }, 'es'),
+      next: 'Si se repite, no escribas nada delicado a esas direcciones y avisa a quien lleve el servicio.',
+      dismiss: 'Cerrar el aviso',
+    },
     // An address shown as created that Midnight never confirmed (`lostNotice`).
     lost: {
       title: (count: number): string =>

@@ -8,6 +8,7 @@ import type { BridgesView } from './bindings/BridgesView.ts';
 import type { DeleteOutcome } from './bindings/DeleteOutcome.ts';
 import type { FlagsInput } from './bindings/FlagsInput.ts';
 import type { LinkInfo } from './bindings/LinkInfo.ts';
+import type { KeyAlarmView } from './bindings/KeyAlarmView.ts';
 import type { LostAddressView } from './bindings/LostAddressView.ts';
 import type { MessageDetail } from './bindings/MessageDetail.ts';
 import type { MessageQuery } from './bindings/MessageQuery.ts';
@@ -112,6 +113,8 @@ export const api = {
   listPendingSlots: () => invoke<PendingSlot[]>('list_pending_slots'),
   listLostAddresses: () => invoke<LostAddressView[]>('list_lost_addresses'),
   dismissLostAddresses: (ids: number[]) => invoke<void>('dismiss_lost_addresses', { ids }),
+  listKeyAlarms: () => invoke<KeyAlarmView[]>('list_key_alarms'),
+  dismissKeyAlarms: (ids: number[]) => invoke<void>('dismiss_key_alarms', { ids }),
   resumePausedSlot: (slot: SlotId, op: number) => invoke<AddressView>('resume_paused_slot', { slot, op }),
   abandonSlot: (slot: SlotId) => invoke<void>('abandon_slot', { slot }),
   forgetPendingBono: (n: number, k: number) => invoke<void>('forget_pending_bono', { n, k }),

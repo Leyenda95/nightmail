@@ -47,7 +47,7 @@ test('describeError: variants with data', () => {
   assert.match(describeError({ code: 'rateLimited', retryAfterS: 3600 }), /dentro de 60 min\./, 'an hour is not given in seconds');
   assert.match(describeError({ code: 'nameRejected', reason: 'reserved' }), /reservado/);
   assert.match(describeError({ code: 'midnightError', rpcCode: -32000 }), /-32000/);
-  assert.match(describeError({ code: 'bonoNotReady' }), /aún no/);
+  assert.match(describeError({ code: 'bonoNotReady' }), /se creará sola/);
   assert.match(describeError({ code: 'insufficientFunds', asset: 'token' }), /saldo/);
   assert.match(describeError({ code: 'callRejected', reason: 'address-taken' }), /otra dirección/);
   assert.match(describeError({ code: 'wallet', reason: 'not-synced' }), /sincroniz/);
@@ -142,6 +142,8 @@ const MONEY_SAFE: Record<string, string[]> = {
   // The service checks before creating the request: it holds for THAT attempt (an earlier one may have been charged).
   captchaFailed: ['Con este intento no se ha emitido ningún bono.'],
   paymentFailed: ['Este intento no ha cobrado nada.'],
+  // The server refuses a switched-off paid plan before anything else.
+  paymentUnavailable: ['Este intento no ha cobrado nada.'],
   // Before building the payment, and it is only built with no other for the same bono that could land: absolute.
   priceChanged: ['No se ha pagado nada.'],
   insufficientFunds: ['No se ha pagado nada.'],
@@ -219,8 +221,9 @@ test('errorParts: `stillPending` talks about the pending operation, not yours, a
 });
 
 test('errorParts: what the core does not guarantee is not promised', () => {
-  // No time is promised: the core waits for other bonos to land after yours.
-  assert.equal(errorParts({ code: 'bonoNotReady' }).action, 'Vuelve a intentarlo más tarde.');
+  // No exact time is promised: the core waits for other bonos to land after yours, and the app finishes it.
+  assert.match(errorParts({ code: 'bonoNotReady' }).action ?? '', /No tienes que hacer nada/);
+  assert.doesNotMatch(errorParts({ code: 'bonoNotReady' }).safe ?? '', /\d+ (min|hora)/);
   // It also appears with no plan at all.
   assert.equal(errorParts({ code: 'noFreeSlot' }).what, 'No tienes huecos libres para crear direcciones.');
   // It can arrive on finishing an already reserved mailbox: it does not say that no slot was used.
@@ -303,6 +306,7 @@ const MONEY_SAFE_EN: Record<string, string[]> = {
   sidecarTooOld: ['Nothing has been paid or sent this time.'],
   captchaFailed: ['No voucher has been issued with this attempt.'],
   paymentFailed: ["This attempt hasn't charged anything."],
+  paymentUnavailable: ["This attempt hasn't charged anything."],
   priceChanged: ['Nothing has been paid.'],
   insufficientFunds: ['Nothing has been paid.'],
   wallet: ["This attempt hasn't paid anything."],
@@ -362,7 +366,7 @@ test('English errors: waits, reasons and values are said with their grammar', ()
     assert.equal(errorParts({ code: 'wallet', reason: 'motivo-nuevo' }).what, "The payment wallet isn't available: unknown reason.");
     assert.equal(describeError({ code: 'midnightError', rpcCode: -32000 }), 'Midnight returned an error (code -32000). Try again.');
     assert.equal(describeError({ code: 'midnightError', rpcCode: 1.5 }), 'Midnight returned an error. Try again.');
-    assert.equal(errorParts({ code: 'bonoNotReady' }).what, "Your voucher can't be used yet.");
+    assert.equal(errorParts({ code: 'bonoNotReady' }).what, 'The address is reserved and will be created by itself in a while.');
     assert.equal(describeError(new Error('internal secret')), 'An unexpected error occurred. Try again.');
     assert.equal(describeError({ code: 'internal' }), 'An unexpected error occurred. Try again.');
   });

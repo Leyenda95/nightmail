@@ -168,6 +168,10 @@ impl SidecarNet {
 
     /// The bridge for the sidecar, with a circuit per kind of traffic of this profile (never shared with the core's
     /// circuits: their parts differ). `None` if Tor could not start at all.
+    ///
+    /// The indexer's key is only the root of the sidecar's indexer circuits: the sidecar appends a part
+    /// of its own to it per operation or per use (`indexerCircuits` in `apps/midnight-sidecar/src/egress.ts`), and
+    /// the bridge takes any user name as an isolation key, so the registry reads of a profile do not share a circuit.
     fn bridge(&self) -> Option<SidecarTor> {
         let endpoint = self.tor.endpoint()?;
         let circuit = |kind: &str| IsolationKey::scoped(&[&self.profile, "sidecar", kind]).as_str().to_owned();

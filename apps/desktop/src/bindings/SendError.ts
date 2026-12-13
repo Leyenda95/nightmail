@@ -3,4 +3,4 @@
 /**
  * Why a mail was not sent. Nothing was stored and nothing went out for delivery. Fixed codes for the UI.
  */
-export type SendError = { "code": "senderUnavailable" } | { "code": "subjectInvalid" } | { "code": "bodyInvalid" } | { "code": "messageTooLarge" } | { "code": "recipientInvalid" } | { "code": "recipientForeignDomain" } | { "code": "recipientNotFound" } | { "code": "recipientUnusable" } | { "code": "registryUnavailable" } | { "code": "registryStale" } | { "code": "registryClock" } | { "code": "serverTimeUnavailable" } | { "code": "tooManyRecipients" } | { "code": "recipientRepeated" };
+export type SendError = { "code": "senderUnavailable" } | { "code": "subjectInvalid" } | { "code": "bodyInvalid" } | { "code": "messageTooLarge" } | { "code": "recipientInvalid" } | { "code": "recipientForeignDomain" } | { "code": "recipientNotFound" } | { "code": "recipientUnusable" } | { "code": "registryUnavailable" } | { "code": "registryStale" } | { "code": "registryClock" } | { "code": "registryChanged" } | { "code": "serverTimeUnavailable" } | { "code": "tooManyRecipients" } | { "code": "recipientRepeated" };

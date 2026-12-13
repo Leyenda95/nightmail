@@ -4,4 +4,9 @@ export type BonoView = { n: number, k: number, paid: boolean,
 /**
  * Already in the contract's tree.
  */
-included: boolean, };
+included: boolean, 
+/**
+ * In the tree, but its period ran out (the registry is past the last period it is good in): it gives no send
+ * stamps until its plan is renewed. Its addresses are not affected.
+ */
+expired: boolean, };

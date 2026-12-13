@@ -496,6 +496,45 @@ INSERT INTO stamp_numbers (n, day, next) SELECT n, day, max(next) FROM send_stam
 DROP TABLE send_stamps;
 ";
 
+/// v17: what the registry has shown, pinned (`store::pins`):
+///
+/// - `registry_pins`: the record of every address a registry read showed, as first seen. The contract only inserts,
+///   so a later read that changes or drops one is refused. `address` is set once this device uses the address as a
+///   correspondent, so an alarm can name it.
+/// - `key_alarms`: what the user is told when a read contradicts a pin, or when the mail server seals mail for one
+///   of our mailboxes with a key that is not its own, or keeps refusing that mailbox's own signature. One row per kind and address; `dismissed` once its notice is
+///   closed.
+const MIGRATION_V17: &str = "
+CREATE TABLE registry_pins (
+  addr_key BLOB PRIMARY KEY CHECK(length(addr_key) = 32),
+  kind TEXT NOT NULL CHECK(kind IN ('mailbox','alias')),
+  enc_pk BLOB NOT NULL CHECK(length(enc_pk) = 32),
+  auth_pk BLOB NOT NULL CHECK(length(auth_pk) = 32),
+  rest BLOB NOT NULL CHECK(length(rest) = 32),
+  first_seen INTEGER NOT NULL,
+  address TEXT
+) STRICT, WITHOUT ROWID;
+CREATE TABLE key_alarms (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('registry-changed','registry-missing','server-seal','server-auth')),
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  address TEXT,
+  own INTEGER NOT NULL CHECK(own IN (0, 1)),
+  first_at INTEGER NOT NULL,
+  last_at INTEGER NOT NULL,
+  dismissed INTEGER NOT NULL DEFAULT 0 CHECK(dismissed IN (0, 1)),
+  UNIQUE(kind, addr_key)
+) STRICT;
+";
+
+/// v18: where a message that is not end-to-end mail came in by. `via_smtp` is 1 if the mail server said
+/// it took the message on its own SMTP entrance (`origin: "smtp"` in the listing), 0 if it did not (anyone can hand
+/// such a message to the anonymous delivery, with any `From`), and NULL on messages stored before this was kept and
+/// on end-to-end mail, whose sender is checked by its signature.
+const MIGRATION_V18: &str = "
+ALTER TABLE messages ADD COLUMN via_smtp INTEGER CHECK(via_smtp IS NULL OR via_smtp IN (0, 1));
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -513,6 +552,8 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V14,
     MIGRATION_V15,
     MIGRATION_V16,
+    MIGRATION_V17,
+    MIGRATION_V18,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

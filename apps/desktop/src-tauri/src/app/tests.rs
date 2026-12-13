@@ -61,6 +61,8 @@ fn app_with(config: AppConfig, sink: EventSink) -> App {
     let init = InitializeParams::new(config.network, false);
     let sidecar = Arc::new(SidecarSupervisor::new(Err("no sidecar in tests".into()), init));
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    // No wait before a mail's first envelope: the tests that send would each take seconds.
+    let config = AppConfig { first_send_delay: (Duration::ZERO, Duration::ZERO), ..config };
     App::new(config, sidecar, transport, sink)
 }
 

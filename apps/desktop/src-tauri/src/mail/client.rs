@@ -120,9 +120,18 @@ pub struct ListedMessage {
     /// (or the server is older than these marks).
     #[serde(default)]
     pub read: Option<bool>,
+    /// `"smtp"` if the server took the message on its own SMTP entrance and sealed it itself; absent on
+    /// anything handed to the anonymous delivery, and on every message of a server older than this mark.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 impl ListedMessage {
+    /// Whether the server says it took this message on its own SMTP entrance.
+    pub fn via_smtp(&self) -> bool {
+        self.origin.as_deref() == Some("smtp")
+    }
+
     /// Exact length of its envelope.
     pub fn envelope_length(&self) -> usize {
         (self.size as usize + ENVELOPE_PREFIX_LENGTH).min(MAX_ENVELOPE_LENGTH)
@@ -288,15 +297,67 @@ impl Verb {
     }
 }
 
+/// The mail server's time as last heard on a request that says nothing about who asks: the `Date` of a
+/// bulletin download, or a `/v1/time` asked on a Tor circuit of its own. One per session, shared by its clients
+/// ([`MailboxClient::with_clock`]): a mail is dated from it, so sending asks the server nothing on the sending
+/// mailbox's circuit. It is the server's time, not this computer's, so it carries no clock offset that would link a
+/// user's addresses.
+#[derive(Debug, Default)]
+pub struct ServerClock(std::sync::Mutex<Option<Clock>>);
+
+/// A heard time is used for this long (the monotonic clock it is anchored to stops while the computer sleeps, and
+/// the session's bulletin downloads renew it every minute or so).
+pub const SERVER_CLOCK_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+impl ServerClock {
+    /// The server said it is `server_time` (Unix seconds) now. Anything outside the signable range is ignored.
+    pub fn heard(&self, server_time: u64) {
+        if server_time <= MAX_TIMESTAMP {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Clock::at(server_time));
+        }
+    }
+
+    /// The server's time now, if it was heard at most [`SERVER_CLOCK_MAX_AGE`] ago.
+    pub fn now(&self) -> Option<u64> {
+        let clock = (*self.0.lock().unwrap_or_else(|e| e.into_inner()))?;
+        (clock.anchor.elapsed() <= SERVER_CLOCK_MAX_AGE).then(|| clock.now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 pub struct MailboxClient {
     transport: Arc<Transport>,
     base: BaseUrl,
     config: ClientConfig,
+    pub(crate) clock: Arc<ServerClock>,
 }
 
 impl MailboxClient {
     pub fn new(transport: Arc<Transport>, base: BaseUrl, config: ClientConfig) -> Self {
-        Self { transport, base, config }
+        Self { transport, base, config, clock: Arc::default() }
+    }
+
+    /// Shares the session's [`ServerClock`] with its other clients.
+    pub fn with_clock(mut self, clock: Arc<ServerClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The server's time for dating a mail, got without telling the server who asks: the time last
+    /// heard on an anonymous request if it is recent, otherwise `GET /v1/time` on a Tor circuit of its own. Never
+    /// on a mailbox's circuit: a lone `/v1/time` there, just before an anonymous delivery, told the server which
+    /// mailbox was sending.
+    pub async fn unlinked_time(&self) -> Result<u64, MailError> {
+        if let Some(now) = self.clock.now() {
+            return Ok(now);
+        }
+        let time = self.server_time(Isolation::Fresh).await?;
+        self.clock.heard(time);
+        Ok(time)
     }
 
     /// `GET /v1/time` (unsigned): server time, within the signable range. On `isolation`'s Tor circuit: a mailbox's
@@ -313,6 +374,10 @@ impl MailboxClient {
     pub async fn bulletin(&self, full: bool) -> Result<Option<Bulletin>, MailError> {
         let path = if full { BULLETIN_FULL_PATH } else { BULLETIN_PATH };
         let response = self.transport.get(&self.base, path, &[], bulletin::BODY_LIMIT, Isolation::Fresh).await?;
+        // The same download for everybody, on a circuit of its own: its `Date` is a time nobody can tie to a mailbox.
+        if let (200, Some(date)) = (response.status, response.date) {
+            self.clock.heard(date);
+        }
         match into_body(response) {
             Ok(body) => Bulletin::parse(&body).map(Some).ok_or(MailError::Protocol),
             Err(MailError::NotFound) => Ok(None),

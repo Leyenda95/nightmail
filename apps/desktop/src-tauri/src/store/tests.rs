@@ -432,6 +432,7 @@ fn summary_of(m: &NewMessage) -> MessageSummary {
         sender_checking: false,
         thread_id: 1,
         sender_date: None,
+        via_smtp: None,
     }
 }
 

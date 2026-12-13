@@ -501,6 +501,8 @@ pub fn run() {
             commands::list_pending_slots,
             commands::list_lost_addresses,
             commands::dismiss_lost_addresses,
+            commands::list_key_alarms,
+            commands::dismiss_key_alarms,
             commands::resume_now,
             commands::inspect_link,
             commands::open_link,

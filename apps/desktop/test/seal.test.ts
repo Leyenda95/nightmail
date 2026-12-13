@@ -148,3 +148,12 @@ test('seal texts exist in both languages and avoid forbidden characters', () => 
   assert.equal(DICTIONARIES.es.screensMail.reader.sealUnverifiedTitle, 'No se ha podido comprobar quién envía este correo.');
   assert.equal(DICTIONARIES.es.screensMail.reader.sealUnverified, 'Su dirección no aparece en el registro.');
 });
+
+test('senderSeal: mail that is not end to end and did not come by the server SMTP entrance is `unchecked`', () => {
+  const plain = { e2e: false, senderVerified: false, senderChecking: false, senderProblem: null, from: 'soporte@banco.example' };
+  assert.equal(senderSeal(plain, DOMAIN), 'none', 'unknown origin (stored before): as before');
+  assert.equal(senderSeal({ ...plain, senderUnchecked: false }, DOMAIN), 'none', 'taken by the server on SMTP');
+  assert.equal(senderSeal({ ...plain, senderUnchecked: true }, DOMAIN), 'unchecked');
+  assert.equal(senderSeal({ ...plain, from: `ana@${DOMAIN}`, senderUnchecked: true }, DOMAIN), 'forged', 'forged wins');
+  assert.equal(senderSeal({ ...sealed, senderVerified: true, senderUnchecked: true }, DOMAIN), 'verified', 'never on e2e mail');
+});

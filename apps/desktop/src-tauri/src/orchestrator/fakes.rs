@@ -848,7 +848,13 @@ pub fn config() -> OrchestratorConfig {
         // Absolute on every OS ("/tmp" is not on Windows and would give BadConfig).
         wallet_state_dir: std::env::temp_dir().join("wallet").to_string_lossy().into_owned(),
         retry: RetryPolicy::default(),
-        pacing: Pacing { max_polls: 20, ..Pacing::default() },
+        // Every leaf covered by a checkpoint at once and no wait after it: the tests of the first use set their own.
+        pacing: Pacing {
+            max_polls: 20,
+            checkpoint_leaves: 1,
+            first_use_delay: (std::time::Duration::ZERO, std::time::Duration::ZERO),
+            ..Pacing::default()
+        },
     }
 }
 
@@ -877,7 +883,7 @@ impl Harness {
         std::iter::from_fn(|| self.events.try_recv().ok())
             .filter_map(|e| match e {
                 super::OrchEvent::Progress(p) => Some(p),
-                super::OrchEvent::PendingChanged | super::OrchEvent::Ended(_) => None,
+                super::OrchEvent::PendingChanged | super::OrchEvent::KeyAlarm | super::OrchEvent::Ended(_) => None,
             })
             .collect()
     }

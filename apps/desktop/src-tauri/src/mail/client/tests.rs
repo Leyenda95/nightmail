@@ -33,7 +33,7 @@ async fn open<'a>(client: &MailboxClient, tb: &'a TestBox) -> Session<'a> {
 }
 
 fn listed(id: &str) -> ListedMessage {
-    ListedMessage { id: id.to_owned(), size: 4096, received_at: 0, read: None }
+    ListedMessage { id: id.to_owned(), size: 4096, received_at: 0, read: None, origin: None }
 }
 
 #[tokio::test]

@@ -113,6 +113,8 @@ fn main() {
         "list_pending_slots",
         "list_lost_addresses",
         "dismiss_lost_addresses",
+        "list_key_alarms",
+        "dismiss_key_alarms",
         "resume_now",
         "inspect_link",
         "open_link",

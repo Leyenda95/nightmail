@@ -173,7 +173,7 @@ test('send_mail errors go under their field; the rest above the buttons', () => 
   assert.equal(sendErrorField('subjectInvalid'), 'subject');
   assert.equal(sendErrorField('bodyInvalid'), 'body');
   assert.equal(sendErrorField('messageTooLarge'), 'body');
-  for (const code of ['registryUnavailable', 'registryStale', 'registryClock', 'serverTimeUnavailable', 'locked', null]) assert.equal(sendErrorField(code), null, String(code));
+  for (const code of ['registryUnavailable', 'registryStale', 'registryChanged', 'registryClock', 'serverTimeUnavailable', 'locked', null]) assert.equal(sendErrorField(code), null, String(code));
 });
 
 /** The codes of `SendError`, read from the binding the core generates. */
@@ -194,7 +194,7 @@ function inBoth(fn: () => void) {
 }
 
 test('every send error has its own text in Spanish and English, never the generic one', () => {
-  assert.equal(SEND_CODES.length, 14, 'the binding was read');
+  assert.equal(SEND_CODES.length, 15, 'the binding was read');
   inBoth(() => {
     const generic = describeError({ code: 'codigoNuevo' });
     for (const code of SEND_CODES) {

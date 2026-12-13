@@ -3,7 +3,7 @@ import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { BonoView } from '../src/bindings/BonoView.ts';
-import { bonoParts, offerTitle, planKind, shownBonos } from '../src/payment.ts';
+import { bonoParts, offerTitle, planKind, renewalParts, shownBonos } from '../src/payment.ts';
 
 const bono = (paid: boolean, included: boolean, n = 1): BonoView => ({ n, k: paid ? 1 : 0, paid, included });
 
@@ -83,3 +83,37 @@ test('a pending bono: "pendiente", the "Cancelar" button and its dialog dependin
   });
 });
 
+
+// --- An expired plan (its bono's period ran out) -------------------------------------------------------------------
+
+test('an expired bono is said expired, never confirmed, and one already renewed is not listed', () => {
+  const old = { n: 0, k: 0, paid: false, included: true, expired: true };
+  const parts = bonoParts(old);
+  assert.deepEqual([parts.state, parts.tone, parts.icon, parts.srOnly, parts.abandon], ['caducado', 'atencion', 'exclamation-circle', null, null]);
+  assert.deepEqual(shownBonos([old]), [old], 'not renewed yet: it stays, said expired');
+  const asked = { n: 0, k: 1, paid: false, included: false, expired: false };
+  assert.deepEqual(shownBonos([old, asked]), [old, asked], 'the renewal asked for is pending: both');
+  const renewed = { ...asked, included: true };
+  assert.deepEqual(shownBonos([old, renewed]), [renewed]);
+  // Another bono's good leaf does not hide it.
+  const other = { n: 1, k: 0, paid: false, included: true, expired: false };
+  assert.deepEqual(shownBonos([old, other]), [old, other]);
+});
+
+test('a plan to renew says what still works and how, and its options are in view under "Renovar"', () => {
+  assert.equal(renewalParts(null), null);
+  assert.equal(renewalParts({ renew: null }), null);
+  const free = renewalParts({ renew: 'free' })!;
+  assert.equal(free.title, 'Tu plan gratis ha caducado.');
+  assert.match(free.note, /sigues recibiendo correo/);
+  assert.match(free.note, /puede limitar o rechazar los correos que mandes/);
+  assert.match(free.how, /«Renovar el plan gratis»/);
+  const paid = renewalParts({ renew: 'paid' })!;
+  assert.equal(paid.title, 'Tu plan Night Plus ha caducado.');
+  assert.match(paid.how, /vuelve a pagar Night Plus/);
+  assert.equal(paid.open, 'Renovar');
+  // The paid plan's options are folded away ("Comprar otro bono") unless it is to be renewed.
+  assert.equal(offerTitle('paid'), null);
+  assert.equal(offerTitle('paid', 'paid'), 'Renovar el plan Night Plus');
+  assert.equal(offerTitle('free', 'free'), 'Renovar el plan gratis');
+});

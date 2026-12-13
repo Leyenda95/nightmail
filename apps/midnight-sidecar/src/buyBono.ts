@@ -88,7 +88,7 @@ export type Deps = {
 
 function realDeps(wallet: OpenWallet, init: InitializeParams, context: HandlerContext): Deps {
   const signal = AbortSignal.any([context.signal, wallet.signal]);
-  const gql = () => indexerGql(init.endpoints.indexer, signal, MAX_INDEXER_RESPONSE_BYTES);
+  const gql = () => indexerGql(init.endpoints.indexer, signal, MAX_INDEXER_RESPONSE_BYTES, 'pay');
   const withSignal = { ...context, signal };
   return {
     ...releaseDeps(wallet),

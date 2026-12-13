@@ -44,6 +44,7 @@ import {
   b32, type ContractHandlerOptions, contractAddress, indexerGql, invalid, isObject, latestStates, MAX_INDEXER_RESPONSE_BYTES,
   minLeafCountOf, oneOf, PLANS, publicErrors, requireLeaves, requireTrustedRegistry, text,
 } from './contract.ts';
+import { indexerCircuits } from './egress.ts';
 import { bytes, requireFresh, stage, withTtl } from './prove.ts';
 import { proveTransaction } from './prover.ts';
 import type { Handler, HandlerContext } from './rpc.ts';
@@ -173,7 +174,14 @@ async function readCheckpoint(init: InitializeParams, params: unknown, context: 
   const address = contractAddress(params);
   const minLeafCount = minLeafCountOf(params);
   stage(context, 'reading-state');
-  const states = await latestStates(indexerGql(init.endpoints.indexer, context.signal, options.maxIndexerResponseBytes), address);
+  // On a circuit of its own: the indexer cannot tie one checkpoint read to another, nor to anything else.
+  const circuit = indexerCircuits.once('checkpoint');
+  let states: CallStates;
+  try {
+    states = await latestStates(indexerGql(init.endpoints.indexer, context.signal, options.maxIndexerResponseBytes, circuit), address);
+  } finally {
+    circuit.close();
+  }
   requireFresh(states.blockTimestamp);
   const { positions, leafCount } = bonoPositions(states.state);
   requireLeaves(leafCount, minLeafCount, states.blockTimestamp);

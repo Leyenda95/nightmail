@@ -140,9 +140,18 @@ impl HttpIssuer {
     }
 }
 
+/// The `error` of a JSON error body, if it has one.
+fn error_code(response: &HttpResponse) -> Option<String> {
+    let body: Value = serde_json::from_slice(&response.body).ok()?;
+    body.get("error")?.as_str().map(str::to_owned)
+}
+
 fn issuer_reply(response: &HttpResponse) -> Result<IssueReply, IssuerError> {
     match response.status {
         200 => serde_json::from_slice(&response.body).map_err(|_| IssuerError::BadResponse),
+        // The paid plan is switched off on the server (refused before anything is checked or charged), or the card
+        // was not accepted.
+        402 if error_code(response).as_deref() == Some("payment_unavailable") => Err(IssuerError::PaymentUnavailable),
         402 => Err(IssuerError::PaymentFailed),
         403 => Err(IssuerError::CaptchaFailed),
         404 => Err(IssuerError::NotFound),
@@ -485,6 +494,9 @@ mod tests {
         for (status, expected) in cases {
             assert_eq!(issuer_reply(&response(status, r#"{"retryAfterS":7}"#)), Err(expected), "{status}");
         }
+        let off = response(402, r#"{"error":"payment_unavailable"}"#);
+        assert_eq!(issuer_reply(&off), Err(IssuerError::PaymentUnavailable), "the paid plan is switched off");
+        assert_eq!(issuer_reply(&response(402, r#"{"error":"payment_failed"}"#)), Err(IssuerError::PaymentFailed));
         let header_only = HttpResponse { retry_after: Some(9), ..response(503, "") };
         assert_eq!(issuer_reply(&header_only), Err(IssuerError::Busy { retry_after_s: 9 }));
         assert_eq!(retry_after(&response(503, "")), DEFAULT_RETRY_S);

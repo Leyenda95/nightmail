@@ -5,7 +5,7 @@
 // No other module may use the global `fetch` or `WebSocket` directly (the wallet SDK does: its traffic takes the
 // wallet's circuit through the global dispatcher, see egress.ts).
 import { AppError, codes } from './codes.ts';
-import { type Circuit, dispatchers } from './egress.ts';
+import { type Circuit, dispatchers, type OwnCircuit } from './egress.ts';
 import type { Endpoints } from './protocol/Endpoints.ts';
 
 // IPs only, not 'localhost' (it depends on the hosts file or DNS). `URL` normalises
@@ -128,12 +128,14 @@ export function requestSummary(now = Date.now()): string {
 
 export const net = {
   /**
-   * A request to `upstream`, on the circuit of its kind of traffic (`circuit`, by default the upstream's own). The
-   * proof server is only ever reached on this machine: its dispatcher refuses anything else.
+   * A request to `upstream`, on the circuit of its kind of traffic (`circuit`, by default the upstream's own) or on
+   * a circuit of its own (`indexerCircuits`). The proof server is only ever reached on this machine: its
+   * dispatcher refuses anything else.
    */
-  fetch(upstream: Upstream, url: string, init?: RequestInit, circuit?: Circuit): Promise<Response> {
+  fetch(upstream: Upstream, url: string, init?: RequestInit, circuit?: Circuit | OwnCircuit): Promise<Response> {
     requests[upstream] += 1;
-    const dispatcher = upstream === 'prover' ? dispatchers.local : dispatchers[circuit ?? upstream];
+    const dispatcher = upstream === 'prover' ? dispatchers.local
+      : typeof circuit === 'object' ? circuit.dispatcher : dispatchers[circuit ?? upstream];
     // `dispatcher` is undici's option of Node's fetch (not in the DOM `RequestInit` type).
     return fetchImpl(url, { ...init, dispatcher } as RequestInit);
   },

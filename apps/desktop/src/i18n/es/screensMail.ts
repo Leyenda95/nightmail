@@ -152,6 +152,11 @@ export default {
     replyForged: 'No se puede responder porque este correo no es auténtico.',
     /** SMTP mail from outside NightMail: next to the sender, always. */
     sealPlain: 'Llegó sin cifrar desde fuera de NightMail: el servidor pudo leerlo.',
+    /** Mail that is not end to end and that the mail server did not take on its own entrance: anyone can
+     *  hand it in with any sender. Next to the sender, always. */
+    sealUnchecked:
+      'Remitente sin comprobar: llegó sin cifrar de punta a punta y nadie ha comprobado quién lo envía. Cualquiera puede escribir esa dirección como remitente.',
+    sealUncheckedShort: 'Remitente sin comprobar',
     /** The app's strip above the sender's HTML. */
     paperLabel: 'Contenido del remitente',
     sealVerified: 'Cifrado de punta a punta · remitente comprobado',

@@ -117,7 +117,8 @@ fn orchestrator_futures_are_send() {
 #[test]
 fn one_pacing_for_every_network() {
     let p = Pacing::default();
-    assert_eq!(p.later_issuances, 0);
+    assert_eq!((p.later_issuances, p.checkpoint_leaves), (0, 16), "the sidecar's CHECKPOINT_LEAVES");
+    assert_eq!(p.first_use_delay, (Duration::from_secs(60), Duration::from_secs(600)));
     assert_eq!((p.poll, p.max_polls), (Duration::from_secs(2), 150));
 }
 
@@ -138,10 +139,11 @@ async fn free_plan_is_issued_included_and_raises_the_ratchet() {
     assert_eq!(h.orch.request_free_plan().await, Err(OrchError::AlreadyHasPlan), "one free plan per seed");
 }
 
-/// A bono can be spent as soon as it is included: there is no wait between paying for it and creating addresses,
-/// also when the free plan is upgraded to NIGHT Plus (the paid leaf takes over that `n` at once).
+/// Once its checkpoint and its own wait are behind it (here both at once: the harness's pacing), a bono is spent
+/// without the operation sleeping, also when the free plan is upgraded to NIGHT Plus (the paid leaf takes over that
+/// `n`). The wait itself: `a_leaf_pays_for_an_address_only_once_a_checkpoint_covers_it` and the next one.
 #[tokio::test]
-async fn a_bono_is_usable_as_soon_as_it_is_included() {
+async fn a_covered_bono_is_spent_without_the_operation_sleeping() {
     let h = harness().await;
     // Even with maximum randomness nothing waits.
     h.env.random.store(5000, std::sync::atomic::Ordering::SeqCst);
@@ -884,7 +886,7 @@ fn timeline(w: &World, what: &str) -> Vec<u64> {
 
 /// A live chain (blocks every 6 s on the fake clock, the indexer 18 s behind) and room for longer waits.
 async fn live_harness(f: impl FnOnce(&mut World)) -> Harness {
-    let cfg = OrchestratorConfig { pacing: Pacing { max_polls: 100, ..Pacing::default() }, ..config() };
+    let cfg = OrchestratorConfig { pacing: Pacing { max_polls: 100, ..config().pacing }, ..config() };
     let h = harness_on(world(), cfg).await;
     set(&h, |w| {
         w.live = true;
@@ -1817,19 +1819,75 @@ async fn snapshot_expired_restarts_the_walk() {
 
 // --- Pacing -----------------------------------------------------------------------------------------------
 
-/// Missing later insertions are reported at once (`BonoNotReady`, nothing waited); once the tree has them, the bono is
-/// spent.
+/// A leaf pays for no address until the registry's checkpoint covers it: the mailbox stays reserved with
+/// its name (`BonoNotReady`, nothing waited, nothing proved), the background retry reports no failure and asks to be
+/// run again soon, and once the leaf's group of 16 is complete it registers the mailbox by itself.
 #[tokio::test]
-async fn a_bono_without_its_later_insertions_is_not_spent() {
+async fn a_leaf_pays_for_an_address_only_once_a_checkpoint_covers_it() {
+    let mut cfg = config();
+    cfg.pacing.checkpoint_leaves = 16;
+    let h = harness_on(world(), cfg).await;
+    free_bono(&h).await;
+    h.env.slept.lock().unwrap().clear();
+    assert_eq!(h.orch.create_mailbox("ana").await, Err(OrchError::BonoNotReady));
+    assert!(h.env.slept.lock().unwrap().is_empty(), "nothing waited");
+    let pending = h.orch.pending_slots().await.unwrap();
+    assert_eq!(pending.len(), 1, "the mailbox stays reserved");
+    assert_eq!((pending[0].name.as_deref(), pending[0].stopped), (Some("ana"), false));
+    assert_eq!(h.store.get_slot(SlotKey { n: 0, kind: SlotKind::Mailbox, j: 0 }).unwrap().unwrap().attempts, 0);
+
+    // 14 more leaves: 15 in all, the group is still open.
+    set(&h, |w| (0..14u8).for_each(|i| w.issue(&hex::encode([0xe0 + i; 32]), crate::protocol::Plan::Free)));
+    let report = h.orch.resume_background().await.unwrap();
+    assert_eq!((report.addresses, report.failed.len()), (0, 0), "waiting is not a failure");
+    assert!(report.needs_retry() && report.retry.due_in_s.is_some_and(|s| s <= 120), "looked at again soon");
+
+    // The 16th closes the group: the checkpoint covers the leaf.
+    set(&h, |w| w.issue(&"ee".repeat(32), crate::protocol::Plan::Free));
+    let report = h.orch.resume_background().await.unwrap();
+    assert_eq!((report.addresses, report.failed.len()), (1, 0));
+    assert_eq!(h.store.list_addresses().unwrap()[0].name.as_deref(), Some("ana"));
+}
+
+/// Once covered, the leaf still waits a random moment of its own, drawn once and kept in the store (a
+/// restart does not draw it again), and `later_issuances` adds leaves after it when set.
+#[tokio::test]
+async fn a_covered_leaf_waits_its_own_random_moment_drawn_once() {
+    let mut cfg = config();
+    cfg.pacing.first_use_delay = (Duration::from_secs(60), Duration::from_secs(600));
+    let h = harness_on(world(), cfg).await;
+    free_bono(&h).await;
+    let now = h.env.now.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady));
+    let at = h.store.bono_usable_at(0, 0).unwrap().expect("drawn when first seen covered");
+    assert!((now + 60..=now + 600).contains(&at), "within the window: {}", at - now);
+    h.env.now.store(at - 1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady));
+    assert_eq!(h.store.bono_usable_at(0, 0).unwrap(), Some(at), "never drawn again");
+    h.env.now.store(at, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.orch.create_alias().await.is_ok());
+
     let mut cfg = config();
     cfg.pacing.later_issuances = 1;
     let h = harness_on(world(), cfg).await;
     free_bono(&h).await;
-    h.env.slept.lock().unwrap().clear();
     assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady), "insertions missing");
-    assert!(h.env.slept.lock().unwrap().is_empty(), "nothing waited");
     set(&h, |w| w.issue(&"ee".repeat(32), crate::protocol::Plan::Free));
     assert!(h.orch.create_alias().await.is_ok());
+}
+
+/// The sidecar is the one that enforces the checkpoint: if the tree it read does not cover the leaf yet (an indexer
+/// behind the one the core asked), the slot waits like before, and no attempt is counted.
+#[tokio::test]
+async fn a_checkpoint_the_sidecar_does_not_see_yet_is_a_wait_not_a_failure() {
+    let h = harness().await;
+    free_bono(&h).await;
+    let pending = remote(codes::CALL_REJECTED, serde_json::json!({ "reason": "checkpoint-pending" }));
+    set(&h, |w| w.script_prove.push_back(pending));
+    assert_eq!(h.orch.create_alias().await, Err(OrchError::BonoNotReady));
+    assert_eq!(h.calls("relay"), 0);
+    assert_eq!(h.orch.pending_slots().await.unwrap().len(), 1, "still reserved");
+    assert!(h.orch.create_alias().await.is_ok(), "the same slot, later");
 }
 
 /// While the NIGHT Plus bono of the same `n` is still being issued (its leaf `requested`), the free bono's slots are

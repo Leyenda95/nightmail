@@ -73,6 +73,7 @@ function stopReasons(): Record<OrchError['code'], string> {
     wrongName: generic,
     captchaFailed: generic,
     paymentFailed: generic,
+    paymentUnavailable: generic,
     issueFailed: generic,
     badReceipt: generic,
     priceChanged: generic,
@@ -96,6 +97,7 @@ function stopCalls(): Record<CallProblem, string | Record<SlotKind, string>> {
     'address-taken': { mailbox: reason.nameTaken, alias: reason.aliasSuffixTaken },
     // Nothing better to say.
     'slot-already-used': reason.callRejected,
+    'checkpoint-pending': reason.callRejected,
     'wrong-token': reason.callRejected,
     'wrong-amount': reason.callRejected,
     'old-price-expired': reason.callRejected,

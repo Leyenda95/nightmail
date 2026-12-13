@@ -394,7 +394,7 @@ function SealNote({ live, domain }: { live: MessageDetail['summary'] | null; dom
   }
   // The quiet lines (verified, checking, arrived unencrypted) go next to the sender's address (`SenderMark`), never next
   // to the body.
-  if (seal === 'verified' || seal === 'checking' || seal === 'none') return null;
+  if (seal === 'verified' || seal === 'checking' || seal === 'none' || seal === 'unchecked') return null;
   if (seal === 'notAuthentic') {
     return (
       <div className="nm-lector__aviso">
@@ -437,10 +437,12 @@ function SenderMark({ live, domain }: { live: MessageDetail['summary'] | null; d
         ? { icon: 'espera' as const, text: words.sealChecking }
         : seal === 'none'
           ? { icon: 'info-circle' as const, text: words.sealPlain }
-          : null;
+          : seal === 'unchecked'
+            ? { icon: 'exclamation-circle' as const, text: words.sealUnchecked }
+            : null;
   if (mark === null) return null;
   return (
-    <span className={seal === 'none' ? 'nm-lector__sello nm-lector__sello--claro' : 'nm-lector__sello'}>
+    <span className={seal === 'none' || seal === 'unchecked' ? 'nm-lector__sello nm-lector__sello--claro' : 'nm-lector__sello'}>
       <Icon name={mark.icon} className="nm-ic" />
       <span>{mark.text}</span>
     </span>

@@ -6,14 +6,17 @@
 //!    ([`SendContext::resolve_recipient`], that is `Orchestrator::resolve_new_recipient`, which waits a little for an
 //!    address created a moment ago): nobody is asked which address we are after. One that fails stops it all, and
 //!    says which ([`OutboxError::Recipient`]).
-//! 3. The date is the sending address's server time (`GET /v1/time` in a session of its own, `mail::client`), never
-//!    the local clock: a clock offset shared by all of a user's addresses would link them. Without it nothing is sent.
+//! 3. The date is the mail server's time, never the local clock (a clock offset shared by all of a user's addresses
+//!    would link them), and never asked on the sending mailbox's circuit: the time last heard on a
+//!    request that names nobody (a bulletin download), or `GET /v1/time` on a circuit of its own
+//!    (`MailboxClient::unlinked_time`). Without it nothing is sent.
 //! 4. The mail, with the whole list, is signed with the sending address's auth key (`e2e` `0x05`, a random
 //!    Message-ID) and sealed to each recipient's `encPk` in an envelope of its own.
 //! 5. It is saved as `queued` before anything goes out for delivery, each recipient with its own state.
 //! 6. Delivery is anonymous (`MailboxClient::deliver`): no signature, no header that says who sends, the app's only
 //!    HTTP path (`Transport`: fixed `User-Agent`, no cookies, no redirects, deadlines, one connection per request).
-//!    The first recipient's envelope goes at once; each of the others at a random moment of its own,
+//!    The first recipient's envelope goes after a short random wait ([`FIRST_DELAY`]); each of the others
+//!    at a random moment of its own,
 //!    [`SPREAD_MIN`]-[`SPREAD_MAX`] after the first, so the server does not see them go together.
 //!    Their moments are stored: an app closed meanwhile sends them when it opens again ([`Outbox::deliver_due`],
 //!    driven by the session).
@@ -88,6 +91,8 @@ pub enum SendError {
     RegistryStale,
     /// The registry is ahead of the system clock: check the time.
     RegistryClock,
+    /// The registry read contradicts what this device saw before: it is not used (see the key alarm).
+    RegistryChanged,
     /// The server's time could not be obtained, and a mail is never dated with the local clock.
     ServerTimeUnavailable,
     /// More recipients than a mail can have ([`e2e::MAX_RECIPIENTS`]).
@@ -114,6 +119,7 @@ impl From<DirectoryError> for SendError {
             DirectoryError::RegistryUnavailable => Self::RegistryUnavailable,
             DirectoryError::RegistryStale => Self::RegistryStale,
             DirectoryError::Clock => Self::RegistryClock,
+            DirectoryError::RegistryChanged => Self::RegistryChanged,
         }
     }
 }
@@ -242,7 +248,10 @@ fn lookup_failure(error: DirectoryError) -> SendFailure {
             SendFailure::NoRecipient
         }
         DirectoryError::Unusable => SendFailure::RecipientKey,
-        DirectoryError::RegistryUnavailable | DirectoryError::RegistryStale | DirectoryError::Clock => {
+        DirectoryError::RegistryUnavailable
+        | DirectoryError::RegistryStale
+        | DirectoryError::Clock
+        | DirectoryError::RegistryChanged => {
             SendFailure::ChainUnavailable
         }
     }
@@ -330,7 +339,17 @@ pub struct Outbox {
     deliveries: tokio::sync::Notify,
     /// The profile's send stamps (`crate::stamp`): one per envelope to a recipient when there is one. None: no stamps.
     stamps: Option<Arc<StampReserve>>,
+    /// How long the first recipient's envelope waits before it goes ([`Outbox::with_first_delay`]).
+    first_delay: (std::time::Duration, std::time::Duration),
+    /// Drawn when the session opens: where each mailbox's copy slots fall ([`Outbox::copy_slot`]).
+    copy_salt: [u8; 32],
 }
+
+/// The wait of the first recipient's envelope after the user presses send: a random moment in this
+/// window, so the anonymous delivery does not come right after what the sending mailbox was last seen doing (reading
+/// the mail it answers). Short on purpose: the user waits for it with the compose window still saying "sending".
+pub const FIRST_DELAY: (std::time::Duration, std::time::Duration) =
+    (std::time::Duration::from_secs(2), std::time::Duration::from_secs(10));
 
 /// A piece of a batch larger than this (bytes of the batch plaintext, the smallest envelope) that went without an
 /// answer [`CUTS_BEFORE_SPLIT`] times in a row is taken as too large: the server answers `413` from the headers and
@@ -389,7 +408,16 @@ impl Outbox {
             asked_to_wait,
             deliveries,
             stamps: None,
+            first_delay: (std::time::Duration::ZERO, std::time::Duration::ZERO),
+            copy_salt: random_bytes(),
         }
+    }
+
+    /// With a wait before the first recipient's envelope goes: a random moment in `window` (the session gives
+    /// [`FIRST_DELAY`]; without this call, none).
+    pub fn with_first_delay(mut self, window: (std::time::Duration, std::time::Duration)) -> Self {
+        self.first_delay = window;
+        self
     }
 
     /// With the profile's send stamps.
@@ -485,7 +513,7 @@ impl Outbox {
             }
             recipients.push(recipient);
         }
-        let date = self.server_time(from, &auth_seed).await?;
+        let date = self.server_time().await?;
         let message_id: [u8; MESSAGE_ID_LENGTH] = random_bytes();
         // The id of the mail answered only goes to those who had it (its sender and its list): to anyone else, added
         // by hand, it is a new mail. Kept with the message if one of them had it.
@@ -542,6 +570,12 @@ impl Outbox {
         };
         if recipients.len() > 1 {
             self.deliveries.notify_one();
+        }
+        // Not at once: the mail is already stored as queued, so an app closed during this wait delivers
+        // it when it opens again, like any queued mail.
+        let wait = super::random_between(self.first_delay.0, self.first_delay.1);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
         let delivered = self.deliver(id, 0, first, signed).await;
         if recipients.len() > 1 {
@@ -692,11 +726,38 @@ impl Outbox {
         Ok((address, auth_seed))
     }
 
-    /// The sending address's server time, from a session of its own (README §4.3).
-    async fn server_time(&self, addr_key: &[u8; 32], auth_seed: &[u8; 32]) -> Result<u64> {
-        let session =
-            self.client.open_session(addr_key, auth_seed).await.map_err(|_| SendError::ServerTimeUnavailable)?;
-        Some(session.now()).filter(|&now| now <= MAX_DATE).ok_or(OutboxError::Send(SendError::ServerTimeUnavailable))
+    /// The mail server's time, to date the mail: never asked on the sending mailbox's circuit
+    /// ([`MailboxClient::unlinked_time`]).
+    async fn server_time(&self) -> Result<u64> {
+        let now = self.client.unlinked_time().await.map_err(|_| SendError::ServerTimeUnavailable)?;
+        Some(now).filter(|&now| now <= MAX_DATE).ok_or(OutboxError::Send(SendError::ServerTimeUnavailable))
+    }
+
+    /// When the copy of a mail just delivered from the mailbox `from` goes, if its mailbox has no batch waiting.
+    /// Not a moment counted from the delivery: the next slot of a grid of the mailbox's own, fixed
+    /// when the session opened, that falls in the mode's window (`min_delay`-`max_delay` from `now`). The grid has
+    /// one slot at a random place in each stretch of half the window's width; where each falls comes from the
+    /// session's salt and the mailbox, so two mailboxes of one profile do not share their slots, and a slot says
+    /// nothing of when the mail went.
+    fn copy_slot(&self, from: &[u8; 32], now: i64) -> i64 {
+        let config = self.privacy.sent_copies();
+        let (min, max) = (config.min_delay.as_secs(), config.max_delay.as_secs());
+        let width = (max.saturating_sub(min) / 2).max(1);
+        let earliest = u64::try_from(now).unwrap_or(0).saturating_add(min);
+        let slot_of = |stretch: u64| {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(b"nightmail:copy-slot");
+            hash.update(self.copy_salt);
+            hash.update(from);
+            hash.update(stretch.to_le_bytes());
+            let digest: [u8; 32] = hash.finalize().into();
+            let offset = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8])) % width;
+            stretch.saturating_mul(width).saturating_add(offset)
+        };
+        let first = earliest / width;
+        let slot = (first..first.saturating_add(3)).map(slot_of).find(|&slot| slot >= earliest).unwrap_or(earliest);
+        i64::try_from(slot).unwrap_or(i64::MAX)
     }
 
     async fn set_recipient(&self, id: i64, position: u8, state: SentState) -> Result<()> {
@@ -716,8 +777,13 @@ impl Outbox {
             // Drawn and stored under the mode's guard: a switch never falls in between.
             let _mode = self.privacy.guard().await;
             let now = local_now();
-            // Its copy joins its mailbox's batch, at the batch's moment: drawn here only if it is the first.
-            let due_if_first = self.privacy.sent_copies().due_at(now);
+            // Its copy joins its mailbox's batch, at the batch's moment. If it is the first, that moment is the
+            // mailbox's next slot, which does not depend on when this delivery went.
+            let from = self.store.with(move |s| Ok(s.get_sent(id)?.map(|sent| sent.summary.addr_key))).await?;
+            let due_if_first = match from {
+                Some(from) => self.copy_slot(&from, now),
+                None => self.privacy.sent_copies().due_at(now),
+            };
             let key = *recipient;
             self.store.with(move |s| s.recipient_delivered(id, position, &key, now, due_if_first)).await?;
         } else {

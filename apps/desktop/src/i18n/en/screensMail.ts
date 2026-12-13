@@ -153,6 +153,9 @@ export default {
     replyForged: "You can't reply because this message is not authentic.",
     /** SMTP mail from outside NightMail: next to the sender, always. */
     sealPlain: 'Arrived unencrypted from outside NightMail: the server could read it.',
+    sealUnchecked:
+      "Sender not checked: it didn't arrive end-to-end encrypted and nobody has checked who sent it. Anyone can write that address as the sender.",
+    sealUncheckedShort: 'Sender not checked',
     /** The app's strip above the sender's HTML. */
     paperLabel: "Sender's content",
     sealVerified: 'End-to-end encrypted · sender verified',

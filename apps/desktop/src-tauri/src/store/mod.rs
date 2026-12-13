@@ -25,6 +25,7 @@ mod cursors;
 mod deletions;
 mod inbox;
 mod messages;
+mod pins;
 mod privacy;
 mod read_marks;
 mod relink;
@@ -58,6 +59,8 @@ pub use deletions::*;
 pub use inbox::*;
 #[allow(unused_imports)]
 pub use messages::*;
+#[allow(unused_imports)]
+pub use pins::*;
 #[allow(unused_imports)]
 pub use privacy::*;
 #[allow(unused_imports)]

@@ -724,6 +724,18 @@ pub async fn dismiss_lost_addresses(state: State<'_>, ids: Vec<i64>) -> Reply<()
     state.profile().await.app()?.session().await?.dismiss_lost_addresses(ids).await
 }
 
+/// Alarms about the keys of an address, until the user closes the notice.
+#[tauri::command]
+pub async fn list_key_alarms(state: State<'_>) -> Reply<Vec<crate::app::KeyAlarmView>> {
+    state.profile().await.app()?.session().await?.key_alarms().await
+}
+
+/// The user closed that notice: the alarms it showed (their `id`s) are not shown again.
+#[tauri::command]
+pub async fn dismiss_key_alarms(state: State<'_>, ids: Vec<i64>) -> Reply<()> {
+    state.profile().await.app()?.session().await?.dismiss_key_alarms(ids).await
+}
+
 /// Resumes unfinished work now; the result arrives as an event (`resumed`/`resumeFailed`).
 #[tauri::command]
 pub async fn resume_now(state: State<'_>) -> Reply<()> {
@@ -1320,6 +1332,8 @@ pub const COMMANDS: &[&str] = &[
     "list_pending_slots",
     "list_lost_addresses",
     "dismiss_lost_addresses",
+    "list_key_alarms",
+    "dismiss_key_alarms",
     "resume_now",
     "inspect_link",
     "open_link",

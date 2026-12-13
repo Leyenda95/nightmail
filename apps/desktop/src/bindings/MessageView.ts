@@ -37,4 +37,10 @@ threadId: number,
  * when it was sent). The server that delivers it cannot change it, so a mail held back or sealed again for us
  * shows its real age next to `received_at`. `null` on any other mail: its date is only a claim.
  */
-signedAt: number | null, };
+signedAt: number | null, 
+/**
+ * Only on mail that is not `e2e`: it was handed to the server's anonymous delivery, not taken on its SMTP
+ * entrance, so nothing at all stands behind its `from`: shown as "sender not checked". `false` on
+ * mail stored before this was known.
+ */
+senderUnchecked: boolean, };

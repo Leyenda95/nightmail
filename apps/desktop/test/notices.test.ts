@@ -213,3 +213,44 @@ test('resumeSummary: with the server responding it does not say it is down', () 
   assert.equal(back?.cause, serverBackText());
   assert.equal(back?.lines[0]?.text, `sin terminar: ${serverBackText()}`);
 });
+
+// --- Key alarms ------------------------------------------------------------------------------
+
+import { keyAlarmNotice } from '../src/notices.ts';
+import type { KeyAlarmView } from '../src/bindings/KeyAlarmView.ts';
+
+const alarm = (id: number, kind: KeyAlarmView['kind'], address: string | null, own = false): KeyAlarmView => ({
+  id, kind, address, own, firstAt: 1,
+});
+
+test('keyAlarmNotice: nothing without alarms', () => {
+  assert.equal(keyAlarmNotice([]), null);
+});
+
+test('keyAlarmNotice: names our addresses and correspondents, counts the rest, and offers nothing to accept', () => {
+  const notice = keyAlarmNotice([
+    alarm(1, 'changed', 'ana@nightmail.local'),
+    alarm(2, 'changed', null),
+    alarm(3, 'changed', null),
+    alarm(4, 'missing', 'yo@nightmail.local', true),
+  ]);
+  assert.ok(notice);
+  assert.match(notice.title, /Aviso de seguridad/);
+  assert.ok(notice.registry, 'the registry cause is explained');
+  assert.match(notice.registry.safe, /no ha usado esos datos/);
+  assert.equal(notice.serverSeal, null);
+  assert.deepEqual(notice.groups.map((g) => g.key), ['changed', 'missing']);
+  assert.deepEqual(notice.groups[0].addresses, [{ display: 'ana@nightmail.local', own: false }]);
+  assert.equal(notice.groups[0].others, 'Otras 2 direcciones del registro');
+  assert.deepEqual(notice.groups[1].addresses, [{ display: 'yo@nightmail.local', own: true }]);
+  assert.equal(notice.groups[1].others, null);
+  assert.deepEqual(notice.ids, [1, 2, 3, 4]);
+});
+
+test('keyAlarmNotice: the mail server sealing with another key has its own explanation', () => {
+  const notice = keyAlarmNotice([alarm(7, 'serverSeal', 'yo@nightmail.local', true)]);
+  assert.ok(notice);
+  assert.equal(notice.registry, null);
+  assert.match(notice.serverSeal ?? '', /una clave que no es la de ese buzón/);
+  assert.deepEqual(notice.groups.map((g) => g.key), ['serverSeal']);
+});

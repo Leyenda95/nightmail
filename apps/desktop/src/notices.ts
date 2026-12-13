@@ -3,6 +3,7 @@
 import { errorParts } from './errors.ts';
 import { t } from './i18n/index.ts';
 import { resumeNotice } from './pending.ts';
+import type { KeyAlarmView } from './bindings/KeyAlarmView.ts';
 import type { LostAddressView } from './bindings/LostAddressView.ts';
 import type { OrchError } from './bindings/OrchError.ts';
 import type { ResumeReport } from './bindings/ResumeReport.ts';
@@ -136,5 +137,64 @@ export function lostNotice(
     cause: words.cause(lost.length),
     groups: [...group('retrying', lost.filter((a) => a.retrying)), ...group('spent', lost.filter((a) => !a.retrying))],
     ids: lost.map((a) => a.id),
+  };
+}
+
+/** One group of the key-alarm notice: the addresses it names (with whether each is ours) and how many more it does
+ *  not know by name. */
+export interface KeyAlarmGroup {
+  key: 'changed' | 'missing' | 'serverSeal' | 'serverAuth';
+  heading: string;
+  addresses: { display: string; own: boolean }[];
+  /** "N other addresses of the registry", or `null` if every one is named. */
+  others: string | null;
+}
+
+/** The notice about addresses whose keys do not add up, or `null` if there is none: the
+ *  registry showed other keys for an address than this device had seen, or dropped one, or the mail server sealed
+ *  mail for one of our mailboxes with a key that is not its own. Each cause is explained once, then its addresses:
+ *  ours and our correspondents' by name, the rest of the registry as a count. It stays until the user closes it;
+ *  `ids` are what closing it forgets (only what it showed). */
+export function keyAlarmNotice(alarms: readonly KeyAlarmView[]): {
+  title: string;
+  /** What happened with the registry and what the app did about it; `null` without registry alarms. */
+  registry: { cause: string; safe: string } | null;
+  /** What happened with the mail server; `null` without such alarms. */
+  serverSeal: string | null;
+  /** The mail server keeps refusing one of our mailboxes; `null` without such alarms. */
+  serverAuth: string | null;
+  groups: KeyAlarmGroup[];
+  next: string;
+  ids: number[];
+} | null {
+  if (alarms.length === 0) return null;
+  const words = t().status.notices.keyAlarm;
+  const group = (key: KeyAlarmGroup['key'], heading: string): KeyAlarmGroup[] => {
+    const list = alarms.filter((a) => a.kind === key);
+    if (list.length === 0) return [];
+    const named = list.filter((a) => a.address !== null);
+    const unnamed = list.length - named.length;
+    return [{
+      key,
+      heading,
+      addresses: named.map((a) => ({ display: a.address ?? '', own: a.own })),
+      others: unnamed > 0 ? words.others(unnamed) : null,
+    }];
+  };
+  const groups = [
+    ...group('changed', words.changed),
+    ...group('missing', words.missing),
+    ...group('serverSeal', words.serverSealOf),
+    ...group('serverAuth', words.serverAuthOf),
+  ];
+  const fromRegistry = alarms.some((a) => a.kind === 'changed' || a.kind === 'missing');
+  return {
+    title: words.title,
+    registry: fromRegistry ? { cause: words.registry, safe: words.registrySafe } : null,
+    serverSeal: alarms.some((a) => a.kind === 'serverSeal') ? words.serverSeal : null,
+    serverAuth: alarms.some((a) => a.kind === 'serverAuth') ? words.serverAuth : null,
+    groups,
+    next: words.next,
+    ids: alarms.map((a) => a.id),
   };
 }

@@ -89,6 +89,24 @@ impl Session {
         let _op = self.enter("dismiss_lost_addresses")?;
         Ok(self.store.with(move |s| s.dismiss_lost_addresses(&ids)).await?)
     }
+
+    /// Alarms about the keys of an address (the registry contradicted what this device had seen, or the mail server
+    /// sealed with a key that is not the mailbox's), until the user closes the notice.
+    pub async fn key_alarms(&self) -> Result<Vec<super::KeyAlarmView>> {
+        let _op = self.enter("key_alarms")?;
+        let alarms = self.store.with(|s| s.key_alarms()).await?;
+        Ok(alarms.iter().map(super::KeyAlarmView::from).collect())
+    }
+
+    /// The user closed the notice about key alarms: only the ones it showed (`ids`). More than [`MAX_BULK_IDS`]:
+    /// `InvalidInput`.
+    pub async fn dismiss_key_alarms(&self, ids: Vec<i64>) -> Result<()> {
+        if ids.len() > MAX_BULK_IDS {
+            return Err(AppError::Core(CoreError::InvalidInput));
+        }
+        let _op = self.enter("dismiss_key_alarms")?;
+        Ok(self.store.with(move |s| s.dismiss_key_alarms(&ids)).await?)
+    }
 }
 
 fn seconds(s: u64) -> std::time::Duration {

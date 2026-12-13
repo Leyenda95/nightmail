@@ -13,9 +13,11 @@ import { t } from './i18n/index.ts';
  * forgery: it can still be answered). `notAuthentic`: sealed end to end, but proof that it is not what it says (sent
  * to someone else, a signature that does not match the sender, or a reason an older version did not keep).
  * `forged`: not sealed end to end, yet its sender is an address of our mail domain (or of a subdomain). Sync drops
- * such mail on arrival; this catches any stored before.
+ * such mail on arrival; this catches any stored before. `unchecked`: not sealed end to end and not taken by the
+ * mail server on its own SMTP entrance either: someone handed it in with the anonymous delivery, where anyone can
+ * write any sender, so nothing stands behind its `from`. `none`: other mail from outside NightMail.
  */
-export type SenderSeal = 'verified' | 'checking' | 'unverified' | 'notAuthentic' | 'forged' | 'none';
+export type SenderSeal = 'verified' | 'checking' | 'unverified' | 'notAuthentic' | 'forged' | 'unchecked' | 'none';
 
 export interface SealFlags {
   e2e: boolean;
@@ -25,6 +27,8 @@ export interface SealFlags {
   senderProblem: SenderProblemView | null;
   /** `Name <address>`, `<address>` or just the address, as stored. */
   from: string | null;
+  /** Not end-to-end mail, and it did not come by the mail server's own SMTP entrance. */
+  senderUnchecked?: boolean;
 }
 
 /** The address of a received message's sender: that inside `<...>` or the text itself (`null` if there is none). */
@@ -116,7 +120,10 @@ export function claimsOurDomain(from: string | null, domain: string | null): boo
  *  this version does not know is `notAuthentic`. */
 export function senderSeal(flags: SealFlags, domain: string | null): SenderSeal {
   const { e2e, senderVerified, senderChecking, senderProblem, from } = flags;
-  if (!e2e) return claimsOurDomain(from, domain) ? 'forged' : 'none';
+  if (!e2e) {
+    if (claimsOurDomain(from, domain)) return 'forged';
+    return flags.senderUnchecked ? 'unchecked' : 'none';
+  }
   if (senderVerified) return 'verified';
   if (senderChecking) return 'checking';
   return senderProblem === 'senderNotFound' ? 'unverified' : 'notAuthentic';

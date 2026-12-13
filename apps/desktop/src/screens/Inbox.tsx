@@ -101,6 +101,7 @@ function SealMark({ message, domain }: { message: ConversationRow; domain: strin
     unverified: { label: words.sealUnverifiedShort, icon: 'exclamation-circle' },
     notAuthentic: { label: words.sealNotAuthenticShort, icon: 'exclamation-circle' },
     forged: { label: words.sealForgedShort, icon: 'exclamation-circle' },
+    unchecked: { label: words.sealUncheckedShort, icon: 'exclamation-circle' },
   } as const;
   const { label, icon } = marks[seal];
   return (

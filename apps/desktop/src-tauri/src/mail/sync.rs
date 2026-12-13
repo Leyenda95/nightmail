@@ -315,6 +315,9 @@ pub struct MailSync {
     caught_up: Mutex<HashSet<[u8; 32]>>,
     /// Last counted attempt per message (in memory: after an app restart the first one counts again).
     attempts: Mutex<HashMap<([u8; 32], String), Instant>>,
+    /// Mailboxes whose signed requests the server is refusing (after the clock was corrected): since when, and how
+    /// many rounds in a row ([`MailSync::refused`]).
+    refusals: Mutex<HashMap<[u8; 32], (Instant, u32)>>,
     /// Addresses whose end-to-end mail waiting for a sender lookup got its tries back in this session.
     rearmed: Mutex<HashSet<[u8; 32]>>,
     /// The tag key each address's listing last carried ([`super::bulletin`]), so the store is written only when it
@@ -341,6 +344,11 @@ pub struct MailSync {
     /// The profile's privacy mode: how far ahead a downloaded copy's read mark is set, and a repack's moment.
     privacy: Arc<Privacy>,
 }
+
+/// Rounds in a row a mailbox's signature must be refused, and for how long, before the user is told
+/// ([`MailSync::refused`]).
+const REFUSALS_BEFORE_ALARM: u32 = 3;
+const REFUSED_FOR_BEFORE_ALARM: Duration = Duration::from_secs(30 * 60);
 
 /// Cursor after finishing the first `done` messages of the page. Without the whole page, a message's sequence number
 /// is only known if the page is contiguous (`next` = `since` + messages).
@@ -394,7 +402,15 @@ fn keep_envelope(
     if relink {
         return relink_envelope(store, (addr_key, auth_public), listed, opened.ok(), (now, copies));
     }
-    let Ok(raw) = opened else { return Ok(Kept::Undecryptable) };
+    let Ok(raw) = opened else {
+        // The server says it sealed this one itself, for this mailbox, and this mailbox's key does not open it: it
+        // seals with another key. The user is told (`key_alarms`).
+        if listed.via_smtp() {
+            log::error!("mail: the server sealed a message with a key that is not this mailbox's");
+            store.raise_key_alarm(crate::store::KeyAlarmKind::ServerSeal, &addr_key, now)?;
+        }
+        return Ok(Kept::Undecryptable);
+    };
     if is_sent_copy(&raw) || is_sent_batch(&raw) {
         return keep_sent_copy(store, (addr_key, auth_public), listed, &raw, (now, copies), false);
     }
@@ -538,6 +554,8 @@ fn keep_mime(
     // wiped.
     message.raw.zeroize();
     let new = inserted?.is_some();
+    // Where it came in by: mail handed to the anonymous delivery can claim any sender.
+    store.set_message_origin(&addr_key, &listed.id, listed.via_smtp())?;
     store.forget_skipped(&addr_key, &listed.id)?;
     Ok(Kept::Stored(new))
 }
@@ -634,6 +652,7 @@ impl MailSync {
             caught_up: Mutex::default(),
             attempts: Mutex::default(),
             rearmed: Mutex::default(),
+            refusals: Mutex::default(),
             tag_keys: Mutex::default(),
             rounds: tokio::sync::RwLock::new(()),
             mailboxes: Mutex::default(),
@@ -966,6 +985,7 @@ impl MailSync {
         match self.sync_address(target, round, report).await {
             Ok(reached) => {
                 lock(&self.backoff).remove(&target.addr_key);
+                lock(&self.refusals).remove(&target.addr_key);
                 round.settled.fetch_add(usize::from(reached.settled), Ordering::SeqCst);
                 round.finished.fetch_add(usize::from(reached.settled && reached.relisted), Ordering::SeqCst);
             }
@@ -973,7 +993,32 @@ impl MailSync {
             Err(Halt::Error(error)) => {
                 report.failed += 1;
                 self.defer(target.addr_key, error);
+                if error == MailError::Unauthorized {
+                    self.refused(target.addr_key).await;
+                } else {
+                    lock(&self.refusals).remove(&target.addr_key);
+                }
             }
+        }
+    }
+
+    /// The server refused this mailbox's signature, with the clock already corrected. Once is nothing:
+    /// an address created a moment ago is not in the server's index yet, and a server rebuilding its index knows
+    /// nobody for a while. [`REFUSALS_BEFORE_ALARM`] rounds in a row over [`REFUSED_FOR_BEFORE_ALARM`] or longer mean
+    /// the server holds another key for this address, or none: whoever holds that key reads its mail. The user is
+    /// told (`key_alarms`).
+    async fn refused(&self, addr_key: [u8; 32]) {
+        let alarm = {
+            let mut refusals = lock(&self.refusals);
+            let (since, count) = refusals.entry(addr_key).or_insert((Instant::now(), 0));
+            *count += 1;
+            *count >= REFUSALS_BEFORE_ALARM && since.elapsed() >= REFUSED_FOR_BEFORE_ALARM
+        };
+        if alarm {
+            log::error!("mail: the server keeps refusing the signature of one of our mailboxes");
+            let now = self.now();
+            let raise = move |store: &LocalStore| store.raise_key_alarm(crate::store::KeyAlarmKind::ServerAuth, &addr_key, now);
+            let _ = self.store.with(raise).await;
         }
     }
 

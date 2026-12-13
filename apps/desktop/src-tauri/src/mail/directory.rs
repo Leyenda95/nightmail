@@ -55,12 +55,15 @@ pub enum DirectoryError {
     RegistryStale,
     /// The registry's last block is ahead of the system clock: check the time.
     Clock,
+    /// The registry read contradicts what this device saw before (an address with other keys, or gone): it is not
+    /// used, and the user gets an alarm (`orchestrator::pins`).
+    RegistryChanged,
 }
 
 impl DirectoryError {
     /// The registry could not answer (as opposed to an answer about the address).
     pub fn is_registry(self) -> bool {
-        matches!(self, Self::RegistryUnavailable | Self::RegistryStale | Self::Clock)
+        matches!(self, Self::RegistryUnavailable | Self::RegistryStale | Self::Clock | Self::RegistryChanged)
     }
 }
 

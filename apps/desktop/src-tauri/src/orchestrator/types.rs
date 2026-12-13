@@ -31,6 +31,9 @@ pub enum OrchError {
     /// The indexer is behind what was already seen or contradicts the contract. With the `behind` streak at its cap
     /// it persists until `retry_stale` or the next address operation the user asks for (`sync_for_user_address_op`).
     StaleState,
+    /// A registry read contradicts what this device saw before (an address with other keys, or gone): the indexer
+    /// is lying now or lied before. The read is not used and the user gets an alarm (`orchestrator::pins`).
+    RegistryChanged,
     /// This seed already has an included free plan (one per seed, provisionally).
     AlreadyHasPlan,
     /// Invalid configuration (e.g. a non-absolute wallet directory).
@@ -71,6 +74,8 @@ pub enum OrchError {
     ServerUnreachable,
     CaptchaFailed,
     PaymentFailed,
+    /// The server has the paid plan switched off for now (402 `payment_unavailable`): nothing was checked or charged.
+    PaymentUnavailable,
     /// The Issuer could not issue.
     IssueFailed,
     /// The receipt is not for our request, is not signed by the published key, or its deadline is invalid.
@@ -169,6 +174,8 @@ pub struct ProgressEvent {
 pub enum OrchEvent {
     Progress(ProgressEvent),
     PendingChanged,
+    /// An alarm about the keys of an address was written down (`store::pins`): the UI reads them again.
+    KeyAlarm,
     /// The operation with this id ended. Sent by the app (not the orchestrator) for its background operations, whose
     /// end the UI does not see otherwise; on the same channel as their progress, so it arrives after all of it.
     Ended(u64),

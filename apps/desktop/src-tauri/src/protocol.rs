@@ -39,7 +39,10 @@ use crate::blockfrost::ProjectKey;
 /// 3.3: the registry's `period` in `contract.snapshot` and `contract.findBonos` (bono leaves expire); `stamp.checkpoint`
 /// is new and is the only stamp method that reads the indexer; `stamp.prove` proves against what it read, takes the
 /// envelope's ephemeral key and the mail domain (the stamp is bound to both) and no longer `minLeafCount`.
-pub const PROTOCOL_VERSION: &str = "3.3";
+///
+/// 3.4: `contract.proveCall` proves an address against the registry's last checkpoint root (as `stamp.prove`), and
+/// answers CALL_REJECTED `checkpoint-pending` for a leaf past it.
+pub const PROTOCOL_VERSION: &str = "3.4";
 
 /// Major part of a `major.minor` string.
 pub fn major(version: &str) -> &str {
@@ -663,6 +666,9 @@ pub enum CallProblem {
     SlotAlreadyUsed,
     /// `registerMailbox`: the name already belongs to someone else.
     AddressTaken,
+    /// The bono's leaf is past the registry's last checkpoint (the first multiple of 16 leaves): an address is proved
+    /// against a checkpoint root, never the current one, so it waits until the leaf's group is complete (3.4).
+    CheckpointPending,
     /// `buyBono`: the coin is not the contract's token.
     WrongToken,
     /// `buyBono`: the amount is neither the current price nor a still accepted previous one.

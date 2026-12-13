@@ -68,6 +68,10 @@ pub struct MessageSummary {
     /// Only with `e2e`: the date inside the signed mail (Unix seconds, the sending address's server time), whatever the
     /// server that delivered it says (`received_at`).
     pub sender_date: Option<i64>,
+    /// Only on mail that is not `e2e`: whether the mail server said it took it on its own SMTP entrance (v18).
+    /// `Some(false)`: it came by the anonymous delivery, where anyone can write any sender. `None`: not known
+    /// (stored before v18).
+    pub via_smtp: Option<bool>,
 }
 
 opaque_debug!(MessageSummary {
@@ -136,7 +140,7 @@ const SET_FLAGS: &str = concat!(
 const SUMMARY_COLUMNS: &str = "id, addr_key, server_id, received_at, size_bucket, from_addr, subject, sent_at, \
                                preview, is_read, starred, archived, deleted, e2e, sender_verified, \
                                EXISTS(SELECT 1 FROM sender_checks c WHERE c.message_id = messages.id), \
-                               sender_problem, thread_id, sender_date";
+                               sender_problem, thread_id, sender_date, via_smtp";
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
     Ok(MessageSummary {
@@ -162,13 +166,14 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         sender_problem: row.get::<_, Option<String>>(16)?.and_then(|code| SenderProblem::from_code(&code)),
         thread_id: row.get(17)?,
         sender_date: row.get(18)?,
+        via_smtp: row.get(19)?,
     })
 }
 
 fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         summary: map_summary(row)?,
-        raw: row.get(19)?,
+        raw: row.get(20)?,
     })
 }
 
@@ -197,6 +202,15 @@ impl LocalStore {
             ],
         )?;
         Ok((rows == 1).then(|| conn.last_insert_rowid()))
+    }
+
+    /// Notes where a stored message that is not end-to-end mail came in by: the server's own SMTP entrance
+    /// (`via_smtp`) or the anonymous delivery. Only once: what was noted first stays.
+    pub fn set_message_origin(&self, addr_key: &Bytes32, server_id: &str, via_smtp: bool) -> Result<()> {
+        self.exec(
+            "UPDATE messages SET via_smtp = ?3 WHERE addr_key = ?1 AND server_id = ?2 AND via_smtp IS NULL AND e2e = 0",
+            params![addr_key, server_id, via_smtp],
+        )
     }
 
     /// Summaries without `raw`, newest first (`received_at`, then `id`), paginated. Messages of abandoned addresses

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-key-alarms"
+description = "Enables the list_key_alarms command without any pre-configured scope."
+commands.allow = ["list_key_alarms"]
+
+[[permission]]
+identifier = "deny-list-key-alarms"
+description = "Denies the list_key_alarms command without any pre-configured scope."
+commands.deny = ["list_key_alarms"]

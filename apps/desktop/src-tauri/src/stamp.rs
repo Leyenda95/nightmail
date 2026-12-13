@@ -48,6 +48,9 @@ pub fn day_of(server_time: u64) -> u32 {
     u32::try_from(server_time / DAY_S).unwrap_or(u32::MAX)
 }
 
+/// The store's `meta` key of the registry's period as last read (4 bytes, little endian).
+pub const PERIOD_KEY: &str = "registry.period";
+
 /// What `stamp.checkpoint` last read of the registry: stamps are proved against it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {

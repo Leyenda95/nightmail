@@ -1559,3 +1559,72 @@ async fn a_server_from_before_stamps_that_refuses_the_long_head_gets_the_envelop
     assert_eq!(f.stamps_sent(), [stamp_header(0), None], "the same mail again, without the stamp");
     assert_eq!(f.store.stamp_next(0, day).unwrap(), 1);
 }
+
+// --- Sending says nothing of who sends by its timing ---------------------------------------------------
+
+#[tokio::test]
+async fn the_date_comes_from_the_time_last_heard_and_sending_asks_the_server_nothing() {
+    let f = fixture().await;
+    // The session heard the server's time on a request that names no mailbox (a bulletin download).
+    f.outbox.client.clock.heard(SERVER_TIME + 500);
+    let id = f.send().await;
+    assert_eq!(f.time_requests(), 0, "no /v1/time at the moment of sending");
+    let sent_at = f.store.get_sent(id).unwrap().unwrap().summary.sent_at;
+    assert!((SERVER_TIME as i64 + 500..=SERVER_TIME as i64 + 505).contains(&sent_at), "dated by the server's clock");
+    // With nothing heard, it is asked once (on a circuit of its own, `Isolation::Fresh`) and kept.
+    f.outbox.client.clock.forget();
+    f.send().await;
+    f.send().await;
+    assert_eq!(f.time_requests(), 1, "asked once, then reused");
+    // A time that cannot be signed is not kept.
+    f.outbox.client.clock.forget();
+    f.outbox.client.clock.heard(u64::MAX);
+    assert_eq!(f.outbox.client.clock.now(), None);
+}
+
+#[tokio::test]
+async fn the_first_envelope_waits_a_little_already_stored_as_queued() {
+    let mut f = fixture().await;
+    let wait = Duration::from_millis(300);
+    f.outbox = Outbox::new(
+        MailboxClient::new(Arc::new(Transport::direct(&TransportConfig::default()).unwrap()), f.server.base.clone(), NO_PACE),
+        f.store.clone(),
+    )
+    .with_first_delay((wait, wait));
+    f.outbox.client.clock.heard(SERVER_TIME);
+    let started = std::time::Instant::now();
+    let sending = f.send();
+    tokio::pin!(sending);
+    // Half way through the wait: stored as queued, nothing has gone out.
+    tokio::select! {
+        _ = &mut sending => panic!("it went at once"),
+        () = tokio::time::sleep(wait / 2) => {}
+    }
+    let stored = f.store.list_sent(&SentFilter::default()).unwrap();
+    assert_eq!((stored.len(), stored[0].state), (1, SentState::Queued));
+    assert!(f.deliveries().is_empty());
+    let id = sending.await;
+    assert!(started.elapsed() >= wait);
+    assert_eq!((f.state(id), f.deliveries().len()), (SentState::Sent, 1));
+}
+
+#[tokio::test]
+async fn a_copys_moment_is_its_mailboxs_slot_not_a_count_from_the_delivery() {
+    let f = fixture().await;
+    let (alice, bob) = (f.ctx.alice.addr_key, f.ctx.bob.addr_key);
+    // «Privado»: 1 to 10 minutes, so one slot in every stretch of 270 s.
+    let now = 1_000_000 * 270;
+    for at in [now, now + 1, now + 100, now + 269, now + 12_345] {
+        let slot = f.outbox.copy_slot(&alice, at);
+        assert!((at + 60..=at + 600).contains(&slot), "within the mode's window: {}", slot - at);
+    }
+    // Deliveries at different moments land on the same slot: the copy's moment does not follow the delivery's.
+    let slots: std::collections::HashSet<i64> = (0..60).map(|i| f.outbox.copy_slot(&alice, now + i)).collect();
+    assert!(slots.len() <= 2, "one slot, or two when a slot boundary is crossed: {slots:?}");
+    // Each mailbox has its own slots, and each session its own grid.
+    let differ = (0..20).filter(|i| f.outbox.copy_slot(&alice, now + i * 270) != f.outbox.copy_slot(&bob, now + i * 270)).count();
+    assert!(differ >= 15, "two mailboxes of a profile do not send their copies together");
+    let other = fixture().await;
+    let differ = (0..20).filter(|i| f.outbox.copy_slot(&alice, now + i * 270) != other.outbox.copy_slot(&alice, now + i * 270)).count();
+    assert!(differ >= 15);
+}

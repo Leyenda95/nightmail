@@ -359,3 +359,138 @@ async fn the_resolved_sender_verifies_the_vector_mail() {
     set(&h, |w| w.block_time_ms = (START + 121) * 1000);
     assert!(open_as_the_app_does(&h, &plaintext, &me).await.unwrap().sender_verified());
 }
+
+// --- The registry only grows ----------------------------------------------------------------
+
+use crate::orchestrator::{OrchError, OrchEvent};
+use crate::store::KeyAlarmKind;
+
+/// Lets the directory's cached read age, so the next lookup reads the registry again.
+fn next_read(h: &Harness) {
+    advance(h, 31);
+    set(h, |w| {
+        w.block += 1;
+        w.block_time_ms += 31_000;
+    });
+}
+
+fn saw_key_alarm(h: &mut Harness) -> bool {
+    std::iter::from_fn(|| h.events.try_recv().ok()).any(|e| matches!(e, OrchEvent::KeyAlarm))
+}
+
+#[tokio::test]
+async fn other_keys_for_an_address_already_seen_are_refused_with_an_alarm() {
+    let mut h = setup().await;
+    let juan = mailbox_key(&h, "juan").await;
+    assert!(h.orch.resolve_recipient("juan@nightmail.local").await.is_ok(), "first use: pinned");
+    assert!(h.store.key_alarms().unwrap().is_empty());
+
+    // The indexer now serves the attacker's keys for juan (and everything else as before).
+    next_read(&h);
+    set(&h, |w| w.addresses[0] = entry(&juan, AddressKind::Mailbox, 9));
+    assert_eq!(h.orch.resolve_recipient("juan@nightmail.local").await, Err(DirectoryError::RegistryChanged));
+    assert_eq!(h.orch.resolve_recipient(ALIAS).await, Err(DirectoryError::RegistryChanged), "the whole read is out");
+    assert_eq!(
+        h.orch.resolve_sender(&crate::orchestrator::bytes32(&juan).unwrap(), "juan@nightmail.local").await,
+        Err(DirectoryError::RegistryChanged),
+        "no signature is checked against the new key: the mail waits"
+    );
+    assert_eq!(h.orch.check_name("otro").await, Err(OrchError::RegistryChanged), "every whole read is checked");
+    let alarms = h.store.key_alarms().unwrap();
+    assert_eq!(alarms.len(), 1);
+    assert_eq!(alarms[0].kind, KeyAlarmKind::Changed);
+    assert_eq!(alarms[0].address.as_deref(), Some("juan@nightmail.local"), "a correspondent is named");
+    assert!(!alarms[0].own);
+    assert!(saw_key_alarm(&mut h));
+
+    // Only one of the two keys changed, or the kind: the same.
+    for changed in [
+        AddressEntry { enc_pk: hex::encode(enc_pk(9)), ..entry(&juan, AddressKind::Mailbox, 1) },
+        AddressEntry { auth_pk: hex::encode(auth_pk(9)), ..entry(&juan, AddressKind::Mailbox, 1) },
+        AddressEntry { slot_nul: hex::encode([7; 32]), ..entry(&juan, AddressKind::Mailbox, 1) },
+        entry(&juan, AddressKind::Alias, 1),
+    ] {
+        next_read(&h);
+        set(&h, |w| w.addresses[0] = changed);
+        assert_eq!(h.orch.resolve_recipient("juan@nightmail.local").await, Err(DirectoryError::RegistryChanged));
+    }
+    assert_eq!(h.store.key_alarms().unwrap().len(), 1, "the same alarm, not one per read");
+
+    // A read that agrees again with what was first seen is used, with the first keys.
+    next_read(&h);
+    set(&h, |w| w.addresses[0] = entry(&juan, AddressKind::Mailbox, 1));
+    assert_eq!(h.orch.resolve_recipient("juan@nightmail.local").await.unwrap().enc_pk, enc_pk(1));
+    assert_eq!(h.store.key_alarms().unwrap().len(), 1, "the alarm stays until the user closes it");
+    let ids: Vec<i64> = h.store.key_alarms().unwrap().iter().map(|a| a.id).collect();
+    h.store.dismiss_key_alarms(&ids).unwrap();
+    assert!(h.store.key_alarms().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_address_that_goes_away_is_refused_with_an_alarm() {
+    let mut h = setup().await;
+    let juan = mailbox_key(&h, "juan").await;
+    // Seen by any whole read, not only by a lookup of that address.
+    assert!(h.orch.resolve_recipient(ALIAS).await.is_ok());
+    next_read(&h);
+    set(&h, |w| w.addresses.retain(|a| a.addr_key != juan));
+    assert_eq!(h.orch.resolve_recipient("juan@nightmail.local").await, Err(DirectoryError::RegistryChanged));
+    assert_eq!(h.orch.resolve_recipient(ALIAS).await, Err(DirectoryError::RegistryChanged));
+    let alarms = h.store.key_alarms().unwrap();
+    assert_eq!((alarms.len(), alarms[0].kind, alarms[0].address.clone()), (1, KeyAlarmKind::Missing, None));
+    assert!(saw_key_alarm(&mut h));
+}
+
+#[tokio::test]
+async fn the_pins_outlive_the_session_and_a_read_behind_them_is_only_stale() {
+    let mut h = setup().await;
+    let juan = mailbox_key(&h, "juan").await;
+    set(&h, |w| w.block = 10);
+    assert!(h.orch.resolve_recipient("juan@nightmail.local").await.is_ok());
+    // A new session: nothing in memory, the pins come from the store.
+    *h.orch.pins.lock().await = None;
+    *h.orch.directory.lock().await = None;
+
+    // A read from before the pinned one may rightly miss an address: stale, never an alarm.
+    next_read(&h);
+    set(&h, |w| {
+        w.block = 5;
+        w.addresses.retain(|a| a.addr_key != juan);
+    });
+    assert_eq!(h.orch.resolve_recipient("juan@nightmail.local").await, Err(DirectoryError::RegistryStale));
+    assert_eq!(h.orch.resolve_recipient(ALIAS).await, Err(DirectoryError::RegistryStale), "nor is it used");
+    assert!(h.store.key_alarms().unwrap().is_empty());
+    assert!(!saw_key_alarm(&mut h));
+    // But other keys are a contradiction at any height.
+    next_read(&h);
+    set(&h, |w| {
+        w.block = 6;
+        w.addresses.push(entry(&juan, AddressKind::Mailbox, 9));
+    });
+    assert_eq!(h.orch.resolve_recipient("juan@nightmail.local").await, Err(DirectoryError::RegistryChanged));
+    // And at the pinned height or later, a missing address is one too.
+    next_read(&h);
+    set(&h, |w| {
+        w.block = 11;
+        w.addresses.retain(|a| a.addr_key != juan);
+    });
+    assert_eq!(h.orch.resolve_recipient(ALIAS).await, Err(DirectoryError::RegistryChanged));
+    let kinds: Vec<KeyAlarmKind> = h.store.key_alarms().unwrap().iter().map(|a| a.kind).collect();
+    assert!(kinds.contains(&KeyAlarmKind::Changed) && kinds.contains(&KeyAlarmKind::Missing));
+}
+
+#[tokio::test]
+async fn a_registry_that_grows_raises_nothing() {
+    let mut h = setup().await;
+    assert!(h.orch.resolve_recipient(ALIAS).await.is_ok());
+    let eva = mailbox_key(&h, "eva").await;
+    next_read(&h);
+    set(&h, |w| w.addresses.push(entry(&eva, AddressKind::Mailbox, 3)));
+    assert_eq!(h.orch.resolve_recipient("eva@nightmail.local").await.unwrap().enc_pk, enc_pk(3));
+    assert!(h.store.key_alarms().unwrap().is_empty());
+    assert!(!saw_key_alarm(&mut h));
+    let (pins, height) = h.store.registry_pins().unwrap();
+    assert_eq!(pins.len(), 3);
+    assert_eq!(pins.iter().filter(|p| p.used).count(), 2, "only the two that were looked up");
+    assert_eq!(height, h.world.lock().unwrap().block);
+}

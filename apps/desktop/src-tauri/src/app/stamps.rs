@@ -132,6 +132,9 @@ impl Session {
         let Ok(orchestrator) = self.orchestrator().await else { return false };
         match orchestrator.read_checkpoint().await {
             Some(checkpoint) => {
+                // Kept for the next opening: the plan's view says which bonos have expired before the first read.
+                let period = checkpoint.period.to_le_bytes();
+                let _ = self.store.with(move |s| s.set_meta(crate::stamp::PERIOD_KEY, &period)).await;
                 self.stamps.set_checkpoint(checkpoint);
                 true
             }
