@@ -21,6 +21,7 @@ import { DeleteProfileDialog } from './DeleteProfile.tsx';
 import { PasswordChange } from './PasswordChange.tsx';
 // The profile name card talks to the core too (`set_account_name`): it lives in its own file.
 import { ProfileNameCard } from './ProfileNameCard.tsx';
+import { BridgesCard, CaptureCard } from './SecurityCards.tsx';
 import { SeedReveal } from './SeedReveal.tsx';
 import {
   badgeCountChoices,
@@ -368,6 +369,8 @@ export function Settings() {
       <PasswordCard />
       <SeedCard />
       <DeleteProfileCard />
+      <CaptureCard />
+      <BridgesCard />
       <p className="nm-pista">
         {s.version} <span className="text-monospace">{version}</span>
       </p>

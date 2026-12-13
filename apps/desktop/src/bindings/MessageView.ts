@@ -31,4 +31,10 @@ senderProblem: SenderProblemView | null,
 /**
  * Its conversation: the messages with the same one go together (one address of ours, one correspondent).
  */
-threadId: number, };
+threadId: number, 
+/**
+ * Only on end-to-end mail whose sender checked out: the date the sender signed (Unix seconds, its server's time
+ * when it was sent). The server that delivers it cannot change it, so a mail held back or sealed again for us
+ * shows its real age next to `received_at`. `null` on any other mail: its date is only a claim.
+ */
+signedAt: number | null, };

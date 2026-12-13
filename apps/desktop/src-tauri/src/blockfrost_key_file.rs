@@ -6,8 +6,10 @@
 
 use std::fmt;
 
-/// The variable holding the key: the same one the server reads (`apps/server/src/config.ts`).
-pub const VARIABLE: &str = "BLOCKFROST_PROJECT_ID";
+/// The variable holding the key. Never the server's `BLOCKFROST_PROJECT_ID` (`apps/server/src/config.ts`): the app has
+/// a Blockfrost project of its own, since whatever goes into a published executable is public, and someone draining
+/// the app's quota must not take the server down with it.
+pub const VARIABLE: &str = "NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID";
 
 /// A Blockfrost project id: 16 to 64 ASCII letters and digits, nothing else, as the sidecar checks too.
 pub fn is_project_id(text: &str) -> bool {

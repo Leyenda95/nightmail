@@ -8,7 +8,17 @@ import { Dialogo } from '../components/Dialogo.tsx';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
 import { t } from '../i18n/index.ts';
-import { changeErrorPlace, changeProblem, mismatchText, pairMismatch, wrongPasswordShake, type ChangeField, type ChangeFields } from './password.ts';
+import {
+  changeErrorPlace,
+  changeProblem,
+  mismatchText,
+  pairMismatch,
+  shortText,
+  strengthHint,
+  wrongPasswordShake,
+  type ChangeField,
+  type ChangeFields,
+} from './password.ts';
 import { useAction } from './useAction.ts';
 
 const OK = 'button button-medium button-solid-norm nm-btn';
@@ -103,7 +113,8 @@ export function PasswordChange({ onClose, onChanged }: Props) {
           type="password"
           value={fields.next}
           onChange={(v) => edit('next', v)}
-          error={fieldError('next')}
+          help={strengthHint()}
+          error={fieldError('next') ?? shortText(fields.next)}
         />
         <Campo
           id={ids.repeat}

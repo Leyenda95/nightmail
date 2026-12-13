@@ -120,12 +120,13 @@ test('en onboarding: what it says is still safe matches the Spanish', () => {
 test('the password rules in English', () => {
   inLocale('en', () => {
     assert.equal(mismatchText(), "The passwords don't match.");
-    const ok = { current: 'old', next: 'new', repeat: 'new' };
+    const ok = { current: 'old', next: 'a new long one', repeat: 'a new long one' };
     assert.deepEqual(changeProblem({ ...ok, current: '' }), { field: 'current', message: 'Enter your current password.' });
     assert.deepEqual(changeProblem({ ...ok, next: '', repeat: '' }), { field: 'next', message: 'Enter the new password.' });
     assert.deepEqual(changeProblem({ ...ok, repeat: '' }), { field: 'repeat', message: 'Repeat the new password.' });
     assert.deepEqual(changeProblem({ ...ok, repeat: 'ne' }), { field: 'repeat', message: "The passwords don't match." });
-    assert.deepEqual(changeProblem({ current: 'x', next: 'x', repeat: 'x' }), {
+    assert.deepEqual(changeProblem({ ...ok, next: 'short', repeat: 'short' }), { field: 'next', message: 'Use at least 10 characters.' });
+    assert.deepEqual(changeProblem({ current: 'xxxxxxxxxyz', next: 'xxxxxxxxxyz', repeat: 'xxxxxxxxxyz' }), {
       field: 'next',
       message: 'The new password is the same as the current one.',
     });

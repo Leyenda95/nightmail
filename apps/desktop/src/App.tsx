@@ -1,6 +1,6 @@
 // Simple state machine (no router): loading, then welcome | main view | incomplete configuration | profile
 // open in another window. In front of the welcome or the "already open" screen, the account list.
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from './api.ts';
 import { badgeCleared, badgeLocked } from './badge.ts';
 import type { AccountView } from './bindings/AccountView.ts';
@@ -131,7 +131,10 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
   // Changing the language (Settings) repaints from here, the root: everything below is painted again (there is no `memo`) and
   // each `t()` reads the new language. No restart and no loss of the screens' state.
   useLocale();
-  const events = useCoreEvents();
+  // The core locked by itself (the computer slept, or its clock went back): the same as «Bloquear» (`locked`, below).
+  const coreLocked = useRef<() => void>(() => undefined);
+  const onCoreLocked = useCallback(() => coreLocked.current(), []);
+  const events = useCoreEvents(onCoreLocked);
   // Here, not in `Main`: the 30 s wait of Tor keeps counting while the profile is locked.
   const tor = useTorNotice(events.tor);
   const [load, setLoad] = useState<Load>(first?.load ?? { kind: 'loading' });
@@ -201,6 +204,9 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
     // The open mailbox stays in view while the list is read (`showChooser`), then the front screen comes.
     void showChooser(true).then(refresh);
   }, [clearSession, refresh, showChooser]);
+  useEffect(() => {
+    coreLocked.current = locked;
+  }, [locked]);
 
   const s = t().onboarding.startup;
   // The way out of a startup screen that only concerns the open profile: another profile opens without a core

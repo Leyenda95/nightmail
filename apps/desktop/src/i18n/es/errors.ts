@@ -58,6 +58,20 @@ export default {
       'Revisa que estén las 24 palabras, en su orden y sin erratas.',
     ),
     emptyPassword: parts('La contraseña no puede estar vacía.', null, 'Escribe una contraseña.'),
+    // Only for a new password (create, restore, change): too short, among the most common, or trivial.
+    weakPassword: parts(
+      'Esa contraseña es demasiado fácil de adivinar.',
+      null,
+      'Usa al menos 10 caracteres que no sean una palabra o serie conocida. Mejor, una frase de cuatro o más palabras.',
+    ),
+    // The user said "No" in the system's own question (outside the window): nothing was done.
+    declined: parts('No se ha hecho nada.', null, null),
+    // «Máxima privacidad» never connects without Tor.
+    neverWithoutTor: parts(
+      'En «Máxima privacidad», NightMail nunca se conecta sin Tor.',
+      null,
+      'Si Tor no conecta en esta red, añade puentes de Tor en Ajustes.',
+    ),
     // On Unix it is rejected with nothing fixed. On Windows the app tries to close them itself and only gets here if it
     // cannot (see `fsutil.rs`).
     insecureFiles: parts(

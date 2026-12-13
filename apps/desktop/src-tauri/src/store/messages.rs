@@ -65,6 +65,9 @@ pub struct MessageSummary {
     pub sender_checking: bool,
     /// Its conversation (`store::threads`, v13).
     pub thread_id: i64,
+    /// Only with `e2e`: the date inside the signed mail (Unix seconds, the sending address's server time), whatever the
+    /// server that delivered it says (`received_at`).
+    pub sender_date: Option<i64>,
 }
 
 opaque_debug!(MessageSummary {
@@ -133,7 +136,7 @@ const SET_FLAGS: &str = concat!(
 const SUMMARY_COLUMNS: &str = "id, addr_key, server_id, received_at, size_bucket, from_addr, subject, sent_at, \
                                preview, is_read, starred, archived, deleted, e2e, sender_verified, \
                                EXISTS(SELECT 1 FROM sender_checks c WHERE c.message_id = messages.id), \
-                               sender_problem, thread_id";
+                               sender_problem, thread_id, sender_date";
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
     Ok(MessageSummary {
@@ -158,13 +161,14 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         // A code this version does not know (written by a newer one) reads as unknown: not authentic.
         sender_problem: row.get::<_, Option<String>>(16)?.and_then(|code| SenderProblem::from_code(&code)),
         thread_id: row.get(17)?,
+        sender_date: row.get(18)?,
     })
 }
 
 fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         summary: map_summary(row)?,
-        raw: row.get(18)?,
+        raw: row.get(19)?,
     })
 }
 

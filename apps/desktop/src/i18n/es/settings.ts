@@ -134,5 +134,36 @@ export default {
     text: 'Muestra tus 24 palabras después de pedirte la contraseña.',
     show: 'Ver la frase semilla',
   },
+  // screens/SecurityCards.tsx: Tor bridges, for the whole app.
+  bridges: {
+    title: 'Puentes de Tor',
+    text:
+      'Si Tor no conecta en esta red (un wifi, un país o una empresa que lo bloquean), pega aquí puentes de ' +
+      'bridges.torproject.org o de Tor Browser, uno por línea. Con puentes, NightMail se conecta a Tor solo a través ' +
+      'de ellos. Valen para todos los perfiles de este equipo.',
+    label: 'Líneas de puentes',
+    save: 'Guardar puentes',
+    saving: 'Guardando…',
+    rejected: (lines: string): string =>
+      `Estas líneas no son puentes válidos: ${lines}. Corrígelas o quítalas y vuelve a guardar.`,
+    missing: (transports: string): string =>
+      `Esta versión de NightMail no trae el programa para ${transports}, así que esos puentes no se usan. Los ` +
+      'puentes sin transporte (dirección y huella) funcionan siempre.',
+    savedNow: 'Puentes guardados. Tor vuelve a conectar a través de ellos.',
+    savedNextStart: 'Puentes guardados. Tor ya está conectado: se usarán la próxima vez que abras NightMail.',
+    savedUnused: 'Puentes guardados, pero ninguno se puede usar en esta versión.',
+    cleared: 'Puentes quitados. Tor se conectará directamente a la red de Tor.',
+  },
+  // screens/SecurityCards.tsx: keeping the window out of screenshots.
+  capture: {
+    title: 'Capturas de pantalla',
+    text:
+      'NightMail impide que su ventana salga en capturas, grabaciones de pantalla y en Recall de Windows, para que tu ' +
+      'correo y tus 24 palabras no acaben guardados fuera de la app. Vale para todo este equipo.',
+    label: 'Proteger la ventana frente a capturas',
+    offWarning:
+      'Sin esta protección, otros programas pueden guardar imágenes de tu correo y de tus 24 palabras. Desactívala ' +
+      'solo si lo necesitas, por ejemplo para una asistencia remota.',
+  },
   version: 'Versión de NightMail',
 };

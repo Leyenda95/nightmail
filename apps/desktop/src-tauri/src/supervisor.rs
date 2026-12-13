@@ -225,6 +225,14 @@ pub struct SidecarSupervisor {
     killed: tokio::sync::watch::Sender<bool>,
 }
 
+impl SidecarSupervisor {
+    /// The proof server the sidecar is told to use (`initialize`), for the core's check of who listens there
+    /// (`crate::prover_guard`).
+    pub fn proof_server(&self) -> &str {
+        &self.init.endpoints.proof_server
+    }
+}
+
 fn backoff(failures: u32) -> Duration {
     if failures == 0 {
         return Duration::ZERO;
@@ -1001,13 +1009,13 @@ mod tests {
 
     /// By hand: the real sidecar reaches Blockfrost (preprod's indexer over HTTPS and node) through the real Tor
     /// (arti in a temporary folder). Two read-only requests on the project's quota. The key comes from the
-    /// environment, never printed: `BLOCKFROST_PROJECT_ID=… cargo test real_tor_sidecar -- --ignored --nocapture`.
+    /// environment, never printed: `NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID=… cargo test real_tor_sidecar -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "joins the real Tor network and uses the Blockfrost quota"]
     async fn real_tor_sidecar_reaches_blockfrost_through_tor() {
         use crate::protocol::ChainHead;
-        let key = std::env::var("BLOCKFROST_PROJECT_ID").ok().and_then(|k| crate::blockfrost::ProjectKey::parse(&k));
-        let key = key.expect("BLOCKFROST_PROJECT_ID with a project id");
+        let key = std::env::var("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID").ok().and_then(|k| crate::blockfrost::ProjectKey::parse(&k));
+        let key = key.expect("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID with a project id");
         let dir = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
         let tor = Tor::start(dir.path().join(crate::tor::TOR_DIR)).await;

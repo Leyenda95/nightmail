@@ -53,7 +53,7 @@ impl<'de> Deserialize<'de> for ProjectKey {
     }
 }
 
-/// The key embedded at build time by `build.rs`, from `BLOCKFROST_PROJECT_ID` in the repository's `.env` (outside git)
+/// The key embedded at build time by `build.rs`, from `NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID` in the repository's `.env` (outside git)
 /// or in the file `NIGHTMAIL_BLOCKFROST_KEY_FILE` names. Empty when the build had none (CI, a fresh clone). It goes
 /// through a file in `OUT_DIR`, not `cargo:rustc-env`, because `cargo -vv` prints a build script's output and the
 /// environment it gives rustc. Anyone can extract it from the executable: accepted for testing.
@@ -88,28 +88,32 @@ mod tests {
         use key_file::{KeyFileError, key_from_env_file as read};
         assert_eq!(read(""), Ok(None));
         assert_eq!(read("# no key here\nOTHER=1\n"), Ok(None));
-        assert_eq!(read("BLOCKFROST_PROJECT_ID=\n"), Ok(None), "the empty template line means no key");
-        assert_eq!(read(&format!("BLOCKFROST_PROJECT_ID={KEY}\n")), Ok(Some(KEY)));
+        assert_eq!(read("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID=\n"), Ok(None), "the empty template line means no key");
+        assert_eq!(read(&format!("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID={KEY}\n")), Ok(Some(KEY)));
         // Spaces, CRLF, `export`, quotes and a trailing comment, as Node's parseEnv accepts them.
         for line in [
-            format!("  BLOCKFROST_PROJECT_ID = {KEY}  \r\n"),
-            format!("export BLOCKFROST_PROJECT_ID={KEY}"),
-            format!("BLOCKFROST_PROJECT_ID=\"{KEY}\""),
-            format!("BLOCKFROST_PROJECT_ID='{KEY}'"),
-            format!("BLOCKFROST_PROJECT_ID=\"{KEY}\" # preprod"),
-            format!("BLOCKFROST_PROJECT_ID={KEY} # preprod"),
+            format!("  NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID = {KEY}  \r\n"),
+            format!("export NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID={KEY}"),
+            format!("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID=\"{KEY}\""),
+            format!("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID='{KEY}'"),
+            format!("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID=\"{KEY}\" # preprod"),
+            format!("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID={KEY} # preprod"),
         ] {
             assert_eq!(read(&format!("A=1\n{line}\nB=2")), Ok(Some(KEY)), "{line:?}");
         }
         // The last line wins, as in Node; a commented-out line or another variable never counts.
         let other = "preprodOTHERotherOTHER0123456789abcd";
-        assert_eq!(read(&format!("BLOCKFROST_PROJECT_ID={other}\nBLOCKFROST_PROJECT_ID={KEY}")), Ok(Some(KEY)));
-        assert_eq!(read(&format!("# BLOCKFROST_PROJECT_ID={other}\nXBLOCKFROST_PROJECT_ID={other}")), Ok(None));
+        let var = "NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID";
+        assert_eq!(read(&format!("{var}={other}\n{var}={KEY}")), Ok(Some(KEY)));
+        assert_eq!(read(&format!("# {var}={other}\nX{var}={other}")), Ok(None));
+        // The server's own key in the same .env is never the app's.
+        assert_eq!(read(&format!("BLOCKFROST_PROJECT_ID={KEY}\n")), Ok(None));
+        assert_eq!(read(&format!("BLOCKFROST_PROJECT_ID={other}\n{var}={KEY}\n")), Ok(Some(KEY)));
         // Not a project id: refused, naming the line but never the value.
-        let err = read("A=1\nBLOCKFROST_PROJECT_ID=preprod key with spaces 0123456789\n").unwrap_err();
+        let err = read("A=1\nNIGHTMAIL_APP_BLOCKFROST_PROJECT_ID=preprod key with spaces 0123456789\n").unwrap_err();
         assert_eq!(err, KeyFileError::NotAProjectId { line: 2 });
         assert!(!err.to_string().contains("spaces"), "{err}");
-        assert!(err.to_string().contains("BLOCKFROST_PROJECT_ID"), "{err}");
+        assert!(err.to_string().contains("NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID"), "{err}");
     }
 
     #[test]
@@ -142,7 +146,7 @@ mod tests {
         use std::time::Duration;
 
         let init = InitializeParams::new(Network::Preprod, true);
-        assert!(init.blockfrost_key.is_some(), "no key embedded: BLOCKFROST_PROJECT_ID in .env, then rebuild");
+        assert!(init.blockfrost_key.is_some(), "no key embedded: NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID in .env, then rebuild");
         let sup = SidecarSupervisor::new(Ok(SidecarConfig::dev()), init);
         let client = sup.client().await.expect("initialize on preprod");
         let none = serde_json::Value::Null;

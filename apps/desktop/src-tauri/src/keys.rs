@@ -56,6 +56,8 @@ pub enum KeyError {
     Exists,
     InvalidPhrase,
     EmptyPassword,
+    /// A new password too short or too easy to guess ([`check_new_password`]).
+    WeakPassword,
     /// The file is a symlink or more open than 0600.
     Permissions,
     /// Not enough memory for Argon2id.
@@ -73,6 +75,7 @@ impl fmt::Display for KeyError {
             Self::Exists => "a seed file already exists",
             Self::InvalidPhrase => "the recovery phrase is not valid",
             Self::EmptyPassword => "the password is empty",
+            Self::WeakPassword => "the new password is too short or too easy to guess",
             Self::Permissions => "the seed file or folder is not private",
             Self::Memory => "not enough memory to open the seed",
             Self::Io => "could not read or write the seed file",
@@ -552,7 +555,10 @@ fn replace_seed_file_with(
 // pending, attempts are rejected without looking at the password (no Argon2id, no file read) and do not count.
 //
 // Stored in `attempts.v1` next to `seed.v1` (0600, temp file + fsync + `rename`) so restarting the app does not
-// reset it. It holds the failure count and the Unix time (s) until which attempts are refused.
+// reset it. It holds the failure count and the Unix time (s) until which attempts are refused. The file stays after a
+// success (at zero), so deleting it does not wipe the slate: next to a seed, a missing, unreadable or
+// damaged counter counts as [`FREE_FAILURES`] failures, and the very next failure already waits. Putting back an older
+// copy of the file still restores its count: this only slows guessing inside the app.
 //
 // Clock: the remaining wait never exceeds the full wait for that failure count. If the system clock goes backwards,
 // the full wait restarts from now (and is stored that way): it never opens early, and never stays locked for the
@@ -595,20 +601,29 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Format: `failures N\nuntil S\n`. Missing, unreadable or malformed counts as zero: whoever can corrupt it can also
-/// delete it, and locking the user out over a broken file protects nothing.
-fn read_attempts(path: &Path) -> Attempts {
+/// Format: `failures N\nuntil S\n`. `None` if missing, unreadable or malformed ([`counter_of`] says what that costs).
+fn read_attempts(path: &Path) -> Option<Attempts> {
     let mut text = String::new();
-    let read = fsutil::open_private_file(path).and_then(|file| file.take(256).read_to_string(&mut text));
-    if read.is_err() {
-        return Attempts::default();
-    }
+    fsutil::open_private_file(path).and_then(|file| file.take(256).read_to_string(&mut text)).ok()?;
     let mut lines = text.lines();
     let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok();
     match (field("failures"), field("until")) {
-        (Some(failures), Some(until)) => Attempts { failures: u32::try_from(failures).unwrap_or(u32::MAX), until },
-        _ => Attempts::default(),
+        (Some(failures), Some(until)) => Some(Attempts { failures: u32::try_from(failures).unwrap_or(u32::MAX), until }),
+        _ => None,
     }
+}
+
+/// The counter of `dir`. Without a usable `attempts.v1` next to a seed, someone removed or broke it (it is kept even
+/// at zero): it counts as [`FREE_FAILURES`] failures, so the next failure already waits, but the right password still
+/// opens at once. Without a seed there is nothing to guess: zero.
+fn counter_of(dir: &Path) -> Attempts {
+    read_attempts(&dir.join(ATTEMPTS_FILE_NAME)).unwrap_or_else(|| {
+        if dir.join(SEED_FILE_NAME).exists() {
+            Attempts { failures: FREE_FAILURES, until: 0 }
+        } else {
+            Attempts::default()
+        }
+    })
 }
 
 fn write_attempts(dir: &Path, attempts: Attempts) -> io::Result<()> {
@@ -642,16 +657,9 @@ fn save_attempts(
     } else {
         memory.insert(dir.to_path_buf(), attempts);
     }
-    // If it cannot be saved, the in-memory copy stays until the app closes.
-    let saved = if attempts == Attempts::default() {
-        match fs::remove_file(dir.join(ATTEMPTS_FILE_NAME)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        }
-    } else {
-        write_attempts(dir, attempts)
-    };
-    if let Err(e) = saved {
+    // If it cannot be saved, the in-memory copy stays until the app closes. At zero it is still written: a missing
+    // file costs failures ([`counter_of`]).
+    if let Err(e) = write_attempts(dir, attempts) {
         log::warn!("[keys] could not save the attempt counter: {e}");
     }
 }
@@ -666,7 +674,7 @@ fn throttled<T>(
 ) -> Result<T, KeyError> {
     let mut memory = attempts_memory();
     let remembered = memory.get(dir).copied().unwrap_or_default();
-    let mut state = read_attempts(&dir.join(ATTEMPTS_FILE_NAME)).stricter(remembered);
+    let mut state = counter_of(dir).stricter(remembered);
     let start = now();
     let full = u64::from(wait_after(state.failures));
     if state.until > start.saturating_add(full) {
@@ -702,6 +710,55 @@ fn reset_attempts(dir: &Path) {
     save_attempts(&mut attempts_memory(), dir, Attempts::default());
 }
 
+// ---------- New passwords ----------
+//
+// Argon2id only buys time per guess, so a password found in the first thousand guesses falls anyway. A
+// new password (create, restore, change) must have at least [`MIN_PASSWORD_CHARS`] characters and must not be one of
+// the obvious ones: a single repeated pattern of up to 3 different characters, a run of consecutive characters
+// (`abcdefghij`, `9876543210`), or one of the most used passwords. Checked by the commands that take a new password,
+// not here in `store`, so a seed sealed by an older version (or by the tests) still opens. The UI says the same rule
+// before sending it (`screens/password.ts`).
+
+/// Fewest characters (Unicode scalar values) of a new password.
+pub const MIN_PASSWORD_CHARS: usize = 10;
+
+/// The most used passwords that reach [`MIN_PASSWORD_CHARS`] (lists of leaked passwords, Spanish and English),
+/// compared without case and without spaces.
+const COMMON_PASSWORDS: &[&str] = &[
+    "1234567890", "12345678910", "123456789a", "1234567890a", "0123456789", "0987654321", "1q2w3e4r5t", "1qaz2wsx3edc",
+    "qwertyuiop", "qwerty1234", "qwerty123456", "asdfghjkl1", "zxcvbnm123", "password12", "password123", "password1234",
+    "passw0rd123", "iloveyou12", "contraseña", "contrasena", "contraseña1", "contrasena1", "contraseña123",
+    "contrasena123", "teamo12345", "nightmail1", "nightmail123", "administrador", "administrator", "1111111111",
+    "abc1234567", "abcd123456", "a123456789", "q1w2e3r4t5", "princesa12", "superman12", "football12", "baseball12",
+];
+
+/// Why a new password is not good enough, or `Ok`.
+pub fn check_new_password(password: &str) -> Result<(), KeyError> {
+    if password.is_empty() {
+        return Err(KeyError::EmptyPassword);
+    }
+    let chars: Vec<char> = password.chars().collect();
+    if chars.len() < MIN_PASSWORD_CHARS {
+        return Err(KeyError::WeakPassword);
+    }
+    let mut distinct = chars.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() <= 3 {
+        return Err(KeyError::WeakPassword);
+    }
+    let codes: Vec<i64> = chars.iter().map(|&c| i64::from(u32::from(c.to_ascii_lowercase()))).collect();
+    let steps: Vec<i64> = codes.windows(2).map(|w| w[1] - w[0]).collect();
+    if steps.iter().all(|&d| d == 1) || steps.iter().all(|&d| d == -1) {
+        return Err(KeyError::WeakPassword);
+    }
+    let folded: String = password.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if COMMON_PASSWORDS.contains(&folded.as_str()) {
+        return Err(KeyError::WeakPassword);
+    }
+    Ok(())
+}
+
 // ---------- Operations ----------
 
 /// A new phrase not saved yet (creating a profile shows the words first and asks for the password afterwards). Only
@@ -721,6 +778,11 @@ impl Draft {
     /// The words to show (each call builds a new wiped buffer).
     pub fn phrase(&self) -> Zeroizing<String> {
         phrase_of(&mnemonic_from(&self.entropy))
+    }
+
+    /// Whether `phrase` is this draft's 24 words (any case or spacing the parser accepts).
+    pub fn is_phrase(&self, phrase: &str) -> bool {
+        parse_phrase(phrase).is_ok_and(|mnemonic| *entropy_of(&mnemonic) == *self.entropy)
     }
 
     /// The same draft (the app keeps it until the password arrives and hands a copy to the blocking thread).
@@ -852,7 +914,11 @@ pub fn check_password(dir: &Path, password: &str) -> Result<(), KeyError> {
 
 /// Forgets the failed attempts of `dir` (its `attempts.v1` and the in-memory copy): its seed has just been deleted.
 pub fn forget_attempts(dir: &Path) {
-    reset_attempts(dir);
+    attempts_memory().remove(dir);
+    match fs::remove_file(dir.join(ATTEMPTS_FILE_NAME)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => log::warn!("[keys] could not remove the attempt counter: {e}"),
+        _ => {}
+    }
 }
 
 /// Low Argon2id parameters for other modules' tests (the real minimums are tested here).
@@ -995,9 +1061,11 @@ mod tests {
         file.write_all(contents).unwrap();
     }
 
+    /// A vector's seed file, with the counter at zero that this version keeps next to it.
     fn write_vector_file(v: &Value) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         write_private(&seed_path(&dir), text(&v["file"]).as_bytes());
+        write_attempts(dir.path(), Attempts::default()).unwrap();
         dir
     }
 
@@ -1121,8 +1189,7 @@ mod tests {
         let file: SeedFile = serde_json::from_str(&fs::read_to_string(seed_path(&dir)).unwrap()).unwrap();
         assert_eq!((file.version, file.kdf.as_str(), file.m, file.t, file.p), (1, "argon2id", 8, 1, 1));
         assert_eq!((file.salt.len(), file.nonce.len(), file.ciphertext.len()), (32, 24, 96));
-        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, [SEED_FILE_NAME]);
+        assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME], "the counter, at zero, and no temporaries");
     }
 
     #[cfg(unix)]
@@ -1242,7 +1309,7 @@ mod tests {
         assert_ne!(old.salt, new.salt);
         assert_ne!(old.nonce, new.nonce);
         assert_eq!((new.version, new.kdf.as_str(), new.m, new.t, new.p), (1, "argon2id", 8, 1, 1));
-        assert_eq!(dir_names(&dir), [SEED_FILE_NAME]);
+        assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME]);
         // And it can be changed again (the current one is now the new one).
         change_password_with(dir.path(), NEW_PASSWORD, PASSWORD, &FAST).unwrap();
         assert_eq!(unlock_with(dir.path(), PASSWORD, &FAST).unwrap().master, master);
@@ -1321,7 +1388,7 @@ mod tests {
         reveal_phrase_with(dir.path(), PASSWORD, &FAST).unwrap();
         assert!(orphan.exists());
         unlock_with(dir.path(), PASSWORD, &FAST).unwrap();
-        assert_eq!(dir_names(&dir), [SEED_FILE_NAME]);
+        assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME]);
     }
 
     /// `rename` fails (e.g. Windows with the file held open by someone else): I/O error, the temp file is removed and
@@ -1333,7 +1400,7 @@ mod tests {
         let result = change_password_steps(dir.path(), PASSWORD, NEW_PASSWORD, &FAST, &failing);
         assert_eq!(result.err(), Some(KeyError::Io));
         assert_eq!(fs::read_to_string(seed_path(&dir)).unwrap(), before);
-        assert_eq!(dir_names(&dir), [SEED_FILE_NAME]);
+        assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME]);
         assert!(unlock_with(dir.path(), PASSWORD, &FAST).is_ok());
     }
 
@@ -1345,7 +1412,7 @@ mod tests {
         let result = replace_seed_file_with(dir.path(), "dañado", |_| Err(KeyError::Io), &never);
         assert_eq!(result.err(), Some(KeyError::Io));
         assert_eq!(fs::read_to_string(seed_path(&dir)).unwrap(), before);
-        assert_eq!(dir_names(&dir), [SEED_FILE_NAME]);
+        assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME]);
     }
 
     /// `check` receives the temp file fully written (and synced), before the `rename`.
@@ -1389,7 +1456,7 @@ mod tests {
             Some(KeyError::Permissions)
         );
         assert_eq!(fs::read_to_string(seed_path(&dir)).unwrap(), changed);
-        assert_eq!(dir_names(&dir), [SEED_FILE_NAME]);
+        assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME]);
     }
 
     #[test]
@@ -1607,7 +1674,7 @@ mod tests {
     }
 
     fn stored(dir: &tempfile::TempDir) -> Attempts {
-        read_attempts(&dir.path().join(ATTEMPTS_FILE_NAME))
+        read_attempts(&dir.path().join(ATTEMPTS_FILE_NAME)).unwrap_or_default()
     }
 
     fn too_many(wait_secs: u32) -> Result<(), KeyError> {
@@ -1643,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn a_success_resets_the_counter_and_removes_the_file() {
+    fn a_success_resets_the_counter_and_keeps_the_file_at_zero() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Clock::at(500);
         for _ in 0..5 {
@@ -1651,8 +1718,7 @@ mod tests {
         }
         clock.pass(30);
         assert_eq!(try_with(&dir, &clock, Ok(())), (Ok(()), true));
-        assert_eq!(stored(&dir), Attempts::default());
-        assert!(!dir.path().join(ATTEMPTS_FILE_NAME).exists());
+        assert_eq!(read_attempts(&dir.path().join(ATTEMPTS_FILE_NAME)), Some(Attempts::default()), "kept, at zero");
         for _ in 0..4 {
             assert_eq!(try_with(&dir, &clock, Err(KeyError::Locked)).0, Err(KeyError::Locked), "vuelve a empezar");
         }
@@ -1711,17 +1777,68 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_counter_file_counts_as_zero() {
+    fn a_damaged_counter_file_is_no_counter() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(ATTEMPTS_FILE_NAME);
         for text in ["", "basura", "failures 9\n", "failures x\nuntil 1\n", "until 1\nfailures 9\n"] {
             let _ = fs::remove_file(&path);
             write_private(&path, text.as_bytes());
-            assert_eq!(stored(&dir), Attempts::default(), "{text:?}");
+            assert_eq!(read_attempts(&path), None, "{text:?}");
+            assert_eq!(counter_of(dir.path()), Attempts::default(), "no seed here: nothing to guess");
         }
         let _ = fs::remove_file(&path);
         write_private(&path, b"failures 6\nuntil 77\n");
         assert_eq!(stored(&dir), Attempts { failures: 6, until: 77 });
+    }
+
+    /// Next to a seed, removing (or breaking) `attempts.v1` does not wipe the slate: it counts as the free
+    /// failures used up, so the next failure already waits, while the right password still opens.
+    #[test]
+    fn removing_the_counter_next_to_a_seed_costs_the_free_failures() {
+        let (dir, _) = created_file();
+        let path = dir.path().join(ATTEMPTS_FILE_NAME);
+        let _ = fs::remove_file(&path);
+        assert_eq!(counter_of(dir.path()), Attempts { failures: FREE_FAILURES, until: 0 });
+        write_private(&path, b"basura");
+        assert_eq!(counter_of(dir.path()), Attempts { failures: FREE_FAILURES, until: 0 }, "damaged: the same");
+        fs::remove_file(&path).unwrap();
+        let clock = Clock::at(2_000_000);
+        assert_eq!(try_with(&dir, &clock, Err(KeyError::Locked)), (too_many(30), true), "the first failure waits");
+        // After the wait the right password opens, and the counter is back at zero, on disk.
+        clock.pass(30);
+        assert_eq!(try_with(&dir, &clock, Ok(())), (Ok(()), true));
+        assert_eq!(read_attempts(&path), Some(Attempts::default()));
+        for _ in 0..FREE_FAILURES {
+            assert_eq!(try_with(&dir, &clock, Err(KeyError::Locked)).0, Err(KeyError::Locked), "four free again");
+        }
+        // With a fresh counter (no failures, no file removed) the right password opened at once all along.
+        let (fresh, _) = created_file();
+        assert!(unlock_with(fresh.path(), PASSWORD, &FAST).is_ok());
+    }
+
+    #[test]
+    fn a_new_password_needs_ten_characters_and_not_an_obvious_one() {
+        for weak in [
+            "corta",
+            "123456789",
+            "ñandú-áé9", // 9 characters, more bytes
+            "aaaaaaaaaaaa",
+            "abababababab",
+            "abcabcabcabc",
+            "abcdefghijk",
+            "9876543210",
+            "1234567890",
+            "Contraseña",
+            "contra seña",
+            "QWERTYUIOP",
+            "Password123",
+        ] {
+            assert_eq!(check_new_password(weak), Err(KeyError::WeakPassword), "{weak:?}");
+        }
+        assert_eq!(check_new_password(""), Err(KeyError::EmptyPassword));
+        for fine in ["caballo-grapa-pila", "Mi gato come 3 veces", "ñandú-áé9x", "otoño en Lisboa", "x7#Kq9!mPz"] {
+            assert_eq!(check_new_password(fine), Ok(()), "{fine:?}");
+        }
     }
 
     /// Unlock, reveal and password change share the counter; while a wait is pending even the right password fails.
@@ -1776,7 +1893,8 @@ mod tests {
             } else {
                 create_with(dir.path(), PASSWORD, &FAST).unwrap();
             }
-            assert_eq!(dir_names(&dir), [SEED_FILE_NAME], "restore={restore}");
+            assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME], "restore={restore}");
+            assert_eq!(stored(&dir), Attempts::default(), "restore={restore}");
             assert_eq!(attempts_memory().get(dir.path()), None);
             assert_eq!(unlock_with(dir.path(), WRONG, &FAST).err(), Some(KeyError::Locked), "restore={restore}");
         }
@@ -1789,7 +1907,7 @@ mod tests {
             assert_eq!(unlock_with(dir.path(), WRONG, &FAST).err(), Some(KeyError::Locked));
         }
         assert!(unlock_with(dir.path(), PASSWORD, &FAST).is_ok());
-        assert_eq!(dir_names(&dir), [SEED_FILE_NAME]);
+        assert_eq!(dir_names(&dir), [ATTEMPTS_FILE_NAME, SEED_FILE_NAME]);
         assert_eq!(unlock_with(dir.path(), WRONG, &FAST).err(), Some(KeyError::Locked));
     }
 

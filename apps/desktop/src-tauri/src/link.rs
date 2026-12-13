@@ -152,6 +152,41 @@ pub fn inspect_link(raw: &str) -> Result<LinkInfo, LinkError> {
     Ok(LinkInfo { url, host, secure })
 }
 
+/// How long a link shown for confirmation (`inspect_link`) may be opened afterwards: the user reads the dialog first.
+const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Most links waiting for the user's answer at once.
+const MAX_INSPECTED: usize = 16;
+
+/// Links the UI asked to show for confirmation, and when: `open_link` opens only one of these, once. A
+/// script that got into the window could still ask to inspect a link first, but every link it opens goes through the
+/// same confirmation path the user sees (and the URL is checked twice in the core).
+static INSPECTED: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes that the normalised `url` was shown to the user for confirmation.
+pub fn remember_inspected(url: &str) {
+    let mut seen = INSPECTED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    seen.retain(|(u, at)| u != url && now.duration_since(*at) < CONFIRM_WINDOW);
+    if seen.len() >= MAX_INSPECTED {
+        seen.remove(0);
+    }
+    seen.push((url.to_owned(), now));
+}
+
+/// Whether the normalised `url` was shown for confirmation in the last [`CONFIRM_WINDOW`]; it can be opened only once.
+pub fn take_inspected(url: &str) -> bool {
+    let mut seen = INSPECTED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    seen.retain(|(_, at)| now.duration_since(*at) < CONFIRM_WINDOW);
+    match seen.iter().position(|(u, _)| u == url) {
+        Some(i) => {
+            seen.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Validates again and opens exactly the normalised URL with `open` (injectable so tests do not launch a browser).
 pub fn open_checked<E>(raw: &str, open: impl FnOnce(&str) -> Result<(), E>) -> Result<(), LinkError> {
     let info = inspect_link(raw)?;
@@ -161,6 +196,20 @@ pub fn open_checked<E>(raw: &str, open: impl FnOnce(&str) -> Result<(), E>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_opens_only_once_after_being_shown() {
+        let url = ok("https://only-once.example/a").url;
+        assert!(!take_inspected(&url), "never shown");
+        remember_inspected(&url);
+        assert!(take_inspected(&url));
+        assert!(!take_inspected(&url), "only once");
+        for i in 0..=MAX_INSPECTED {
+            remember_inspected(&format!("https://many.example/{i}"));
+        }
+        assert!(!take_inspected("https://many.example/0"), "the oldest gave way");
+        assert!(take_inspected(&format!("https://many.example/{MAX_INSPECTED}")));
+    }
 
     fn ok(raw: &str) -> LinkInfo {
         inspect_link(raw).unwrap_or_else(|e| panic!("{raw:?} → {e:?}"))

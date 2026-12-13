@@ -223,8 +223,11 @@ test('notice and confirmation texts: the warning says what going without Tor mea
 test('the warning when Tor cannot start: until NightMail closes, never "until Tor connects"', () => {
   const confirm = torConfirmTexts(torNotice(view(UNAVAILABLE), false));
   assert.equal(confirm.title, '¿Conectar sin Tor esta vez?');
-  assert.match(confirm.body.join(' '), /^Hasta que se cierre NightMail/);
-  assert.match(confirm.body.join(' '), /La próxima vez que se abra NightMail/);
+  // What it costs for good comes first.
+  assert.match(confirm.body[0], /^Sin Tor, el servidor de NightMail verá que todas las direcciones/);
+  assert.match(confirm.body[0], /Esto no se puede deshacer/);
+  assert.match(confirm.body.join(' '), /hasta que se cierre NightMail/);
+  assert.match(confirm.body.join(' '), /La próxima vez que se abra, volverá a intentar conectar con Tor/);
   assert.doesNotMatch(confirm.body.join(' '), /Tor conecte/);
   assert.equal(confirm.yes, torConfirmTexts(torNotice(view(FAILED), false)).yes);
 });
@@ -245,8 +248,10 @@ test('en: the same states in English', () => {
     assert.equal(torNoticeTexts({ kind: 'connecting', percent: 7 }).title, 'Connecting to Tor… (7%)');
     assert.equal(torNoticeTexts({ kind: 'stuck', reason: 'failed', local: false }).title, 'Cannot connect to Tor.');
     assert.equal(torConfirmTexts(null).yes, 'Connect without Tor');
-    assert.match(torConfirmTexts(torNotice(view(UNAVAILABLE), false)).body[0], /^Until NightMail is closed/);
-    assert.equal(torConfirmTexts(null).body[0].startsWith('Until Tor connects'), true);
+    assert.match(torConfirmTexts(torNotice(view(UNAVAILABLE), false)).body[0], /^Without Tor, the NightMail server/);
+    assert.match(torConfirmTexts(torNotice(view(UNAVAILABLE), false)).body.join(' '), /until NightMail is closed/);
+    assert.match(torConfirmTexts(null).body.join(' '), /only until Tor connects/);
+    assert.match(torConfirmTexts(null).body.join(' '), /Tor bridges/);
     assert.equal(torNoticeTexts({ kind: 'stuck', reason: 'unavailable', local: false }).title, 'Tor cannot start.');
     assert.equal(torLine(view(UNAVAILABLE)).text, 'cannot start');
     assert.deepEqual(torLine(view({ state: 'ready' }, { noInternet: true })), { tone: 'caido', text: 'no internet' });

@@ -1,11 +1,6 @@
 //! NightMail core.
 
-// Release builds have no profile folder yet (see `build_app`), so there are no accounts to list or switch.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 mod accounts;
-// Release builds do not configure the app yet (see `build_app`), so all of `app` is unused there. The dead-code
-// warning for `app::config` also crashes rustc 1.94 while rendering it (ICE in annotate_snippets).
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 mod app;
 // Outside Windows only `decide` is used (by the rendering tests).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -23,22 +18,22 @@ mod deadlines;
 // Some helpers are only used by tests.
 #[allow(dead_code)]
 mod fsutil;
-// Release builds have no profile yet (see `build_app`); the lock is only taken in debug builds.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
+mod hardening;
 mod instance;
 mod keys;
 mod link;
+mod lock_watch;
 mod mail;
 #[cfg(windows)]
 mod minimized;
+mod native_confirm;
 mod nav_guard;
-// Release builds do not configure the app yet (see `build_app`): only the Midnight endpoints are used there.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 mod network;
 // `faucet` and a few read paths are not wired to the UI yet.
 #[allow(dead_code)]
 mod orchestrator;
 mod pow;
+mod prover_guard;
 mod protocol;
 mod recovery;
 mod redact;
@@ -128,21 +123,38 @@ mod dev {
     }
 }
 
-/// The profile folder that holds the accounts (`accounts`). Release builds have none yet.
+/// The profile folder that holds the accounts (`accounts`): the system's data folder for the app, or in debug builds
+/// the one `NIGHTMAIL_PROFILE_DIR` names (`dev::profile_dir`).
 #[cfg(debug_assertions)]
 fn profile_root(app: &tauri::App) -> Option<PathBuf> {
     dev::profile_dir(app)
 }
 
+/// Release builds read nothing from the environment: always the system's data folder for the app.
 #[cfg(not(debug_assertions))]
-fn profile_root(_app: &tauri::App) -> Option<PathBuf> {
-    None
+fn profile_root(app: &tauri::App) -> Option<PathBuf> {
+    app.path().app_data_dir().ok()
 }
+
+/// What changes a network's values here: in debug builds the environment and the local deployment's `contracts.json`
+/// (only for networks with `dev_overrides`, see `app::config`); in release builds nothing at all, so each network uses
+/// exactly its record (`crate::network`) and no variable of the user's environment can redirect the app.
+#[cfg(debug_assertions)]
+fn overrides() -> Overrides {
+    (|name| std::env::var(name).ok(), dev::deployment_file)
+}
+
+#[cfg(not(debug_assertions))]
+fn overrides() -> Overrides {
+    (|_| None, |_| None)
+}
+
+/// A variable's value by name, and a network's deployment file (see [`overrides`]).
+type Overrides = (fn(&str) -> Option<String>, fn(Network) -> Option<String>);
 
 /// The app on the open account, working on `network`, with its folder locked (see `instance`), or the error every
 /// command will return: `profileInUse` when another live instance holds the account, `badConfig` when settings are
 /// missing. `lock_wait`: how long to keep trying while the account is in use.
-#[cfg(debug_assertions)]
 fn build_app(
     handle: &AppHandle,
     network: Network,
@@ -155,12 +167,12 @@ fn build_app(
     let profile = accounts.ok_or(CoreError::BadConfig)?.current_dir();
     // Lock first: while another instance owns the profile, none of its files may be touched.
     let lock = ProfileLock::acquire_waiting(&profile, lock_wait).map_err(|e| {
-        log::error!("[app] could not take the profile {}: {e:?}", profile.display());
+        log::error!("[app] could not take the profile: {e:?}");
         e.core_error()
     })?;
     let circuits = profile_circuits(&profile);
-    let env = |name: &str| std::env::var(name).ok();
-    let config = app::AppConfig::new(network, profile, env, dev::deployment_file(network).as_deref()).map_err(|e| {
+    let (env, deployment) = overrides();
+    let config = app::AppConfig::new(network, profile, env, deployment(network).as_deref()).map_err(|e| {
         log::error!("[app] incomplete configuration for {}: {e:?}", network.id());
         CoreError::BadConfig
     })?;
@@ -173,20 +185,6 @@ fn build_app(
         let _ = handle.emit(EVENT, event);
     });
     Ok((Arc::new(App::new(config, sidecar, transport, sink)), lock))
-}
-
-/// Release builds: public network configuration (per-network compiled constants, never read from the environment)
-/// is not defined yet, so release builds neither start the sidecar nor open the app.
-#[cfg(not(debug_assertions))]
-fn build_app(
-    _handle: &AppHandle,
-    _network: Network,
-    _sidecar: Arc<SidecarSupervisor>,
-    _accounts: Option<&Accounts>,
-    _lock_wait: Duration,
-) -> Result<(Arc<App>, ProfileLock), CoreError> {
-    log::error!("[app] release configuration pending");
-    Err(CoreError::BadConfig)
 }
 
 /// Shutdown waits while a wallet operation is in flight (`busy` says which kind): the UI is notified, asks whether to
@@ -210,8 +208,8 @@ fn busy_kind(handle: &AppHandle) -> Option<BusyKind> {
 }
 
 /// The network the open account works on, as saved with it (`accounts::read_network`: missing, the local network for
-/// an account with a seed, the first-run one for an empty one). Release builds have no accounts yet: the first-run
-/// network. `None`: the saved network cannot be read.
+/// an account with a seed, the first-run one for an empty one). Without a profile folder (the system gave no data
+/// folder): the first-run network. `None`: the saved network cannot be read.
 fn profile_network(accounts: Option<&Accounts>) -> Option<Network> {
     match accounts {
         Some(accounts) => accounts.network(accounts.current()),
@@ -224,11 +222,8 @@ fn profile_network(accounts: Option<&Accounts>) -> Option<Network> {
 /// (`dev::deployment_file`): on a PC without it a profile on that network gets `badConfig`. The one answer for both
 /// the first-run network ([`opening_network`]) and the network chooser (`commands::available_networks`).
 pub(crate) fn available_networks() -> Vec<Network> {
-    #[cfg(debug_assertions)]
-    let (env, deployment) = (|name: &str| std::env::var(name).ok(), dev::deployment_file);
     // Release builds read nothing from the environment or the repository: only what each network's record says.
-    #[cfg(not(debug_assertions))]
-    let (env, deployment) = (|_: &str| None::<String>, |_: Network| None::<String>);
+    let (env, deployment) = overrides();
     configurable_networks(env, deployment)
 }
 
@@ -293,7 +288,7 @@ fn sidecar_for(network: Option<Network>) -> SidecarSupervisor {
     }
 }
 
-/// Opens the account that `current-account` names under `root` (release builds have no profile folder yet): the
+/// Opens the account that `current-account` names under `root` (`None`: the system gave no data folder): the
 /// accounts as they are now, a Midnight of its own (started lazily, warmed up in the background) and the app on that
 /// account, on the network saved with it ([`opening_network`]), with its folder locked. At startup and each time
 /// another account opens in the same window (`commands::open_chosen`). Also returns whether the profile list goes
@@ -330,13 +325,14 @@ pub(crate) fn open_profile(handle: &AppHandle, root: Option<PathBuf>, lock_wait:
     (Profile { sidecar, app, accounts, network, profile_lock }, show_accounts)
 }
 
-/// The log plugin (debug builds, which is what testers run). No log line may carry the Blockfrost key: every line goes
-/// through [`redact::log_format`], the last line of defence for the log file. Pinned by a test.
+/// The log plugin: every level from Info in debug builds (what testers run), only warnings and errors in release
+/// builds. No log line may carry the Blockfrost key: every line goes through [`redact::log_format`], the last line of
+/// defence for the log file. Pinned by a test.
 /// Files of up to [`LOG_FILE_BYTES`], the current one plus [`LOG_FILES_KEPT`] older ones (the plugin's default, 40 KB
 /// and no older file, lost a day of operation lines).
 fn log_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri_plugin_log::Builder::default()
-        .level(log::LevelFilter::Info)
+        .level(if cfg!(debug_assertions) { log::LevelFilter::Info } else { log::LevelFilter::Warn })
         .format(redact::log_format)
         .max_file_size(LOG_FILE_BYTES)
         .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(LOG_FILES_KEPT))
@@ -367,15 +363,40 @@ fn forward_tor_states(handle: &AppHandle, tor: &Arc<Tor>) {
 const LOG_FILE_BYTES: u128 = 5_000_000;
 const LOG_FILES_KEPT: usize = 4;
 
+/// Environment variables the system's webview reads by itself (WebView2 on Windows, WebKitGTK on Linux): they can
+/// open a remote debugging port, load another browser or another data folder. Release builds drop them before the
+/// window exists, so a variable left in the user's environment cannot open the window to another program.
+/// Debug builds keep them: the end-to-end tests drive the window through `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`.
+const WEBVIEW_ENV_PREFIXES: &[&str] = &["WEBVIEW2_", "WEBKIT_INSPECTOR", "WEBKIT_DISABLE_SANDBOX", "COREWEBVIEW2_"];
+
+/// Removes [`WEBVIEW_ENV_PREFIXES`] from this process's environment (release builds only).
+fn drop_webview_overrides() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let names: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            WEBVIEW_ENV_PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+        })
+        .collect();
+    for name in names {
+        // SAFETY: called first thing in `run`, before Tauri, Tor or any other thread of this process exists.
+        unsafe { std::env::remove_var(name) };
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before anything holds a secret: no crash dump of this process.
+    hardening::no_dumps();
+    drop_webview_overrides();
     let app = tauri::Builder::default()
         // The window may only navigate within the app origin.
         .plugin(nav_guard::plugin())
         .setup(|app| {
-            if cfg!(debug_assertions) {
-                app.handle().plugin(log_plugin())?;
-            }
+            app.handle().plugin(log_plugin())?;
             // Tor starts with the app, for every profile, and stops with it (`RunEvent::Exit`). Before the first
             // profile opens, so the profile can find it (`handle.state::<Arc<Tor>>()`).
             let tor = match app.path().app_data_dir() {
@@ -391,13 +412,29 @@ pub fn run() {
             app.manage(AppState::new(profile, show_accounts));
             // Needs `AppState` (the open profile's network).
             forward_tor_states(app.handle(), &tor);
+            // Sleep or a clock turned back locks the open profile.
+            let watch_handle = app.handle().clone();
+            tauri::async_runtime::spawn(lock_watch::watch(move |_jump| {
+                let handle = watch_handle.clone();
+                async move {
+                    if commands::lock_on_jump(&handle.state::<AppState>()).await {
+                        let _ = handle.emit(EVENT, AppEvent::Locked);
+                    }
+                }
+            }));
             // A proof of work that takes long is told to the UI (it belongs to the app, like Tor: one solve at a time).
             let pow_handle = app.handle().clone();
             pow::on_slow_solve(move |solving| {
                 let _ = pow_handle.emit(EVENT, AppEvent::Pow { solving });
             });
-            #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
+                // Protected from the first frame by the configuration (`contentProtected`); off only by the user's
+                // choice in Settings.
+                let protected = hardening::capture_protected(app.path().app_data_dir().ok().as_deref());
+                if let Err(e) = window.set_content_protected(protected) {
+                    log::warn!("[hardening] could not set the window's screen capture protection: {e}");
+                }
+                #[cfg(windows)]
                 minimized::install(&window);
             }
             Ok(())
@@ -471,6 +508,8 @@ pub fn run() {
             commands::play_chime,
             commands::copy_secret,
             commands::cancel_clipboard_wipe,
+            commands::get_capture_protection,
+            commands::set_capture_protection,
             commands::list_accounts,
             commands::switch_account,
             commands::new_account,
@@ -482,6 +521,8 @@ pub fn run() {
             commands::tor_status,
             commands::connect_without_tor,
             commands::tor_retry,
+            commands::get_tor_bridges,
+            commands::set_tor_bridges,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NightMail");
@@ -524,7 +565,7 @@ mod tests {
         // Unreadable: not guessed.
         std::fs::write(reopened.dir(&preprod).join(accounts::NETWORK_FILE), "mainnet").unwrap();
         assert_eq!(profile_network(Some(&reopened)), None);
-        // No accounts (release builds): the first-run network.
+        // No accounts (no profile folder): the first-run network.
         assert_eq!(profile_network(None), Some(network::FIRST_RUN));
     }
 
@@ -603,7 +644,7 @@ mod tests {
         // With it here (the developer's PC): as always. With none available: as always too (`badConfig`).
         assert_eq!(opening_network(Some(&accounts), || Network::ALL.to_vec()), Some(network::FIRST_RUN));
         assert_eq!(opening_network(Some(&accounts), Vec::new), Some(network::FIRST_RUN));
-        // No accounts (release builds): the first-run network, without asking.
+        // No accounts (no profile folder): the first-run network, without asking.
         assert_eq!(opening_network(None, || panic!("not asked")), Some(network::FIRST_RUN));
     }
 

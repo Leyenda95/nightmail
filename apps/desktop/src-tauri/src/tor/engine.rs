@@ -3,10 +3,10 @@
 //! Only what the rest of the module needs: bootstrap (with its progress), and one connection to a host name and port
 //! on the circuits of an isolation token.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arti_client::config::TorClientConfigBuilder;
+use arti_client::config::{Reconfigure, TorClientConfig, TorClientConfigBuilder};
 use arti_client::status::{BlockageKind, BootstrapStatus};
 use arti_client::{BootstrapBehavior, ErrorKind, HasKind, IsolationToken, StreamPrefs, TorClient};
 use futures::StreamExt;
@@ -63,6 +63,12 @@ pub trait Engine: Send + Sync + 'static {
         port: u16,
         isolation: IsolationToken,
     ) -> BoxFuture<'a, Result<Box<dyn TorStream>, ConnectFailure>>;
+
+    /// Reads its configuration again (the bridges, [`super::bridges`]) and applies it to the running client, all or
+    /// nothing. `Err`: nothing changed, the new settings apply the next time the app opens.
+    fn reconfigure(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The consensus parameter for the lowest circuit build timeout arti may learn, and our value for it (ms).
@@ -80,14 +86,22 @@ pub(super) const CBT_MIN_TIMEOUT_MS: i32 = 3000;
 pub struct ArtiEngine {
     client: Arc<TorClient<PreferredRuntime>>,
     events: JoinHandle<()>,
+    dir: PathBuf,
+}
+
+/// arti's configuration: our state and cache folders, the patience of [`CBT_MIN_TIMEOUT_MS`], and the user's bridges
+/// (`<dir>/bridges.v1`, with the transport programs next to the app).
+fn config_for(dir: &Path) -> Result<TorClientConfig, String> {
+    let mut builder = TorClientConfigBuilder::from_directories(dir.join("state"), dir.join("cache"));
+    builder.override_net_params().insert(CBT_MIN_TIMEOUT_PARAM.to_owned(), CBT_MIN_TIMEOUT_MS);
+    super::bridges::configure(&mut builder, &super::bridges::load(dir), super::bridges::pt_dir().as_deref())?;
+    builder.build().map_err(|e| format!("Tor configuration: {e}"))
 }
 
 impl ArtiEngine {
     /// Makes the client without joining the network yet (`bootstrap` does). Must run inside the tokio runtime.
     pub fn create(dir: &Path, progress: ProgressSink) -> Result<Self, String> {
-        let mut builder = TorClientConfigBuilder::from_directories(dir.join("state"), dir.join("cache"));
-        builder.override_net_params().insert(CBT_MIN_TIMEOUT_PARAM.to_owned(), CBT_MIN_TIMEOUT_MS);
-        let config = builder.build().map_err(|e| format!("Tor configuration: {e}"))?;
+        let config = config_for(dir)?;
         // Manual: nothing connects to the network before the supervisor says so (and never by itself on a request).
         let client = TorClient::builder()
             .config(config)
@@ -100,7 +114,7 @@ impl ArtiEngine {
                 progress(progress_of(&status));
             }
         });
-        Ok(Self { client, events })
+        Ok(Self { client, events, dir: dir.to_owned() })
     }
 }
 
@@ -140,6 +154,11 @@ impl Engine for ArtiEngine {
                 }
             }
         })
+    }
+
+    fn reconfigure(&self) -> Result<(), String> {
+        let config = config_for(&self.dir)?;
+        self.client.reconfigure(&config, Reconfigure::AllOrNothing).map_err(|e| format!("Tor reconfiguration: {e}"))
     }
 }
 

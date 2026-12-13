@@ -5,8 +5,9 @@ use std::{env, fs, io};
 #[path = "src/blockfrost_key_file.rs"]
 mod blockfrost_key_file;
 
-/// Embeds the app's Blockfrost project key (preprod): `BLOCKFROST_PROJECT_ID` from the file named by
-/// `NIGHTMAIL_BLOCKFROST_KEY_FILE`, or else from the repository's `.env` (not in git, the server's own key file).
+/// Embeds the app's Blockfrost project key (preprod): `NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID` from the file named by
+/// `NIGHTMAIL_BLOCKFROST_KEY_FILE`, or else from the repository's `.env` (not in git). The app's own Blockfrost project:
+/// the server's `BLOCKFROST_PROJECT_ID` in the same `.env` is never read.
 /// The key goes to `$OUT_DIR/blockfrost-key`, which the core includes; it is never printed: no `cargo:rustc-env`
 /// (`cargo -vv` shows a build script's output and rustc's environment) and no error carries it.
 /// Without a key the build still succeeds and preprod works offline (CI, fresh clones), unless
@@ -119,6 +120,8 @@ fn main() {
         "play_chime",
         "copy_secret",
         "cancel_clipboard_wipe",
+        "get_capture_protection",
+        "set_capture_protection",
         "list_accounts",
         "switch_account",
         "new_account",
@@ -130,6 +133,8 @@ fn main() {
         "tor_status",
         "connect_without_tor",
         "tor_retry",
+        "get_tor_bridges",
+        "set_tor_bridges",
     ];
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("failed to run tauri-build");

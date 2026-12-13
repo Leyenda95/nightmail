@@ -68,6 +68,15 @@ export function formatReceived(secs: number): string {
   return dateFormatter(receivedFormatters, options).format(new Date(secs * 1000));
 }
 
+/** How far apart, in seconds, the date the sender signed and the arrival may be before the reader says so:
+ *  a mail held back by the server, or a signed mail sealed again for us after a restore, shows its real age. */
+export const SIGNED_DATE_GAP_SECS = 48 * 3600;
+
+/** The signed date of an end-to-end mail is far from its arrival (more than [`SIGNED_DATE_GAP_SECS`] either way). */
+export function signedFarFromArrival(signedAt: number | null, receivedAt: number): boolean {
+  return signedAt !== null && Math.abs(receivedAt - signedAt) > SIGNED_DATE_GAP_SECS;
+}
+
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

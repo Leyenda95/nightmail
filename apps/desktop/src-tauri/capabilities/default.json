@@ -63,6 +63,8 @@
     "allow-play-chime",
     "allow-copy-secret",
     "allow-cancel-clipboard-wipe",
+    "allow-get-capture-protection",
+    "allow-set-capture-protection",
     "allow-list-accounts",
     "allow-switch-account",
     "allow-new-account",
@@ -74,6 +76,8 @@
     "allow-tor-status",
     "allow-connect-without-tor",
     "allow-tor-retry",
+    "allow-get-tor-bridges",
+    "allow-set-tor-bridges",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

@@ -80,6 +80,8 @@ arti-client = { version = "=0.49.0", default-features = false, features = [
   "vanguards",
   "compression",
   "hs-pow-full",
+  "bridge-client",
+  "pt-client",
 ] }
 # Names arti's runtime type (`PreferredRuntime`). Same version and TLS as arti-client.
 tor-rtcompat = { version = "=0.49.0", default-features = false, features = ["tokio", "rustls"] }
@@ -93,20 +95,43 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Media_Audio",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ErrorReporting",
   "Win32_System_Memory",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The system's own dialog for the questions the core asks outside the webview (`native_confirm`): GTK on Linux, the
+# same version Tauri already links (nothing new is pulled in).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 # Fake HTTP server for tests (TcpListener); a paused clock for tests of long waits (`start_paused`).
 tokio = { version = "1", features = ["net", "test-util"] }
+
+# The published exe (`tools/dev/build.ps1 -ForRelease`): optimised, no debug information, no symbols and
+# no PDB, one code generation unit so two builds of the same commit give the same bytes (no incremental build in
+# release either). The scripts add `--remap-path-prefix` for the user's folders and SOURCE_DATE_EPOCH; Cargo's own
+# `trim-paths` is not stable yet. Never `panic = "abort"` (see mail-parser above). No `devtools` feature anywhere:
+# without debug assertions Tauri leaves the inspector out.
+[profile.release]
+opt-level = 3
+debug = false
+strip = "symbols"
+codegen-units = 1
+lto = "thin"
+incremental = false
+panic = "unwind"
 
 # Crypto and hashes optimised in debug too. Not enough for the 32 MiB envelope tests, because the hot code is
 # generic (AES-GCM, GHASH) and monomorphised inside our crate; the `nightmail-desktop` test profile below covers that.
@@ -131,7 +156,7 @@ opt-level = 3
 [profile.test.package.nightmail-desktop]
 opt-level = 2
 
-# Tor in debug builds too (the published exe is a debug build): arti and the crypto, compression and parsing crates it
+# Tor in debug builds too (development windows and tests): arti and the crypto, compression and parsing crates it
 # brought in, at opt-level 2. Warm start of Tor 2.2 s -> 0.34 s; a clean build 38 s longer, daily rebuilds unchanged.
 # Cargo has no wildcard such as `tor-*` and `"*"` costs 4 more minutes per clean
 # build, hence the list. Generated: the packages arti added to Cargo.lock that are `arti-client`, `tor-*` or one of the

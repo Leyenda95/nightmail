@@ -147,6 +147,10 @@ export default {
     repeatNext: 'Repeat the new password.',
     same: 'The new password is the same as the current one.',
     notChanged: "The password hasn't been changed.",
+    tooShort: (min: number): string => `Use at least ${min} characters.`,
+    hint: (min: number): string =>
+      `At least ${min} characters. Better, a phrase of four or more words that only you know: if someone copies the ` +
+      "files on this computer, this password is all that protects your 24 words.",
   },
   profileName: {
     label: 'Profile name (optional)',

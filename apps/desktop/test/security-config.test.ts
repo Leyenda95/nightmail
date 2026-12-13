@@ -24,6 +24,8 @@ const EXPECTED: Record<string, string[]> = {
   'connect-src': ['ipc:', 'http://ipc.localhost'],
   'frame-src': ["'none'"],
   'object-src': ["'none'"],
+  'worker-src': ["'none'"],
+  'manifest-src': ["'none'"],
   'base-uri': ["'none'"],
   'form-action': ["'none'"],
 };
@@ -46,4 +48,22 @@ test('the prototype is frozen and nothing else loosens the webview', () => {
   assert.deepEqual(Object.keys(security).sort(), ['csp', 'devCsp', 'freezePrototype']);
   assert.equal(conf.app.withGlobalTauri, undefined);
   for (const w of conf.app.windows) assert.equal(w.url, undefined, 'the window loads the bundled app, not a URL');
+});
+
+// The webview has no network of its own (everything goes through the core, by IPC). On Windows (WebView2)
+// no name resolves but the app's own, no DNS prefetch, no WebRTC over UDP without a proxy (there is none), and no
+// background traffic; Tauri's own default arguments stay. Kept out of screen capture from the first frame.
+test('the window has no network of its own and starts out of screen capture', () => {
+  const [w] = conf.app.windows;
+  const args: string = w.additionalBrowserArgs;
+  for (const arg of [
+    '--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection',
+    '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE tauri.localhost, EXCLUDE ipc.localhost"',
+    '--dns-prefetch-disable',
+    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    '--disable-background-networking',
+  ]) {
+    assert.ok(args.includes(arg), arg);
+  }
+  assert.equal(w.contentProtected, true);
 });

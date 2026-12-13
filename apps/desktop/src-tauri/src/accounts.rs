@@ -1364,7 +1364,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), accounts.dir(&id)).unwrap();
         assert_eq!(accounts.delete(deletion).unwrap_err().kind(), io::ErrorKind::NotFound);
         // What `real_account` left there, untouched.
-        assert_eq!(entries(outside.path()), [NAME_FILE, NETWORKS_DIR, SEED_FILE_NAME]);
+        assert_eq!(entries(outside.path()), [NAME_FILE, ATTEMPTS_FILE_NAME, NETWORKS_DIR, SEED_FILE_NAME]);
         assert!(outside.path().join(NETWORKS_DIR).join("undeployed/abc/mail.db").is_file());
     }
 

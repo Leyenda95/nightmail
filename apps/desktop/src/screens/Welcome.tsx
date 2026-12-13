@@ -30,7 +30,7 @@ import type { CoreEvents } from '../useCoreEvents.ts';
 import { AccountChooser, NewProfile } from './Accounts.tsx';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
-import { mismatchText, pairMismatch, pairReady, wrongPasswordShake } from './password.ts';
+import { mismatchText, pairMismatch, pairReady, shortText, strengthHint, wrongPasswordShake } from './password.ts';
 import { RecoveryResult, RecoveryRetry } from './Recovery.tsx';
 import { useAction } from './useAction.ts';
 
@@ -228,7 +228,15 @@ function PasswordPair({ before, label, blocked = false, busy, submitLabel, busyL
   return (
     <form className="nm-pila nm-pila--l" onSubmit={onSubmitWith(() => ready && void submit())}>
       {before}
-      <Campo label={label} type="password" value={one} onChange={setOne} autoFocus={before === undefined} />
+      <Campo
+        label={label}
+        type="password"
+        value={one}
+        onChange={setOne}
+        autoFocus={before === undefined}
+        help={strengthHint()}
+        error={shortText(one)}
+      />
       <Campo
         label={t().onboarding.welcome.repeatPassword}
         type="password"

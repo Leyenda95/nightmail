@@ -115,5 +115,34 @@ export default {
     text: 'Shows your 24 words after asking for your password.',
     show: 'See recovery phrase',
   },
+  bridges: {
+    title: 'Tor bridges',
+    text:
+      "If Tor doesn't connect on this network (a Wi-Fi, a country or a company that blocks it), paste bridges from " +
+      'bridges.torproject.org or Tor Browser here, one per line. With bridges, NightMail connects to Tor only through ' +
+      'them. They apply to every profile on this computer.',
+    label: 'Bridge lines',
+    save: 'Save bridges',
+    saving: 'Saving…',
+    rejected: (lines: string): string =>
+      `These lines are not valid bridges: ${lines}. Fix or remove them and save again.`,
+    missing: (transports: string): string =>
+      `This version of NightMail doesn't include the program for ${transports}, so those bridges are not used. ` +
+      'Bridges without a transport (address and fingerprint) always work.',
+    savedNow: 'Bridges saved. Tor connects again through them.',
+    savedNextStart: 'Bridges saved. Tor is already connected: they will be used the next time you open NightMail.',
+    savedUnused: 'Bridges saved, but none of them can be used in this version.',
+    cleared: 'Bridges removed. Tor will connect straight to the Tor network.',
+  },
+  capture: {
+    title: 'Screenshots',
+    text:
+      'NightMail keeps its window out of screenshots, screen recordings and Windows Recall, so that your mail and your ' +
+      '24 words do not end up saved outside the app. It applies to this whole computer.',
+    label: 'Protect the window from screenshots',
+    offWarning:
+      'Without this protection, other programs can save images of your mail and your 24 words. Disable it only ' +
+      'when you need to, for example for remote help.',
+  },
   version: 'NightMail version',
 } satisfies Messages['settings'];

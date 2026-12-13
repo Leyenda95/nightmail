@@ -19,6 +19,7 @@ use crate::app::{
 };
 use crate::instance::ProfileLock;
 use crate::keys;
+use crate::native_confirm::Lang;
 use crate::link::LinkInfo;
 use crate::orchestrator::{AddressView, BonoInfo, BusyKind, NameCheck, PendingSlot, SlotId};
 use crate::protocol::{Network, PingResult};
@@ -36,7 +37,7 @@ pub struct Profile {
     /// missing, `profileInUse` when another instance holds the profile.
     pub app: Result<Arc<App>, CoreError>,
     /// The accounts of this installation and the one open now (`crate::accounts`). `None` without a profile folder
-    /// (release builds for now).
+    /// (the system gave no data folder).
     pub accounts: Option<Accounts>,
     /// The network the open account opened on (`crate::opening_network`): its saved one, or for account 1 of a first
     /// run the first one available here. `None`: its saved network cannot be read.
@@ -381,6 +382,7 @@ pub async fn draft_seed(state: State<'_>) -> Reply<SeedDraft> {
 /// Creating a profile, step 2: saves the words of `draft` sealed with the password and opens the session.
 #[tauri::command]
 pub async fn create_seed(state: State<'_>, draft: u32, password: Secret) -> Reply<()> {
+    new_password(&password)?;
     let profile = state.profile().await;
     profile.app()?.create_seed(draft, password).await?;
     mark_entered(&profile).await;
@@ -407,8 +409,19 @@ pub async fn lock(state: State<'_>) -> Reply<()> {
     state.profile().await.app()?.lock().await
 }
 
+/// The computer slept or its clock went back (`crate::lock_watch`): the open profile locks, if it is
+/// unlocked, and the UI is told. Whether it locked.
+pub async fn lock_on_jump(state: &AppState) -> bool {
+    let Ok(app) = core(state).await else { return false };
+    if app.session().await.is_err() {
+        return false;
+    }
+    app.lock().await.is_ok()
+}
+
 #[tauri::command]
 pub async fn restore_seed(state: State<'_>, phrase: Secret, password: Secret) -> Reply<()> {
+    new_password(&password)?;
     let profile = state.profile().await;
     profile.app()?.restore_seed(phrase, password).await?;
     mark_entered(&profile).await;
@@ -439,7 +452,14 @@ pub async fn reveal_seed(state: State<'_>, password: Secret) -> Reply<SeedPhrase
 
 #[tauri::command]
 pub async fn change_password(state: State<'_>, current: Secret, new: Secret) -> Reply<()> {
+    new_password(&new)?;
     core(&state).await?.change_password(current, new).await
+}
+
+/// A new password (create, restore, change) must pass the minimum rule (`keys::check_new_password`):
+/// checked first, before any password is tried, so a weak one never costs an attempt.
+fn new_password(password: &Secret) -> Reply<()> {
+    keys::check_new_password(&password.0).map_err(|e| AppError::Core(e.into()))
 }
 
 // ---------- Plan ----------
@@ -525,9 +545,28 @@ pub async fn provide_name(state: State<'_>, slot: SlotId, name: String, op: u64)
 }
 
 /// Abandons one of our addresses (`addr_key` in hex): a local, irreversible mark that does not touch the chain.
+///
+/// Asked once more with the system's own dialog, outside the webview (`crate::native_confirm`): a script
+/// that got into the window cannot give an address up by itself. `lang` is the UI's language, for that dialog.
 #[tauri::command]
-pub async fn abandon_address(state: State<'_>, addr_key: String) -> Reply<()> {
-    state.profile().await.app()?.session().await?.abandon_address(addr_key).await
+pub async fn abandon_address(
+    window: tauri::WebviewWindow,
+    state: State<'_>,
+    addr_key: String,
+    lang: String,
+) -> Reply<()> {
+    let session = core(&state).await?.session().await?;
+    confirm_natively(&window, crate::native_confirm::Question::abandon_address(Lang::from_code(&lang))).await?;
+    session.abandon_address(addr_key).await
+}
+
+/// The system's own confirmation (`crate::native_confirm`): `Declined` if the user says no. Where there is no such
+/// dialog, the webview's confirmation (already given) stands alone.
+async fn confirm_natively(window: &tauri::WebviewWindow, question: crate::native_confirm::Question) -> Reply<()> {
+    match crate::native_confirm::ask(window, question).await {
+        answer if answer.go_ahead() => Ok(()),
+        _ => Err(AppError::Core(CoreError::Declined)),
+    }
 }
 
 // ---------- Mail ----------
@@ -698,15 +737,23 @@ pub async fn resume_now(state: State<'_>) -> Reply<()> {
 #[tauri::command]
 pub async fn inspect_link(state: State<'_>, url: String) -> Reply<LinkInfo> {
     state.profile().await.app()?.session().await?;
-    Ok(crate::link::inspect_link(&url)?)
+    let info = crate::link::inspect_link(&url)?;
+    crate::link::remember_inspected(&info.url);
+    Ok(info)
 }
 
 /// After confirmation: validates again and opens exactly the normalised URL in the system browser, using the `open`
-/// crate from the core (no plugin: the webview has no command or permission to open anything).
+/// crate from the core (no plugin: the webview has no command or permission to open anything). Only a link that
+/// `inspect_link` showed for confirmation in the last minutes, and only once (`crate::link::take_inspected`): otherwise `Declined`.
 #[tauri::command]
 pub async fn open_link(state: State<'_>, url: String) -> Reply<()> {
     state.profile().await.app()?.session().await?;
-    Ok(crate::link::open_checked(&url, |checked| open::that_detached(checked))?)
+    let info = crate::link::inspect_link(&url)?;
+    if !crate::link::take_inspected(&info.url) {
+        log::warn!("[link] a link was asked to open without being shown for confirmation");
+        return Err(AppError::Core(CoreError::Declined));
+    }
+    Ok(crate::link::open_checked(&info.url, |checked| open::that_detached(checked))?)
 }
 
 // ---------- Taskbar badge ----------
@@ -768,9 +815,18 @@ pub async fn play_chime(state: State<'_>) -> Reply<bool> {
 /// whether it was copied. `false` outside Windows, where the UI never calls it (it copies and wipes the phrase itself).
 /// Not `async`: it runs on the main thread, which owns the window the clipboard needs, and in order with
 /// [`cancel_clipboard_wipe`]. That thread waits a quarter of a second at most if another program holds the clipboard.
+///
+/// Only a valid 24-word phrase, and only the one of the profile being created or with the session open
+/// (`crate::app::App::may_copy_phrase`): anything else is refused (`false`, nothing copied).
 #[tauri::command]
-pub fn copy_secret(window: tauri::WebviewWindow, text: String) -> bool {
+pub fn copy_secret(window: tauri::WebviewWindow, state: State<'_>, text: String) -> bool {
     let text = zeroize::Zeroizing::new(text);
+    // Not waited for: this runs on the main thread. A profile being switched right now refuses the copy.
+    let allowed = state.profile.try_read().is_ok_and(|profile| profile.app().is_ok_and(|app| app.may_copy_phrase(&text)));
+    if !allowed {
+        log::warn!("[clipboard] a copy that is not the recovery phrase of this moment was refused");
+        return false;
+    }
     #[cfg(windows)]
     {
         let owner = window.hwnd().map_or(std::ptr::null_mut(), |hwnd| hwnd.0);
@@ -787,6 +843,30 @@ pub fn copy_secret(window: tauri::WebviewWindow, text: String) -> bool {
 #[tauri::command]
 pub fn cancel_clipboard_wipe() {
     crate::clipboard_wipe::cancel();
+}
+
+/// Whether the window is kept out of screenshots, recordings and Windows Recall (`crate::hardening`): on
+/// unless the user turned it off in Settings.
+#[tauri::command]
+pub async fn get_capture_protection(handle: tauri::AppHandle) -> Reply<bool> {
+    use tauri::Manager;
+    Ok(crate::hardening::capture_protected(handle.path().app_data_dir().ok().as_deref()))
+}
+
+/// The user's choice in Settings: saved for the whole app and applied to the window now. Returns the value in force.
+#[tauri::command]
+pub async fn set_capture_protection(window: tauri::WebviewWindow, on: bool) -> Reply<bool> {
+    use tauri::Manager;
+    let dir = window.app_handle().path().app_data_dir().map_err(|_| AppError::Core(CoreError::Storage))?;
+    crate::hardening::set_capture_protected(&dir, on).map_err(|e| {
+        log::warn!("[hardening] could not save the screen capture choice: {e}");
+        AppError::Core(CoreError::Storage)
+    })?;
+    if let Err(e) = window.set_content_protected(on) {
+        log::warn!("[hardening] could not change the window's screen capture protection: {e}");
+    }
+    log::info!("[hardening] screen capture protection {}", if on { "on" } else { "off, by the user's choice" });
+    Ok(on)
 }
 
 // ---------- Accounts ----------
@@ -1140,9 +1220,43 @@ pub async fn tor_status(state: State<'_>, tor: tauri::State<'_, Arc<crate::tor::
 /// until Tor is ready, then through Tor again by itself (`crate::app::App::connect_without_tor_this_time`). Only this
 /// profile, in memory only. `false` if Tor is ready meanwhile (nothing changes). The new state arrives as
 /// `AppEvent::Tor`.
+///
+/// Asked every time once more with the system's own dialog, outside the webview, saying that every
+/// address of the profile gets linked for good (`crate::native_confirm`); a script in the window cannot take this
+/// choice by itself. A profile in maximum privacy never goes without Tor (`NeverWithoutTor`); before unlocking its
+/// mode is not known, and the two confirmations are all there is.
 #[tauri::command]
-pub async fn connect_without_tor(state: State<'_>) -> Reply<bool> {
-    Ok(state.profile().await.app()?.connect_without_tor_this_time())
+pub async fn connect_without_tor(window: tauri::WebviewWindow, state: State<'_>, lang: String) -> Reply<bool> {
+    let app = core(&state).await?;
+    if let Ok(session) = app.session().await
+        && session.privacy_mode()? == crate::mail::privacy::PrivacyMode::Maximum
+    {
+        return Err(AppError::Core(CoreError::NeverWithoutTor));
+    }
+    confirm_natively(&window, crate::native_confirm::Question::without_tor(Lang::from_code(&lang))).await?;
+    Ok(app.connect_without_tor_this_time())
+}
+
+/// The Tor bridges saved for the whole app, as they are used here (`crate::tor::bridges`).
+#[tauri::command]
+pub async fn get_tor_bridges(tor: tauri::State<'_, Arc<crate::tor::Tor>>) -> Reply<crate::tor::bridges::BridgesView> {
+    Ok(tor.bridges_view())
+}
+
+/// Saves the bridge lines pasted in Settings (all or nothing: the view says which lines are not bridges) and applies
+/// them to Tor (`crate::tor::Tor::set_bridges`).
+#[tauri::command]
+pub async fn set_tor_bridges(
+    tor: tauri::State<'_, Arc<crate::tor::Tor>>,
+    text: String,
+) -> Reply<crate::tor::bridges::BridgesView> {
+    if text.len() > crate::tor::bridges::MAX_BRIDGES * (crate::tor::bridges::MAX_LINE + 1) + 4096 {
+        return Err(AppError::Core(CoreError::InvalidInput));
+    }
+    tor.set_bridges(&text).map_err(|error| {
+        log::warn!("[tor] could not save the bridges: {error}");
+        AppError::Core(CoreError::Storage)
+    })
 }
 
 /// The user's «Reintentar ahora» while Tor could not connect: the next attempt starts now and the waits start again
@@ -1213,6 +1327,8 @@ pub const COMMANDS: &[&str] = &[
     "play_chime",
     "copy_secret",
     "cancel_clipboard_wipe",
+    "get_capture_protection",
+    "set_capture_protection",
     "list_accounts",
     "switch_account",
     "new_account",
@@ -1224,6 +1340,8 @@ pub const COMMANDS: &[&str] = &[
     "tor_status",
     "connect_without_tor",
     "tor_retry",
+    "get_tor_bridges",
+    "set_tor_bridges",
 ];
 
 #[cfg(test)]

@@ -263,11 +263,13 @@ export default {
     // The local test network: its servers are on this computer and never need Tor. No button there.
     localText: 'En la red local de pruebas, los servidores están en este equipo y no necesitan Tor.',
     withoutTorTitle: 'Este perfil está conectado sin Tor esta vez.',
-    withoutTorText: 'Los servidores pueden ver desde dónde te conectas. Cuando Tor conecte, este perfil volverá a usarlo por su cuenta.',
+    withoutTorText:
+      'El servidor ve desde dónde te conectas y que todas las direcciones de este perfil son de la misma persona. ' +
+      'Cuando Tor conecte, este perfil volverá a usarlo por su cuenta.',
     // Tor could not start: it only tries again the next time the app opens.
     withoutTorUntilReopenText:
-      'Los servidores pueden ver desde dónde se conecta este perfil. La próxima vez que se abra NightMail, volverá a ' +
-      'intentar conectar con Tor.',
+      'El servidor ve desde dónde se conecta este perfil y que todas sus direcciones son de la misma persona. La ' +
+      'próxima vez que se abra NightMail, volverá a intentar conectar con Tor.',
     backOnTor: 'Tor ya está conectado. Este perfil vuelve a usarlo.',
     dismiss: 'Cerrar el aviso',
     button: 'Conectar sin Tor esta vez',
@@ -275,17 +277,21 @@ export default {
     retryButton: 'Reintentar ahora',
     confirm: {
       title: '¿Conectar sin Tor esta vez?',
+      // What it costs for good comes first. The system asks once more outside the window
+      // (`native_confirm.rs`), every time.
       body: [
-        'Hasta que Tor conecte, este perfil se conectará directamente a los servidores de NightMail y de Midnight, y ' +
-          'estos podrán ver desde dónde te conectas.',
+        'Sin Tor, el servidor de NightMail verá que todas las direcciones de este perfil se conectan desde el mismo ' +
+          'sitio: sabrá que son de la misma persona y desde dónde te conectas. Esto no se puede deshacer.',
+        'Si Tor no conecta en esta red, prueba antes con los puentes de Tor (Ajustes).',
         'Solo afecta a este perfil y solo hasta que Tor conecte. Entonces volverá a usar Tor por su cuenta, aunque lo ' +
           'que esté en marcha en ese momento puede terminar sin Tor.',
       ],
       // Tor could not start: it only tries again the next time NightMail opens.
       bodyUntilReopen: [
-        'Hasta que se cierre NightMail, este perfil se conectará directamente a los servidores de NightMail y de ' +
-          'Midnight, y estos podrán ver desde dónde te conectas.',
-        'Solo afecta a este perfil. La próxima vez que se abra NightMail, volverá a intentar conectar con Tor.',
+        'Sin Tor, el servidor de NightMail verá que todas las direcciones de este perfil se conectan desde el mismo ' +
+          'sitio: sabrá que son de la misma persona y desde dónde te conectas. Esto no se puede deshacer.',
+        'Solo afecta a este perfil y hasta que se cierre NightMail. La próxima vez que se abra, volverá a intentar ' +
+          'conectar con Tor.',
       ],
       yes: 'Conectar sin Tor',
       no: 'Cancelar',

@@ -162,6 +162,12 @@ export default {
     repeatNext: 'Repite la contraseña nueva.',
     same: 'La contraseña nueva es igual a la actual.',
     notChanged: 'No se ha cambiado la contraseña.',
+    // screens/password.ts: the minimum length, under the new password while it is short.
+    tooShort: (min: number): string => `Usa al menos ${min} caracteres.`,
+    // Under the new password when creating, restoring or changing it.
+    hint: (min: number): string =>
+      `Al menos ${min} caracteres. Mejor una frase de cuatro o más palabras que solo tú sepas: si alguien copia los ` +
+      'archivos de este equipo, esta contraseña es lo único que protege tus 24 palabras.',
   },
   // screens/Welcome.tsx: the optional profile name when creating or restoring (accounts.ts, `set_account_name`).
   profileName: {

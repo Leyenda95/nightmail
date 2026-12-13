@@ -50,6 +50,17 @@ export default {
       'Check that all 24 words are there, in order and without typos.',
     ),
     emptyPassword: parts("The password can't be empty.", null, 'Enter a password.'),
+    weakPassword: parts(
+      'That password is too easy to guess.',
+      null,
+      'Use at least 10 characters that are not a known word or sequence. Better, a phrase of four or more words.',
+    ),
+    declined: parts('Nothing was done.', null, null),
+    neverWithoutTor: parts(
+      'In Maximum privacy, NightMail never connects without Tor.',
+      null,
+      "If Tor doesn't connect on this network, add Tor bridges in Settings.",
+    ),
     insecureFiles: parts(
       "NightMail's files on this device aren't private, so the app won't open them.",
       null,

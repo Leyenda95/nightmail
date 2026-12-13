@@ -42,7 +42,7 @@ test('usableText: the text as is, or nothing if missing or blank', () => {
   assert.equal(usableText(null), null);
 });
 
-test('focusTarget: with mail in view focus goes to the body (B3: Page Down scrolls it), otherwise it stays on the reader', () => {
+test('focusTarget: with mail in view focus goes to the body (Page Down scrolls it), otherwise it stays on the reader', () => {
   assert.equal(focusTarget('papel'), 'cuerpo');
   assert.equal(focusTarget('texto'), 'cuerpo');
   assert.equal(focusTarget('ilegible'), 'lector');
@@ -87,4 +87,23 @@ test('no screen injects HTML on its own (no dangerouslySetInnerHTML nor innerHTM
   const inner = all.filter(([, text]) => /dangerouslySetInnerHTML|\.innerHTML\s*=|\.outerHTML\s*=|insertAdjacentHTML|document\.write|createContextualFragment|\.srcdoc\s*=|createElement\(\s*['"`](?:iframe|frame|object|embed)['"`]/i.test(text)).map(([name]) => name);
   // The only exception: the icon markup, from the files of design/icons bundled with the app.
   assert.deepEqual(inner, ['components/Icon.tsx']);
+});
+
+// The date the sender signed against the arrival. More than 48 h apart, either way, the reader says so.
+test('a signed date far from the arrival is noticed, a near one or none is not', async () => {
+  const { signedFarFromArrival, SIGNED_DATE_GAP_SECS } = await import('../src/format.ts');
+  const arrival = 1_800_000_000;
+  assert.equal(signedFarFromArrival(null, arrival), false, 'SMTP mail, or a sender not checked');
+  assert.equal(signedFarFromArrival(arrival - 60, arrival), false);
+  assert.equal(signedFarFromArrival(arrival - SIGNED_DATE_GAP_SECS, arrival), false, 'exactly 48 h');
+  assert.equal(signedFarFromArrival(arrival - SIGNED_DATE_GAP_SECS - 1, arrival), true, 'held back');
+  assert.equal(signedFarFromArrival(arrival + SIGNED_DATE_GAP_SECS + 1, arrival), true, 'from the future');
+});
+
+// The reader's own marks sit in the header, never inside the sender's paper.
+test('the reader frames the paper and keeps the seal next to the address', () => {
+  const reader = readFileSync(new URL('../src/screens/Reader.tsx', import.meta.url), 'utf8');
+  assert.match(reader, /<p className="nm-papel__cab" aria-hidden="true">/);
+  assert.match(reader, /<SenderMark live=\{live\} domain=\{domain\} \/>\s*<\/dd>/);
+  assert.match(reader, /seal === 'none'\s*\? \{ icon: 'info-circle' as const, text: words\.sealPlain \}/);
 });

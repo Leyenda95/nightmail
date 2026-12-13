@@ -1,14 +1,14 @@
 # Builds the portable kit: a folder (and its zip) that runs NightMail on preprod on a Windows PC without Node or the
 # repository. Only Docker Desktop (for the local proof server) and WebView2 are needed there.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\dev\kit.ps1 -KeyFile <file with BLOCKFROST_PROJECT_ID>
+#   powershell -ExecutionPolicy Bypass -File tools\dev\kit.ps1 -KeyFile <file with NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID>
 #              [-Exe <nightmail-desktop.exe already built>] [-TargetDir <cargo target folder>] [-OutDir <folder>]
 #              [-NoZip]
 #
 # -TargetDir is passed to build.ps1 (a separate folder lets the kit build while the development window is open).
 #
 # Kit layout (the app finds the sidecar next to its executable, SidecarConfig::packaged in supervisor.rs):
-#   NightMail.exe                 the app, built by build.ps1 -ForRelease (debug build with the Blockfrost key)
+#   NightMail.exe                 the app, built by build.ps1 -ForRelease (release build with the app's Blockfrost key)
 #   node\node.exe                 official Node.js, pinned by SHA-256
 #   sidecar\index.mjs             the sidecar and @nightmail/midnight bundled by rolldown (kit-sidecar.rolldown.mjs)
 #   sidecar\node_modules\         the sidecar's production dependencies as installed from the lockfile, plus
@@ -90,14 +90,14 @@ if ($Exe) {
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Fail "$Exe does not exist." }
     $Exe = (Resolve-Path -LiteralPath $Exe).Path
 } else {
-    if (-not $KeyFile) { Fail 'pass -KeyFile (the file with BLOCKFROST_PROJECT_ID) or -Exe.' }
+    if (-not $KeyFile) { Fail 'pass -KeyFile (the file with NIGHTMAIL_APP_BLOCKFROST_PROJECT_ID) or -Exe.' }
     Step 'Building the app (build.ps1 -ForRelease)'
     if (-not $TargetDir) {
         $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Repo 'apps\desktop\src-tauri\target' }
     }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build.ps1') -ForRelease -KeyFile $KeyFile -TargetDir $TargetDir
     if ($LASTEXITCODE -ne 0) { Fail 'build.ps1 failed.' }
-    $Exe = Join-Path $TargetDir 'debug\nightmail-desktop.exe'
+    $Exe = Join-Path $TargetDir 'release\nightmail-desktop.exe'
 }
 
 # 2. Node.js, verified against the pinned SHA-256 (also when it comes from the cache).

@@ -4,6 +4,7 @@ import type { AccountView } from './bindings/AccountView.ts';
 import type { AddressView } from './bindings/AddressView.ts';
 import type { AppStatus } from './bindings/AppStatus.ts';
 import type { BonoInfo } from './bindings/BonoInfo.ts';
+import type { BridgesView } from './bindings/BridgesView.ts';
 import type { DeleteOutcome } from './bindings/DeleteOutcome.ts';
 import type { FlagsInput } from './bindings/FlagsInput.ts';
 import type { LinkInfo } from './bindings/LinkInfo.ts';
@@ -30,6 +31,7 @@ import type { ThreadView } from './bindings/ThreadView.ts';
 import type { TorView } from './bindings/TorView.ts';
 import type { UploadStatus } from './bindings/UploadStatus.ts';
 import type { WalletView } from './bindings/WalletView.ts';
+import { currentLocale } from './i18n/locale.ts';
 
 let opCounter = 0;
 /** Increasing id of a long-running operation (picked by the UI; progress events carry it). */
@@ -44,7 +46,11 @@ export const api = {
   torStatus: () => invoke<TorView>('tor_status'),
   // "Conectar sin Tor esta vez", after its warning: the open profile only, until Tor is ready (`false`: Tor got ready
   // meanwhile, nothing changes). The new state arrives as the `tor` event.
-  connectWithoutTor: () => invoke<boolean>('connect_without_tor'),
+  // The core asks once more with a system dialog outside the window (`native_confirm.rs`), in the UI's language.
+  connectWithoutTor: () => invoke<boolean>('connect_without_tor', { lang: currentLocale() }),
+  // Tor bridges for the whole app (Settings): the saved lines, and saving a pasted text (all or nothing).
+  getTorBridges: () => invoke<BridgesView>('get_tor_bridges'),
+  setTorBridges: (text: string) => invoke<BridgesView>('set_tor_bridges', { text }),
   // "Reintentar ahora" while Tor's last attempt failed: the next one starts now (`false`: Tor is not failed any more,
   // nothing changes). The new state arrives as the `tor` event.
   torRetry: () => invoke<boolean>('tor_retry'),
@@ -71,7 +77,7 @@ export const api = {
   createAlias: (op: number) => invoke<AddressView>('create_alias', { op }),
   provideName: (slot: SlotId, name: string, op: number) => invoke<AddressView>('provide_name', { slot, name, op }),
   // Irreversible local mark (no chain involved): the address stops being listed and its mail is hidden. `addrKey` in hex.
-  abandonAddress: (addrKey: string) => invoke<void>('abandon_address', { addrKey }),
+  abandonAddress: (addrKey: string) => invoke<void>('abandon_address', { addrKey, lang: currentLocale() }),
   listMessages: (query: MessageQuery) => invoke<MessageView[]>('list_messages', { query }),
   getMessage: (id: number) => invoke<MessageDetail>('get_message', { id }),
   setFlags: (id: number, flags: FlagsInput) => invoke<void>('set_flags', { id, flags }),
@@ -122,6 +128,9 @@ export const api = {
   // wipes it 30 seconds later or when the app closes, only if it is still there (`pieces.ts` `secretCopy`). Whether it
   // was copied. Outside Windows the UI copies and wipes it. Any other copy cancels the wipe.
   copySecret: (text: string) => invoke<boolean>('copy_secret', { text }),
+  // Keeping the window out of screenshots (Settings, on by default): the value in force.
+  getCaptureProtection: () => invoke<boolean>('get_capture_protection'),
+  setCaptureProtection: (on: boolean) => invoke<boolean>('set_capture_protection', { on }),
   cancelClipboardWipe: () => invoke<void>('cancel_clipboard_wipe'),
   // Accounts on this device (`accounts.ts`). They answer without a core too (account open in another window).
   // Switching or creating opens that account in this same window, only with the session locked.

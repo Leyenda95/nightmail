@@ -76,10 +76,28 @@ impl SidecarChain {
         P: Serialize + Sync + ?Sized,
         T: DeserializeOwned,
     {
+        if PROVING.contains(&method) {
+            self.check_prover()?;
+        }
         let client = self.client().await?;
         client.call(method, params, timeout).await
     }
+
+    /// Before the sidecar sends witnesses to the local proof server, the listener there must be this
+    /// user's or the system's (`crate::prover_guard`). Refused, it is "proof server unavailable", tried again later
+    /// like any other time the proof server is not there. Only for the app's own sidecar (tests and tools bring theirs).
+    fn check_prover(&self) -> Result<(), RpcError> {
+        let Source::Supervisor(supervisor) = &self.source else { return Ok(()) };
+        crate::prover_guard::check(supervisor.proof_server()).map_err(|_| RpcError::Remote {
+            code: crate::protocol::codes::PROVER_UNAVAILABLE,
+            message: "Proof server not ours".into(),
+            data: None,
+        })
+    }
 }
+
+/// The methods that make the sidecar send witnesses to the local proof server.
+const PROVING: &[&str] = &["contract.proveCall", "stamp.prove", "wallet.faucet", "wallet.buyBono"];
 
 /// To the orchestrator, a sidecar that will not start or is restarting is a closed (transient) channel.
 fn sidecar_error(error: SidecarError) -> RpcError {

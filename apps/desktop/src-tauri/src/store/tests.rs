@@ -430,6 +430,7 @@ fn summary_of(m: &NewMessage) -> MessageSummary {
         sender_problem: None,
         sender_checking: false,
         thread_id: 1,
+        sender_date: None,
     }
 }
 
@@ -2281,6 +2282,9 @@ fn migration_v9_keeps_the_messages_and_leaves_old_unverified_mail_without_a_reas
     assert_eq!(s.schema_version().unwrap(), CURRENT);
     let summary = |id| s.get_message(id).unwrap().unwrap().summary;
     assert!(summary(verified).sender_verified && summary(verified).sender_problem.is_none());
+    // The signed date comes back with the summary; plain mail has none.
+    assert_eq!(summary(verified).sender_date, Some(99));
+    assert_eq!(summary(plain).sender_date, None);
     let old = summary(unverified);
     assert!(old.e2e && !old.sender_verified && old.sender_problem.is_none(), "legacy: no reason kept");
     assert!(!summary(plain).e2e && summary(plain).sender_problem.is_none());

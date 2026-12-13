@@ -78,6 +78,12 @@ pub enum WalletClose {
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How often a locked session looks whether what was still running has finished ([`Session::wind_down`]).
 const WIND_DOWN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+/// The longest a locked session keeps its keys for the work it was letting finish: then it closes as at
+/// exit, and what was left goes to the next opening (it is resumed there, as after closing the app).
+const LOCK_CLOSE_CAP: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+/// The same with a wallet operation (a payment) in flight: longer, since cutting it leaves it for the next opening,
+/// but never open-ended. Then the sidecar closes the wallet, saving its state ([`WalletClose::BySidecar`]).
+const LOCK_WALLET_CAP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// How often [`App::shutdown_released`] looks whether the database was released.
 const RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 /// Maximum wait for sync to release the store when the session closes. It only runs out if the round is inside a
@@ -479,6 +485,20 @@ impl App {
         if held.as_ref().is_some_and(|(id, _)| *id == draft) {
             *held = None;
         }
+    }
+
+    /// Whether the core may copy `text` as the recovery phrase (`copy_secret`): only a valid 24-word
+    /// phrase, and only the one being shown while creating a profile (the draft) or with the session open (the phrase
+    /// shown from Settings). Anything else is not copied: a script in the window cannot use the core to put arbitrary
+    /// text in the clipboard. Non-blocking: a session lock held right now counts as no session.
+    pub fn may_copy_phrase(&self, text: &str) -> bool {
+        if keys::validate_phrase(text).is_err() {
+            return false;
+        }
+        if self.draft().as_ref().is_some_and(|(_, draft)| draft.is_phrase(text)) {
+            return true;
+        }
+        self.session.try_lock().is_ok_and(|session| session.is_some())
     }
 
     fn draft(&self) -> std::sync::MutexGuard<'_, Option<(u32, keys::Draft)>> {
@@ -1654,8 +1674,15 @@ impl Session {
                 return;
             }
             let marks_left = self.marks_at_lock.load(std::sync::atomic::Ordering::SeqCst) > 0;
-            if hurried.is_some() || (usage.active.is_empty() && !self.wallet_busy() && !marks_left) {
+            let wallet_busy = self.wallet_busy();
+            let capped = started.elapsed() >= if wallet_busy { LOCK_WALLET_CAP } else { LOCK_CLOSE_CAP };
+            if hurried.is_some() || capped || (usage.active.is_empty() && !wallet_busy && !marks_left) {
                 usage.closed = true;
+                if capped && hurried.is_none() {
+                    let names = usage.active.join(", ");
+                    log::warn!("[app] locked {} s ago: closing now, the rest waits for the next opening ({names})", started.elapsed().as_secs());
+                    break if wallet_busy { WalletClose::BySidecar } else { WalletClose::Orderly };
+                }
                 break hurried.unwrap_or(WalletClose::Orderly);
             }
         };

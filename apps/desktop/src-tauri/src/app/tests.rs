@@ -1488,6 +1488,30 @@ async fn create_seed_saves_the_seed_even_if_the_session_cannot_open() {
     app.shutdown().await;
 }
 
+/// The core copies only the phrase of this moment: the draft being shown, or any valid phrase with the
+/// session open (Settings shows the profile's own). Never arbitrary text.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_phrase_being_shown_may_be_copied() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    let other = keys::Draft::new().phrase();
+    assert!(!app.may_copy_phrase("hola"), "not a phrase");
+    assert!(!app.may_copy_phrase(&other), "a phrase, but nothing is shown");
+    let draft = app.draft_seed().await.unwrap();
+    assert!(app.may_copy_phrase(&draft.phrase));
+    assert!(app.may_copy_phrase(&draft.phrase.to_uppercase()), "the same words");
+    assert!(!app.may_copy_phrase(&other), "another phrase than the draft");
+    app.create_seed(draft.id, secret("clave")).await.unwrap();
+    assert!(app.may_copy_phrase(&draft.phrase), "created: the session is open");
+    app.lock().await.unwrap();
+    app.wait_closed().await;
+    assert!(!app.may_copy_phrase(&draft.phrase), "locked, and no draft any more");
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(app.may_copy_phrase(&draft.phrase), "with the session open");
+    assert!(!app.may_copy_phrase("https://example.com"), "still only a phrase");
+    app.shutdown().await;
+}
+
 fn pinned_network(dir: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(dir.join(crate::accounts::NETWORK_FILE)).ok()
 }

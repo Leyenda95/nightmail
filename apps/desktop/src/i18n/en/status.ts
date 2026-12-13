@@ -244,9 +244,12 @@ export default {
     stoppedText: 'This profile connects to no server, so that it never does so without Tor.',
     localText: 'On the local test network, the servers are on this computer and do not need Tor.',
     withoutTorTitle: 'This profile is connected without Tor this time.',
-    withoutTorText: 'Servers can see where you connect from. Once Tor connects, this profile goes back to it on its own.',
+    withoutTorText:
+      'The server sees where you connect from and that all the addresses of this profile belong to the same person. ' +
+      'Once Tor connects, this profile goes back to it on its own.',
     withoutTorUntilReopenText:
-      'Servers can see where this profile connects from. The next time NightMail is opened, it will try Tor again.',
+      'The server sees where this profile connects from and that all its addresses belong to the same person. The ' +
+      'next time NightMail is opened, it will try Tor again.',
     backOnTor: 'Tor is connected. This profile uses it again.',
     dismiss: 'Dismiss notice',
     button: 'Connect without Tor this time',
@@ -254,15 +257,16 @@ export default {
     confirm: {
       title: 'Connect without Tor this time?',
       body: [
-        'Until Tor connects, this profile will connect directly to the NightMail and Midnight servers, and they will be ' +
-          'able to see where you connect from.',
+        'Without Tor, the NightMail server will see all the addresses of this profile connect from the same place: it ' +
+          'will know they belong to the same person, and where you connect from. This cannot be undone.',
+        "If Tor doesn't connect on this network, try Tor bridges first (Settings).",
         'It only affects this profile, and only until Tor connects. It then goes back to Tor on its own, although ' +
           'whatever is under way at that moment may finish without Tor.',
       ],
       bodyUntilReopen: [
-        'Until NightMail is closed, this profile will connect directly to the NightMail and Midnight servers, and ' +
-          'they will be able to see where you connect from.',
-        'It only affects this profile. The next time NightMail is opened, it will try Tor again.',
+        'Without Tor, the NightMail server will see all the addresses of this profile connect from the same place: it ' +
+          'will know they belong to the same person, and where you connect from. This cannot be undone.',
+        'It only affects this profile, and until NightMail is closed. The next time it is opened, it will try Tor again.',
       ],
       yes: 'Connect without Tor',
       no: 'Cancel',

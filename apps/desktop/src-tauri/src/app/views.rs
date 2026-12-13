@@ -63,6 +63,12 @@ pub enum CoreError {
     RecoveryPending,
     /// This network has no test token, so there is no faucet.
     NoTestToken,
+    /// A new password too short or too easy to guess (`keys::check_new_password`): nothing was saved.
+    WeakPassword,
+    /// The user answered «no» to the system's own confirmation (`crate::native_confirm`): nothing was done.
+    Declined,
+    /// The open profile is in maximum privacy: it never connects without Tor.
+    NeverWithoutTor,
     Internal,
 }
 
@@ -126,6 +132,7 @@ impl From<KeyError> for CoreError {
             KeyError::Exists => CoreError::SeedExists,
             KeyError::InvalidPhrase => CoreError::InvalidPhrase,
             KeyError::EmptyPassword => CoreError::EmptyPassword,
+            KeyError::WeakPassword => CoreError::WeakPassword,
             KeyError::Permissions => CoreError::InsecureFiles,
             KeyError::Memory => CoreError::OutOfMemory,
             KeyError::Io => CoreError::Storage,
@@ -434,6 +441,11 @@ pub struct MessageView {
     /// Its conversation: the messages with the same one go together (one address of ours, one correspondent).
     #[ts(type = "number")]
     pub thread_id: i64,
+    /// Only on end-to-end mail whose sender checked out: the date the sender signed (Unix seconds, its server's time
+    /// when it was sent). The server that delivers it cannot change it, so a mail held back or sealed again for us
+    /// shows its real age next to `received_at`. `null` on any other mail: its date is only a claim.
+    #[ts(type = "number | null")]
+    pub signed_at: Option<i64>,
 }
 
 impl std::fmt::Debug for MessageView {
@@ -464,6 +476,7 @@ impl From<&MessageSummary> for MessageView {
                 .filter(|_| m.e2e && !m.sender_verified && !m.sender_checking)
                 .map(SenderProblemView::from),
             thread_id: m.thread_id,
+            signed_at: m.sender_date.filter(|_| m.e2e && m.sender_verified),
         }
     }
 }
@@ -688,6 +701,9 @@ pub enum AppEvent {
     /// A server asked for proof of work and solving it has taken over 2 s (`solving`: true), or that solve ended
     /// (false). The UI says the server is very busy and this computer is working before it is let in.
     Pow { solving: bool },
+    /// The core locked the open profile by itself: the computer slept or its clock went back. The UI
+    /// goes to the lock screen, as after «Bloquear».
+    Locked,
 }
 
 #[cfg(test)]
@@ -791,7 +807,18 @@ mod tests {
             sender_problem: None,
             sender_checking: false,
             thread_id: 7,
+            sender_date: None,
         }
+    }
+
+    /// The signed date reaches the UI only when the signature checked out; otherwise it is a mere claim.
+    #[test]
+    fn the_signed_date_is_shown_only_for_a_checked_sender() {
+        let dated = MessageSummary { e2e: true, sender_date: Some(5), ..summary() };
+        assert_eq!(MessageView::from(&MessageSummary { sender_verified: true, ..dated.clone() }).signed_at, Some(5));
+        assert_eq!(MessageView::from(&dated).signed_at, None, "unverified");
+        assert_eq!(MessageView::from(&MessageSummary { sender_checking: true, ..dated.clone() }).signed_at, None);
+        assert_eq!(MessageView::from(&summary()).signed_at, None, "SMTP mail has none");
     }
 
     #[test]

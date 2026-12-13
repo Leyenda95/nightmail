@@ -1,5 +1,5 @@
 // A single listener for the Tauri `nightmail` event (payload `AppEvent`).
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api.ts';
 import type { AppEvent } from './bindings/AppEvent.ts';
@@ -113,6 +113,9 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
       return { ...state, tor: ev.tor };
     case 'pow':
       return { ...state, powSolving: ev.solving };
+    case 'locked':
+      // Handled by `useCoreEvents`'s `onLocked`: nothing to keep here.
+      return state;
   }
 }
 
@@ -129,8 +132,14 @@ export function withTorRead(state: CoreState, tor: TorView): CoreState {
 
 /** The events, and `clearSession` to forget on locking what belonged to that session: the `resume` notice and the
  *  background wallet sync (its task stops with the session, so its end never arrives). */
-export function useCoreEvents(): CoreEvents & { clearSession: () => void } {
+/** `onLocked`: the core locked the profile by itself (the computer slept, or its clock went back: `locked` events),
+ *  and the app goes to the lock screen as after «Bloquear». */
+export function useCoreEvents(onLocked: () => void = () => undefined): CoreEvents & { clearSession: () => void } {
   const [state, setState] = useState<CoreState>(INITIAL);
+  const lockedNow = useRef(onLocked);
+  useEffect(() => {
+    lockedNow.current = onLocked;
+  }, [onLocked]);
   const clearSession = useCallback(() => setState(withoutSession), []);
   const dismissExitAsk = useCallback(() => setState((s) => ({ ...s, exitAsk: null })), []);
   const retryResume = useCallback(async () => {
@@ -144,7 +153,10 @@ export function useCoreEvents(): CoreEvents & { clearSession: () => void } {
     }
   }, []);
   useEffect(() => {
-    const unlisten = listen<AppEvent>('nightmail', (e) => setState((s) => reduce(s, e.payload)));
+    const unlisten = listen<AppEvent>('nightmail', (e) => {
+      if (e.payload.kind === 'locked') lockedNow.current();
+      setState((s) => reduce(s, e.payload));
+    });
     // Tor is only told on change: this mount (startup, or another profile opened) reads where it is now, once the
     // listener is in place so no change falls in between.
     void unlisten

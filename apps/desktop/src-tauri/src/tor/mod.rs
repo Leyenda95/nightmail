@@ -26,6 +26,7 @@
 //!   when all of them fail for want of network for longer than [`NO_INTERNET_AFTER`], the UI says there is no internet
 //!   ([`TorView::no_internet`], [`reach`]). Only what it shows: nothing else changes.
 
+pub mod bridges;
 mod engine;
 mod isolation;
 mod reach;
@@ -333,16 +334,21 @@ pub struct Tor {
     shared: Arc<Shared>,
     endpoint: Option<SocksEndpoint>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Tor's folder (`<app data>/tor`), where the bridges are kept. Unset for a Tor that never starts, and in tests.
+    dir: std::sync::OnceLock<PathBuf>,
 }
 
 impl Tor {
     /// Starts Tor with its state in `dir` (`<app data>/tor`) and the bridge. Must run inside the tokio runtime.
     pub async fn start(dir: PathBuf) -> Arc<Tor> {
+        let folder = dir.clone();
         let opener: Opener = Box::new(move |progress| {
             make_private(&dir)?;
             Ok(Arc::new(ArtiEngine::create(&dir, progress)?) as Arc<dyn Engine>)
         });
-        Self::start_with(opener, Backoff::DEFAULT).await
+        let tor = Self::start_with(opener, Backoff::DEFAULT).await;
+        let _ = tor.dir.set(folder);
+        tor
     }
 
     /// A Tor that never starts, with `error` as the reason (no app data folder, for example): nothing goes out unless
@@ -351,7 +357,12 @@ impl Tor {
     pub fn unavailable(error: &str) -> Arc<Tor> {
         log::error!("[tor] cannot start: {error}");
         let shared = Shared::new(TorState::Unavailable { error: error.to_owned() });
-        Arc::new(Tor { shared: Arc::new(shared), endpoint: None, tasks: Mutex::new(Vec::new()) })
+        Arc::new(Tor {
+            shared: Arc::new(shared),
+            endpoint: None,
+            tasks: Mutex::new(Vec::new()),
+            dir: std::sync::OnceLock::new(),
+        })
     }
 
     async fn start_with(opener: Opener, backoff: Backoff) -> Arc<Tor> {
@@ -381,7 +392,7 @@ impl Tor {
         ];
         log::info!("[tor] starting; bridge on 127.0.0.1:{port}");
         let endpoint = SocksEndpoint { port, password: Arc::new(password) };
-        Arc::new(Tor { shared, endpoint: Some(endpoint), tasks: Mutex::new(tasks) })
+        Arc::new(Tor { shared, endpoint: Some(endpoint), tasks: Mutex::new(tasks), dir: std::sync::OnceLock::new() })
     }
 
     /// Where Tor is now.
@@ -467,6 +478,37 @@ impl Tor {
         // that it failed, so the call is never lost.
         self.shared.retry.notify_waiters();
         true
+    }
+
+    /// The user's bridges, as they are used here (`crate::tor::bridges`). None for a Tor that never starts.
+    pub fn bridges_view(&self) -> bridges::BridgesView {
+        let lines = self.dir.get().map(|dir| bridges::load(dir)).unwrap_or_default();
+        bridges::view(lines, bridges::pt_dir().as_deref())
+    }
+
+    /// Saves the bridge lines of `text` (all or nothing: with a line that is not a bridge, nothing is saved and the
+    /// view says which) and applies them to the running Tor at once. If the running Tor refuses the change, they
+    /// apply the next time the app opens (`next_start`). After a failed attempt, the next one starts now with them.
+    /// `Err` only if the file could not be written (or there is no Tor folder).
+    pub fn set_bridges(&self, text: &str) -> Result<bridges::BridgesView, String> {
+        let lines = bridges::lines_of(text);
+        let rejected = bridges::rejected(&lines);
+        if !rejected.is_empty() {
+            let mut view = bridges::view(lines, bridges::pt_dir().as_deref());
+            view.rejected = rejected;
+            return Ok(view);
+        }
+        let dir = self.dir.get().ok_or_else(|| "no Tor folder".to_owned())?;
+        bridges::save(dir, &lines).map_err(|e| format!("bridges: {e}"))?;
+        let mut view = bridges::view(lines, bridges::pt_dir().as_deref());
+        let engine = self.shared.engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(Err(error)) = engine.map(|engine| engine.reconfigure()) {
+            log::warn!("[tor] the new bridges apply the next time the app opens: {error}");
+            view.next_start = true;
+        }
+        log::info!("[tor] bridges saved: {} line(s), {}", view.lines.len(), if view.active { "in use" } else { "none used" });
+        self.retry_now();
+        Ok(view)
     }
 
     /// Whether `profile` goes without Tor by the user's choice now (only until Tor is ready).

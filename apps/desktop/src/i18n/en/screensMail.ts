@@ -116,6 +116,12 @@ export default {
     noSubject: '(no subject)',
     from: 'From',
     to: 'To',
+    /** The date the sender signed, on end-to-end mail. */
+    written: 'Written',
+    /** Signed date and arrival more than 48 h apart. */
+    writtenLongBefore: (written: string, received: string): string =>
+      `This mail was written on ${written} and arrived on ${received}. It may be an old mail someone held back or ` +
+      'sent again: keep that in mind before acting on what it says.',
     received: 'Received',
     backToInbox: 'Back to Inbox',
     backToArchive: 'Back to Archive',
@@ -145,6 +151,10 @@ export default {
     replyExternal: 'You can only reply to NightMail addresses.',
     replyUnknown: "You can't reply because the sender's address is unknown.",
     replyForged: "You can't reply because this message is not authentic.",
+    /** SMTP mail from outside NightMail: next to the sender, always. */
+    sealPlain: 'Arrived unencrypted from outside NightMail: the server could read it.',
+    /** The app's strip above the sender's HTML. */
+    paperLabel: "Sender's content",
     sealVerified: 'End-to-end encrypted · sender verified',
     sealUnverifiedTitle: 'It was not possible to check who sent this message.',
     sealUnverified: 'Its address is not in the registry.',

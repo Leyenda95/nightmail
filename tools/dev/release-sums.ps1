@@ -1,10 +1,14 @@
 # Writes SHA256SUMS.txt for the files published with a GitHub release (the exe and, if it is there, the kit zip), so
-# whoever downloads them can check them (README, «Check a download»). Upload SHA256SUMS.txt with the other files.
+# whoever downloads them can check them (README, «Check a download»). Then sign it offline (release-sign.sh sign) and
+# upload SHA256SUMS.txt and SHA256SUMS.txt.sig with the other files.
+#
+# Every .exe in the folder is first checked with check-release-exe.ps1: one that names the account or
+# the folders of the computer that built it stops here, before anything is hashed.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\dev\release-sums.ps1 [-Dir <release folder>]
 #
 # -Dir defaults to ..\nightmail-release\v<version>-alpha next to this checkout (version from tauri.conf.json).
-# Hashes every file directly in the folder except SHA256SUMS.txt itself and *.log, in sha256sum -c format
+# Hashes every file directly in the folder except SHA256SUMS.txt, its signature and *.log, in sha256sum -c format
 # (lowercase hash, two spaces, file name), sorted by name. Prints the result.
 param(
     [string]$Dir = ''
@@ -20,9 +24,13 @@ if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { Write-Host "ERROR:
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
 
 $files = @(Get-ChildItem -LiteralPath $Dir -File |
-    Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Extension -ne '.log' } |
+    Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' -and $_.Extension -ne '.log' } |
     Sort-Object { $_.Name } -Culture ([Globalization.CultureInfo]::InvariantCulture))
 if ($files.Count -eq 0) { Write-Host "ERROR: no files to hash in $Dir"; exit 1 }
+foreach ($exe in @($files | Where-Object { $_.Extension -eq '.exe' })) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check-release-exe.ps1') -Exe $exe.FullName
+    if ($LASTEXITCODE -ne 0) { Write-Host 'ERROR: not hashed.'; exit 1 }
+}
 
 $sums = $files | ForEach-Object {
     "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"

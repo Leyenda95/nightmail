@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-tor-bridges"
+description = "Enables the set_tor_bridges command without any pre-configured scope."
+commands.allow = ["set_tor_bridges"]
+
+[[permission]]
+identifier = "deny-set-tor-bridges"
+description = "Denies the set_tor_bridges command without any pre-configured scope."
+commands.deny = ["set_tor_bridges"]
