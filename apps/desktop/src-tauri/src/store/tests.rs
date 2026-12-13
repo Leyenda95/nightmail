@@ -2524,3 +2524,28 @@ fn spent_numbers_only_go_up_and_old_days_go() {
     assert_eq!(s.stamp_next(0, 1, 20_001).unwrap(), 1);
     assert!(s.stamp_spent(0, 1, 20_002, u32::MAX).is_err());
 }
+
+// ---------- the bulletin of news ----------
+
+#[test]
+fn a_mailboxs_tag_key_is_kept_and_its_settled_minute_only_moves_forward() {
+    let (_d, s) = fresh();
+    s.insert_address(&address(1)).unwrap();
+    assert_eq!(s.bulletin_key(&[1; 32]).unwrap(), None);
+    assert!(s.set_bulletin_key(&[7; 32], &[2; 8], &[3; 32]).is_err(), "not one of our addresses");
+    s.set_bulletin_key(&[1; 32], &[2; 8], &[3; 32]).unwrap();
+    let kept = BulletinKey { id: [2; 8], key: [3; 32], checked: None };
+    assert_eq!(s.bulletin_key(&[1; 32]).unwrap(), Some(kept));
+    s.set_bulletin_checked(&[1; 32], &[2; 8], 100).unwrap();
+    s.set_bulletin_checked(&[1; 32], &[2; 8], 90).unwrap();
+    assert_eq!(s.bulletin_key(&[1; 32]).unwrap().unwrap().checked, Some(100), "never back");
+    // A minute told by the bulletin of another secret is not this key's.
+    s.set_bulletin_checked(&[1; 32], &[9; 8], 500).unwrap();
+    assert_eq!(s.bulletin_key(&[1; 32]).unwrap().unwrap().checked, Some(100));
+    // The same key again changes nothing; another one starts afresh.
+    s.set_bulletin_key(&[1; 32], &[2; 8], &[3; 32]).unwrap();
+    assert_eq!(s.bulletin_key(&[1; 32]).unwrap().unwrap().checked, Some(100));
+    s.set_bulletin_key(&[1; 32], &[4; 8], &[5; 32]).unwrap();
+    assert_eq!(s.bulletin_key(&[1; 32]).unwrap(), Some(BulletinKey { id: [4; 8], key: [5; 32], checked: None }));
+    assert!(!format!("{kept:?}").contains('3'), "the key stays out of the logs");
+}

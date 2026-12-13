@@ -465,6 +465,17 @@ CREATE TABLE send_stamps (
 ) STRICT;
 ";
 
+/// v15: the bulletin of news (`mail::bulletin`). Per mailbox, the tag key its server gave it, the id
+/// of the server secret that key comes from and the minute up to which its news are settled.
+const MIGRATION_V15: &str = "
+CREATE TABLE bulletin_keys (
+  addr_key BLOB PRIMARY KEY REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  key_id BLOB NOT NULL CHECK(length(key_id) = 8),
+  key BLOB NOT NULL CHECK(length(key) = 32),
+  checked INTEGER CHECK(checked IS NULL OR checked >= 0)
+) STRICT;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -480,6 +491,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V12,
     MIGRATION_V13,
     MIGRATION_V14,
+    MIGRATION_V15,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

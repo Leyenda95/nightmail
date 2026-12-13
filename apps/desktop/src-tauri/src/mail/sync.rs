@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::bulletin::TagKey;
 use super::client::{
     ListedMessage, MAX_CURSOR, MAX_DELETES, MAX_READ_MARKS, MailError, MailboxClient, MessagePage, Session,
     is_message_id, local_now,
@@ -177,6 +178,12 @@ pub struct Fetched {
     pub report: SyncReport,
     pub verdicts: usize,
     pub sent_restored: usize,
+    /// The round listed the mailbox from its cursor to the end and has every message up to there (stored or skipped
+    /// for good): whatever the server held when the round started is here. What the bulletin of news counts as
+    /// collected ([`super::bulletin::Watch::settled`]).
+    pub settled: bool,
+    /// The round left work that only another round does: it was not `settled`, or the session's relist is not done.
+    pub unfinished: bool,
 }
 
 impl Fetched {
@@ -243,6 +250,27 @@ struct Round<'a> {
     verdicts: AtomicUsize,
     /// Sent mail back in «Sent» from its copy in this round ([`Fetched::sent_restored`]).
     sent_restored: AtomicUsize,
+    /// Addresses whose round was `settled` ([`Fetched::settled`]), and those that also left nothing to do.
+    settled: AtomicUsize,
+    finished: AtomicUsize,
+}
+
+/// How far a round of one address got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reached {
+    /// The pass from the stored cursor reached the end of the list with no gaps.
+    settled: bool,
+    /// The session's relist is done.
+    relisted: bool,
+}
+
+/// How a walk over the list ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Walked {
+    /// It reached the end of the list.
+    end: bool,
+    /// Every message on the way finished.
+    clean: bool,
 }
 
 /// One address in one round.
@@ -289,6 +317,9 @@ pub struct MailSync {
     attempts: Mutex<HashMap<([u8; 32], String), Instant>>,
     /// Addresses whose end-to-end mail waiting for a sender lookup got its tries back in this session.
     rearmed: Mutex<HashSet<[u8; 32]>>,
+    /// The tag key each address's listing last carried ([`super::bulletin`]), so the store is written only when it
+    /// changes.
+    tag_keys: Mutex<HashMap<[u8; 32], TagKey>>,
     /// Held shared by every round and read-marks push; [`MailSync::stop`] takes it alone, so it returns once none of
     /// them uses the store.
     rounds: tokio::sync::RwLock<()>,
@@ -603,6 +634,7 @@ impl MailSync {
             caught_up: Mutex::default(),
             attempts: Mutex::default(),
             rearmed: Mutex::default(),
+            tag_keys: Mutex::default(),
             rounds: tokio::sync::RwLock::new(()),
             mailboxes: Mutex::default(),
             progress: Mutex::default(),
@@ -843,6 +875,8 @@ impl MailSync {
             registry_down: AtomicBool::new(false),
             verdicts: AtomicUsize::new(0),
             sent_restored: AtomicUsize::new(0),
+            settled: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
         };
         let mut report = SyncReport::default();
         for target in targets {
@@ -853,7 +887,45 @@ impl MailSync {
         }
         let (verdicts, sent_restored) =
             (round.verdicts.load(Ordering::SeqCst), round.sent_restored.load(Ordering::SeqCst));
-        Some(Fetched { report, verdicts, sent_restored })
+        let settled = round.settled.load(Ordering::SeqCst) == targets.len();
+        let unfinished = round.finished.load(Ordering::SeqCst) != targets.len();
+        Some(Fetched { report, verdicts, sent_restored, settled, unfinished })
+    }
+
+    /// Downloads the server's bulletin of news ([`MailboxClient::bulletin`]).
+    pub async fn bulletin(&self, full: bool) -> Result<Option<super::bulletin::Bulletin>, MailError> {
+        self.client.bulletin(full).await
+    }
+
+    /// The sender lookups of `target`'s end-to-end mail that are due ([`MailSync::retry_senders`]), without asking
+    /// the mailbox server anything: for an address that waits for the bulletin of news, whose rounds only come when
+    /// it has mail. `None` if a round of the address is running (it does them itself).
+    pub async fn settle_senders(
+        &self,
+        target: &SyncTarget,
+        senders: &dyn SenderDirectory,
+        generation: u64,
+    ) -> Option<Fetched> {
+        let _rounds = self.rounds.try_read().ok()?;
+        let _held = self.mailbox(target.addr_key).try_lock_owned().ok()?;
+        let round = Round {
+            generation,
+            deadline: Instant::now() + self.config.round_timeout,
+            senders,
+            registry_down: AtomicBool::new(false),
+            verdicts: AtomicUsize::new(0),
+            sent_restored: AtomicUsize::new(0),
+            settled: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+        };
+        let mut report = SyncReport::default();
+        if !self.halted(&round) {
+            // A failure here (the store, a stop) is the next try's to find.
+            let _ = self.retry_senders(target, &round, &mut report).await;
+        }
+        let (verdicts, sent_restored) =
+            (round.verdicts.load(Ordering::SeqCst), round.sent_restored.load(Ordering::SeqCst));
+        Some(Fetched { report, verdicts, sent_restored, settled: false, unfinished: false })
     }
 
     fn halted(&self, round: &Round<'_>) -> bool {
@@ -892,8 +964,10 @@ impl MailSync {
             return;
         }
         match self.sync_address(target, round, report).await {
-            Ok(()) => {
+            Ok(reached) => {
                 lock(&self.backoff).remove(&target.addr_key);
+                round.settled.fetch_add(usize::from(reached.settled), Ordering::SeqCst);
+                round.finished.fetch_add(usize::from(reached.settled && reached.relisted), Ordering::SeqCst);
             }
             Err(Halt::Pause) => {}
             Err(Halt::Error(error)) => {
@@ -921,7 +995,12 @@ impl MailSync {
         backoffs.insert(addr_key, Backoff { failures, not_before });
     }
 
-    async fn sync_address(&self, target: &SyncTarget, round: &Round<'_>, report: &mut SyncReport) -> Result<(), Halt> {
+    async fn sync_address(
+        &self,
+        target: &SyncTarget,
+        round: &Round<'_>,
+        report: &mut SyncReport,
+    ) -> Result<Reached, Halt> {
         self.retry_senders(target, round, report).await?;
         let opening = self.client.open_session(&target.addr_key, &target.keys.auth_seed);
         let session = self.interruptible(round, opening).await?;
@@ -929,28 +1008,44 @@ impl MailSync {
         let mut pass =
             Pass { target, session, budget: self.config.round_budget, round, report, fresh, tried: HashMap::new() };
         let stored = self.load_cursor(target.addr_key).await?;
-        let reached_end = self.walk(&mut pass, stored, false).await?;
+        let walked = self.walk(&mut pass, stored, false).await?;
         pass.fresh = false;
         let relist = *lock(&self.relists).entry(target.addr_key).or_insert(Relist::Pending(0));
         if let Relist::Pending(from) = relist {
             self.walk(&mut pass, from, true).await?;
         }
-        if reached_end {
+        if walked.end {
             lock(&self.caught_up).insert(target.addr_key);
         }
+        let relisted = lock(&self.relists).get(&target.addr_key) == Some(&Relist::Done);
+        Ok(Reached { settled: walked.end && walked.clean, relisted })
+    }
+
+    /// Keeps the tag key a listing of `addr_key` carried, if it is not the one already kept. One that is not a key
+    /// is ignored.
+    async fn keep_tag_key(&self, addr_key: [u8; 32], carried: &TagKey) -> Result<(), Halt> {
+        if lock(&self.tag_keys).get(&addr_key) == Some(carried) {
+            return Ok(());
+        }
+        let Some((id, key)) = carried.decode() else { return Ok(()) };
+        self.store.with(move |store| store.set_bulletin_key(&addr_key, &id, &key)).await?;
+        lock(&self.tag_keys).insert(addr_key, carried.clone());
         Ok(())
     }
 
-    /// Walks the pages from `since`; `true` if it reached the end of the list. The stored cursor (and relist progress)
-    /// only advance while the pass has no gaps.
-    async fn walk(&self, pass: &mut Pass<'_>, mut since: u64, relisting: bool) -> Result<bool, Halt> {
+    /// Walks the pages from `since`; says whether it reached the end of the list and whether it left no gaps. The
+    /// stored cursor (and relist progress) only advance while the pass has no gaps.
+    async fn walk(&self, pass: &mut Pass<'_>, mut since: u64, relisting: bool) -> Result<Walked, Halt> {
         let mut clean = true;
         for _ in 0..self.config.max_pages {
             let page = self.interruptible(pass.round, self.client.list(&mut pass.session, since)).await?;
             self.progressed(pass.addr_key());
+            if let Some(carried) = &page.bulletin {
+                self.keep_tag_key(pass.addr_key(), carried).await?;
+            }
             if page.messages.is_empty() {
                 self.finish_listing(pass.addr_key(), since, relisting && clean).await?;
-                return Ok(true);
+                return Ok(Walked { end: true, clean });
             }
             let (done, result) = self.sync_page(pass, &page, relisting).await;
             if clean {
@@ -960,7 +1055,7 @@ impl MailSync {
             result?;
             since = page.next;
         }
-        Ok(false)
+        Ok(Walked { end: false, clean })
     }
 
     async fn advance(&self, addr_key: [u8; 32], reached: u64, relisting: bool) -> Result<(), Halt> {

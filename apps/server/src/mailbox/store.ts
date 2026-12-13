@@ -65,7 +65,12 @@ export type Delivery = { addrKey: Uint8Array; envelope: Uint8Array };
 export type MessageSummary = { id: string; size: number; receivedAt: number; read?: boolean };
 export type MessagePage = { messages: MessageSummary[]; /** Cursor for the next request. */ next: number };
 
-export type MailboxStoreOptions = { quotaBytes?: number; randomId?: () => Uint8Array };
+export type MailboxStoreOptions = {
+  quotaBytes?: number;
+  randomId?: () => Uint8Array;
+  /** Told of each envelope once it is stored for good, with its `received_at` (the bulletin of news: bulletin.ts). */
+  onDelivered?: (addrKey: Uint8Array, receivedAt: number) => void;
+};
 
 function requireAddrKey(addrKey: Uint8Array): Uint8Array {
   if (!(addrKey instanceof Uint8Array) || addrKey.length !== ADDR_KEY_BYTES) throw new RangeError('addrKey: expected 32 bytes');
@@ -80,11 +85,13 @@ export class MailboxStore {
   private readonly db: Database;
   private readonly quotaBytes: number;
   private readonly randomId: () => Uint8Array;
+  private readonly onDelivered: MailboxStoreOptions['onDelivered'];
 
   constructor(db: Database, options: MailboxStoreOptions = {}) {
     this.db = db;
     this.quotaBytes = options.quotaBytes ?? DEFAULT_MAILBOX_QUOTA_BYTES;
     this.randomId = options.randomId ?? (() => randomBytes(ID_BYTES));
+    this.onDelivered = options.onDelivered;
     db.exec(SCHEMA);
     const columns = db.prepare("SELECT name FROM pragma_table_info('message')").all() as { name: string }[];
     if (!columns.some((column) => column.name === 'is_read')) db.exec(ADD_IS_READ);
@@ -111,13 +118,20 @@ export class MailboxStore {
    * can seal lazily instead of holding every envelope in memory at once.
    * Throws QuotaExceeded if any does not fit. `alsoInTransaction` runs in the same transaction once they are in
    * (a delivery's stamp nullifier, deliver.ts): if it throws, nothing is stored and the error goes to the caller.
+   * `nowSeconds` must be the time of this call, not of when the envelope started to arrive: the bulletin of news
+   * (bulletin.ts) counts on no envelope ever being stored under a minute that is already over.
    */
   deliver(deliveries: Iterable<Delivery>, nowSeconds: number, alsoInTransaction?: () => void): void {
     const receivedAt = nowSeconds - (nowSeconds % RECEIVED_AT_GRANULARITY_SECONDS);
+    const stored: Uint8Array[] = [];
     inTransaction(this.db, () => {
-      for (const delivery of deliveries) this.insert(delivery, receivedAt);
+      for (const delivery of deliveries) {
+        this.insert(delivery, receivedAt);
+        stored.push(delivery.addrKey);
+      }
       alsoInTransaction?.();
     });
+    if (this.onDelivered) for (const addrKey of stored) this.onDelivered(addrKey, receivedAt);
   }
 
   private insert({ addrKey, envelope }: Delivery, receivedAt: number): void {

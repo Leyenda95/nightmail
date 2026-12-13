@@ -14,7 +14,7 @@
 //!   tried again at the next gap, while the others of the round go on meanwhile.
 //! - **At an opening or unlock** ([`OPENING_WINDOW`]): a new loop meets all its
 //!   addresses for the first time, and each one's first fetch is at its own random moment in
-//!   `[opening_min, opening_max]` (1 s to 1 min), drawn independently of the others: no shared order, and a moment
+//!   `[opening_min, opening_max]` (1 s to 3 min), drawn independently of the others: no shared order, and a moment
 //!   that comes after the last fetch ended does not wait for its gap. Still one at a time unless one is stuck, as
 //!   above: a moment that falls while another fetch runs waits for it to end (or to be stuck) and then for the usual
 //!   gap after it, so two mailboxes never go back to back. Then each goes on with its own period. The opening is the
@@ -25,6 +25,20 @@
 //!   one. Then each goes on with its own period. An address that appears later (created, restored) joins one the
 //!   same way, so its first fetch is within some 10 s. A round never delays anything: an address whose own moment
 //!   comes before its turn is fetched then and leaves the round.
+//!
+//! - **With the server's bulletin of news** ([`super::bulletin`]): polling every address shows the
+//!   server when each one's owner is connected, and addresses that come and go together are one person's. So the loop
+//!   downloads the bulletin instead ([`Mailboxes::news`]): first thing, then after random waits with no memory
+//!   (exponential around `bulletin_mean`, a minute, within `[bulletin_min, bulletin_max]`), and now and then the full
+//!   one again (around `full_mean`, half an hour), so that a full download does not mark an opening. An address that
+//!   follows the bulletin is not polled at all: it is fetched only when the bulletin says it has mail, at a moment of
+//!   its own, drawn independently of every other address in `[collect_min, collect_max]` after the bulletin (what was
+//!   already waiting when the loop started: `[backlog_min, backlog_max]`), with no gap and no turn to wait for (up to
+//!   `max_in_flight` at once). The same when it needs a turn for its own reasons (read marks due, a fetch left
+//!   unfinished). A refresh asks for the bulletin at once and brings those collections forward; it fetches no
+//!   address without news. Addresses that do not follow it (no tag key yet: never fetched from a server with a
+//!   bulletin) are polled as above; all of them are while the server has no bulletin (an older one) or after
+//!   `bulletin_failures` failed downloads in a row. Nothing is fetched until the first download has answered.
 //!
 //! Each address keeps its own Tor circuit ([`crate::transport::Isolation`], one path per mailbox): what is spread here
 //! is the time; the paths were already apart.
@@ -53,7 +67,9 @@ const BUSY_RETRY: Duration = Duration::from_secs(1);
 pub const MAX_IN_FLIGHT: usize = 3;
 /// At an opening or an unlock, each address's first fetch is at its own random moment
 /// in this window (from, to) after the loop met it, drawn independently of the others.
-pub const OPENING_WINDOW: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+/// 3 minutes, not 1, so that the first fetches of a profile's addresses are further apart
+/// when they have to be polled (a server without the bulletin of news).
+pub const OPENING_WINDOW: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(180));
 
 /// Polling timings (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,11 +89,30 @@ pub struct ScheduleConfig {
     pub stuck_after: Duration,
     /// Fetches at once, at most.
     pub max_in_flight: usize,
+    /// The bulletin of news is downloaded again after a wait drawn with no memory around `bulletin_mean`, never
+    /// shorter than `bulletin_min` nor longer than `bulletin_max`.
+    pub bulletin_mean: Duration,
+    pub bulletin_min: Duration,
+    pub bulletin_max: Duration,
+    /// The full bulletin is downloaded again after a wait drawn the same way around `full_mean` (a quarter to four
+    /// times it).
+    pub full_mean: Duration,
+    /// After a download that failed, the next one is in `[bulletin_retry_min, bulletin_retry_max]`.
+    pub bulletin_retry_min: Duration,
+    pub bulletin_retry_max: Duration,
+    /// This many failed downloads in a row: the addresses are polled until one works again.
+    pub bulletin_failures: u32,
+    /// An address with news is fetched `[collect_min, collect_max]` after the bulletin that told.
+    pub collect_min: Duration,
+    pub collect_max: Duration,
+    /// The same for the news found by a loop's first bulletin (what arrived while the app was closed or locked).
+    pub backlog_min: Duration,
+    pub backlog_max: Duration,
 }
 
 impl ScheduleConfig {
     /// Each address every 10 to 30 s; at an opening or
-    /// unlock each one first within 1 s to 1 min; a round starts within 10 s; 0 to 10 s between two fetches. One stuck for 30 s no longer holds the next one; 3 at once at most.
+    /// unlock each one first within 1 s to 3 min; a round starts within 10 s; 0 to 10 s between two fetches. One stuck for 30 s no longer holds the next one; 3 at once at most.
     pub const DEFAULT: Self = Self {
         period_min: Duration::from_secs(10),
         period_max: Duration::from_secs(30),
@@ -88,6 +123,17 @@ impl ScheduleConfig {
         gap_max: Duration::from_secs(10),
         stuck_after: STUCK_AFTER,
         max_in_flight: MAX_IN_FLIGHT,
+        bulletin_mean: Duration::from_secs(60),
+        bulletin_min: Duration::from_secs(5),
+        bulletin_max: Duration::from_secs(180),
+        full_mean: Duration::from_secs(30 * 60),
+        bulletin_retry_min: Duration::from_secs(15),
+        bulletin_retry_max: Duration::from_secs(90),
+        bulletin_failures: 5,
+        collect_min: Duration::from_secs(2),
+        collect_max: Duration::from_secs(40),
+        backlog_min: Duration::from_secs(5),
+        backlog_max: Duration::from_secs(5 * 60),
     };
 }
 
@@ -99,6 +145,50 @@ impl Default for ScheduleConfig {
 
 /// A random duration in `[min, max]`.
 pub(crate) type Draw = fn(Duration, Duration) -> Duration;
+
+/// A random wait with no memory around `mean` (exponential), within `[min, max]`.
+pub(crate) type Spread = fn(Duration, Duration, Duration) -> Duration;
+
+/// [`Spread`] with the system's randomness. Waits with no memory make the downloads of many apps look like one
+/// stream: when one comes says nothing about when that app's last one was.
+pub(crate) fn random_spread(mean: Duration, min: Duration, max: Duration) -> Duration {
+    // Uniform in (0, 1]: 53 random bits.
+    let uniform = ((random_below(1 << 53) + 1) as f64) / ((1u64 << 53) as f64);
+    let wait = mean.as_secs_f64() * -uniform.ln();
+    Duration::try_from_secs_f64(wait).unwrap_or(max).clamp(min, max.max(min))
+}
+
+/// What one address has in the bulletin of news ([`News::Read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// Nothing: it is not fetched.
+    Quiet,
+    /// Mail to collect, not before `ready_in` from now ([`super::bulletin::Look::News`]).
+    News { ready_in: Duration },
+    /// No news, but it needs a turn for its own reasons (read marks due, a fetch left unfinished).
+    Turn,
+}
+
+/// The answer to a download of the bulletin of news ([`Mailboxes::news`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum News {
+    /// The server has no bulletin: every address is polled.
+    Unsupported,
+    /// It could not be downloaded now: tried again soon.
+    Failed,
+    /// Downloaded. Each address that follows it and what it has; the addresses left out are polled.
+    Read(HashMap<[u8; 32], Notice>),
+}
+
+/// What the loop knows of the server's bulletin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulletinState {
+    /// The first download has not answered yet: nothing is fetched.
+    Unknown,
+    /// There is none (or it keeps failing): every address is polled.
+    Off,
+    On,
+}
 
 /// When each address is due next.
 pub struct Schedule {
@@ -130,6 +220,22 @@ pub struct Schedule {
     /// The addresses whose first fetch of the opening is still to come: their moment does not wait for the gap after
     /// another's fetch ([`OPENING_WINDOW`]).
     opening: HashSet<[u8; 32]>,
+    spread: Spread,
+    bulletin: BulletinState,
+    /// The addresses that follow the bulletin: not polled, fetched only on a notice.
+    following: HashSet<[u8; 32]>,
+    /// Of those, the ones with a fetch to come (its moment in `due`): independent of every other fetch.
+    collecting: HashSet<[u8; 32]>,
+    /// When the bulletin is downloaded next; `None` while a download is in progress.
+    bulletin_at: Option<Instant>,
+    /// From when on the next download is the full one.
+    full_at: Instant,
+    /// Whether the download in progress is the full one.
+    asked_full: bool,
+    /// Downloads failed in a row.
+    failures: u32,
+    /// No bulletin read yet in this loop: the news of the first one are backlog.
+    first_read: bool,
 }
 
 /// Fisher-Yates, with the system's randomness.
@@ -156,6 +262,119 @@ impl Schedule {
             retry_at: HashMap::new(),
             met: false,
             opening: HashSet::new(),
+            spread: random_spread,
+            bulletin: BulletinState::Unknown,
+            following: HashSet::new(),
+            collecting: HashSet::new(),
+            bulletin_at: Some(now),
+            full_at: now,
+            asked_full: false,
+            failures: 0,
+            first_read: true,
+        }
+    }
+
+    /// When the bulletin of news is to be downloaded next, and whether the full one; `None` while a download is in
+    /// progress, or without addresses.
+    pub fn bulletin_due(&self) -> Option<(Instant, bool)> {
+        // Without addresses there is nothing to look for in it.
+        if self.due.is_empty() {
+            return None;
+        }
+        self.bulletin_at.map(|at| (at, self.bulletin != BulletinState::On || at >= self.full_at))
+    }
+
+    /// A download of the bulletin starts (`full`: the full one).
+    pub fn asking(&mut self, full: bool) {
+        self.bulletin_at = None;
+        self.asked_full = full;
+    }
+
+    /// Back to polling `key`, from a moment of its own in the opening's window.
+    fn poll_again(&mut self, key: [u8; 32], now: Instant) {
+        self.collecting.remove(&key);
+        if let Some(due) = self.due.get_mut(&key) {
+            *due = Some(now + (self.draw)(self.config.opening_min, self.config.opening_max));
+            self.opening.insert(key);
+        }
+    }
+
+    /// No bulletin to follow: every address is polled.
+    fn bulletin_off(&mut self, now: Instant) {
+        self.bulletin = BulletinState::Off;
+        for key in std::mem::take(&mut self.following) {
+            self.poll_again(key, now);
+        }
+        self.collecting.clear();
+    }
+
+    /// The download in progress answered `news` (at `now`).
+    pub fn told(&mut self, news: News, now: Instant) {
+        let config = self.config;
+        let notices = match news {
+            News::Unsupported => {
+                self.failures = 0;
+                self.bulletin_off(now);
+                // Asked again much later, in case the server gets one meanwhile.
+                self.bulletin_at = Some(now + (self.spread)(config.full_mean, config.full_mean / 4, config.full_mean * 4));
+                return;
+            }
+            News::Failed => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures >= config.bulletin_failures && self.bulletin != BulletinState::Off {
+                    self.bulletin_off(now);
+                }
+                self.bulletin_at = Some(now + (self.draw)(config.bulletin_retry_min, config.bulletin_retry_max));
+                return;
+            }
+            News::Read(notices) => notices,
+        };
+        self.failures = 0;
+        self.bulletin = BulletinState::On;
+        self.bulletin_at = Some(now + (self.spread)(config.bulletin_mean, config.bulletin_min, config.bulletin_max));
+        if self.asked_full {
+            self.full_at = now + (self.spread)(config.full_mean, config.full_mean / 4, config.full_mean * 4);
+        }
+        let (min, max) = if std::mem::take(&mut self.first_read) {
+            (config.backlog_min, config.backlog_max)
+        } else {
+            (config.collect_min, config.collect_max)
+        };
+        let keys: Vec<[u8; 32]> = self.due.keys().copied().collect();
+        for key in keys {
+            let Some(notice) = notices.get(&key) else {
+                if self.following.remove(&key) {
+                    self.poll_again(key, now);
+                }
+                continue;
+            };
+            let joined = self.following.insert(key);
+            if joined {
+                // Its turn in a round and its opening moment were polling's.
+                self.round.retain(|k| *k != key);
+                self.opening.remove(&key);
+            }
+            if self.in_flight.contains_key(&key) {
+                continue;
+            }
+            let wait = match notice {
+                Notice::Quiet => None,
+                Notice::News { ready_in } => Some((self.draw)(min, max).max(*ready_in)),
+                Notice::Turn => Some((self.draw)(config.gap_min, config.gap_max)),
+            };
+            match wait {
+                Some(wait) if !self.collecting.contains(&key) => {
+                    self.due.insert(key, Some(now + wait));
+                    self.collecting.insert(key);
+                }
+                Some(_) => {}
+                None if joined || !self.collecting.contains(&key) => {
+                    self.due.insert(key, None);
+                    self.collecting.remove(&key);
+                }
+                // A collection already drawn stays: the fetch it waits for has not run.
+                None => {}
+            }
         }
     }
 
@@ -190,6 +409,13 @@ impl Schedule {
         self
     }
 
+    /// Tests: the waits with no memory are `spread`'s instead of random.
+    #[cfg(test)]
+    pub(crate) fn with_spread(mut self, spread: Spread) -> Self {
+        self.spread = spread;
+        self
+    }
+
     /// Follows exactly `addresses`: the first time (the opening or the unlock), each one gets its own random moment
     /// in `[opening_min, opening_max]`, drawn independently; later, new ones join the round; one that is gone is
     /// forgotten.
@@ -199,6 +425,8 @@ impl Schedule {
         self.places.retain(|key, _| addresses.contains(key));
         self.retry_at.retain(|key, _| addresses.contains(key));
         self.opening.retain(|key| addresses.contains(key));
+        self.following.retain(|key| addresses.contains(key));
+        self.collecting.retain(|key| addresses.contains(key));
         let new: Vec<[u8; 32]> = addresses.iter().filter(|key| !self.due.contains_key(*key)).copied().collect();
         if !self.met && !new.is_empty() {
             self.met = true;
@@ -215,20 +443,35 @@ impl Schedule {
         self.join_round(new, now);
     }
 
-    /// The user asked to refresh: a round of all the addresses (those already in one keep their place).
+    /// The user asked to refresh: a round of all the polled addresses (those already in one keep their place). With
+    /// the bulletin, it is downloaded now (unless a download is in progress) and the collections already drawn come
+    /// forward into the usual window; an address without news is not fetched.
     pub fn refresh(&mut self, now: Instant) {
-        let all: Vec<[u8; 32]> = self.due.keys().copied().collect();
-        self.join_round(all, now);
+        let polled: Vec<[u8; 32]> = self.due.keys().filter(|key| !self.following.contains(*key)).copied().collect();
+        self.join_round(polled, now);
+        if self.bulletin != BulletinState::On {
+            return;
+        }
+        if self.bulletin_at.is_some() {
+            self.bulletin_at = Some(now);
+        }
+        for key in &self.collecting {
+            let soon = now + (self.draw)(self.config.collect_min, self.config.collect_max);
+            if let Some(Some(due)) = self.due.get_mut(key) {
+                *due = (*due).min(soon);
+            }
+        }
     }
 
     /// The next fetch and when it may start: the round's next address (the first at the round's start, the others
     /// after the gap), or an address whose own moment (never before the gap, except an opening's first fetch whose
     /// moment came after the last fetch ended) comes sooner. While fetches are in progress, never before all of them
     /// have gone `stuck_after` without progress, and never one of their addresses. An address found busy waits for its
-    /// retry, and the round's next ones go before it meanwhile. `None` without addresses, or with `max_in_flight`
-    /// fetches in progress.
+    /// retry, and the round's next ones go before it meanwhile. An address the bulletin sent to collect goes at its
+    /// own moment whatever the others do. `None` without addresses, with `max_in_flight` fetches in progress, or
+    /// while the first download of the bulletin has not answered.
     pub fn next(&self) -> Option<([u8; 32], Instant)> {
-        if self.in_flight.len() >= self.config.max_in_flight {
+        if self.in_flight.len() >= self.config.max_in_flight || self.bulletin == BulletinState::Unknown {
             return None;
         }
         let stuck = self.in_flight.values().max().map(|moved| *moved + self.config.stuck_after);
@@ -243,25 +486,30 @@ impl Schedule {
             .filter(|(_, key)| idle(key))
             .map(|(order, key)| (retry(key, base), order, *key))
             .min()
-            .map(|(at, _, key)| (key, at));
+            .map(|(at, _, key)| (key, not_before(at), at));
         let own = self
             .due
             .iter()
             .filter(|(key, _)| idle(key))
             .filter_map(|(key, due)| due.map(|due| (retry(key, due), *key)))
             .map(|(due, key)| {
+                if self.collecting.contains(&key) {
+                    return (due, due, due, key);
+                }
                 let own_moment = self.opening.contains(&key) && due >= self.last_end;
                 // Those held by the same gap go in the order of their moments.
-                (if own_moment { due } else { due.max(self.free_at) }, due, key)
+                let at = if own_moment { due } else { due.max(self.free_at) };
+                (not_before(at), at, due, key)
             })
             .min()
-            .map(|(at, _, key)| (key, at));
+            .map(|(start, at, _, key)| (key, start, at));
+        // By when each may really start; those held alike, in the order of their moments, the round's turn first.
         let next = match (turn, own) {
-            (Some(turn), Some(own)) if own.1 < turn.1 => Some(own),
+            (Some(turn), Some(own)) if (own.1, own.2) < (turn.1, turn.2) => Some(own),
             (Some(turn), _) => Some(turn),
             (None, own) => own,
         };
-        next.map(|(key, at)| (key, not_before(at)))
+        next.map(|(key, start, _)| (key, start))
     }
 
     /// A fetch of `addr_key` starts now: it leaves the round (and the round's start is used up).
@@ -303,10 +551,18 @@ impl Schedule {
 
     /// `addr_key` was fetched (the fetch ended at `now`): its next one is in a new random period, and a gap before
     /// any other. A refresh asked during the fetch has put it back in the round: it stays there.
+    /// An address that follows the bulletin waits for its next notice instead, and holds nobody back.
     pub fn fetched(&mut self, addr_key: [u8; 32], now: Instant) {
         self.in_flight.remove(&addr_key);
         self.from_round.remove(&addr_key);
         self.opening.remove(&addr_key);
+        if self.following.contains(&addr_key) {
+            self.collecting.remove(&addr_key);
+            if let Some(due) = self.due.get_mut(&addr_key) {
+                *due = None;
+            }
+            return;
+        }
         self.last_end = self.last_end.max(now);
         if let Some(due) = self.due.get_mut(&addr_key) {
             *due = Some(now + (self.draw)(self.config.period_min, self.config.period_max));
@@ -327,6 +583,11 @@ pub trait Mailboxes: Send + Sync {
     /// cannot tell (then only its start counts).
     fn progress(&self, _addr_key: [u8; 32]) -> Option<Instant> {
         None
+    }
+    /// Downloads the server's bulletin of news (`full`: the one that goes furthest back) and reads it for the
+    /// addresses. Without one (the default), every address is polled.
+    fn news(&self, _full: bool) -> BoxFuture<'_, News> {
+        Box::pin(async { News::Unsupported })
     }
 }
 
@@ -356,6 +617,8 @@ pub(crate) async fn poll_with(
 ) {
     let running = |stop: &watch::Receiver<bool>| !*stop.borrow() && live();
     let mut fetches = FuturesUnordered::new();
+    // The download of the bulletin in progress, if any. Dropped (cut short) when the loop ends.
+    let mut asks = FuturesUnordered::new();
     while running(&signals.stop) {
         if let Some(addresses) = mailboxes.addresses().await {
             schedule.track(&addresses, Instant::now());
@@ -365,8 +628,20 @@ pub(crate) async fn poll_with(
         }
         note_progress(mailboxes, &mut schedule);
         let next = schedule.next();
+        let ask = schedule.bulletin_due();
         let due = tokio::select! {
             () = sleep_until(next.map(|(_, at)| at)) => Some(()),
+            () = sleep_until(ask.map(|(at, _)| at)) => {
+                if let Some((_, full)) = ask {
+                    schedule.asking(full);
+                    asks.push(mailboxes.news(full));
+                }
+                None
+            }
+            Some(news) = asks.next(), if !asks.is_empty() => {
+                schedule.told(news, Instant::now());
+                None
+            }
             Some((key, fetched)) = fetches.next(), if !fetches.is_empty() => {
                 if fetched {
                     schedule.fetched(key, Instant::now());

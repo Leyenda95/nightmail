@@ -128,10 +128,10 @@ const ISSUER_PING: &str = "/v1/bono/status";
 const SERVER_POLL_S: u32 = 30;
 /// At an opening or an unlock the mailboxes are fetched first and the sent copies go
 /// after ([`sent_copies_loop`]); they wait at most this long for that (a mailbox stuck on its fetch does not hold them
-/// for its whole deadline). Well past the opening's first fetches, each drawn within a minute
-/// ([`schedule::OPENING_WINDOW`]).
+/// for its whole deadline). Well past the opening's first fetches, each drawn within three minutes
+/// ([`schedule::OPENING_WINDOW`]); with the bulletin of news a mailbox without news does not hold them at all.
 #[cfg(not(test))]
-const COPIES_WAIT_FOR_MAIL_MAX: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+const COPIES_WAIT_FOR_MAIL_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 #[cfg(test)]
 const COPIES_WAIT_FOR_MAIL_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -969,14 +969,31 @@ struct SessionMailboxes<'s> {
     opened: u64,
     /// When each mailbox's read marks go up, for this loop: a new one at each opening and unlock.
     marks: ReadMarksTimer,
-    /// The addresses fetched at least once in this loop.
+    /// The addresses fetched at least once in this loop (or found without news in the bulletin).
     fetched: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+    /// What this loop has read in the server's bulletins of news.
+    watch: crate::mail::bulletin::Watch,
+    /// The addresses whose last fetch left work for another one ([`crate::mail::sync::Fetched::unfinished`]).
+    unfinished: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+    /// The last download of the bulletin failed (said once).
+    bulletin_failed: std::sync::atomic::AtomicBool,
 }
+
+/// A mailbox without news has the minute its bulletin is settled up to kept again once it has moved this far.
+const BULLETIN_CHECKED_STEP: u64 = 5;
 
 impl<'s> SessionMailboxes<'s> {
     fn new(session: &'s Session, opened: u64) -> Self {
         let marks = ReadMarksTimer::new(session.privacy.read_marks());
-        Self { session, opened, marks, fetched: Default::default() }
+        Self {
+            session,
+            opened,
+            marks,
+            fetched: Default::default(),
+            watch: Default::default(),
+            unfinished: Default::default(),
+            bulletin_failed: Default::default(),
+        }
     }
 
     /// The fetch of `addr_key` in this loop has run: once every address has had one, the sent copies of this opening
@@ -1015,25 +1032,7 @@ impl<'s> SessionMailboxes<'s> {
     /// that does not know read marks (`NotFound`) is not asked again until the next unlock or start, said once.
     async fn push_read_marks(&self, target: &SyncTarget, generation: u64) {
         let addr_key = target.addr_key;
-        // Those of a «Subir todo ahora» under way go in its turn ([`backup`]).
-        if self.session.uploading_mailboxes().await.contains(&addr_key) {
-            return;
-        }
-        let now = mark_now();
-        let config = self.session.privacy.read_marks();
-        self.marks.follow(config);
-        let queued_by = config.queued_by(now);
-        // Waiting: set by now. A sent copy's mark set ahead does not count yet, so it never draws the moment.
-        // Delete marks wait and go with the read marks, at the same moments (the privacy mode's marks windows),
-        // unless the server does not take them: then they never make a batch due.
-        let deletes = !self.session.sync.deletes_refused();
-        let waiting = move |s: &LocalStore| {
-            Ok((s.has_marks(&addr_key, now, deletes)?, s.has_marks(&addr_key, queued_by, deletes)?))
-        };
-        let Ok((any, old)) = self.session.store.with(waiting).await else { return };
-        if !self.marks.is_due(addr_key, any, old, tokio::time::Instant::now()) || !self.live() {
-            return;
-        }
+        let Some(queued_by) = self.marks_due(addr_key).await else { return };
         match self.session.sync.push_marks(target, generation, queued_by).await {
             Ok(_) => self.marks.sent(addr_key),
             Err(MailError::NotFound) => {
@@ -1047,6 +1046,79 @@ impl<'s> SessionMailboxes<'s> {
                 self.marks.failed(addr_key, tokio::time::Instant::now());
             }
         }
+    }
+
+    /// Whether the moment of `addr_key`'s marks has come ([`ReadMarksTimer`]): then, the latest a mark may have been
+    /// set to go now. An address that follows the bulletin of news gets a turn for them ([`schedule::Notice::Turn`]).
+    async fn marks_due(&self, addr_key: [u8; 32]) -> Option<i64> {
+        // Those of a «Subir todo ahora» under way go in its turn ([`backup`]).
+        if self.session.uploading_mailboxes().await.contains(&addr_key) {
+            return None;
+        }
+        let now = mark_now();
+        let config = self.session.privacy.read_marks();
+        self.marks.follow(config);
+        let queued_by = config.queued_by(now);
+        // Waiting: set by now. A sent copy's mark set ahead does not count yet, so it never draws the moment.
+        // Delete marks wait and go with the read marks, at the same moments (the privacy mode's marks windows),
+        // unless the server does not take them: then they never make a batch due.
+        let deletes = !self.session.sync.deletes_refused();
+        let waiting = move |s: &LocalStore| {
+            Ok((s.has_marks(&addr_key, now, deletes)?, s.has_marks(&addr_key, queued_by, deletes)?))
+        };
+        let (any, old) = self.session.store.with(waiting).await.ok()?;
+        (self.marks.is_due(addr_key, any, old, tokio::time::Instant::now()) && self.live()).then_some(queued_by)
+    }
+
+    /// What `bulletin` says of each address that follows it (those with a tag key of its secret). `None`: it is the
+    /// short one and does not reach back far enough for some address, so the full one is needed. An address without
+    /// news counts as fetched for this opening, and has its sender lookups that are due done here, since no fetch of
+    /// it is coming to do them.
+    async fn read_bulletin(
+        &self,
+        bulletin: &crate::mail::bulletin::Bulletin,
+        full: bool,
+        generation: u64,
+    ) -> Option<std::collections::HashMap<[u8; 32], schedule::Notice>> {
+        use crate::mail::bulletin::Look;
+        let mut notices = std::collections::HashMap::new();
+        let Ok(targets) = self.session.targets().await else { return Some(notices) };
+        for target in targets.iter() {
+            let addr_key = target.addr_key;
+            let kept = self.session.store.with(move |s| s.bulletin_key(&addr_key)).await.ok().flatten();
+            let Some(kept) = kept.filter(|kept| kept.id == bulletin.id) else {
+                self.watch.forget(&addr_key);
+                continue;
+            };
+            let notice = match self.watch.look(addr_key, &kept.key, kept.checked, bulletin, full) {
+                Look::NeedsFull => return None,
+                Look::News { ready_in } => schedule::Notice::News { ready_in },
+                Look::Quiet { checked } => {
+                    if kept.checked.is_none_or(|before| checked >= before.saturating_add(BULLETIN_CHECKED_STEP)) {
+                        let id = bulletin.id;
+                        let _ = self.session.store.with(move |s| s.set_bulletin_checked(&addr_key, &id, checked)).await;
+                    }
+                    let unfinished = self.unfinished.lock().unwrap_or_else(|e| e.into_inner()).contains(&addr_key);
+                    if unfinished || self.marks_due(addr_key).await.is_some() {
+                        schedule::Notice::Turn
+                    } else {
+                        schedule::Notice::Quiet
+                    }
+                }
+            };
+            if notice == schedule::Notice::Quiet {
+                self.fetched(addr_key).await;
+                let senders = SessionSenders(self.session);
+                if let Some(settled) = self.session.sync.settle_senders(target, &senders, generation).await
+                    && settled.changed_anything()
+                    && self.live()
+                {
+                    (self.session.sink)(AppEvent::Synced { report: settled.report.into() });
+                }
+            }
+            notices.insert(addr_key, notice);
+        }
+        Some(notices)
     }
 }
 
@@ -1072,10 +1144,24 @@ impl schedule::Mailboxes for SessionMailboxes<'_> {
                 return true;
             }
             let senders = SessionSenders(self.session);
+            // The server minute this fetch starts at, by the last bulletin read: what it settles if it gets everything.
+            let (anchor, started) = (self.watch.anchor(), tokio::time::Instant::now());
             // `None`: the address is busy (its read marks going up, or a round left over from before a lock).
             let Some(fetched) = self.session.sync.sync_one_since(target, &senders, generation).await else {
                 return false;
             };
+            {
+                let mut unfinished = self.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+                if fetched.unfinished {
+                    unfinished.insert(addr_key);
+                } else {
+                    unfinished.remove(&addr_key);
+                }
+            }
+            if let Some(anchor) = anchor.filter(|_| fetched.settled) {
+                let minute = self.watch.settled(addr_key, anchor, started);
+                let _ = self.session.store.with(move |s| s.set_bulletin_checked(&addr_key, &anchor.id, minute)).await;
+            }
             if fetched.changed_anything() {
                 (self.session.sink)(AppEvent::Synced { report: fetched.report.into() });
             }
@@ -1087,6 +1173,40 @@ impl schedule::Mailboxes for SessionMailboxes<'_> {
 
     fn progress(&self, addr_key: [u8; 32]) -> Option<tokio::time::Instant> {
         self.session.sync.progress(&addr_key).map(tokio::time::Instant::from_std)
+    }
+
+    fn news(&self, full: bool) -> BoxFuture<'_, schedule::News> {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            let generation = self.session.sync.generation();
+            if !self.live() {
+                return schedule::News::Failed;
+            }
+            // The short one first; the full one instead if it does not reach back far enough for some address.
+            for full in [full, true] {
+                let bulletin = match self.session.sync.bulletin(full).await {
+                    Ok(Some(bulletin)) => bulletin,
+                    Ok(None) => {
+                        if !self.bulletin_failed.swap(true, Ordering::SeqCst) {
+                            log::warn!("mail: the server has no bulletin of news; asking each mailbox instead");
+                        }
+                        return schedule::News::Unsupported;
+                    }
+                    Err(error) => {
+                        if !self.bulletin_failed.swap(true, Ordering::SeqCst) {
+                            log::warn!("mail: the bulletin of news could not be read ({error}); trying again");
+                        }
+                        return schedule::News::Failed;
+                    }
+                };
+                self.bulletin_failed.store(false, Ordering::SeqCst);
+                self.watch.read(&bulletin, tokio::time::Instant::now());
+                if let Some(notices) = self.read_bulletin(&bulletin, full, generation).await {
+                    return schedule::News::Read(notices);
+                }
+            }
+            schedule::News::Failed
+        })
     }
 }
 

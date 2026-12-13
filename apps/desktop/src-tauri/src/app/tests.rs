@@ -1862,6 +1862,10 @@ async fn a_pass_that_lost_addresses_refreshes_them_and_schedules_their_retry() {
 async fn empty_mail_server() -> crate::mail::test_server::TestServer {
     use crate::mail::test_server::{Reply, TestServer};
     TestServer::start(|r| {
+        if r.target.starts_with("/v1/bulletin") {
+            // A server older than the bulletin of news: every mailbox is polled.
+            return Reply::new(404);
+        }
         if r.target == "/v1/time" {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             Reply::new(200).body(format!("{{\"time\":{now}}}"))
@@ -1929,6 +1933,15 @@ fn polling_config(dir: &std::path::Path, server: &crate::mail::test_server::Test
         start_max: ms(100),
         gap_min: ms(10),
         gap_max: ms(30),
+        bulletin_mean: ms(200),
+        bulletin_min: ms(100),
+        bulletin_max: ms(400),
+        bulletin_retry_min: ms(20),
+        bulletin_retry_max: ms(50),
+        collect_min: ms(10),
+        collect_max: ms(100),
+        backlog_min: ms(10),
+        backlog_max: ms(100),
         ..ScheduleConfig::DEFAULT
     };
     // A short pace between a mailbox's requests, so a round over several mailboxes takes well under a second.
@@ -1969,6 +1982,104 @@ async fn the_mail_loop_fetches_each_address_a_lock_ends_it_and_an_unlock_starts_
     app.unlock(secret("clave")).await.unwrap();
     let (seven, eight) = (lists(&server, 7), lists(&server, 8));
     assert!(eventually(|| lists(&server, 7) > seven && lists(&server, 8) > eight).await, "the unlock starts it again");
+    app.shutdown().await;
+}
+
+/// A mail server with a bulletin of news whose mailboxes are always empty: every listing carries the mailbox's tag key
+/// (its address's first byte, repeated), and the bulletin holds the tags in `tagged` (mailbox byte and minute). Its
+/// clock stands at the start of the minute in `minute`.
+async fn bulletin_mail_server(
+    minute: Arc<std::sync::atomic::AtomicU64>,
+    tagged: Arc<StdMutex<Vec<(u8, u64)>>>,
+) -> crate::mail::test_server::TestServer {
+    use crate::mail::bulletin::{Bulletin, tag};
+    use crate::mail::test_server::{Reply, TestServer};
+    TestServer::start(move |r| {
+        let now = minute.load(std::sync::atomic::Ordering::SeqCst) * 60;
+        if r.target.starts_with("/v1/bulletin") {
+            let span = if r.target.ends_with("/full") { 7 * 24 * 3600 } else { 7200 };
+            let tags: Vec<_> = tagged.lock().unwrap().iter().map(|(of, minute)| tag(&[*of; 32], *minute)).collect();
+            return Reply::new(200).body(Bulletin::of([9; 8], now, now - span, &tags).encode());
+        }
+        if r.target == "/v1/time" {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            return Reply::new(200).body(format!("{{\"time\":{now}}}"));
+        }
+        let of = r.target.strip_prefix("/v1/box/").and_then(|rest| rest.get(..2)).unwrap_or("00");
+        let key = of.repeat(32);
+        Reply::new(200).body(format!(
+            "{{\"messages\":[],\"next\":0,\"bulletin\":{{\"id\":\"0909090909090909\",\"key\":\"{key}\"}}}}"
+        ))
+    })
+    .await
+}
+
+/// With a server that has the bulletin of news: each mailbox is asked once, which gives it its tag key,
+/// and then not again while the bulletin has nothing for it; the bulletin goes on being downloaded, unsigned. A tag
+/// of mailbox 7 has only mailbox 7 asked, once. A lock ends the downloads too.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_bulletin_a_mailbox_is_asked_only_when_its_tag_is_there() {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let minute = Arc::new(std::sync::atomic::AtomicU64::new(now / 60));
+    let tagged = Arc::new(StdMutex::new(Vec::new()));
+    let server = bulletin_mail_server(Arc::clone(&minute), Arc::clone(&tagged)).await;
+    let dir = private_tempdir();
+    let ms = Duration::from_millis;
+    let (app, session, _) = polling_app_with(dir.path(), &server, |config| {
+        config.polling.bulletin_mean = ms(100);
+        config.polling.bulletin_min = ms(50);
+        config.polling.bulletin_max = ms(150);
+        config.polling.collect_min = ms(10);
+        config.polling.collect_max = ms(40);
+        config.polling.backlog_min = ms(10);
+        config.polling.backlog_max = ms(40);
+    })
+    .await;
+    let bulletins = || server.requests().iter().filter(|r| r.target.starts_with("/v1/bulletin")).count();
+    let key_of = |of: u8| {
+        let store = Arc::clone(&session.store);
+        async move { store.with(move |s| s.bulletin_key(&[of; 32])).await.unwrap() }
+    };
+    // Each mailbox's first fetch (it had no key yet) brings its key.
+    assert!(eventually(|| lists(&server, 7) >= 1 && lists(&server, 8) >= 1).await);
+    tokio::time::sleep(ms(600)).await;
+    assert_eq!(key_of(7).await.map(|k| (k.id, k.key)), Some(([9; 8], [7; 32])));
+    assert_eq!(key_of(8).await.map(|k| (k.id, k.key)), Some(([9; 8], [8; 32])));
+    let requests = server.requests();
+    let first = requests.iter().position(|r| r.target.starts_with("/v1/bulletin")).unwrap();
+    assert_eq!(requests[first].target, "/v1/bulletin/full", "the full bulletin first");
+    assert!(requests[..first].iter().all(|r| !r.target.starts_with("/v1/box/")), "before any mailbox is asked");
+    let unsigned = |r: &crate::mail::test_server::Request| {
+        !r.headers.iter().any(|(name, _)| name.to_ascii_lowercase().starts_with("nightmail-"))
+    };
+    assert!(requests.iter().filter(|r| r.target.starts_with("/v1/bulletin")).all(unsigned), "unsigned");
+
+    // From then on: bulletins, and no mailbox asked.
+    let (seven, eight, before) = (lists(&server, 7), lists(&server, 8), bulletins());
+    tokio::time::sleep(ms(1200)).await;
+    assert_eq!((lists(&server, 7), lists(&server, 8)), (seven, eight), "no mailbox is asked without news");
+    assert!(bulletins() >= before + 4, "the bulletin is downloaded again and again");
+
+    // Mail for 7 in the minute that just ended: only 7 is asked, and once that fetch is done, not again.
+    let at = minute.fetch_add(1, Ordering::SeqCst);
+    tagged.lock().unwrap().push((7, at));
+    assert!(eventually(|| lists(&server, 7) > seven).await, "the mailbox with news is fetched");
+    tokio::time::sleep(ms(600)).await;
+    let after = lists(&server, 7);
+    tokio::time::sleep(ms(800)).await;
+    assert_eq!(lists(&server, 7), after, "collected: its tag is not news again");
+    assert_eq!(lists(&server, 8), eight, "the other mailbox was never asked");
+    assert!(key_of(7).await.unwrap().checked.is_some_and(|checked| checked > at), "settled past that minute");
+
+    // A lock ends the bulletins as well.
+    let held = session.sync.hold_round().await;
+    app.lock().await.unwrap();
+    drop(held);
+    tokio::time::sleep(ms(300)).await;
+    let before = server.requests().len();
+    tokio::time::sleep(ms(600)).await;
+    assert_eq!(server.requests().len(), before, "not one request after the lock");
     app.shutdown().await;
 }
 
@@ -2210,6 +2321,10 @@ async fn a_lock_sends_the_delete_marks_still_waiting() {
 async fn refusing_deletes_server(refuse: Arc<std::sync::atomic::AtomicBool>) -> crate::mail::test_server::TestServer {
     use crate::mail::test_server::{Reply, TestServer};
     TestServer::start(move |r| {
+        if r.target.starts_with("/v1/bulletin") {
+            // A server older than the bulletin of news: every mailbox is polled.
+            return Reply::new(404);
+        }
         if r.target == "/v1/time" {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             Reply::new(200).body(format!("{{\"time\":{now}}}"))
@@ -2278,6 +2393,10 @@ async fn a_lock_during_a_stuck_fetch_waits_for_it_and_still_sends_the_read_marks
     use crate::mail::test_server::{Reply, TestServer};
     let list_7 = format!("/v1/box/{}/messages", hex::encode([7u8; 32]));
     let server = TestServer::start(move |r| {
+        if r.target.starts_with("/v1/bulletin") {
+            // A server older than the bulletin of news: every mailbox is polled.
+            return Reply::new(404);
+        }
         if r.target == "/v1/time" {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             Reply::new(200).body(format!("{{\"time\":{now}}}"))
@@ -2762,6 +2881,10 @@ async fn an_unlock_within_the_lock_work_sends_the_copy_only_after_the_mail_is_fe
     let slowly = Arc::clone(&slow);
     let box8 = format!("/v1/box/{}/messages", hex::encode([8u8; 32]));
     let server = TestServer::start(move |r| {
+        if r.target.starts_with("/v1/bulletin") {
+            // A server older than the bulletin of news: every mailbox is polled.
+            return Reply::new(404);
+        }
         if r.target == "/v1/time" {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             return Reply::new(200).body(format!("{{\"time\":{now}}}"));
@@ -3000,6 +3123,10 @@ async fn mail_server_answering(
     TestServer::start(move |r| {
         if let Some(reply) = answer(r) {
             return reply;
+        }
+        if r.target.starts_with("/v1/bulletin") {
+            // A server older than the bulletin of news: every mailbox is polled.
+            return Reply::new(404);
         }
         if r.target == "/v1/time" {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();

@@ -75,6 +75,8 @@ pub struct State {
     pub no_deletes: bool,
     /// The delete requests received, as sent (path with its query).
     pub delete_requests: Vec<String>,
+    /// Every listing carries this as the mailbox's tag key for the bulletin of news (`bulletin: {id, key}`, hex).
+    pub tag_key: Option<(String, String)>,
     /// Messages the owner deleted: no longer listed nor served, and their position (`seq`) never used again.
     deleted: HashSet<String>,
     boxes: HashMap<String, (VerifyingKey, Vec<(String, i64)>)>,
@@ -170,6 +172,7 @@ impl FakeMailbox {
             read_requests: Vec::new(),
             no_deletes: false,
             delete_requests: Vec::new(),
+            tag_key: None,
             deleted: HashSet::new(),
             boxes: HashMap::new(),
             envelopes: HashMap::new(),
@@ -363,5 +366,8 @@ fn serve_box(state: &State, addr: &str, rest: &str) -> Option<Reply> {
             }
         })
         .collect();
-    Some(json_reply(json!({ "messages": listed, "next": next })))
+    Some(json_reply(match &state.tag_key {
+        Some((id, key)) => json!({ "messages": listed, "next": next, "bulletin": { "id": id, "key": key } }),
+        None => json!({ "messages": listed, "next": next }),
+    }))
 }

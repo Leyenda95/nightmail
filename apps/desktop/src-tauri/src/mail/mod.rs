@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::crypto::random_bytes;
 
+pub mod bulletin;
 pub mod client;
 pub mod directory;
 pub mod e2e;

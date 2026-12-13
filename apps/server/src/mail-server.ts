@@ -23,6 +23,7 @@ import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
 import { loadPowLevels, type PowLevels, PowService } from './pow.ts';
 import { errorKind, type Logger } from './log.ts';
 import { OnionHost } from './onion-host.ts';
+import { Bulletin } from './mailbox/bulletin.ts';
 import { MailboxStore } from './mailbox/store.ts';
 import { AddressDirectory } from './registry/directory.ts';
 import { contractActionSource, httpGraphQL } from './registry/indexer.ts';
@@ -226,7 +227,14 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     stopCompaction = scheduleCompaction(db, snapshotTo, options.compactEveryMs ?? DEFAULT_COMPACT_EVERY_MS, log);
     const loaded = registry.load();
     if (loaded.problem) log.warn(`registry sync: ${loaded.problem}, syncing again from the first block`);
-    const mailboxes = new MailboxStore(db, given('quotaBytes', options.quotaBytes));
+    // The bulletin of news hears of every stored envelope, from SMTP and from the API alike. It reads the mail
+    // already stored, so the store (which creates the table) is opened first.
+    let bulletin: Bulletin | undefined;
+    const mailboxes = new MailboxStore(db, {
+      ...given('quotaBytes', options.quotaBytes),
+      onDelivered: (addrKey, receivedAt) => bulletin?.delivered(addrKey, receivedAt),
+    });
+    bulletin = new Bulletin(db, Math.floor(now() / 1000));
     const directory = new AddressDirectory(loaded.index);
     const sync = new RegistrySync({
       ...loaded, store: registry, source: chain.source, fetchAt: chain.fetchAt, log, now,
@@ -257,7 +265,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       ...given('limits', options.ingressLimits),
     });
     const api = createApiServer({
-      hosts, directory, store: mailboxes, log, now, directoryHealthy,
+      hosts, directory, store: mailboxes, log, now, directoryHealthy, bulletin,
       // In memory: it records its start time, so the API rejects requests that could predate it (replays).
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),

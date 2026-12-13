@@ -229,7 +229,7 @@ fn migration_v14_gives_every_older_message_its_one_recipient() {
         .unwrap();
     }
     let s = LocalStore::open(&path, &KEY, &scope()).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 14);
+    assert_eq!(s.schema_version().unwrap() as usize, schema::MIGRATIONS.len(), "v14 and what came after it");
     let sent = s.list_sent(&SentFilter::default()).unwrap();
     let lists: Vec<_> = sent
         .iter()

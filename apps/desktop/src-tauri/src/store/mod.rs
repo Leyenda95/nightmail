@@ -20,6 +20,7 @@
 mod macros;
 mod addresses;
 mod bonos;
+mod bulletin;
 mod cursors;
 mod deletions;
 mod inbox;
@@ -47,6 +48,8 @@ use zeroize::Zeroizing;
 pub use addresses::*;
 #[allow(unused_imports)]
 pub use bonos::*;
+#[allow(unused_imports)]
+pub use bulletin::*;
 #[allow(unused_imports)]
 pub use cursors::*;
 #[allow(unused_imports)]

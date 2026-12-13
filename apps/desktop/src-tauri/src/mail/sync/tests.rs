@@ -448,6 +448,41 @@ async fn a_round_says_whether_it_changed_anything() {
     assert!(verdict.changed_anything(), "a sender verdict is news for the reader");
 }
 
+/// The bulletin of news: a listing's tag key is kept for the mailbox, and a round says whether it got
+/// everything the mailbox had (what the bulletin's reader counts as collected) and whether it left work behind.
+#[tokio::test]
+async fn a_round_keeps_the_mailboxs_tag_key_and_says_whether_it_got_everything() {
+    let f = fixture(1, QUICK).await;
+    let target = &f.targets()[0];
+    let addr_key = target.addr_key;
+    let kept = || async { f.store.with(move |s| s.bulletin_key(&addr_key)).await.unwrap() };
+    // A server without the bulletin: no key, and the round is settled all the same.
+    f.deliver_many(1);
+    let fetched = f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert!(fetched.settled && !fetched.unfinished, "{fetched:?}");
+    assert_eq!(kept().await, None);
+    // With it: the key of the listing, whatever the round then does.
+    f.fake.set(|s| s.tag_key = Some(("0a".repeat(8), "0b".repeat(32))));
+    let id = f.fake.deliver(&f.boxes[0], b"Subject: x\r\n\r\ny");
+    f.fake.set(|s| {
+        s.broken.insert(id.clone(), 500);
+    });
+    let fetched = f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert!(!fetched.settled && fetched.unfinished, "a message that did not come: {fetched:?}");
+    assert_eq!(kept().await.map(|k| (k.id, k.key, k.checked)), Some(([0x0a; 8], [0x0b; 32], None)));
+    // Once it comes, the round is settled again.
+    f.fake.set(|s| s.broken.clear());
+    let fetched = f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert!(fetched.settled && !fetched.unfinished, "{fetched:?}");
+    // Something that is not a key is ignored; a new key replaces the old one.
+    f.fake.set(|s| s.tag_key = Some(("zz".into(), "0c".repeat(32))));
+    f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert_eq!(kept().await.map(|k| k.key), Some([0x0b; 32]));
+    f.fake.set(|s| s.tag_key = Some(("0d".repeat(8), "0c".repeat(32))));
+    f.sync.sync_one(target, &NoRegistry).await.unwrap();
+    assert_eq!(kept().await.map(|k| (k.id, k.key)), Some(([0x0d; 8], [0x0c; 32])));
+}
+
 /// A stop that comes after the caller read the generation (and then found itself still unlocked) stops the round
 /// before it sends anything: the lock race of the mail loop.
 #[tokio::test]
@@ -473,7 +508,7 @@ async fn the_round_deadline_is_respected() {
 #[test]
 fn cursor_after_a_partial_page() {
     let entry = |i: u8| ListedMessage { id: format!("{i:032}"), size: 4096, received_at: 0, read: None };
-    let page = |next| MessagePage { messages: (0..3).map(entry).collect(), next };
+    let page = |next| MessagePage { messages: (0..3).map(entry).collect(), next, bulletin: None };
     assert_eq!(cursor_after(10, &page(13), 3), 13);
     assert_eq!(cursor_after(10, &page(13), 1), 11);
     assert_eq!(cursor_after(10, &page(20), 3), 20);

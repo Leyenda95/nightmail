@@ -6,7 +6,18 @@
 //                                                 `{"pow":{"v":1,"seed","effort","ttlS"}}` (pow.ts), a fresh seed each
 //                                                 time. Unsigned and free like /v1/time. The app asks it just before a
 //                                                 delivery, on the same Tor path; a server without it answers 404.
-//   GET /v1/box/<addrKey>/messages[?since=<n>]    ids, size buckets, dates and read marks (once set) after cursor `since`
+//   GET /v1/bulletin                              the bulletin of news (mailbox/bulletin.ts): the tags of the mailboxes
+//   GET /v1/bulletin/full                         that got mail in the last 2 hours, or (`/full`) the last 7 days.
+//                                                 Unsigned, the same bytes for everybody: the app downloads it whole
+//                                                 instead of asking each mailbox, and only reads a mailbox whose tag
+//                                                 is there, so the server does not see which mailboxes a reader cares
+//                                                 about nor when each one's owner is connected. A server without it
+//                                                 answers 404 and the app asks each mailbox as before. 429 past
+//                                                 `limits.bulletin` (from everyone).
+//   GET /v1/box/<addrKey>/messages[?since=<n>]    ids, size buckets, dates and read marks (once set) after cursor `since`.
+//                                                 With the bulletin on, also `bulletin: {id, key}`: this mailbox's tag
+//                                                 key (64 hex digits) and the id of the secret it comes from, for its
+//                                                 owner to recognise its tags. Older apps ignore it.
 //   GET /v1/box/<addrKey>/messages/<id>           the encrypted envelope, as is
 //   POST /v1/box/<addrKey>/flags?read=<ids>&unread=<ids>
 //                                                 the owner marks messages read or unread: each list is message
@@ -74,6 +85,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { authenticateRequest, MAILBOX_API_VERSION, type NonceStore, parseAuthHeaders } from '@nightmail/core-ts';
 import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import { errorKind, type Logger } from '../log.ts';
+import type { Bulletin } from '../mailbox/bulletin.ts';
 import { MAX_DELETES, MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
@@ -92,6 +104,11 @@ export type ApiLimits = {
   authFailures: RateLimit;
   /** Authenticated requests per address: only the key holder can use them up. */
   perAddress: RateLimit;
+  /**
+   * Bulletin downloads from everyone. They are unsigned and the full one can be large, so this bounds what serving
+   * them costs; past it they get 429 and the operator's alarm goes off.
+   */
+  bulletin: RateLimit;
   /** Messages per listing page. */
   pageSize: number;
   /** From this envelope size on, a download holds a slot while it is sent. */
@@ -124,6 +141,9 @@ export const DEFAULT_API_LIMITS: ApiLimits = {
   // An app's failures are rare (a clock far off, a request repeated after a lost answer).
   authFailures: { limit: 600, windowMs: 60_000 },
   perAddress: { limit: 120, windowMs: 60_000 },
+  // An app asks about once a minute (and the full one at each opening and every half hour or so): room for thousands
+  // of apps at once.
+  bulletin: { limit: 6000, windowMs: 60_000 },
   pageSize: 500,
   largeDownloadBytes: 1024 * 1024,
   largeDownloadSlots: 4,
@@ -163,11 +183,14 @@ export type ApiDeps = {
   pow?: PowService;
   /** Send stamps on deliveries (default: none, as `NIGHTMAIL_STAMP=off`). */
   stamps?: StampService;
+  /** The bulletin of news (default: none; its routes then answer 404, like a server older than it). */
+  bulletin?: Pick<Bulletin, 'serve' | 'keyOf' | 'id'>;
 };
 
 export type Route =
   | { kind: 'time' }
   | { kind: 'pow' }
+  | { kind: 'bulletin'; full: boolean }
   | { kind: 'list'; addrKey: string; since: number }
   | { kind: 'message'; addrKey: string; id: string }
   | { kind: 'flags'; addrKey: string; read: string[]; unread: string[] }
@@ -176,6 +199,8 @@ export type Route =
 
 const TIME_PATH = '/v1/time';
 const POW_PATH = '/v1/pow';
+const BULLETIN_PATH = '/v1/bulletin';
+const BULLETIN_FULL_PATH = '/v1/bulletin/full';
 const LIST_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages(?:\?since=(0|[1-9][0-9]{0,14}))?$/;
 const MESSAGE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages\/([0-9a-f]{32})$/;
 const FLAGS_PATH =
@@ -202,11 +227,13 @@ function deleteRoute(match: RegExpExecArray): Route | undefined {
   return { kind: 'delete', addrKey: match[1]!, ids };
 }
 
-/** Route of a request from its raw target; undefined unless it is exactly one of the seven. */
+/** Route of a request from its raw target; undefined unless it is exactly one of those above. */
 export function parseRoute(url: string | undefined): Route | undefined {
   if (url === undefined) return undefined;
   if (url === TIME_PATH) return { kind: 'time' };
   if (url === POW_PATH) return { kind: 'pow' };
+  if (url === BULLETIN_PATH) return { kind: 'bulletin', full: false };
+  if (url === BULLETIN_FULL_PATH) return { kind: 'bulletin', full: true };
   const list = LIST_PATH.exec(url);
   if (list) return { kind: 'list', addrKey: list[1]!, since: Number(list[2] ?? 0) };
   const message = MESSAGE_PATH.exec(url);
@@ -237,6 +264,7 @@ class MailboxApi {
   private readonly global: GlobalCap;
   private readonly authFailures: GlobalCap;
   private readonly perAddress: RateLimiter;
+  private readonly bulletins: GlobalCap;
   private readonly downloads: Slots;
   private readonly newAddressWaiters: Slots;
   private readonly waitersFull: Alarm;
@@ -251,6 +279,7 @@ class MailboxApi {
     this.global = new GlobalCap('api-requests', this.limits.global, deps.log);
     this.authFailures = new GlobalCap('api-auth-failures', this.limits.authFailures, deps.log);
     this.perAddress = new RateLimiter(this.limits.perAddress);
+    this.bulletins = new GlobalCap('api-bulletins', this.limits.bulletin, deps.log);
     this.downloads = new Slots(this.limits.largeDownloadSlots);
     this.newAddressWaiters = new Slots(this.limits.newAddressWaiters);
     this.waitersFull = new Alarm(deps.log, 'new-address-waiters', `${this.limits.newAddressWaiters} at once`);
@@ -343,7 +372,17 @@ class MailboxApi {
       this.deps.store.delete(box.addrKey, route.ids);
       return DELETED;
     }
-    return json(200, this.deps.store.list(box.addrKey, route.since, this.limits.pageSize));
+    const page = this.deps.store.list(box.addrKey, route.since, this.limits.pageSize);
+    const { bulletin } = this.deps;
+    return json(200, bulletin ? { ...page, bulletin: { id: bulletin.id, key: bulletin.keyOf(box.addrKey) } } : page);
+  }
+
+  /** The bulletin of news: the same bytes for whoever asks. */
+  private bulletin(full: boolean, time: number): Reply {
+    const { bulletin } = this.deps;
+    if (!bulletin) return NOT_FOUND;
+    if (!this.bulletins.hit(time)) return rateLimited(this.limits.bulletin);
+    return { status: 200, type: 'application/octet-stream', body: bulletin.serve(time, full) };
   }
 
   /**
@@ -389,6 +428,7 @@ class MailboxApi {
     if (req.method !== 'GET') return GET_ONLY;
     if (route.kind === 'time') return json(200, { time: Math.floor(time / 1000) });
     if (route.kind === 'pow') return json(200, { pow: this.deliveries.powChallenge(time) });
+    if (route.kind === 'bulletin') return this.bulletin(route.full, time);
     return this.box(req, route, time);
   }
 

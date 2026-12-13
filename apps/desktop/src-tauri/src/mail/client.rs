@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
+use super::bulletin::{self, Bulletin, TagKey};
 use super::random_between;
 use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
 use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
@@ -27,6 +28,9 @@ use crate::transport::{BaseUrl, HttpResponse, Isolation, Transport, TransportErr
 const TIME_PATH: &str = "/v1/time";
 /// The proof of work a delivery needs now (unsigned, like the time).
 const POW_PATH: &str = "/v1/pow";
+/// The bulletin of news ([`super::bulletin`]): the last 2 hours, or the last 7 days (unsigned, like the time).
+const BULLETIN_PATH: &str = "/v1/bulletin";
+const BULLETIN_FULL_PATH: &str = "/v1/bulletin/full";
 const POW_BODY_LIMIT: usize = 1024;
 const API_VERSION: u8 = 1;
 const TIME_BODY_LIMIT: usize = 1024;
@@ -130,6 +134,9 @@ pub struct MessagePage {
     pub messages: Vec<ListedMessage>,
     /// Cursor for the next request.
     pub next: u64,
+    /// This mailbox's tag key for the bulletin of news ([`super::bulletin`]); `None` from a server without it.
+    #[serde(default)]
+    pub bulletin: Option<TagKey>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +305,19 @@ impl MailboxClient {
         let response = self.transport.get(&self.base, TIME_PATH, &[], TIME_BODY_LIMIT, isolation).await?;
         let reply: TimeReply = serde_json::from_slice(&into_body(response)?).map_err(|_| MailError::Protocol)?;
         if reply.time <= MAX_TIMESTAMP { Ok(reply.time) } else { Err(MailError::Protocol) }
+    }
+
+    /// `GET /v1/bulletin` (or `/full`), unsigned: the bulletin of news, each time on a Tor circuit of its own, so the
+    /// server cannot tell that two downloads are the same reader's, nor tie one to a mailbox. `None`: the server has no
+    /// bulletin (`404`: one older than it).
+    pub async fn bulletin(&self, full: bool) -> Result<Option<Bulletin>, MailError> {
+        let path = if full { BULLETIN_FULL_PATH } else { BULLETIN_PATH };
+        let response = self.transport.get(&self.base, path, &[], bulletin::BODY_LIMIT, Isolation::Fresh).await?;
+        match into_body(response) {
+            Ok(body) => Bulletin::parse(&body).map(Some).ok_or(MailError::Protocol),
+            Err(MailError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// `POST /v1/box/<addrKey>/deliver`: hands an envelope already sealed to the recipient's `encPk` to its box.

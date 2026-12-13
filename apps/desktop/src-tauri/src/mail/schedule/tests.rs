@@ -5,9 +5,18 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 
-const C: ScheduleConfig = ScheduleConfig::DEFAULT;
+/// The polling tests keep an opening window of a minute (the app's is longer: [`OPENING_WINDOW`]).
+const C: ScheduleConfig = ScheduleConfig { opening_max: Duration::from_secs(60), ..ScheduleConfig::DEFAULT };
 /// How long a fake fetch takes.
 const FETCH: Duration = Duration::from_secs(3);
+
+/// A schedule for a server without a bulletin of news (as the loop finds out with its first download).
+fn polled(now: Instant) -> Schedule {
+    let mut schedule = Schedule::new(C, now);
+    schedule.asking(true);
+    schedule.told(News::Unsupported, now);
+    schedule
+}
 
 fn key(n: u8) -> [u8; 32] {
     [n; 32]
@@ -41,7 +50,13 @@ struct FakeBoxes {
     progress: Mutex<HashMap<[u8; 32], Instant>>,
     /// How many more fetches of each address find it busy (and do not run).
     busy: Mutex<HashMap<[u8; 32], u32>>,
+    /// What a download of the bulletin answers (given whether it is the full one); without it, the server has none.
+    news: Mutex<Option<Bulletins>>,
+    /// The downloads of the bulletin: when, and whether the full one.
+    asks: Mutex<Vec<(Instant, bool)>>,
 }
+
+type Bulletins = Box<dyn FnMut(bool) -> News + Send>;
 
 /// How often a moving fetch makes progress.
 const STEP: Duration = Duration::from_secs(5);
@@ -55,6 +70,8 @@ impl FakeBoxes {
             moving: Mutex::default(),
             progress: Mutex::default(),
             busy: Mutex::default(),
+            news: Mutex::default(),
+            asks: Mutex::default(),
         })
     }
 
@@ -79,6 +96,16 @@ impl FakeBoxes {
     fn busy(self: Arc<Self>, k: [u8; 32], times: u32) -> Arc<Self> {
         self.busy.lock().unwrap().insert(k, times);
         self
+    }
+
+    /// The server has a bulletin, and each download answers what `news` says.
+    fn bulletin(self: Arc<Self>, news: impl FnMut(bool) -> News + Send + 'static) -> Arc<Self> {
+        *self.news.lock().unwrap() = Some(Box::new(news));
+        self
+    }
+
+    fn asks(&self) -> Vec<(Instant, bool)> {
+        self.asks.lock().unwrap().clone()
     }
 
     fn log(&self) -> Vec<Fetch> {
@@ -116,6 +143,15 @@ impl Mailboxes for FakeBoxes {
 
     fn progress(&self, addr_key: [u8; 32]) -> Option<Instant> {
         self.progress.lock().unwrap().get(&addr_key).copied()
+    }
+
+    fn news(&self, full: bool) -> BoxFuture<'_, News> {
+        Box::pin(async move {
+            let mut news = self.news.lock().unwrap();
+            let Some(news) = news.as_mut() else { return News::Unsupported };
+            self.asks.lock().unwrap().push((Instant::now(), full));
+            news(full)
+        })
     }
 }
 
@@ -247,7 +283,7 @@ fn most_at_once(log: &[Fetch]) -> usize {
 
 /// A schedule whose loop already met its addresses, so `keys` join a round (as addresses created later do).
 fn round_of(keys: &[[u8; 32]], now: Instant, draw: Draw) -> Schedule {
-    let mut schedule = Schedule::new(C, now).with_draw(draw).already_met();
+    let mut schedule = polled(now).with_draw(draw).already_met();
     schedule.track(keys, now);
     schedule
 }
@@ -263,7 +299,7 @@ fn done(schedule: &mut Schedule, k: [u8; 32], at: Instant) {
 #[test]
 fn each_address_waits_its_own_random_period_of_10_to_30_s() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now);
+    let mut schedule = polled(now);
     schedule.track(&[key(1)], now);
     let mut waits = Vec::new();
     for _ in 0..300 {
@@ -278,7 +314,7 @@ fn each_address_waits_its_own_random_period_of_10_to_30_s() {
 #[test]
 fn addresses_do_not_share_a_moment() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now);
+    let mut schedule = polled(now);
     let keys: Vec<_> = (1..=8).map(key).collect();
     schedule.track(&keys, now);
     for k in &keys {
@@ -294,7 +330,7 @@ fn at_an_opening_each_address_draws_its_own_moment_within_1_s_to_1_min() {
     let mut moments = Vec::new();
     for _ in 0..400 {
         let now = Instant::now();
-        let mut schedule = Schedule::new(C, now);
+        let mut schedule = polled(now);
         schedule.track(&keys, now);
         assert!(schedule.round.is_empty(), "no round at an opening");
         let at = |k: [u8; 32]| schedule.due[&k].unwrap() - now;
@@ -329,7 +365,7 @@ fn rounds_go_in_a_fresh_random_order() {
 #[test]
 fn new_addresses_join_the_round_and_gone_ones_are_forgotten() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    let mut schedule = polled(now).with_draw(highest);
     schedule.track(&[key(1), key(2)], now);
     assert_eq!(schedule.next().unwrap().1, now + C.opening_max, "the opening: within 1 s to 1 min");
     let later = now + Duration::from_secs(60);
@@ -348,7 +384,7 @@ fn new_addresses_join_the_round_and_gone_ones_are_forgotten() {
 #[test]
 fn addresses_due_together_are_not_fetched_together() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    let mut schedule = polled(now).with_draw(highest);
     schedule.track(&[key(1), key(2)], now);
     done(&mut schedule, key(1), now);
     done(&mut schedule, key(2), now);
@@ -364,7 +400,7 @@ fn addresses_due_together_are_not_fetched_together() {
 #[test]
 fn a_refresh_never_delays_an_address_due_sooner_than_its_turn() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    let mut schedule = polled(now).with_draw(highest);
     schedule.track(&[key(1), key(2)], now);
     done(&mut schedule, key(1), now);
     done(&mut schedule, key(2), now);
@@ -379,7 +415,7 @@ fn a_refresh_never_delays_an_address_due_sooner_than_its_turn() {
 #[test]
 fn an_empty_first_read_does_not_use_up_the_opening() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    let mut schedule = polled(now).with_draw(highest);
     schedule.track(&[], now);
     let later = now + Duration::from_secs(2);
     schedule.track(&[key(1), key(2)], later);
@@ -391,7 +427,7 @@ fn an_empty_first_read_does_not_use_up_the_opening() {
 #[test]
 fn a_second_look_at_the_same_addresses_does_not_draw_again() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now);
+    let mut schedule = polled(now);
     let keys: Vec<_> = (1..=4).map(key).collect();
     schedule.track(&keys, now);
     let drawn = schedule.due.clone();
@@ -404,7 +440,7 @@ fn a_second_look_at_the_same_addresses_does_not_draw_again() {
 #[test]
 fn an_opening_address_found_busy_is_tried_again_keeps_its_rule_and_never_joins_a_round() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    let mut schedule = polled(now).with_draw(highest);
     schedule.track(&[key(1)], now);
     let at = now + C.opening_max;
     assert_eq!(schedule.next(), Some((key(1), at)));
@@ -422,7 +458,7 @@ fn an_opening_address_found_busy_is_tried_again_keeps_its_rule_and_never_joins_a
 #[test]
 fn a_refresh_during_the_opening_minute_fetches_nothing_twice() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    let mut schedule = polled(now).with_draw(highest);
     schedule.track(&[key(1), key(2)], now);
     schedule.refresh(now);
     // The round goes first (within 10 s); the opening's moments (at 1 min) are used up by it.
@@ -446,7 +482,7 @@ fn a_refresh_during_the_opening_minute_fetches_nothing_twice() {
 #[test]
 fn a_mailbox_added_during_the_opening_joins_a_round_and_leaves_the_moments_alone() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    let mut schedule = polled(now).with_draw(highest);
     schedule.track(&[key(1), key(2)], now);
     let drawn = schedule.due.clone();
     let added = now + Duration::from_secs(5);
@@ -662,7 +698,7 @@ async fn an_opening_address_found_busy_is_fetched_once_soon_after() {
 #[test]
 fn an_address_in_flight_is_never_next_even_after_a_refresh() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(lowest);
+    let mut schedule = polled(now).with_draw(lowest);
     schedule.track(&[key(1)], now);
     schedule.started(key(1), now);
     schedule.refresh(now);
@@ -674,7 +710,7 @@ fn an_address_in_flight_is_never_next_even_after_a_refresh() {
 #[test]
 fn the_next_fetch_waits_for_the_one_in_flight_until_it_is_stuck() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(lowest);
+    let mut schedule = polled(now).with_draw(lowest);
     schedule.track(&[key(1), key(2)], now);
     let (first, _) = schedule.next().unwrap();
     schedule.started(first, now);
@@ -783,7 +819,7 @@ async fn fetches_under_30_s_keep_the_opening_one_by_one() {
 #[test]
 fn a_fetch_that_makes_progress_is_not_stuck() {
     let now = Instant::now();
-    let mut schedule = Schedule::new(C, now).with_draw(lowest);
+    let mut schedule = polled(now).with_draw(lowest);
     schedule.track(&[key(1), key(2)], now);
     let (first, _) = schedule.next().unwrap();
     schedule.started(first, now);
@@ -888,4 +924,345 @@ async fn a_stop_waits_for_the_fetches_in_progress_stuck_or_not() {
     assert_eq!(boxes.of(key(1)).len(), 1, "the stuck fetch was waited for, not dropped");
     assert_eq!(Some(Instant::now()), log.iter().map(|f| f.end).max(), "the loop ended with its last fetch");
     assert_beside_only_stuck(&log);
+}
+
+// ---------- With the server's bulletin of news ----------
+
+fn read(notices: &[([u8; 32], Notice)]) -> News {
+    News::Read(notices.iter().copied().collect())
+}
+
+const NEWS: Notice = Notice::News { ready_in: Duration::ZERO };
+
+/// The mean itself: a bulletin a minute, the full one every half hour.
+fn mean(mean: Duration, min: Duration, max: Duration) -> Duration {
+    mean.clamp(min, max)
+}
+
+fn start_spread(boxes: Arc<FakeBoxes>, draw: Draw) -> Running {
+    let (wake, refresh) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
+    let (stop, stopped) = watch::channel(false);
+    let started = Instant::now();
+    let schedule = Schedule::new(ScheduleConfig::DEFAULT, started).with_draw(draw).with_spread(mean);
+    let (b, w, r) = (Arc::clone(&boxes), Arc::clone(&wake), Arc::clone(&refresh));
+    let task = tokio::spawn(async move {
+        let signals = Signals { wake: &w, refresh: &r, stop: stopped };
+        poll_with(b.as_ref(), schedule, signals, || true).await;
+    });
+    Running { boxes, wake, refresh, stop, task, started }
+}
+
+#[test]
+fn nothing_is_fetched_until_the_first_bulletin_has_answered() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(C, now).with_draw(lowest);
+    schedule.track(&[key(1), key(2)], now);
+    assert_eq!(schedule.bulletin_due(), Some((now, true)), "the full one, first thing");
+    assert_eq!(schedule.next(), None);
+    schedule.asking(true);
+    assert_eq!(schedule.bulletin_due(), None, "one download at a time");
+    assert_eq!(schedule.next(), None);
+    // A server without it: the opening's moments stand.
+    schedule.told(News::Unsupported, now);
+    assert_eq!(schedule.next().map(|(_, at)| at), Some(now + C.opening_min));
+}
+
+#[test]
+fn the_waits_with_no_memory_stay_within_their_bounds_and_around_their_mean() {
+    let (mean, min, max) = (Duration::from_secs(60), Duration::from_secs(5), Duration::from_secs(180));
+    let waits: Vec<Duration> = (0..4000).map(|_| random_spread(mean, min, max)).collect();
+    assert!(waits.iter().all(|w| (min..=max).contains(w)));
+    let average = waits.iter().sum::<Duration>() / 4000;
+    assert!((Duration::from_secs(50)..Duration::from_secs(66)).contains(&average), "{average:?}");
+    assert!(waits.iter().filter(|w| **w < Duration::from_secs(20)).count() > 600, "many short ones");
+    assert_eq!(random_spread(mean, max, min), max, "bounds the wrong way round");
+}
+
+#[tokio::test(start_paused = true)]
+async fn addresses_that_follow_the_bulletin_are_not_fetched_while_it_has_nothing_for_them() {
+    let quiet = read(&[(key(1), Notice::Quiet), (key(2), Notice::Quiet), (key(3), Notice::Quiet)]);
+    let boxes = FakeBoxes::new(3).bulletin(move |_| quiet.clone());
+    let running = start_spread(boxes, highest);
+    let started = running.started;
+    run_for(Duration::from_secs(2 * 3600 + 1)).await;
+    let boxes = running.stop().await;
+    assert!(boxes.log().is_empty(), "no address is asked: {:?}", boxes.log());
+    let asks = boxes.asks();
+    assert_eq!(asks[0], (started, true), "the full bulletin at once");
+    // One a minute, and the full one again every half hour.
+    assert_eq!(asks.len(), 121);
+    assert!(asks.windows(2).all(|w| w[1].0 - w[0].0 == Duration::from_secs(60)));
+    let full: Vec<Duration> = asks.iter().filter(|(_, full)| *full).map(|(at, _)| *at - started).collect();
+    assert_eq!(full, [0, 30, 60, 90, 120].map(|m| Duration::from_secs(m * 60)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bulletins_come_at_random_moments_never_closer_than_5_s_nor_further_than_3_min() {
+    let boxes = FakeBoxes::new(1).bulletin(|_| read(&[(key(1), Notice::Quiet)]));
+    let running = Running::start(boxes, None);
+    run_for(Duration::from_secs(4 * 3600)).await;
+    let asks = running.stop().await.asks();
+    let waits: Vec<Duration> = asks.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    let d = ScheduleConfig::DEFAULT;
+    assert!(waits.iter().all(|w| (d.bulletin_min..=d.bulletin_max).contains(w)), "{waits:?}");
+    assert!((150..400).contains(&waits.len()), "about one a minute: {}", waits.len());
+    let distinct: HashSet<_> = waits.iter().collect();
+    assert!(distinct.len() > waits.len() / 2);
+    let full = asks.iter().filter(|(_, full)| *full).count();
+    assert!((2..40).contains(&full), "the full one now and then: {full}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_waited_at_the_opening_is_collected_once_each_address_at_its_own_moment_within_5_min() {
+    let mut first = true;
+    let boxes = FakeBoxes::new(4).bulletin(move |_| {
+        let was_first = std::mem::take(&mut first);
+        let of = |k: u8| (key(k), if was_first && k <= 3 { NEWS } else { Notice::Quiet });
+        read(&[of(1), of(2), of(3), of(4)])
+    });
+    let running = Running::start(boxes, None);
+    let started = running.started;
+    run_for(Duration::from_secs(3600)).await;
+    let boxes = running.stop().await;
+    let d = ScheduleConfig::DEFAULT;
+    for k in 1..=3 {
+        let own = boxes.of(key(k));
+        assert_eq!(own.len(), 1, "address {k} collected once");
+        assert!((started + d.backlog_min..=started + d.backlog_max).contains(&own[0].start), "{:?}", own[0]);
+    }
+    assert!(boxes.of(key(4)).is_empty(), "the one without news is not asked");
+    let starts: HashSet<_> = boxes.log().iter().map(|f| f.start).collect();
+    assert_eq!(starts.len(), 3, "each at its own moment");
+}
+
+#[tokio::test(start_paused = true)]
+async fn collections_are_independent_they_do_not_wait_for_each_other_nor_for_a_gap() {
+    // Every draw at its minimum: the three would go at the very same moment, and they do.
+    let mut first = true;
+    let boxes = FakeBoxes::new(3).bulletin(move |_| {
+        let notice = if std::mem::take(&mut first) { NEWS } else { Notice::Quiet };
+        read(&[(key(1), notice), (key(2), notice), (key(3), notice)])
+    });
+    let running = start_spread(boxes, lowest);
+    let started = running.started;
+    run_for(Duration::from_secs(600)).await;
+    let log = running.stop().await.log();
+    assert_eq!(log.len(), 3);
+    assert!(log.iter().all(|f| f.start == started + ScheduleConfig::DEFAULT.backlog_min), "{log:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn never_more_than_3_collections_at_once() {
+    let mut first = true;
+    let boxes = FakeBoxes::new(6).bulletin(move |_| {
+        let notice = if std::mem::take(&mut first) { NEWS } else { Notice::Quiet };
+        read(&(1..=6).map(|k| (key(k), notice)).collect::<Vec<_>>())
+    });
+    let running = start_spread(boxes, lowest);
+    run_for(Duration::from_secs(600)).await;
+    let log = running.stop().await.log();
+    assert_eq!(log.len(), 6);
+    let first = log.iter().map(|f| f.start).min().unwrap();
+    assert_eq!(log.iter().filter(|f| f.start == first).count(), 3, "three at once: {log:?}");
+    assert_eq!(log.iter().filter(|f| f.start == first + FETCH).count(), 3, "the rest as those end: {log:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_seen_later_are_collected_within_40_s_and_not_before_their_minute_is_over() {
+    // The 3rd bulletin (at 2 min) has news for 1 (ready at once) and for 2 (its minute ends in 70 s).
+    let mut count = 0;
+    let boxes = FakeBoxes::new(2).bulletin(move |_| {
+        count += 1;
+        let (one, two) = match count {
+            3 => (NEWS, Notice::News { ready_in: Duration::from_secs(70) }),
+            // Still there at the next one: its fetch has not run. It is not drawn again.
+            4 => (Notice::Quiet, Notice::News { ready_in: Duration::ZERO }),
+            _ => (Notice::Quiet, Notice::Quiet),
+        };
+        read(&[(key(1), one), (key(2), two)])
+    });
+    let running = start_spread(boxes, highest);
+    let started = running.started;
+    run_for(Duration::from_secs(3600)).await;
+    let boxes = running.stop().await;
+    let told = started + Duration::from_secs(120);
+    let d = ScheduleConfig::DEFAULT;
+    assert_eq!(boxes.of(key(1)).iter().map(|f| f.start).collect::<Vec<_>>(), [told + d.collect_max]);
+    assert_eq!(boxes.of(key(2)).iter().map(|f| f.start).collect::<Vec<_>>(), [told + Duration::from_secs(70)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_still_there_after_its_fetch_are_collected_again() {
+    // The fetch did not get everything (or more came): the bulletin's reader says news again, and it goes again.
+    let boxes = FakeBoxes::new(1).bulletin(|_| read(&[(key(1), NEWS)]));
+    let running = start_spread(boxes, lowest);
+    run_for(Duration::from_secs(10 * 60)).await;
+    let log = running.stop().await.log();
+    assert!((8..=10).contains(&log.len()), "once per bulletin: {}", log.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_that_needs_a_turn_gets_it_within_10_s_of_the_bulletin() {
+    let mut count = 0;
+    let boxes = FakeBoxes::new(2).bulletin(move |_| {
+        count += 1;
+        read(&[(key(1), if count == 2 { Notice::Turn } else { Notice::Quiet }), (key(2), Notice::Quiet)])
+    });
+    let running = start_spread(boxes, highest);
+    let started = running.started;
+    run_for(Duration::from_secs(600)).await;
+    let log = running.stop().await.log();
+    assert_eq!(log.len(), 1);
+    assert_eq!((log[0].key, log[0].start), (key(1), started + Duration::from_secs(60) + C.gap_max));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_without_a_tag_key_is_polled_until_it_has_one_while_the_others_stay_quiet() {
+    // Address 2 gets its key with its first fetch: from the next bulletin on it follows it.
+    let fetched = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&fetched);
+    let boxes = FakeBoxes::new(2).bulletin(move |_| {
+        if seen.load(Ordering::SeqCst) {
+            read(&[(key(1), Notice::Quiet), (key(2), Notice::Quiet)])
+        } else {
+            read(&[(key(1), Notice::Quiet)])
+        }
+    });
+    let running = start_spread(boxes, highest);
+    let started = running.started;
+    run_for(ScheduleConfig::DEFAULT.opening_max + FETCH + Duration::from_secs(1)).await;
+    assert_eq!(running.boxes.of(key(2)).len(), 1, "its first fetch, in the opening's window");
+    assert_eq!(running.boxes.of(key(2))[0].start, started + ScheduleConfig::DEFAULT.opening_max);
+    fetched.store(true, Ordering::SeqCst);
+    run_for(Duration::from_secs(3600)).await;
+    let boxes = running.stop().await;
+    assert!(boxes.of(key(1)).is_empty());
+    // At most the one its period drew before the next bulletin came.
+    assert!(boxes.of(key(2)).len() <= 2, "{:?}", boxes.of(key(2)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_without_a_bulletin_has_every_address_polled_as_before() {
+    let running = Running::start(FakeBoxes::new(3), None);
+    let started = running.started;
+    run_for(Duration::from_secs(20 * 60)).await;
+    let boxes = running.stop().await;
+    assert_opening(&boxes.log(), started, 3);
+    assert_one_at_a_time(&boxes.log());
+    assert!((1..=3).all(|k| boxes.of(key(k)).len() > 15));
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_5_failed_downloads_the_addresses_are_polled_until_the_bulletin_is_back() {
+    // Fails for the first 10 minutes, then works.
+    let begun = Instant::now();
+    let boxes = FakeBoxes::new(2).bulletin(move |_| {
+        if Instant::now() < begun + Duration::from_secs(600) {
+            News::Failed
+        } else {
+            read(&[(key(1), Notice::Quiet), (key(2), Notice::Quiet)])
+        }
+    });
+    let running = start_spread(boxes, highest);
+    let started = running.started;
+    // Retries every 90 s (the draws' maximum): the 5th failure is at 6 min. Until then, nothing.
+    run_for(Duration::from_secs(359)).await;
+    assert!(running.boxes.log().is_empty(), "held while the bulletin may still come");
+    assert_eq!(running.boxes.asks().len(), 4);
+    run_for(Duration::from_secs(600 - 359)).await;
+    let polled = running.boxes.log().len();
+    assert!(polled >= 2, "polled meanwhile: {polled}");
+    assert!(running.boxes.log().iter().all(|f| f.start >= started + Duration::from_secs(360)));
+    // Back at 10.5 min (the retry after the failure at 9 min): quiet again.
+    run_for(Duration::from_secs(120)).await;
+    let then = running.boxes.log().len();
+    run_for(Duration::from_secs(3600)).await;
+    let boxes = running.stop().await;
+    assert_eq!(boxes.log().len(), then, "not polled once the bulletin is read again");
+    let back = boxes.asks().into_iter().find(|(at, _)| *at >= started + Duration::from_secs(600)).unwrap();
+    assert!(back.1, "the full one");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bulletin_that_goes_away_puts_its_addresses_back_to_polling() {
+    let begun = Instant::now();
+    let boxes = FakeBoxes::new(2).bulletin(move |_| {
+        if Instant::now() < begun + Duration::from_secs(300) {
+            read(&[(key(1), Notice::Quiet), (key(2), Notice::Quiet)])
+        } else {
+            News::Unsupported
+        }
+    });
+    let running = start_spread(boxes, highest);
+    let started = running.started;
+    run_for(Duration::from_secs(299)).await;
+    assert!(running.boxes.log().is_empty());
+    run_for(Duration::from_secs(20 * 60)).await;
+    let boxes = running.stop().await;
+    let d = ScheduleConfig::DEFAULT;
+    for k in 1..=2 {
+        let own = boxes.of(key(k));
+        assert!(own.len() > 5, "polled again: {}", own.len());
+        assert!(own[0].start >= started + Duration::from_secs(300) + d.opening_min);
+    }
+    assert_one_at_a_time(&boxes.log());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_downloads_the_bulletin_now_and_fetches_no_address_without_news() {
+    let boxes = FakeBoxes::new(3).bulletin(|_| read(&[(key(1), Notice::Quiet), (key(2), Notice::Quiet), (key(3), Notice::Quiet)]));
+    let running = start_spread(boxes, highest);
+    run_for(Duration::from_secs(90)).await;
+    assert_eq!(running.boxes.asks().len(), 2);
+    let asked = Instant::now();
+    running.refresh();
+    run_for(Duration::from_secs(1)).await;
+    assert_eq!(running.boxes.asks().last(), Some(&(asked, false)), "the short bulletin, at once");
+    run_for(Duration::from_secs(600)).await;
+    assert!(running.stop().await.log().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_brings_the_collections_already_drawn_forward() {
+    let mut first = true;
+    let boxes = FakeBoxes::new(2).bulletin(move |_| {
+        let notice = if std::mem::take(&mut first) { NEWS } else { Notice::Quiet };
+        read(&[(key(1), notice), (key(2), Notice::Quiet)])
+    });
+    // The backlog's collection is drawn at 5 min; a refresh at 10 s brings it to 40 s later at most.
+    let running = start_spread(boxes, highest);
+    let started = running.started;
+    run_for(Duration::from_secs(10)).await;
+    running.refresh();
+    run_for(Duration::from_secs(600)).await;
+    let log = running.stop().await.log();
+    assert_eq!(log.len(), 1);
+    assert_eq!((log[0].key, log[0].start), (key(1), started + Duration::from_secs(10) + ScheduleConfig::DEFAULT.collect_max));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_cuts_the_download_of_the_bulletin_short() {
+    struct Hanging;
+    impl Mailboxes for Hanging {
+        fn addresses(&self) -> BoxFuture<'_, Option<Vec<[u8; 32]>>> {
+            Box::pin(async { Some(vec![key(1)]) })
+        }
+        fn fetch(&self, _: [u8; 32]) -> BoxFuture<'_, bool> {
+            Box::pin(async { panic!("nothing is fetched before the bulletin answers") })
+        }
+        fn news(&self, _: bool) -> BoxFuture<'_, News> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let (wake, refresh) = (Notify::new(), AtomicBool::new(false));
+    let (stop, stopped) = watch::channel(false);
+    let signals = Signals { wake: &wake, refresh: &refresh, stop: stopped };
+    let looping = poll_with(&Hanging, Schedule::new(C, Instant::now()), signals, || true);
+    let ending = async {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        stop.send_replace(true);
+    };
+    let begun = Instant::now();
+    tokio::join!(looping, ending);
+    assert_eq!(Instant::now(), begun + Duration::from_secs(600));
 }
