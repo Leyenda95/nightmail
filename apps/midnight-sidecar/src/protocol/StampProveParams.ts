@@ -2,10 +2,10 @@
 import type { StampWitnesses } from "./StampWitnesses.ts";
 
 /**
- * `stamp.prove`: the sidecar reads the registry's current state, takes the root of its «checkpoint» (the tree of
- * `bonos` with only its first `m` leaves, `m` the largest multiple of 16 not above the leaf count: the same root for
- * every bono below `m`), computes the bono's path against it, runs `sendStamp(ctx, root, day)` on the fixed SendStamp
- * state with the transaction's TTL at the end of `day` (UTC), proves it on the local proof server and returns it.
+ * `stamp.prove`: with the checkpoint the last `stamp.checkpoint` of this registry read (no more than half an hour
+ * ago), the sidecar computes the bono's path against its root, runs
+ * `sendStamp(ctx, root, day, period, eph, server)` on the fixed SendStamp state with the transaction's TTL at the end
+ * of `day` (UTC), proves it on the local proof server and returns it. It reads nothing from the network.
  * - Progress and cancellation as in `contract.proveCall`. Nothing is retried by the sidecar.
  * - `CALL_REJECTED` with a `StampProblem` reason when no stamp can be made with this bono now.
  */
@@ -23,6 +23,12 @@ day: number,
  */
 sendIndex: number, 
 /**
- * As in `contract.proveCall`.
+ * The ephemeral public key (X25519, 32-byte hex) of the envelope this stamp will go with: the core draws the key
+ * pair now and seals the envelope with it later. The server refuses the stamp with any other envelope.
  */
-minLeafCount?: number, };
+eph: string, 
+/**
+ * The mail domain of the server the stamp is for (lower case): its identity goes in the stamp, and no other
+ * server takes it.
+ */
+mailDomain: string, };

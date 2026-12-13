@@ -11,6 +11,8 @@ import { GaveUpError, loadRetryPolicy } from '../retry.ts';
 import { indexerChain, startMailServer } from '../mail-server.ts';
 import { closeTogether, prepareOperatorServices, startOperatorServices } from '../operator-services.ts';
 import { installOutputRedaction } from '../redact.ts';
+import { adaptPayer } from '../issuer/payer-client.ts';
+import { fillerIssue, GroupCloser } from '../stamp/groups.ts';
 import { loadEarlyRelayAnswer } from '../payer/config.ts';
 import { settlingWindow } from '../registry/settling.ts';
 
@@ -55,10 +57,11 @@ const setup = await prepareOperatorServices({ dataDir: paths.sharedDir, registry
 // With the payer's early answer on, the relayer tells the mail server when an address may have just been created
 // (registry/settling.ts). With it off there is no window: unknown recipients are answered as before.
 const inclusions = settlingWindow(loadEarlyRelayAnswer());
+const chain = indexerChain(config.indexer, config.indexerWS, mail.registryAddress, stopChain.signal);
 try {
   const server = await startMailServer({
     ...mail,
-    chain: indexerChain(config.indexer, config.indexerWS, mail.registryAddress, stopChain.signal),
+    chain,
     log,
     syncBackoff,
     onSyncGaveUp: gaveUp,
@@ -71,6 +74,15 @@ try {
     ...(inclusions && { onRelayIncluded: () => inclusions.note() }),
   });
   closers.push(() => services.close());
+  // With send stamps on, a group of bonos left open is filled by time so that a new bono can stamp (stamp/groups.ts).
+  const { stampRegistry } = chain;
+  if (mail.stamp.mode !== 'off' && mail.stamp.groupCloseMs > 0 && stampRegistry) {
+    const closer = new GroupCloser({
+      leaves: async () => (await stampRegistry()).leaves, issue: fillerIssue(adaptPayer(setup.payer, log)), log, closeAfterMs: mail.stamp.groupCloseMs,
+    }).start();
+    closers.push(() => closer.stop());
+    log.info(`stamps: a group of bonos open for ${mail.stamp.groupCloseMs / 60_000} min is filled with filler leaves`);
+  }
 } catch (error) {
   if (error instanceof GaveUpError) {
     gaveUp(error);

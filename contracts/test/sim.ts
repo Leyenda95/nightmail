@@ -8,7 +8,7 @@ import {
 import { Contract, Kind, ledger, Plan, pureCircuits as pc } from '../managed/registry-sim/contract/index.js';
 
 export { Kind, Plan, pc };
-export const NO_EXPIRY = 2n ** 32n - 1n; // max Uint<32>, same as noExpiry()
+export const NO_EXPIRY = 2n ** 32n - 1n; // max Uint<32>, same as noExpiry(): a leaf from before periods
 export const PRICE = 100n;
 /** Block time (Unix seconds) each simulator deployment starts at; moved with setTime. */
 export const T0 = 1_800_000_000n;
@@ -100,6 +100,8 @@ export async function deploy(opts: { color?: Uint8Array; price?: bigint; opPk?: 
   const leafOf = (b: Bono) => pc.bonoLeaf(ctx, pc.bonoId(ctx, b.s, b.k), b.plan, b.validUntil);
   /** The app computes its leaf and records its position before the contract inserts it. */
   const expectLeaf = (b: Bono) => positions.set(hex(leafOf(b)), view().bonos.firstFree());
+  /** The validUntil of a leaf issued now: the period after the current one. */
+  const until = () => view().period + pc.bonoPeriods();
   const slotNul = (b: Bono, kind: Kind, j: bigint) => pc.slotNullifier(ctx, b.s, kind, j, 0n);
 
   const ops = {
@@ -110,14 +112,14 @@ export async function deploy(opts: { color?: Uint8Array; price?: bigint; opPk?: 
       view().bonos.pathForLeaf(positions.get(hex(leafOf(real)))!, leafOf(forged)),
     /** The operator issues leaf k of a bono (free, or paid by simulated card). */
     async issue(plan: Plan, s = rand(), k = 0n): Promise<Bono> {
-      const b: Bono = { s, k, plan, validUntil: NO_EXPIRY };
+      const b: Bono = { s, k, plan, validUntil: until() };
       expectLeaf(b);
       await run('issueBono', { opSk }, pc.bonoId(ctx, s, k), plan);
       return b;
     },
     /** The user buys leaf k of a paid bono with the shielded token. */
     async buy(coin = { nonce: rand(), color: paymentColor, value: PRICE }, s = rand(), k = 0n): Promise<Bono> {
-      const b: Bono = { s, k, plan: Plan.paid, validUntil: NO_EXPIRY };
+      const b: Bono = { s, k, plan: Plan.paid, validUntil: until() };
       expectLeaf(b);
       await run('buyBono', {}, coin, pc.bonoId(ctx, s, k));
       return b;
@@ -158,6 +160,8 @@ export async function deploy(opts: { color?: Uint8Array; price?: bigint; opPk?: 
     setTime(t: bigint) {
       now = t;
     },
+    /** The operator starts the next period. */
+    advancePeriod: (sk = opSk) => run('advancePeriod', { opSk: sk }),
     /** The operator changes the price; the old one is accepted until `until` (default: minimum window). */
     setPrice(newPrice: bigint, until = now + pc.oldPriceGrace(), sk = opSk) {
       return run('setPrice', { opSk: sk }, newPrice, until);

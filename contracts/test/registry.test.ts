@@ -45,6 +45,48 @@ test('plan and expiry are set by the circuit: a free bono does not pass for a pa
   }
 });
 
+test('a leaf is good until the period after the one it is issued in, issued or bought', async () => {
+  const c = await deploy();
+  assert.equal(pc.bonoPeriods(), 1n);
+  assert.equal(c.view().period, 0n);
+  const first = await c.issue(Plan.free);
+  assert.equal(first.validUntil, 1n);
+  await c.advancePeriod();
+  await c.advancePeriod();
+  assert.equal(c.view().period, 2n);
+  const [issued, bought] = [await c.issue(Plan.free), await c.buy()];
+  assert.equal(issued.validUntil, 3n);
+  assert.equal(bought.validUntil, 3n);
+  // The leaves in the tree are those: each bono proves its membership with its own expiry and no other.
+  await c.alias(issued, 0n);
+  await c.alias(bought, 0n);
+  for (const validUntil of [1n, 2n, 4n, NO_EXPIRY]) {
+    const forged = { ...issued, validUntil };
+    await assert.rejects(c.createAlias(c.aliasFor(forged, 1n), { path: c.pathClaiming(issued, forged) }), /Not a bono/);
+  }
+});
+
+test('only the operator starts the next period, one at a time', async () => {
+  const c = await deploy();
+  await assert.rejects(c.advancePeriod(rand()), /Not the operator/);
+  assert.equal(c.view().period, 0n);
+  await c.advancePeriod();
+  assert.equal(c.view().period, 1n);
+});
+
+test('an expired bono still spends its address slots (they are per secret and never come back)', async () => {
+  const c = await deploy();
+  const b = await c.issue(Plan.free);
+  for (let i = 0; i < 5; i++) await c.advancePeriod();
+  await c.alias(b, 0n);
+  // A renewal is another leaf of the same secret: it gives no extra slots.
+  const renewed = await c.issue(Plan.free, b.s, 1n);
+  assert.equal(renewed.validUntil, 6n);
+  await c.alias(renewed, 1n);
+  await assert.rejects(c.alias(renewed, 0n), /Slot already used/);
+  await assert.rejects(c.alias(renewed, 2n), /No slots left/);
+});
+
 // --- Quota ---------------------------------------------------------------------------------------
 
 test('free quota: 1 mailbox and 2 aliases', async () => {

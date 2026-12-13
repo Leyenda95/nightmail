@@ -1,0 +1,12 @@
+{
+  "note": "stamp.checkpoint (3.3): reads the registry's state and keeps its last checkpoint for the stamp.prove calls that follow. minLeafCount as in contract.proveCall. result: the checkpoint root as stamps carry it (64 hex digits), the registry's period and the leaves below the checkpoint.",
+  "params": {
+    "contractAddress": "adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad",
+    "minLeafCount": 48
+  },
+  "result": {
+    "root": "0000000000000000000000000000000000000000000000000000000000001234",
+    "period": 3,
+    "leaves": 48
+  }
+}

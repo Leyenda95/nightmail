@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { parseChoice } from './env.ts';
+import { parseChoice, parseInteger } from './env.ts';
 import { loadPowLevels, type PowLevels } from './pow.ts';
 import { DEFAULT_STAMP_MODE, STAMP_MODES, type StampMode } from './stamp/stamps.ts';
 import { loadSmtpTls, type SmtpTls } from './smtp/ingress.ts';
@@ -173,6 +173,11 @@ export type StampConfig = {
   mode: StampMode;
   /** NIGHTMAIL_STAMP_VERIFIER: the stamp-verifier binary (apps/server/stamp-verifier). */
   verifierBinary: string;
+  /**
+   * NIGHTMAIL_STAMP_GROUP_CLOSE_MIN: minutes a group of 16 bonos may stay open before the operator fills it with
+   * filler leaves, so a new bono can stamp (stamp/groups.ts). Default 60; 0: never.
+   */
+  groupCloseMs: number;
   /** SendStamp's fixed deployment, shared with the app (not configurable: a different one would split users). */
   deployFile: string;
 };
@@ -181,12 +186,13 @@ export type StampConfig = {
 export const DEFAULT_STAMP_VERIFIER = path.join(REPO_ROOT, 'apps', 'server', 'stamp-verifier', 'target', 'release', 'stamp-verifier');
 export const STAMP_DEPLOY_FILE = path.join(REPO_ROOT, 'packages', 'midnight', 'stamp', 'deploy.json');
 
-/** NIGHTMAIL_STAMP and NIGHTMAIL_STAMP_VERIFIER (an absolute path). Throws on a malformed value. */
+/** NIGHTMAIL_STAMP, NIGHTMAIL_STAMP_VERIFIER (an absolute path) and NIGHTMAIL_STAMP_GROUP_CLOSE_MIN. Throws on a malformed value. */
 export function loadStampConfig(env: Record<string, string | undefined> = process.env): StampConfig {
   const mode = parseChoice('NIGHTMAIL_STAMP', env['NIGHTMAIL_STAMP'], STAMP_MODES, DEFAULT_STAMP_MODE);
   const verifierBinary = env['NIGHTMAIL_STAMP_VERIFIER'] ?? DEFAULT_STAMP_VERIFIER;
   if (!path.isAbsolute(verifierBinary)) throw new Error('NIGHTMAIL_STAMP_VERIFIER: expected an absolute path');
-  return { mode, verifierBinary, deployFile: STAMP_DEPLOY_FILE };
+  const groupCloseMin = parseInteger('NIGHTMAIL_STAMP_GROUP_CLOSE_MIN', env['NIGHTMAIL_STAMP_GROUP_CLOSE_MIN'], 60, 0, 30 * 24 * 60);
+  return { mode, verifierBinary, groupCloseMs: groupCloseMin * 60_000, deployFile: STAMP_DEPLOY_FILE };
 }
 
 export const DEFAULT_MAIL_DOMAIN = 'nightmail.local';

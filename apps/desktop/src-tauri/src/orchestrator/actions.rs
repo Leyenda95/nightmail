@@ -134,9 +134,8 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             return Err(OrchError::StillPending);
         }
         let bono = self.db(move |s| s.get_bono(n, k)).await?.ok_or(OrchError::Internal)?;
-        let leaf = self.leaf_of(&hex::encode(bono.id), bono.plan).await?;
-        if let Some(position) = self.find_leaves(&[leaf]).await?.1[0] {
-            return self.settle_leaf(n, k, bono.plan, position, None).await.map(drop);
+        if let Some(found) = self.find_bono_leaves(&[(hex::encode(bono.id), bono.plan)]).await?.1[0] {
+            return self.settle_leaf(n, k, bono.plan, found, None).await.map(drop);
         }
         self.db(move |s| s.forget_bono_request(n, k, &[&method_key(n, k), &receipt_key(n, k)])).await
     }

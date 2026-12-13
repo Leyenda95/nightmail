@@ -389,17 +389,14 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         let requested: Vec<BonoLeaf> =
             self.db(|s| s.list_bonos()).await?.into_iter().filter(|b| b.status == BonoStatus::Requested).collect();
         let journal = self.db(|s| s.list_journal()).await?;
-        let mut leaves = Vec::with_capacity(requested.len());
-        for b in &requested {
-            leaves.push(self.leaf_of(&hex::encode(b.id), b.plan).await?);
-        }
-        let positions = if leaves.is_empty() { Vec::new() } else { self.find_leaves(&leaves).await?.1 };
+        let wanted: Vec<(String, crate::store::Plan)> = requested.iter().map(|b| (hex::encode(b.id), b.plan)).collect();
+        let found = if wanted.is_empty() { Vec::new() } else { self.find_bono_leaves(&wanted).await?.1 };
         let mut included = 0;
-        for (b, position) in requested.iter().zip(positions) {
-            let Some(position) = position else { continue };
+        for (b, found) in requested.iter().zip(found) {
+            let Some(found) = found else { continue };
             let id = journal_id(b.n, b.k);
             let entry = journal.iter().any(|e| e.id == id).then_some(id);
-            self.settle_leaf(b.n, b.k, b.plan, position, entry).await?;
+            self.settle_leaf(b.n, b.k, b.plan, found, entry).await?;
             included += 1;
         }
         Ok(included)

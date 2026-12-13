@@ -26,6 +26,7 @@ function fakeOps(over: Partial<PayerOps> = {}) {
     health: () => HEALTH,
     relay: async (tx) => { calls.push(['relay', tx]); return { status: 'SucceedEntirely', txHash: ID }; },
     issue: async (id, plan) => { calls.push(['issue', id, plan]); return { status: 'issued', txHash: ID }; },
+    advancePeriod: async (from) => { calls.push(['advancePeriod', from]); return { status: 'advanced', period: from + 1, txHash: ID }; },
     ...over,
   };
   return { ops, calls };
@@ -221,6 +222,11 @@ test('strict JSON: a body that is not exactly the expected object → 400 bad-re
     ['/relay', { tx: 'zz' }],
     ['/relay', { tx: 'AB' }],
     ['/relay', '{"tx":"00","__proto__":{}}'],
+    ['/advance-period', {}],
+    ['/advance-period', { from: 3 }],
+    ['/advance-period', { from: '-1' }],
+    ['/advance-period', { from: '03' }],
+    ['/advance-period', { from: '3', to: '4' }],
     ['/issue', { id: ID }],
     ['/issue', { plan: 'free' }],
     ['/issue', { id: ID, plan: 'gold' }],

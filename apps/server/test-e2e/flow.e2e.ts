@@ -28,6 +28,8 @@ const CAPTCHA = env['NIGHTMAIL_ISSUER_CAPTCHA_TOKEN'] ?? 'nightmail-demo-captcha
 const RECEIPT_KEY = env['NIGHTMAIL_ISSUER_RECEIPT_KEY'];
 const NAME = 'juan.perez';
 const NO_EXPIRY = Number(MIDNIGHT_NO_EXPIRY); // sent over JSON-RPC as a number (2^32 - 1)
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1;
 const FREE_ALIASES = 2; // free plan: 1 mailbox + 2 aliases (the contract's slotLimit)
 const MAX_RELAY_ATTEMPTS = 4;
 const MAX_BUSY_WAIT_S = 60;
@@ -43,7 +45,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const seed = randomBytes(32);
 const derive = (label: string) => new Uint8Array(hkdfSync('sha256', seed, new Uint8Array(0), `nightmail-e2e/${label}`, 32));
 const s = toHex(derive('bono/0'));
-const witnesses = (j: number) => ({ s, k: 0, plan: 'free', validUntil: NO_EXPIRY, j });
+const witnesses = (j: number) => ({ s, k: 0, plan: 'free', validUntil: ISSUED_UNTIL, j });
 
 /** Public keys of the address: X25519 (encryption) and Ed25519 (requests), never derived from `s`. */
 const addressKeys = (path: string) => ({
@@ -213,7 +215,7 @@ step('free plan: the Issuer signs the receipt, the payer issues the bono and its
   assert.deepEqual(issued.body.receipt, asked.body.receipt, 'the status carries the same receipt as the creation');
   note('issuer: free plan issued', seconds(performance.now() - t0));
 
-  const [leaf] = await hashes([{ op: 'leaf', id, plan: 'free', validUntil: NO_EXPIRY }]);
+  const [leaf] = await hashes([{ op: 'leaf', id, plan: 'free', validUntil: ISSUED_UNTIL }]);
   const found = await eventually('the bono leaf', () => sidecar.call('contract.findBonos', { contractAddress: R, leaves: [leaf] }),
     (r) => r.positions[0] !== null);
   note('findBonos: leaf in the tree', `position ${found.positions[0]} of ${found.leafCount}`);

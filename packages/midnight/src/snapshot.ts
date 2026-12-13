@@ -28,6 +28,8 @@ export type RegistrySnapshot = {
   addresses: RegistryAddress[];
   /** leafCount = leaves inserted (= first free position, as they are inserted in order); root = Field. */
   bonos: { leafCount: bigint; root: bigint };
+  /** The current period (advancePeriod): a leaf issued now is good until the next one. */
+  period: bigint;
 };
 
 /** Sorted by their text key (keys of a ledger Map or Set are unique). */
@@ -51,6 +53,7 @@ export function readRegistry(l: Ledger): RegistrySnapshot {
     slotNullifiers: [...l.slotNullifiers].map(toHex).sort(),
     addresses: sortedBy(addresses, (a) => a.addrKey),
     bonos: { leafCount: l.bonos.firstFree(), root: l.bonos.root().field },
+    period: l.period,
   };
 }
 

@@ -729,7 +729,7 @@ mod tests {
     }
 
     fn leaf(n: u32, k: u32, plan: Plan, status: BonoStatus) -> BonoLeaf {
-        BonoLeaf { n, k, plan, id: [0; 32], status, position: None, requested_at: 0 }
+        BonoLeaf { n, k, plan, id: [0; 32], status, position: None, requested_at: 0, valid_until: u32::MAX }
     }
 
     fn address(kind: SlotKind, j: u32) -> Address {

@@ -83,8 +83,9 @@ pub fn id_k(s: &str, k: u32) -> String {
     h(&["id", s, &k.to_string()])
 }
 
-pub fn leaf(id: &str, plan: Plan) -> String {
-    h(&["leaf", id, plan_text(plan), &u32::MAX.to_string()])
+/// The hash of a bono leaf good until period `valid_until`.
+pub fn leaf(id: &str, plan: Plan, valid_until: u32) -> String {
+    h(&["leaf", id, plan_text(plan), &valid_until.to_string()])
 }
 
 fn slot_nul(s: &str, kind: AddressKind, j: u8) -> String {
@@ -116,7 +117,7 @@ fn hash_op(w: &World, op: &HashOp) -> Result<String, RpcError> {
     }
     Ok(match op {
         HashOp::IdK { s, k } => id_k(s.expose(), *k),
-        HashOp::Leaf { id, plan, .. } => leaf(id, *plan),
+        HashOp::Leaf { id, plan, valid_until } => leaf(id, *plan, *valid_until),
         HashOp::SlotNul { s, kind, j, .. } => slot_nul(s.expose(), *kind, *j),
         HashOp::NormalizeName { name } => normalize(name)?,
         HashOp::AddrKey { name } => addr_key(name)?,
@@ -146,6 +147,14 @@ type Collections = (BTreeSet<String>, Vec<AddressEntry>);
 #[derive(Default)]
 pub struct World {
     pub leaves: Vec<String>,
+    /// Of each leaf, in order: its bono id, plan and the last period it is good in.
+    pub issued: Vec<(String, Plan, u32)>,
+    /// The registry's period: a leaf issued now is good until the one after it.
+    pub period: u32,
+    /// What `stamp.checkpoint` last answered: `stamp.prove` works with it, as the sidecar does.
+    pub checkpoint: Option<StampCheckpointResult>,
+    /// Errors for the next `stamp.checkpoint` calls.
+    pub script_checkpoint: VecDeque<RpcError>,
     pub nullifiers: BTreeSet<String>,
     pub addresses: Vec<AddressEntry>,
     pub block: u32,
@@ -168,8 +177,11 @@ pub struct World {
     pub script_stamp: VecDeque<RpcError>,
     /// `stamp.prove` calls: the bono leaf's `k`, the day and the send number.
     pub stamps: Vec<(u32, u32, u32)>,
-    /// `stamp.prove` answers `checkpoint-pending` for the leaves from this position on.
+    /// The checkpoint covers the leaves before this position (`None`: every leaf, as if the last group of 16 had
+    /// just filled).
     pub stamp_checkpoint: Option<usize>,
+    /// The envelope key (`eph`) and the mail domain of each stamp proved.
+    pub stamp_bindings: Vec<(String, String)>,
     pub script_find: VecDeque<RpcError>,
     pub script_snapshot: VecDeque<RpcError>,
     /// Addresses each next state read (first page) adds to the registry before answering: one created a moment ago
@@ -264,7 +276,8 @@ pub fn world() -> Shared {
 impl World {
     fn witness_check(&self, w: &SlotWitnesses, kind: AddressKind) -> Result<String, RpcError> {
         let s = w.s.expose();
-        if !self.leaves.contains(&leaf(&id_k(s, w.k), w.plan)) {
+        // The address circuits take the leaf whatever its expiry, but it is part of the leaf: it must be the right one.
+        if !self.leaves.contains(&leaf(&id_k(s, w.k), w.plan, w.valid_until)) {
             return Err(rejected("not-a-bono"));
         }
         if w.j >= limit(w.plan, kind) {
@@ -323,7 +336,7 @@ impl World {
             }
             Effect::Buy { id } => {
                 // A second purchase of a bono already issued fails on chain (the leaf is already there).
-                let fresh = !self.leaves.contains(&leaf(id, Plan::Paid));
+                let fresh = !self.has_leaf(id, Plan::Paid);
                 if fresh {
                     self.issue(id, Plan::Paid);
                 }
@@ -372,11 +385,23 @@ impl World {
 
     /// Issues a bono (what the operator's payer would do).
     pub fn issue(&mut self, id: &str, plan: Plan) {
-        let leaf = leaf(id, plan);
-        if !self.leaves.contains(&leaf) {
-            self.leaves.push(leaf);
+        if !self.has_leaf(id, plan) {
+            let valid_until = self.period + 1;
+            self.leaves.push(leaf(id, plan, valid_until));
+            self.issued.push((id.into(), plan, valid_until));
             self.block += 1;
         }
+    }
+
+    /// Is there a leaf of this bono id and plan, whatever its expiry?
+    pub fn has_leaf(&self, id: &str, plan: Plan) -> bool {
+        self.issued.iter().any(|(i, p, _)| i == id && *p == plan)
+    }
+
+    /// The checkpoint now: the leaves it covers ([`World::stamp_checkpoint`]) and the period.
+    fn checkpoint_now(&self) -> StampCheckpointResult {
+        let leaves = self.stamp_checkpoint.unwrap_or(self.leaves.len()) as u32;
+        StampCheckpointResult { root: h(&["root", &leaves.to_string()]), period: self.period, leaves }
     }
 
     /// The state the indexer shows (and the sidecar runs circuits against): with [`World::live`], the state before
@@ -437,6 +462,7 @@ impl World {
             price: PRICE.into(),
             old_prices: vec![],
             bonos: BonosSummary { leaf_count: self.leaves.len() as u32, root: "0".into() },
+            period: self.period,
             totals: SnapshotTotals {
                 slot_nullifiers: nullifiers.len() as u32,
                 addresses: all_addresses.len() as u32,
@@ -500,7 +526,7 @@ impl Chain for FakeChain {
         }
         w.behind(p.min_leaf_count)?;
         let positions = p.leaves.iter().map(|l| w.leaves.iter().position(|x| x == l).map(|i| i as u32)).collect();
-        Ok(ContractFindBonosResult { block_height: w.block, leaf_count: w.leaves.len() as u32, positions })
+        Ok(ContractFindBonosResult { block_height: w.block, leaf_count: w.leaves.len() as u32, period: w.period, positions })
     }
 
     async fn prove_call(&self, p: &ContractProveCallParams) -> Result<ContractProveCallResult, RpcError> {
@@ -517,23 +543,43 @@ impl Chain for FakeChain {
         Ok(ContractProveCallResult { tx, block_height: w.block })
     }
 
+    async fn stamp_checkpoint(&self, p: &StampCheckpointParams) -> Result<StampCheckpointResult, RpcError> {
+        let mut w = self.log("stamp.checkpoint");
+        w.min_leaf_seen.push(p.min_leaf_count);
+        if let Some(e) = w.script_checkpoint.pop_front() {
+            return Err(e);
+        }
+        w.behind(p.min_leaf_count)?;
+        let checkpoint = w.checkpoint_now();
+        w.checkpoint = Some(checkpoint.clone());
+        Ok(checkpoint)
+    }
+
     async fn prove_stamp(&self, p: &StampProveParams) -> Result<StampProveResult, RpcError> {
         let mut w = self.log("stamp.prove");
-        w.min_leaf_seen.push(p.min_leaf_count);
         if let Some(e) = w.script_stamp.pop_front() {
             return Err(e);
         }
+        let Some(checkpoint) = w.checkpoint.clone() else { return Err(rejected("no-checkpoint")) };
         let witnesses = &p.witnesses;
-        let own = leaf(&id_k(witnesses.s.expose(), witnesses.k), witnesses.plan);
+        let own = leaf(&id_k(witnesses.s.expose(), witnesses.k), witnesses.plan, witnesses.valid_until);
         let Some(position) = w.leaves.iter().position(|l| *l == own) else { return Err(rejected("not-a-bono")) };
-        if w.stamp_checkpoint.is_some_and(|from| position >= from) {
+        if position as u32 >= checkpoint.leaves {
             return Err(rejected("checkpoint-pending"));
         }
-        if p.send_index >= if witnesses.plan == Plan::Paid { 1000 } else { 50 } {
+        if witnesses.valid_until < checkpoint.period {
+            return Err(rejected("expired"));
+        }
+        if p.send_index >= if witnesses.plan == Plan::Paid { 500 } else { 50 } {
             return Err(rejected("no-sends-left"));
         }
         w.stamps.push((witnesses.k, p.day, p.send_index));
-        Ok(StampProveResult { tx: hex::encode(format!("stamp {} {} {}", witnesses.k, p.day, p.send_index)) })
+        w.stamp_bindings.push((p.eph.clone(), p.mail_domain.clone()));
+        Ok(StampProveResult {
+            tx: hex::encode(format!("stamp {} {} {}", witnesses.k, p.day, p.send_index)),
+            root: checkpoint.root,
+            period: checkpoint.period,
+        })
     }
 
     async fn head(&self) -> Result<ChainHead, RpcError> {
@@ -618,7 +664,7 @@ impl Chain for FakeChain {
         if p.amount != PRICE {
             return Err(rejected("wrong-amount"));
         }
-        if w.leaves.contains(&leaf(&p.id, Plan::Paid)) {
+        if w.has_leaf(&p.id, Plan::Paid) {
             return Ok(WalletBuyBonoResult::Included { block_height: w.block });
         }
         if let Some(clock) = &w.clock {

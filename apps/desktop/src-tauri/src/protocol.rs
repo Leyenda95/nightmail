@@ -36,7 +36,10 @@ use crate::blockfrost::ProjectKey;
 /// NIGHT and DUST (in `WalletBalance`, `WalletOpenResult` and `FundsAsset`) and `TX_REJECTED` are gone.
 /// 3.1: the sidecar goes through the app's Tor: `tor` and `withoutTor` in `initialize`, `network.route`.
 /// 3.2: `stamp.prove` (the send stamp of a delivery) and its reasons in `CALL_REJECTED` (`StampProblem`).
-pub const PROTOCOL_VERSION: &str = "3.2";
+/// 3.3: the registry's `period` in `contract.snapshot` and `contract.findBonos` (bono leaves expire); `stamp.checkpoint`
+/// is new and is the only stamp method that reads the indexer; `stamp.prove` proves against what it read, takes the
+/// envelope's ephemeral key and the mail domain (the stamp is bound to both) and no longer `minLeafCount`.
+pub const PROTOCOL_VERSION: &str = "3.3";
 
 /// Major part of a `major.minor` string.
 pub fn major(version: &str) -> &str {
@@ -356,7 +359,7 @@ pub enum HashOp {
         s: SecretHex,
         k: u32,
     },
-    /// `bonoLeaf(ctx, id, plan, validUntil)`; `validUntil` is `u32::MAX` (no expiry) for now.
+    /// `bonoLeaf(ctx, id, plan, validUntil)`; `validUntil` is the last period the leaf is good in (`u32::MAX`: no expiry).
     Leaf { id: String, plan: Plan, valid_until: u32 },
     /// `slotNullifier(ctx, s, kind, j, gen)`; `gen` is 0 for now.
     SlotNul {
@@ -501,6 +504,8 @@ pub struct ContractSnapshot {
     pub price: String,
     pub old_prices: Vec<OldPrice>,
     pub bonos: BonosSummary,
+    /// The registry's current period: a bono leaf issued now is good until the one after it.
+    pub period: u32,
     pub totals: SnapshotTotals,
     pub slot_nullifiers: Vec<String>,
     pub addresses: Vec<AddressEntry>,
@@ -536,6 +541,9 @@ pub struct ContractFindBonosResult {
     pub leaf_count: u32,
     /// One entry per requested leaf, in order: its tree position, or `null` if absent.
     pub positions: Vec<Option<u32>>,
+    /// The registry's current period in that state. A leaf's `validUntil` is the period after the one it was inserted
+    /// in, which the core cannot know beforehand: it looks for every expiry up to this period's.
+    pub period: u32,
 }
 
 /// Membership proof witnesses: leaf `k` of bono `s`, with its plan and expiry, and the slot `j` being spent. The
@@ -549,7 +557,7 @@ pub struct SlotWitnesses {
     pub s: SecretHex,
     pub k: u32,
     pub plan: Plan,
-    /// `u32::MAX` (no expiry) for now.
+    /// The last registry period the leaf is good in (`u32::MAX`: a leaf from before periods, no expiry).
     pub valid_until: u32,
     pub j: u8,
 }
@@ -698,11 +706,43 @@ pub struct StaleStateData {
     pub leaf_count: Option<u32>,
 }
 
-// --- SendStamp (`stamp.prove`, 3.2) --------------------------------------------------------------
+// --- SendStamp (`stamp.checkpoint` and `stamp.prove`, 3.3) ---------------------------------------
 // The send stamp (`contracts/src/SendStamp.compact`): a proof that the sender holds a bono of the
-// registry's `bonos` tree and that this is its send number `sendIndex` of day `day`, below its plan's daily quota. The
-// mail server checks it off chain and keeps its nullifier. SendStamp is never on chain: its address and state are
-// fixed in the app (`packages/midnight/stamp/deploy.json`); the sidecar refuses any other.
+// registry's `bonos` tree, not expired, and that this is its send number `sendIndex` of day `day`, below its plan's
+// daily quota. It is bound to one envelope (its ephemeral public key) and one mail server. The mail server checks it
+// off chain and keeps its nullifier. SendStamp is never on chain: its address and state are fixed in the app
+// (`packages/midnight/stamp/deploy.json`); the sidecar refuses any other.
+//
+// The indexer is read by `stamp.checkpoint` only, which the core calls on a schedule of its own, unrelated to
+// deliveries: `stamp.prove` works on what that call read and touches nothing but the local proof server.
+
+/// `stamp.checkpoint`: the sidecar reads the registry's current state and keeps, in memory, its last «checkpoint» (the
+/// tree of `bonos` with only its first `leaves` leaves, `leaves` the largest multiple of 16 not above the leaf count:
+/// the same root for every bono below it) and its period, for the `stamp.prove` calls that follow. Same freshness
+/// rules and errors as `contract.findBonos` (`STALE_STATE`, `UPSTREAM_UNAVAILABLE`…).
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StampCheckpointParams {
+    pub contract_address: String,
+    /// As in `contract.proveCall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub min_leaf_count: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StampCheckpointResult {
+    /// The checkpoint's root (the field element as 64 hex digits, most significant first), as stamps carry it. Stamps
+    /// made against another root are dropped by the core: a stale root would tell its envelopes apart.
+    pub root: String,
+    /// The registry's period: a stamp is proved for it.
+    pub period: u32,
+    /// Leaves below the checkpoint: a bono at this position or later gets `checkpoint-pending`.
+    pub leaves: u32,
+}
 
 /// The bono a stamp is proved with: leaf `k` of bono `s`, with its plan and expiry. The sidecar neither stores nor logs
 /// these.
@@ -714,14 +754,14 @@ pub struct StampWitnesses {
     pub s: SecretHex,
     pub k: u32,
     pub plan: Plan,
-    /// `u32::MAX` (no expiry) for now.
+    /// The last registry period the leaf is good in (`u32::MAX`: no expiry).
     pub valid_until: u32,
 }
 
-/// `stamp.prove`: the sidecar reads the registry's current state, takes the root of its «checkpoint» (the tree of
-/// `bonos` with only its first `m` leaves, `m` the largest multiple of 16 not above the leaf count: the same root for
-/// every bono below `m`), computes the bono's path against it, runs `sendStamp(ctx, root, day)` on the fixed SendStamp
-/// state with the transaction's TTL at the end of `day` (UTC), proves it on the local proof server and returns it.
+/// `stamp.prove`: with the checkpoint the last `stamp.checkpoint` of this registry read (no more than half an hour
+/// ago), the sidecar computes the bono's path against its root, runs
+/// `sendStamp(ctx, root, day, period, eph, server)` on the fixed SendStamp state with the transaction's TTL at the end
+/// of `day` (UTC), proves it on the local proof server and returns it. It reads nothing from the network.
 /// - Progress and cancellation as in `contract.proveCall`. Nothing is retried by the sidecar.
 /// - `CALL_REJECTED` with a `StampProblem` reason when no stamp can be made with this bono now.
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
@@ -735,10 +775,12 @@ pub struct StampProveParams {
     pub day: u32,
     /// The send number `k` of that day (0 for the first): a number never handed to the server before.
     pub send_index: u32,
-    /// As in `contract.proveCall`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub min_leaf_count: Option<u32>,
+    /// The ephemeral public key (X25519, 32-byte hex) of the envelope this stamp will go with: the core draws the key
+    /// pair now and seals the envelope with it later. The server refuses the stamp with any other envelope.
+    pub eph: String,
+    /// The mail domain of the server the stamp is for (lower case): its identity goes in the stamp, and no other
+    /// server takes it.
+    pub mail_domain: String,
 }
 
 #[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
@@ -748,6 +790,9 @@ pub struct StampProveResult {
     /// The proved call to SendStamp serialised as hex. It carries no secret: the core sends it, base64url, in the
     /// `NightMail-Stamp` header of one delivery.
     pub tx: String,
+    /// The checkpoint root and period it was proved for (those of the `stamp.checkpoint` it used).
+    pub root: String,
+    pub period: u32,
 }
 
 /// Why no stamp can be made with this bono now (`CALL_REJECTED` of `stamp.prove`).
@@ -761,6 +806,10 @@ pub enum StampProblem {
     NoSendsLeft,
     /// The bono's leaf is past the last complete group of 16 leaves: no checkpoint root covers it yet.
     CheckpointPending,
+    /// The bono's leaf is no longer good in the registry's current period: it must be renewed.
+    Expired,
+    /// No `stamp.checkpoint` of this registry was made, or not recently enough.
+    NoCheckpoint,
     /// Any other contract check.
     Other,
 }
@@ -1222,16 +1271,30 @@ mod tests {
     #[test]
     fn sample_stamp_prove() {
         let (params, result): (StampProveParams, StampProveResult) = round_trip("stamp-prove.json");
-        assert_eq!((params.day, params.send_index, params.min_leaf_count), (20_433, 7, Some(48)));
+        assert_eq!((params.day, params.send_index, params.mail_domain.as_str()), (20_433, 7, "nightmail.local"));
+        assert_eq!((params.eph.len(), result.root.len(), result.period), (64, 64, 3));
         assert!(!format!("{params:?}").contains("5151"), "the bono secret is not shown");
         assert!(!result.tx.is_empty());
         let raw = std::fs::read_to_string(vectors_dir().join("stamp-prove.json")).expect("stamp-prove.json");
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let reasons: Vec<StampProblem> = serde_json::from_value(v["reasons"].clone()).expect("reasons");
-        let all =
-            [StampProblem::NotABono, StampProblem::NoSendsLeft, StampProblem::CheckpointPending, StampProblem::Other];
+        let all = [
+            StampProblem::NotABono,
+            StampProblem::NoSendsLeft,
+            StampProblem::CheckpointPending,
+            StampProblem::Expired,
+            StampProblem::NoCheckpoint,
+            StampProblem::Other,
+        ];
         assert_eq!(reasons, all);
         assert_eq!(serde_json::to_value(&reasons).unwrap(), v["reasons"]);
+    }
+
+    #[test]
+    fn sample_stamp_checkpoint() {
+        let (params, result): (StampCheckpointParams, StampCheckpointResult) = round_trip("stamp-checkpoint.json");
+        assert_eq!(params.min_leaf_count, Some(48));
+        assert_eq!((result.root.len(), result.period, result.leaves), (64, 3, 48));
     }
 
     #[test]
@@ -1243,6 +1306,7 @@ mod tests {
         assert!(!compatible("1.5", "1.6"), "a 1.5 one has no chain.head and would ignore blockTime");
         assert!(!compatible("1.6", "2.0"), "a 1.x one only knows the two-step mailbox");
         assert!(!compatible("3.1", "3.2"), "a 3.1 one has no stamp.prove");
+        assert!(!compatible("3.2", "3.3"), "a 3.2 one has no stamp.checkpoint and reads the indexer in stamp.prove");
         assert!(!compatible("1.2", "1.3"), "an older one would ignore minLeafCount");
         assert!(!compatible("2.3", "1.3"));
         assert!(!compatible("1", "1.3"));

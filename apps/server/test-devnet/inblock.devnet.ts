@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Transaction } from '@midnightntwrk/ledger-v9';
-import { ctx as ctxOf, idK, Kind, leaf as leafOf, NO_EXPIRY, Plan, slotNul, toHex } from '@nightmail/midnight';
+import { ctx as ctxOf, idK, Kind, leaf as leafOf, Plan, slotNul, toHex } from '@nightmail/midnight';
 import { loadConfig, readRegistryAddress } from '../src/config.ts';
 import { nodeRejectionCode, openChain, sendPrepared, type ChainContract, type Outcome, type Prepared } from '../src/chain/midnight.ts';
 import { guaranteedOnly } from '../src/chain/relayable.ts';
@@ -25,6 +25,9 @@ import { hasBonoLeaf, registryWitnesses, type Bono, type RegistryPrivateState as
 import { httpGraphQL } from '../src/registry/indexer.ts';
 import { ensureSpendableDust, openOperatorWallet, type OperatorWallet } from '../src/wallet/operatorWallet.ts';
 import { WalletInUseError } from '../src/wallet/storage.ts';
+
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1n;
 
 /**
  * Pairs to try (one slot each). The pair may land in one block or in two: both cases test the claim. At most 2: a
@@ -46,7 +49,7 @@ const log = (line: string) => { lines.push(line); console.log(`[inblock.devnet] 
 
 let wallet: OperatorWallet;
 let registry: ChainContract;
-const bono: Bono = { s: rand(), k: 0n, plan: Plan.free, validUntil: NO_EXPIRY };
+const bono: Bono = { s: rand(), k: 0n, plan: Plan.free, validUntil: ISSUED_UNTIL };
 
 async function openWalletWhenFree(): Promise<OperatorWallet> {
   for (let attempt = 0; ; attempt++) {
@@ -101,7 +104,7 @@ before(async () => {
   registry = await chain.contract('registry', registryWitnesses((leafHex) => positions.get(leafHex)));
   // The bono both calls spend: issued by the operator, at the first free position (only the operator inserts).
   const first = (await registry.ledgerState(R)).bonos.firstFree();
-  const leaf = leafOf(ctx, idK(ctx, bono.s, 0n), Plan.free, NO_EXPIRY);
+  const leaf = leafOf(ctx, idK(ctx, bono.s, 0n), Plan.free, ISSUED_UNTIL);
   positions.set(toHex(leaf), first);
   const ps: PS = { bono, j: 0n, opSk };
   const issued = await registry.send(await registry.prepare(R, 'issueBono', ps, [idK(ctx, bono.s, 0n), Plan.free]));

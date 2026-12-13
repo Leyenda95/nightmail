@@ -476,6 +476,26 @@ CREATE TABLE bulletin_keys (
 ) STRICT;
 ";
 
+/// v16: bono leaves expire and send numbers are per bono, not per leaf:
+///
+/// - `bonos.valid_until`: the last registry period the leaf is good in, read from the registry when the leaf is
+///   found there; 4294967295 (`u32::MAX`) is a leaf from before periods, or one not included yet.
+/// - `stamp_numbers` replaces `send_stamps`: a stamp's nullifier comes from the bono's secret, the day and the send
+///   number, so every leaf of bono `n` (a renewal, a plan upgrade) shares one count per day. It starts from the
+///   highest number any leaf of the bono had handed to the server.
+const MIGRATION_V16: &str = "
+ALTER TABLE bonos ADD COLUMN valid_until INTEGER NOT NULL DEFAULT 4294967295
+  CHECK(valid_until BETWEEN 1 AND 4294967295);
+CREATE TABLE stamp_numbers (
+  n INTEGER NOT NULL,
+  day INTEGER NOT NULL CHECK(day >= 0),
+  next INTEGER NOT NULL CHECK(next >= 0),
+  PRIMARY KEY(n, day)
+) STRICT;
+INSERT INTO stamp_numbers (n, day, next) SELECT n, day, max(next) FROM send_stamps GROUP BY n, day;
+DROP TABLE send_stamps;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -492,6 +512,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V13,
     MIGRATION_V14,
     MIGRATION_V15,
+    MIGRATION_V16,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

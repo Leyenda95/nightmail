@@ -16,7 +16,9 @@
 // otherwise the `deliver` gate may ask for work (428 with a challenge, sent at once without reading the body: the app
 // asks `GET /v1/pow` before sending, so it rarely meets it). With one, the stamp is checked first, before any
 // delivery cap (stamp/stamps.ts: shape, ctx, day, root, the proof and, last, the nullifier; 400 stamp_invalid,
-// 409 stamp_used and 503 are sent after discarding the body, so the app can read them), and only a valid stamp
+// 400 stamp_stale for a root or a period no longer accepted, 409 stamp_used and 503 are sent after discarding the
+// body, so the app can read them; a stamp made for another envelope is 400 stamp_invalid once the body is in, and
+// spends nothing), and only a valid stamp
 // replaces the proof of work: one that is not counts against a cap of its own and never against the delivery caps,
 // and once those failures pile up a stamp is looked at only with the proof of work as well (see `stamped`). Then
 // the global cap on delivery attempts from everyone, the box (404, or 503 while the address index is stale; past a
@@ -67,6 +69,11 @@ export type DeliverLimits = {
   perBox: RateLimit;
   /** Stored envelope bytes per destination box. */
   bytesPerBox: RateLimit;
+  /**
+   * Stored envelope bytes per destination box over a longer time (a day). A send stamp counts messages, not bytes:
+   * without this, one bono's daily stamps could fill a box in a few hours.
+   */
+  bytesPerBoxDay: RateLimit;
   /** Deliveries to a box that does not exist, from everyone; past it they get 429 at once (other boxes are not affected). */
   unknownBoxes: RateLimit;
   /**
@@ -115,6 +122,9 @@ export const DEFAULT_DELIVER_LIMITS: DeliverLimits = {
   // One largest envelope (a 25 MiB message) plus 8 MiB of other mail per hour: filling the 300 MiB quota of
   // an empty box takes at least 7.5 hours, whatever the number of senders (see the known risk in mailbox-api.ts).
   bytesPerBox: { limit: 40 * MIB, windowMs: HOUR_MS },
+  // A third of the 300 MiB quota a day: filling an empty box takes three days whatever the number of senders or of
+  // send stamps, and a day still has room for four of the largest messages. Kept in memory: a restart forgets it.
+  bytesPerBoxDay: { limit: 100 * MIB, windowMs: 24 * HOUR_MS },
   // An app only delivers to addresses it found in the registry; a box that does not exist is a typo or a probe.
   unknownBoxes: { limit: 120, windowMs: 60_000 },
   // The app never sends a made-up stamp: an honest failure is a stamp used by another device with the same bono, or
@@ -143,11 +153,11 @@ const isPositiveInteger = (n: number) => Number.isSafeInteger(n) && n > 0;
 /** The limits with the defaults filled in, checked for consistency (throws RangeError). */
 export function deliverLimitsOf(overrides: Partial<DeliverLimits> = {}): DeliverLimits {
   const limits = { ...DEFAULT_DELIVER_LIMITS, ...overrides };
-  const { maxEnvelopeBytes, bytesGlobal, bytesPerBox, smallEnvelopeBytes, largeEnvelopeBytes, slots, largeSlots } = limits;
+  const { maxEnvelopeBytes, bytesGlobal, bytesPerBox, bytesPerBoxDay, smallEnvelopeBytes, largeEnvelopeBytes, slots, largeSlots } = limits;
   if (!Number.isSafeInteger(maxEnvelopeBytes) || maxEnvelopeBytes < envelopeLengthFor(0) || maxEnvelopeBytes > MAX_ENVELOPE_LENGTH) {
     throw new RangeError('maxEnvelopeBytes: outside the envelope sizes');
   }
-  if (bytesGlobal.limit < maxEnvelopeBytes || bytesPerBox.limit < maxEnvelopeBytes) {
+  if (bytesGlobal.limit < maxEnvelopeBytes || bytesPerBox.limit < maxEnvelopeBytes || bytesPerBoxDay.limit < maxEnvelopeBytes) {
     throw new RangeError('byte limits: smaller than the largest envelope');
   }
   const positive = [
@@ -186,14 +196,19 @@ const BAD_REQUEST = json(400, { error: 'bad_request' });
 const TOO_LARGE = json(413, { error: 'too_large' });
 const UNAVAILABLE = json(503, { error: 'unavailable' }, { 'Retry-After': '30' });
 const STAMP_INVALID = json(400, { error: 'stamp_invalid' });
+/** A stamp of a checkpoint root or a period no longer accepted: the app reads the registry again and makes new ones. */
+const STAMP_STALE = json(400, { error: 'stamp_stale' });
 const STAMP_USED = json(409, { error: 'stamp_used' });
 /** A stamp whose root is not known yet, in `required` mode: come back once the roots can be read again. */
 const rootUnknown = (retryAfterS: number) => json(503, { error: 'root_unknown' }, { 'Retry-After': String(retryAfterS) });
 /** Without a stamp in `required` mode: a new UTC day brings a new quota. */
 const stampRequired = (now: number) => json(429, { error: 'stamp_required' }, { 'Retry-After': String(secondsToNextDay(now)) });
 
-/** A valid stamp's nullifier, recorded with the envelope. */
-type StampClaim = { day: number; nul: string };
+/** A valid stamp's nullifier, recorded with the envelope, and the ephemeral key of the one envelope it is for. */
+type StampClaim = { day: number; nul: string; eph: string };
+/** Where an envelope carries its ephemeral public key: after the version and the suite (core-ts mailbox.ts). */
+const ENVELOPE_EPH_START = 2;
+const ENVELOPE_EPH_END = ENVELOPE_EPH_START + 32;
 /** Thrown inside the storing transaction when the stamp was used meanwhile: rolls the envelope back. */
 class StampUsed extends Error {}
 
@@ -273,6 +288,7 @@ export class Deliveries {
   private readonly bytesGlobal: GlobalCap;
   private readonly perBox: RateLimiter;
   private readonly bytesPerBox: RateLimiter;
+  private readonly bytesPerBoxDay: RateLimiter;
   private readonly unknownBoxes: GlobalCap;
   private readonly stampFailures: GlobalCap;
   private readonly smallSlots: Slots;
@@ -293,11 +309,12 @@ export class Deliveries {
     this.deps = deps;
     this.limits = deliverLimitsOf(deps.limits);
     this.directoryHealthy = deps.directoryHealthy ?? (() => true);
-    const { global, bytesGlobal, perBox, bytesPerBox, unknownBoxes, stampFailures } = this.limits;
+    const { global, bytesGlobal, perBox, bytesPerBox, bytesPerBoxDay, unknownBoxes, stampFailures } = this.limits;
     this.global = new GlobalCap('deliver-attempts', global, deps.log);
     this.bytesGlobal = new GlobalCap('deliver-bytes', bytesGlobal, deps.log);
     this.perBox = new RateLimiter(perBox);
     this.bytesPerBox = new RateLimiter(bytesPerBox);
+    this.bytesPerBoxDay = new RateLimiter(bytesPerBoxDay);
     this.unknownBoxes = new GlobalCap('deliver-unknown-boxes', unknownBoxes, deps.log);
     this.stampFailures = new GlobalCap('deliver-stamp-failures', stampFailures, deps.log);
     this.smallSlots = new Slots(this.limits.smallSlots);
@@ -306,6 +323,8 @@ export class Deliveries {
     this.discardSlots = new Slots(this.limits.discardSlots);
     const { smallSlots, slots, largeSlots } = this.limits;
     this.slotsFull = new Alarm(deps.log, 'deliver-slots', `${smallSlots} small, ${slots} general, ${largeSlots} large uploads at once`);
+    // The day-long limit is left out: its answer asks to come back as the others do (and answers the same again
+    // if the day's bytes are still used up), so the wait does not tell it apart nor hold a sender for a day.
     const longest = Math.max(...[global, bytesGlobal, perBox, bytesPerBox, unknownBoxes, stampFailures].map((limit) => limit.windowMs));
     this.rateLimited = rateLimited({ limit: 1, windowMs: longest });
     this.pow = deps.pow ?? new PowService('mail', POW_OFF, deps.log);
@@ -452,11 +471,13 @@ export class Deliveries {
         case 'valid':
           this.stampFailures.refund(time);
           // The proof of work, if one was asked, paid for the check: the delivery goes on as one without it.
-          return this.admitted(req, addrKeyHex, length, null, { day: result.day, nul: result.nul }, time);
+          return this.admitted(req, addrKeyHex, length, null, { day: result.day, nul: result.nul, eph: result.eph }, time);
         case 'used':
           return this.afterBody(req, undefined, length, 'stamp-used', STAMP_USED);
         case 'invalid':
           return this.afterBody(req, undefined, length, `stamp-invalid ${result.reason}`, STAMP_INVALID);
+        case 'stale':
+          return this.afterBody(req, undefined, length, 'stamp-stale', STAMP_STALE);
         case 'later':
           // Its root may be newer than the last read of the roots. In `optional` the stamp is not taken (the app sends
           // again without one, as with any stamp the server cannot take now); in `required` the sender is asked to
@@ -523,7 +544,7 @@ export class Deliveries {
   }
 
   private boxAllows(addrKeyHex: string, time: number, length: number): boolean {
-    return this.perBox.allows(addrKeyHex, time) && this.bytesPerBox.allows(addrKeyHex, time, length);
+    return this.perBox.allows(addrKeyHex, time) && this.bytesPerBox.allows(addrKeyHex, time, length) && this.bytesPerBoxDay.allows(addrKeyHex, time, length);
   }
 
   private async receive(
@@ -536,6 +557,13 @@ export class Deliveries {
       return null;
     }
     const time = this.deps.now();
+    // The stamp is for one envelope: the one whose ephemeral key the proof carries. Another one is not
+    // stored and spends nothing; it counts as a failed stamp, so that sending bodies with a stamp that is never
+    // spent is not cheaper than sending without one.
+    if (stamp && !envelope.subarray(ENVELOPE_EPH_START, ENVELOPE_EPH_END).equals(Buffer.from(stamp.eph, 'hex'))) {
+      this.stampFailures.hit(time);
+      return this.rejected('stamp-invalid envelope', STAMP_INVALID);
+    }
     // The box's limits only now, and a refusal is answered like a delivery (see the top of the file): nothing counted.
     if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit, dropped', DELIVERED);
     if (!this.bytesGlobal.hit(time, length)) {
@@ -545,6 +573,7 @@ export class Deliveries {
     }
     this.perBox.hit(addrKeyHex, time);
     this.bytesPerBox.hit(addrKeyHex, time, length);
+    this.bytesPerBoxDay.hit(addrKeyHex, time, length);
     // The stamp's nullifier goes in the envelope's transaction: stored together or not at all.
     const stamps = this.deps.stamps;
     const claim = stamp && stamps ? () => {

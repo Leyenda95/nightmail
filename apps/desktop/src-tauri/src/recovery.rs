@@ -24,9 +24,12 @@ use crate::store::{BonoLeaf, BonoStatus, Plan, Slot, SlotKey, SlotKind, SlotPatc
 
 /// Consecutive leafless bonos after which scanning stops (provisional value).
 pub const GAP: u32 = 3;
-/// Candidate leaves per bono: `k` ∈ {0, 1} (purchase or free plan, plus one plan upgrade).
+/// Candidate leaves per bono looked for at a time: first `k` ∈ {0, 1} (purchase or free plan, plus one plan upgrade),
+/// then the next two while the bono has one of the last two (renewals).
 const LEAVES_PER_K: u32 = 2;
-/// Bonos per batch (4 leaves each, so 256 leaves per `findBonos`).
+/// The highest `k` looked for (one leaf per renewal: far more than a bono will have).
+const MAX_K: u32 = 256;
+/// Bonos per batch (4 candidate leaves each, times every expiry a leaf may have: see `find_bono_leaves`).
 const BATCH_N: u32 = 64;
 /// Upper bound for `n`: there cannot be more bonos than leaves in the tree.
 const MAX_N: u32 = 1 << 20;
@@ -54,6 +57,8 @@ struct Found {
     plan: Plan,
     id: String,
     position: u32,
+    /// The last registry period the leaf is good in.
+    valid_until: u32,
 }
 
 impl std::fmt::Debug for Found {
@@ -112,26 +117,39 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         Ok(found)
     }
 
-    /// For each `n` in the batch, the leaves present in the tree, in batch order.
+    /// For each `n` in the batch, the leaves present in the tree, in batch order. Leaves `k = 0, 1` of every bono are
+    /// looked for; a bono that has one of the last [`LEAVES_PER_K`] looked for may have later ones (each renewal is
+    /// the next `k`), so those are looked for too, up to [`MAX_K`].
     async fn leaves_of(&self, batch: &[u32]) -> Result<Vec<Vec<Found>>> {
-        let pairs: Vec<(u32, u32)> = batch.iter().flat_map(|&n| (0..LEAVES_PER_K).map(move |k| (n, k))).collect();
+        let mut out: Vec<Vec<Found>> = batch.iter().map(|_| Vec::new()).collect();
+        let (mut ns, mut first_k) = (batch.to_vec(), 0);
+        while !ns.is_empty() && first_k < MAX_K {
+            let pairs: Vec<(u32, u32)> =
+                ns.iter().flat_map(|&n| (first_k..first_k + LEAVES_PER_K).map(move |k| (n, k))).collect();
+            let found = self.leaves_at(&pairs).await?;
+            ns.retain(|n| found.iter().any(|f| f.n == *n));
+            for f in found {
+                out[(f.n - batch[0]) as usize].push(f);
+            }
+            first_k += LEAVES_PER_K;
+        }
+        Ok(out)
+    }
+
+    /// Which of the leaves `(n, k)` are in the tree, with either plan and any expiry.
+    async fn leaves_at(&self, pairs: &[(u32, u32)]) -> Result<Vec<Found>> {
         let ids =
             self.hash_all(pairs.iter().map(|&(n, k)| HashOp::IdK { s: self.bono_secret(n), k }).collect()).await?;
         let candidates: Vec<(usize, Plan)> = (0..ids.len()).flat_map(|i| PLANS.map(|plan| (i, plan))).collect();
-        let leaf_ops = candidates.iter().map(|&(i, plan)| HashOp::Leaf {
-            id: ids[i].clone(),
-            plan: to_protocol_plan(plan),
-            valid_until: crate::orchestrator::NO_EXPIRY,
-        });
-        let leaves = self.hash_all(leaf_ops.collect()).await?;
-        let (_, positions) = self.find_leaves(&leaves).await?;
-        let mut out: Vec<Vec<Found>> = batch.iter().map(|_| Vec::new()).collect();
-        for (&(i, plan), position) in candidates.iter().zip(positions) {
-            let Some(position) = position else { continue };
+        let wanted: Vec<(String, Plan)> = candidates.iter().map(|&(i, plan)| (ids[i].clone(), plan)).collect();
+        let (_, places) = self.find_bono_leaves(&wanted).await?;
+        let mut found = Vec::new();
+        for (&(i, plan), place) in candidates.iter().zip(places) {
+            let Some((position, valid_until)) = place else { continue };
             let (n, k) = pairs[i];
-            out[(n - batch[0]) as usize].push(Found { n, k, plan, id: ids[i].clone(), position });
+            found.push(Found { n, k, plan, id: ids[i].clone(), position, valid_until });
         }
-        Ok(out)
+        Ok(found)
     }
 
     /// Records the leaf (as requested if missing) and marks it included. Idempotent.
@@ -144,11 +162,12 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             status: BonoStatus::Requested,
             position: None,
             requested_at: self.now(),
+            valid_until: crate::orchestrator::NO_EXPIRY,
         };
-        let (n, k, position) = (f.n, f.k, f.position);
+        let (n, k, place) = (f.n, f.k, (f.position, f.valid_until));
         self.db(move |s| {
             s.insert_bono(&leaf)?;
-            s.mark_bono_included_and_raise(n, k, position, None)
+            s.mark_bono_included_and_raise(n, k, place, None)
         })
         .await
     }

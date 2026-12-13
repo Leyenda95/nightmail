@@ -15,6 +15,8 @@ pub struct BonoLeaf {
     /// Leaf position in the tree (< 2^20); only once included.
     pub position: Option<u32>,
     pub requested_at: i64,
+    /// The last registry period the leaf is good in, known once included (`u32::MAX`: no expiry, or not included yet).
+    pub valid_until: u32,
 }
 
 opaque_debug!(BonoLeaf {
@@ -28,7 +30,7 @@ opaque_debug!(BonoLeaf {
 
 /// The table still has a `usable_at` column (published migration v1) that nothing reads or writes any more: a bono is
 /// usable as soon as it is included.
-const BONO_COLUMNS: &str = "n, k, plan, id, status, position, requested_at";
+const BONO_COLUMNS: &str = "n, k, plan, id, status, position, requested_at, valid_until";
 
 fn map_bono(row: &Row<'_>) -> rusqlite::Result<BonoLeaf> {
     Ok(BonoLeaf {
@@ -39,6 +41,7 @@ fn map_bono(row: &Row<'_>) -> rusqlite::Result<BonoLeaf> {
         status: row.get(4)?,
         position: row.get(5)?,
         requested_at: row.get(6)?,
+        valid_until: row.get(7)?,
     })
 }
 
@@ -75,19 +78,24 @@ fn insert(conn: &Connection, b: &BonoLeaf) -> Result<bool> {
     }
 }
 
-/// `requested → included` with its position. Repeating with the same position is harmless; another is `Conflict`.
-pub(super) fn mark_included(conn: &Connection, n: u32, k: u32, position: u32) -> Result<()> {
+/// `requested → included` with its position and the last period it is good in (never 0: a leaf is good at least in
+/// the period after the first). Repeating with the same position is harmless, and takes the expiry given (the
+/// registry's, read again); another position is `Conflict`.
+pub(super) fn mark_included(conn: &Connection, n: u32, k: u32, position: u32, valid_until: u32) -> Result<()> {
     check_position(Some(position))?;
+    if valid_until == 0 {
+        return Err(StoreError::OutOfRange);
+    }
     let rows = conn.execute(
-        "UPDATE bonos SET status = ?4, position = ?3 WHERE n = ?1 AND k = ?2 AND status = ?5",
-        params![n, k, position, BonoStatus::Included, BonoStatus::Requested],
+        "UPDATE bonos SET status = ?4, position = ?3, valid_until = ?6
+         WHERE n = ?1 AND k = ?2 AND (status = ?5 OR position = ?3)",
+        params![n, k, position, BonoStatus::Included, BonoStatus::Requested, valid_until],
     )?;
     if rows == 1 {
         return Ok(());
     }
     match get(conn, n, k)? {
         None => Err(StoreError::NotFound),
-        Some(b) if b.position == Some(position) => Ok(()),
         Some(_) => Err(StoreError::Conflict),
     }
 }
@@ -98,11 +106,17 @@ impl LocalStore {
         insert(&self.conn(), bono)
     }
 
-    /// Atomic: marks the leaf included, raises the `minLeafCount` ratchet to `position + 1` and, if given, closes the
-    /// journal entry. All or nothing.
-    pub fn mark_bono_included_and_raise(&self, n: u32, k: u32, position: u32, journal_id: Option<&str>) -> Result<()> {
+    /// Atomic: marks the leaf included (at `position`, good until period `valid_until`), raises the `minLeafCount`
+    /// ratchet to `position + 1` and, if given, closes the journal entry. All or nothing.
+    pub fn mark_bono_included_and_raise(
+        &self,
+        n: u32,
+        k: u32,
+        (position, valid_until): (u32, u32),
+        journal_id: Option<&str>,
+    ) -> Result<()> {
         self.write(|tx| {
-            mark_included(tx, n, k, position)?;
+            mark_included(tx, n, k, position, valid_until)?;
             cursors::raise(tx, position + 1)?;
             if let Some(id) = journal_id {
                 cursors::remove_journal_row(tx, id)?;

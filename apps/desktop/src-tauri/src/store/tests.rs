@@ -137,6 +137,7 @@ fn leaf(n: u32, k: u32, plan: Plan) -> BonoLeaf {
         status: BonoStatus::Requested,
         position: None,
         requested_at: 5,
+        valid_until: u32::MAX,
     }
 }
 
@@ -495,14 +496,16 @@ fn schema_checks_reject_bad_rows() {
     let (_d, s) = fresh();
     let conn = s.conn();
     let bad = [
-        "INSERT INTO bonos VALUES (1,0,'raro',zeroblob(32),'requested',NULL,1,NULL)",
-        "INSERT INTO bonos VALUES (1,0,'free',x'0102','requested',NULL,1,NULL)",
-        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'included',NULL,1,NULL)",
-        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'requested',5,1,NULL)",
-        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'included',1048576,1,NULL)",
+        "INSERT INTO bonos VALUES (1,0,'raro',zeroblob(32),'requested',NULL,1,NULL,1)",
+        "INSERT INTO bonos VALUES (1,0,'free',x'0102','requested',NULL,1,NULL,1)",
+        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'included',NULL,1,NULL,1)",
+        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'requested',5,1,NULL,1)",
+        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'included',1048576,1,NULL,1)",
         "INSERT INTO addresses (addr_key, kind, n, j, display, name, created_at) VALUES (x'0102','alias',0,0,'a',NULL,1)",
         "INSERT INTO slots (n,kind,j,slot_nul,status,updated_at) VALUES (1,'alias',1,x'01','used',1)",
-        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'requested',NULL,'texto',NULL)",
+        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'requested',NULL,'texto',NULL,1)",
+        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'requested',NULL,1,NULL,0)",
+        "INSERT INTO bonos VALUES (1,0,'free',zeroblob(32),'requested',NULL,1,NULL,4294967296)",
         "INSERT INTO slots (n,kind,j,slot_nul,status,updated_at) VALUES (1,'mailbox',1,randomblob(32),'used',1)",
         "INSERT INTO slots (n,kind,j,slot_nul,status,updated_at) VALUES (1,'mailbox',2,randomblob(32),'reserved',1)",
         "INSERT INTO slots (n,kind,j,slot_nul,status,round,updated_at) VALUES (1,'mailbox',3,randomblob(32),'revealing',1,1)",
@@ -524,7 +527,7 @@ fn unreadable_rows_are_db_errors_not_panics() {
         let conn = s.conn();
         conn.execute_batch("PRAGMA ignore_check_constraints = ON;").unwrap();
         conn.execute(
-            "INSERT INTO bonos VALUES (1,0,'raro',zeroblob(32),'requested',NULL,1,NULL)",
+            "INSERT INTO bonos VALUES (1,0,'raro',zeroblob(32),'requested',NULL,1,NULL,1)",
             [],
         )
         .unwrap();
@@ -578,14 +581,14 @@ fn bono_included_raises_ratchet_and_closes_journal_atomically() {
     let (_d, s) = fresh();
     s.insert_bono(&leaf(3, 0, Plan::Free)).unwrap();
     s.put_journal(&entry("buy-3", 1)).unwrap();
-    s.mark_bono_included_and_raise(3, 0, 41, Some("buy-3")).unwrap();
+    s.mark_bono_included_and_raise(3, 0, (41, 1), Some("buy-3")).unwrap();
     let got = s.get_bono(3, 0).unwrap().unwrap();
     assert_eq!((got.status, got.position), (BonoStatus::Included, Some(41)));
     assert_eq!(s.get_chain_cursor().unwrap().min_leaf_count, 42);
     assert!(s.list_journal().unwrap().is_empty());
-    s.mark_bono_included_and_raise(3, 0, 41, None).unwrap(); // repeating is harmless
+    s.mark_bono_included_and_raise(3, 0, (41, 1), None).unwrap(); // repeating is harmless
     assert_eq!(
-        s.mark_bono_included_and_raise(3, 0, 43, None),
+        s.mark_bono_included_and_raise(3, 0, (43, 1), None),
         Err(StoreError::Conflict)
     );
 }
@@ -595,14 +598,14 @@ fn bono_included_failure_changes_nothing() {
     let (_d, s) = fresh();
     s.put_journal(&entry("buy-9", 1)).unwrap();
     assert_eq!(
-        s.mark_bono_included_and_raise(9, 0, 5, Some("buy-9")),
+        s.mark_bono_included_and_raise(9, 0, (5, 1), Some("buy-9")),
         Err(StoreError::NotFound)
     );
     assert_eq!(s.list_journal().unwrap().len(), 1);
     assert_eq!(s.get_chain_cursor().unwrap().min_leaf_count, 0);
     s.insert_bono(&leaf(9, 0, Plan::Free)).unwrap();
     assert_eq!(
-        s.mark_bono_included_and_raise(9, 0, MAX_MIN_LEAF_COUNT, None),
+        s.mark_bono_included_and_raise(9, 0, (MAX_MIN_LEAF_COUNT, 1), None),
         Err(StoreError::OutOfRange)
     );
     assert_eq!(s.get_bono(9, 9).unwrap(), None);
@@ -1083,8 +1086,8 @@ fn ratchet_reset_goes_to_the_included_leaves_and_streak_counts() {
     assert_eq!(s.increment_behind_streak().unwrap(), 2);
     s.insert_bono(&leaf(1, 0, Plan::Free)).unwrap();
     s.insert_bono(&leaf(2, 0, Plan::Free)).unwrap();
-    s.mark_bono_included_and_raise(1, 0, 7, None).unwrap();
-    s.mark_bono_included_and_raise(2, 0, 30, None).unwrap();
+    s.mark_bono_included_and_raise(1, 0, (7, 1), None).unwrap();
+    s.mark_bono_included_and_raise(2, 0, (30, 1), None).unwrap();
     s.raise_min_leaf_count(900).unwrap();
     s.reset_min_leaf_count().unwrap();
     assert_eq!(
@@ -1130,7 +1133,7 @@ fn mark_included_and_raise_is_atomic_for_real() {
     s.conn()
         .execute_batch("CREATE TRIGGER boom BEFORE UPDATE ON chain_cursor BEGIN SELECT RAISE(ABORT, 'boom'); END;")
         .unwrap();
-    assert!(s.mark_bono_included_and_raise(9, 0, 5, Some("buy-9")).is_err());
+    assert!(s.mark_bono_included_and_raise(9, 0, (5, 1), Some("buy-9")).is_err());
     let leaf = s.get_bono(9, 0).unwrap().unwrap();
     assert_eq!((leaf.status, leaf.position), (BonoStatus::Requested, None));
     assert_eq!(s.list_journal().unwrap().len(), 1);
@@ -1141,7 +1144,7 @@ fn requested_leaf_can_be_forgotten_but_not_an_included_one() {
     let (_d, s) = fresh();
     s.insert_bono(&leaf(1, 0, Plan::Free)).unwrap();
     s.insert_bono(&leaf(2, 0, Plan::Free)).unwrap();
-    s.mark_bono_included_and_raise(2, 0, 4, None).unwrap();
+    s.mark_bono_included_and_raise(2, 0, (4, 1), None).unwrap();
     s.forget_requested_bono(1, 0).unwrap();
     assert_eq!(s.get_bono(1, 0).unwrap(), None);
     assert_eq!(s.forget_requested_bono(2, 0), Err(StoreError::InvalidTransition));
@@ -2510,19 +2513,60 @@ fn a_batch_of_read_marks_mixes_messages_and_copies_in_server_id_order() {
 #[test]
 fn spent_numbers_only_go_up_and_old_days_go() {
     let (_dir, s) = fresh();
-    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 0);
-    s.stamp_spent(0, 1, 20_000, 0).unwrap();
-    s.stamp_spent(0, 1, 20_000, 4).unwrap();
-    s.stamp_spent(0, 1, 20_000, 2).unwrap();
-    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 5, "a lower number does not take it back");
-    assert_eq!(s.stamp_next(0, 0, 20_000).unwrap(), 0, "each bono leaf counts on its own");
-    assert_eq!(s.stamp_next(0, 1, 20_001).unwrap(), 0, "and each day");
-    s.stamp_spent(0, 1, 20_001, 0).unwrap();
-    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 5, "yesterday is kept");
-    s.stamp_spent(0, 1, 20_002, 0).unwrap();
-    assert_eq!(s.stamp_next(0, 1, 20_000).unwrap(), 0, "the day before yesterday is gone");
-    assert_eq!(s.stamp_next(0, 1, 20_001).unwrap(), 1);
-    assert!(s.stamp_spent(0, 1, 20_002, u32::MAX).is_err());
+    assert_eq!(s.stamp_next(0, 20_000).unwrap(), 0);
+    s.stamp_spent(0, 20_000, 0).unwrap();
+    s.stamp_spent(0, 20_000, 4).unwrap();
+    s.stamp_spent(0, 20_000, 2).unwrap();
+    assert_eq!(s.stamp_next(0, 20_000).unwrap(), 5, "a lower number does not take it back");
+    assert_eq!(s.stamp_next(1, 20_000).unwrap(), 0, "each bono counts on its own");
+    assert_eq!(s.stamp_next(0, 20_001).unwrap(), 0, "and each day");
+    s.stamp_spent(0, 20_001, 0).unwrap();
+    assert_eq!(s.stamp_next(0, 20_000).unwrap(), 5, "yesterday is kept");
+    s.stamp_spent(0, 20_002, 0).unwrap();
+    assert_eq!(s.stamp_next(0, 20_000).unwrap(), 0, "the day before yesterday is gone");
+    assert_eq!(s.stamp_next(0, 20_001).unwrap(), 1);
+    assert!(s.stamp_spent(0, 20_002, u32::MAX).is_err());
+}
+
+#[test]
+fn v16_counts_send_numbers_per_bono_and_gives_old_leaves_no_expiry() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let s = LocalStore::open_with_migrations(&path, &KEY, &scope(), &schema::MIGRATIONS[..14]).unwrap();
+        s.conn()
+            .execute_batch(
+                "INSERT INTO bonos (n, k, plan, id, status, position, requested_at)
+                   VALUES (0, 0, 'free', zeroblob(32), 'included', 3, 5);
+                 INSERT INTO send_stamps (n, k, day, next) VALUES (0, 0, 20000, 7), (0, 1, 20000, 12),
+                   (0, 1, 20001, 2), (4, 0, 20001, 9);",
+            )
+            .unwrap();
+    }
+    let s = LocalStore::open(&path, &KEY, &scope()).unwrap();
+    assert_eq!(s.schema_version().unwrap(), CURRENT);
+    // Every leaf of a bono gives the same nullifiers: the bono goes on from the highest number any of them spent.
+    assert_eq!(s.stamp_next(0, 20_000).unwrap(), 12);
+    assert_eq!(s.stamp_next(0, 20_001).unwrap(), 2);
+    assert_eq!(s.stamp_next(4, 20_001).unwrap(), 9);
+    assert_eq!(s.stamp_next(4, 20_000).unwrap(), 0);
+    let old: bool = s.conn().query_row("SELECT count(*) = 1 FROM sqlite_master WHERE name = 'send_stamps'", [], |r| r.get(0)).unwrap();
+    assert!(!old, "the per-leaf table is gone");
+    assert_eq!(s.get_bono(0, 0).unwrap().unwrap().valid_until, u32::MAX, "a leaf from before periods does not expire");
+}
+
+#[test]
+fn an_included_leaf_keeps_the_last_period_it_is_good_in() {
+    let (_d, s) = fresh();
+    s.insert_bono(&leaf(3, 0, Plan::Free)).unwrap();
+    assert_eq!(s.get_bono(3, 0).unwrap().unwrap().valid_until, u32::MAX, "not known until included");
+    assert_eq!(s.mark_bono_included_and_raise(3, 0, (41, 0), None), Err(StoreError::OutOfRange), "never period 0");
+    s.mark_bono_included_and_raise(3, 0, (41, 7), None).unwrap();
+    assert_eq!(s.get_bono(3, 0).unwrap().unwrap().valid_until, 7);
+    // Found again at the same position (a restore over the same profile): what the registry says now is kept.
+    s.mark_bono_included_and_raise(3, 0, (41, 8), None).unwrap();
+    assert_eq!(s.list_bonos().unwrap()[0].valid_until, 8);
+    assert_eq!(s.mark_bono_included_and_raise(3, 0, (40, 8), None), Err(StoreError::Conflict));
 }
 
 // ---------- the bulletin of news ----------

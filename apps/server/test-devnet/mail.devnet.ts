@@ -19,7 +19,7 @@ import {
   x25519PublicKey,
 } from '@nightmail/core-ts';
 import {
-  addrKey, aliasAddrKey, aliasAddress, ctx as ctxOf, idK, Kind, leaf, nameBytes, NO_EXPIRY, Plan, slotNul, toHex,
+  addrKey, aliasAddrKey, aliasAddress, ctx as ctxOf, idK, Kind, leaf, nameBytes, Plan, slotNul, toHex,
 } from '@nightmail/midnight';
 import { run } from '../../../tools/demo-mailer/src/run.ts';
 import { loadConfig, readRegistryAddress } from '../src/config.ts';
@@ -28,6 +28,9 @@ import { registryWitnesses, type Bono, type RegistryPrivateState as PS } from '.
 import { indexerChain, type RunningMailServer, startMailServer } from '../src/mail-server.ts';
 import { ensureSpendableDust, openOperatorWallet, type OperatorWallet } from '../src/wallet/operatorWallet.ts';
 import { WalletInUseError } from '../src/wallet/storage.ts';
+
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1n;
 
 const DOMAIN = 'nightmail.local';
 const API_URL = 'http://127.0.0.1:8787'; // the "configured" base URL: its authority is the host that gets signed
@@ -48,7 +51,7 @@ let wallet: OperatorWallet;
 let chain: Chain;
 let registry: ChainContract;
 let server: RunningMailServer;
-const bono: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: NO_EXPIRY };
+const bono: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: ISSUED_UNTIL };
 
 type Address = { localPart: string; addrKey: Uint8Array; encSecretKey: Uint8Array; authSecretKey: Uint8Array };
 /** All addresses created in this run (to check they never show up in the logs). */

@@ -3,4 +3,4 @@
 /**
  * Why no stamp can be made with this bono now (`CALL_REJECTED` of `stamp.prove`).
  */
-export type StampProblem = "not-a-bono" | "no-sends-left" | "checkpoint-pending" | "other";
+export type StampProblem = "not-a-bono" | "no-sends-left" | "checkpoint-pending" | "expired" | "no-checkpoint" | "other";

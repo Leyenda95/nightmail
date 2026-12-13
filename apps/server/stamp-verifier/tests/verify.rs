@@ -1,5 +1,5 @@
-// Stamps of tests/fixtures (make-fixtures.ts: proved on a local proof server for bonos of the registry simulator)
-// against the fixed SendStamp deployment.
+// Stamps of tests/fixtures (make-fixtures.ts: proved for bonos of the registry simulator) against the fixed
+// SendStamp deployment.
 use std::sync::OnceLock;
 
 use stamp_verifier::{MAX_STAMP_BYTES, Refusal, StampPublic, Verifier};
@@ -24,6 +24,9 @@ fn expected(name: &str) -> StampPublic {
         root: e["root"].as_str().unwrap().into(),
         day: e["day"].as_u64().unwrap() as u32,
         nul: e["nul"].as_str().unwrap().into(),
+        period: e["period"].as_u64().unwrap() as u32,
+        eph: e["eph"].as_str().unwrap().into(),
+        server: e["server"].as_str().unwrap().into(),
     }
 }
 
@@ -120,4 +123,55 @@ fn malformed_input_is_refused() {
     assert_eq!(verifier().verify(&bytes[..bytes.len() - 1]), Err(Refusal::Deserialize));
     assert_eq!(verifier().verify(&[&bytes[..], &[0]].concat()), Err(Refusal::Deserialize));
     assert_eq!(verifier().verify(b"not a stamp at all"), Err(Refusal::Deserialize));
+}
+
+#[test]
+fn a_changed_envelope_key_server_or_period_is_refused() {
+    // The stamp is for one envelope, one server and one period: only the proof tells.
+    let bytes = stamp("valid-0.bin");
+    let want = expected("valid-0.bin");
+    let eph = hex::decode(&want.eph).unwrap();
+    let forged = flip(&bytes, find(&bytes, &eph) + 9);
+    assert_ne!(verifier().inspect(&forged).unwrap().eph, want.eph);
+    assert_eq!(verifier().verify(&forged), Err(Refusal::Proof));
+    let server = hex::decode(&want.server).unwrap();
+    let forged = flip(&bytes, find(&bytes, &server) + 9);
+    assert_ne!(verifier().inspect(&forged).unwrap().server, want.server);
+    assert_eq!(verifier().verify(&forged), Err(Refusal::Proof));
+    // The period: every single-byte change that leaves a well-shaped stamp of another period.
+    let mut changed = 0;
+    for at in 0..bytes.len() {
+        // Bit 1, not bit 0: period 1 with bit 0 cleared is a non-canonical zero, refused by its shape.
+        let mut forged = bytes.clone();
+        forged[at] ^= 2;
+        if matches!(verifier().inspect(&forged), Ok(p) if p.period != want.period) {
+            assert_eq!(verifier().verify(&forged), Err(Refusal::Proof), "byte {at}");
+            changed += 1;
+        }
+    }
+    assert!(changed > 0, "no byte of the stamp changes its period");
+}
+
+#[test]
+fn the_envelope_keys_differ_per_stamp_and_the_server_is_the_same() {
+    assert_ne!(expected("valid-0.bin").eph, expected("valid-1.bin").eph);
+    assert_eq!(expected("valid-0.bin").server, expected("valid-1.bin").server);
+}
+
+#[test]
+fn the_verifier_checks_itself_and_refuses_a_deployment_that_is_not_the_pinned_one() {
+    verifier().self_test().unwrap();
+    assert_eq!(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/src/selftest.bin")).unwrap(), stamp("valid-0.bin"));
+    let json = std::fs::read_to_string(DEPLOY).unwrap();
+    let mut file: serde_json::Value = serde_json::from_str(&json).unwrap();
+    // Another address: refused before anything is loaded.
+    let pinned = file["address"].as_str().unwrap().to_string();
+    file["address"] = serde_json::json!("00".repeat(32));
+    assert!(Verifier::from_deploy_json(&file.to_string()).is_err_and(|e| e.contains("pinned")));
+    // Another ledger state (so possibly another verifier key): refused by its hash.
+    file["address"] = serde_json::json!(pinned);
+    let state = file["ledgerState"].as_str().unwrap().to_string();
+    let last = if state.ends_with('0') { "1" } else { "0" };
+    file["ledgerState"] = serde_json::json!(format!("{}{last}", &state[..state.len() - 1]));
+    assert!(Verifier::from_deploy_json(&file.to_string()).is_err_and(|e| e.contains("pinned")));
 }

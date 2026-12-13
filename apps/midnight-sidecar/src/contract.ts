@@ -4,7 +4,7 @@
 import {
   addrKey, aliasAddrKey, aliasAddress, bonoPositions, type CallStates, ctx, fetchCallStates, fetchRegistry, fromHex,
   type GraphQL, idK, IndexerError, IndexerUnavailable, InvalidInput, Kind, leaf, mailboxName, NameRejected,
-  NotRegistryState, page, Plan, readJsonCapped, type RegistryAt, slotNul, toHex, uint,
+  NotRegistryState, page, Plan, readJsonCapped, type RegistryAt, registryPeriod, slotNul, toHex, uint,
 } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
 import { INDEXER_TIMEOUT_MS } from './deadlines.ts';
@@ -124,6 +124,7 @@ export function snapshotPage(state: RegistryAt, at: Offsets, limit: number): Con
     price: s.price.toString(),
     oldPrices: s.oldPrices.map((p) => ({ price: p.price.toString(), until: p.until.toString() })),
     bonos: { leafCount: Number(s.bonos.leafCount), root: s.bonos.root.toString() },
+    period: Number(s.period),
     totals: { slotNullifiers: s.slotNullifiers.length, addresses: s.addresses.length },
     slotNullifiers: nuls.items,
     addresses: addresses.items.map((a) => ({ ...a, kind: KIND_NAMES[a.kind] })),
@@ -218,7 +219,9 @@ async function findBonos(params: unknown, gql: GraphQL): Promise<ContractFindBon
   const states = await latestStates(gql, contractAddress(params));
   const { positions, leafCount } = bonoPositions(states.state);
   requireLeaves(leafCount, minLeafCount, states.blockTimestamp);
-  return { blockHeight: states.blockHeight, leafCount, positions: leaves.map((l) => positions.get(l) ?? null) };
+  return {
+    blockHeight: states.blockHeight, leafCount, positions: leaves.map((l) => positions.get(l) ?? null), period: registryPeriod(states.state),
+  };
 }
 
 // --- Unusable state (STALE_STATE) ---------------------------------------------------------------

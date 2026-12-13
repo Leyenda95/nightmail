@@ -17,10 +17,11 @@
 //!    [`SPREAD_MIN`]-[`SPREAD_MAX`] after the first, so the server does not see them go together.
 //!    Their moments are stored: an app closed meanwhile sends them when it opens again ([`Outbox::deliver_due`],
 //!    driven by the session).
-//!    Each envelope to a recipient carries a send stamp (`crate::stamp`) when one is ready, or comes
-//!    within a few seconds; then no proof of work is asked for first. A stamp already used (`409`) gives way to the
-//!    next, one the server does not take (`400`, or `431` from a server from before stamps) to none; with none, the
-//!    delivery goes as before.
+//!    Each envelope carries a send stamp (`crate::stamp`) when one is ready, or comes within a few
+//!    seconds; then no proof of work is asked for first. The stamp is proved for the envelope's ephemeral key, so the
+//!    envelope is sealed at each try, with the key of the stamp it goes with ([`Outbox::deliver_stamped`]). A stamp
+//!    already used (`409`) gives way to the next, one the server does not take (`400`, or `431` from a server from
+//!    before stamps) to none; with none, the delivery goes as before.
 //! 7. The answer becomes the recipient's stored state ([`outcome`]); the message's is what they add up to. Only a
 //!    `200` makes a recipient `sent`.
 //!
@@ -29,7 +30,7 @@
 //! moment comes.
 //!
 //! [`Outbox::retry`] signs the same mail again (Ed25519 is deterministic: the very same bytes) and seals it anew
-//! (fresh ephemeral key and nonce) to each recipient that does not have it; the recipient keeps one mail per sender
+//! (another ephemeral key and nonce) to each recipient that does not have it; the recipient keeps one mail per sender
 //! and Message-ID, so a mail delivered twice shows once. A message is delivered by one call at a time.
 //!
 //! Errors are fixed codes ([`SendError`]): never an address, a subject, a body or server text, and nothing is logged.
@@ -51,7 +52,8 @@ use super::e2e::{
     self, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
 };
 use crate::crypto::random_bytes;
-use crate::stamp::{STAMP_WAIT, Stamp, StampReserve};
+use crate::crypto::{is_usable_mailbox_public_key, seal_envelope, seal_envelope_stamped};
+use crate::stamp::{STAMP_NEEDED_WAIT, STAMP_WAIT, Stamp, StampReserve};
 use crate::store::{
     Address, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
     SentRecipient, SentState, StoreError,
@@ -178,7 +180,7 @@ pub trait SendContext: Sync {
 /// | `429` `{"error":"stamp_required"}` | `failed` `daily-limit` (with `Retry-After`): the server wants a send stamp |
 /// | `507` | `failed` `mailbox-full` |
 /// | `413` | `failed` `too-large` |
-/// | `503` | `failed` `chain-unavailable` (with `Retry-After`): the server cannot check the box now |
+/// | `503` | `failed` `chain-unavailable` (with `Retry-After`): the server cannot check the box, or the stamp, now |
 /// | `502`, `504` (a proxy without the server behind) | `failed` `network` |
 /// | `400`, a redirect, anything else | `failed` `failed` |
 /// | no answer, deadline, answer cut short | `failed` `network` |
@@ -210,15 +212,27 @@ pub fn outcome(answer: std::result::Result<HttpResponse, TransportError>) -> (Se
 const STAMP_USED: &str = "stamp_used";
 /// `400`: the server does not take the stamp: the envelope goes without one.
 const STAMP_INVALID: &str = "stamp_invalid";
+/// `400`: the stamp was proved for a checkpoint or a period the server no longer takes: the envelope goes without
+/// one, and the stamps kept ready (proved for the same) are dropped.
+const STAMP_STALE: &str = "stamp_stale";
 /// `429`: the server wants a stamp and the delivery had none (its `required` mode).
 const STAMP_REQUIRED: &str = "stamp_required";
+/// `503`: the server does not know the stamp's checkpoint yet (it reads the registry a little behind us). The stamp
+/// was not spent: the same one goes again, with the same envelope, after the `Retry-After`.
+const ROOT_UNKNOWN: &str = "root_unknown";
+/// How many times the same stamp and envelope go again after a `root_unknown`.
+pub const ROOT_UNKNOWN_RETRIES: u8 = 2;
+/// The longest wait before each of them, whatever the `Retry-After` (the server reads the registry every 30 s), and
+/// the wait when it gives none.
+const ROOT_UNKNOWN_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
+const ROOT_UNKNOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Most stamps one envelope tries when the server answers that they were used.
 pub const MAX_STAMPS_PER_ENVELOPE: u8 = 3;
 
 /// The `error` of a delivery's short JSON answer (`{"error":"…"}`), if it is one of the stamp ones.
 fn answer_error(response: &HttpResponse) -> Option<&'static str> {
     let value: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
-    [STAMP_USED, STAMP_INVALID, STAMP_REQUIRED].into_iter().find(|code| value["error"] == *code)
+    [STAMP_USED, STAMP_INVALID, STAMP_STALE, STAMP_REQUIRED, ROOT_UNKNOWN].into_iter().find(|code| value["error"] == *code)
 }
 
 /// The failure a retry stores when the recipient cannot be looked up again.
@@ -493,11 +507,10 @@ impl Outbox {
         let first = &recipients[0];
         let first_mail = OutgoingMail { in_reply_to: in_reply_to.filter(|_| had_it(first)), ..mail };
         let signed = e2e::sign_mail(&auth_seed, &first_mail).map_err(|error| build_error(error, &mail))?;
-        let envelope = e2e::seal_signed(&first.enc_pk, &signed).map_err(|error| match error {
-            MailBuildError::RecipientKey => OutboxError::Recipient { position: 0, error: SendError::RecipientUnusable },
-            error => build_error(error, &mail).into(),
-        })?;
-        drop(signed);
+        // Sealed when it goes, with its stamp's key; a key nothing can be sealed to is known now.
+        if !is_usable_mailbox_public_key(&first.enc_pk) {
+            return Err(OutboxError::Recipient { position: 0, error: SendError::RecipientUnusable });
+        }
 
         let _delivering = self.in_flight.lock(message_id).await;
         let now = local_now();
@@ -530,7 +543,7 @@ impl Outbox {
         if recipients.len() > 1 {
             self.deliveries.notify_one();
         }
-        let delivered = self.deliver(id, 0, &first.addr_key, envelope).await;
+        let delivered = self.deliver(id, 0, first, signed).await;
         if recipients.len() > 1 {
             // The others' moments count from when the first one went, however long that took (Tor): drawn again
             // here, still under the lock that kept them from going meanwhile, so they never leave together.
@@ -631,12 +644,12 @@ impl Outbox {
             Ok(_) => return self.set_recipient(id, position, SentState::Failed(SendFailure::NoRecipient)).await,
             Err(error) => return self.set_recipient(id, position, SentState::Failed(lookup_failure(error))).await,
         };
-        let envelope = match seal_again(sent, list, auth_seed, &recipient) {
-            Ok(envelope) => envelope,
+        let signed = match sign_again(sent, list, auth_seed, &recipient) {
+            Ok(signed) => signed,
             Err(reason) => return self.set_recipient(id, position, SentState::Failed(reason)).await,
         };
         self.set_recipient(id, position, SentState::Queued).await?;
-        self.deliver(id, position, &recipient.addr_key, envelope).await
+        self.deliver(id, position, &recipient, signed).await
     }
 
     /// The message and its recipients, under the caller's lock. `NotFound` if it is gone or hidden.
@@ -690,10 +703,15 @@ impl Outbox {
         Ok(self.store.with(move |s| s.set_recipient_state(id, position, state)).await?)
     }
 
-    /// Hands recipient `position`'s envelope to the server and stores what it answered. Once the first recipient has
-    /// it, the message's copy is queued in the same store transaction.
-    async fn deliver(&self, id: i64, position: u8, recipient: &[u8; 32], envelope: Vec<u8>) -> Result<()> {
-        let (state, retry_after) = outcome(self.deliver_stamped(recipient, envelope).await);
+    /// Seals the signed mail to recipient `position`, hands the envelope to the server and stores what it answered.
+    /// Once the first recipient has it, the message's copy is queued in the same store transaction.
+    async fn deliver(&self, id: i64, position: u8, to: &Recipient, signed: Zeroizing<Vec<u8>>) -> Result<()> {
+        let recipient = &to.addr_key;
+        let (state, retry_after) = match self.deliver_stamped(recipient, &to.enc_pk, &signed).await {
+            Ok(answer) => outcome(answer),
+            Err(Unsealable) => (SentState::Failed(SendFailure::RecipientKey), None),
+        };
+        drop(signed);
         if state == SentState::Sent {
             // Drawn and stored under the mode's guard: a switch never falls in between.
             let _mode = self.privacy.guard().await;
@@ -714,13 +732,18 @@ impl Outbox {
     }
 }
 
+/// The envelope cannot be sealed to the recipient's key.
+struct Unsealable;
+
 impl Outbox {
-    /// A stamp for one envelope: one ready, or the one being made if it comes within [`STAMP_WAIT`]. Its number is
-    /// stored as handed to the server before it goes (never proved again); if that cannot be stored, none.
-    async fn stamp(&self) -> Option<Stamp> {
-        let stamp = self.stamps.as_ref()?.take_within(STAMP_WAIT).await?;
-        let ((n, k), day, index) = (stamp.bono(), stamp.day(), stamp.index());
-        match self.store.with(move |s| s.stamp_spent(n, k, day, index)).await {
+    /// A stamp for one envelope: one ready, or the one being made if it comes within [`STAMP_WAIT`]; with `needed`
+    /// (the server refused the envelope for want of one), one made on request within [`STAMP_NEEDED_WAIT`]. Its
+    /// number is stored as handed to the server before it goes (never proved again); if that cannot be stored, none.
+    async fn stamp(&self, needed: bool) -> Option<Stamp> {
+        let reserve = self.stamps.as_ref()?;
+        let stamp = if needed { reserve.take_needed(STAMP_NEEDED_WAIT).await } else { reserve.take_within(STAMP_WAIT).await }?;
+        let (n, day, index) = (stamp.bono(), stamp.day(), stamp.index());
+        match self.store.with(move |s| s.stamp_spent(n, day, index)).await {
             Ok(()) => Some(stamp),
             Err(_) => {
                 log::warn!("mail: a send stamp could not be noted; the delivery goes without one");
@@ -729,32 +752,91 @@ impl Outbox {
         }
     }
 
-    /// Delivers an envelope to a recipient's box with a send stamp if there is one ([`Self::stamp`]): a stamp already
-    /// used (`409`, another device with the same bono) gives way to the next, up to [`MAX_STAMPS_PER_ENVELOPE`]; one
-    /// the server does not take (`400`, or `431` from a server from before stamps) to none. Without a stamp, as
-    /// before (the proof of work if asked). Our own copies never come here: they go to our own box, not to someone
-    /// else's, and spend no quota.
+    /// Seals `plaintext` to the box `recipient` (its `encPk` is `enc_pk`) and delivers it, with a send stamp if there
+    /// is one ([`Self::stamp`]). Every envelope comes here: mail to its recipients and the batches of copies to our
+    /// own box alike (the server cannot tell them apart, so both spend the day's quota).
+    ///
+    /// The envelope is sealed at each try: with a stamp, with the ephemeral key the stamp was proved for (the server
+    /// checks that they match); without one, with a fresh key.
+    ///
+    /// - `409` `stamp_used` (another device with the same bono): the next stamp, and the envelope sealed again for
+    ///   it, up to [`MAX_STAMPS_PER_ENVELOPE`].
+    /// - `503` `root_unknown` (the server has not read the stamp's checkpoint yet): the same stamp and envelope again
+    ///   after the `Retry-After`, up to [`ROOT_UNKNOWN_RETRIES`] times; then the answer stands (`chain-unavailable`).
+    /// - `400` `stamp_invalid`, or `431` from a server from before stamps: without a stamp. `400` `stamp_stale`: the
+    ///   same, and the stamps kept ready are dropped until the registry is read again.
+    /// - `429` `stamp_required` to an envelope that went without a stamp, when one can still be made today: one is
+    ///   waited for ([`STAMP_NEEDED_WAIT`]) and the envelope goes once more with it. Otherwise the answer stands
+    ///   (`daily-limit`).
+    ///
+    /// Without a stamp, as before stamps (the proof of work if asked).
     async fn deliver_stamped(
         &self,
         recipient: &[u8; 32],
-        envelope: Vec<u8>,
-    ) -> std::result::Result<HttpResponse, TransportError> {
-        let envelope = bytes::Bytes::from(envelope);
-        let mut tries = 0;
+        enc_pk: &[u8; 32],
+        plaintext: &[u8],
+    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
+        let seal = |stamp: Option<&Stamp>| {
+            let sealed = match stamp {
+                Some(stamp) => seal_envelope_stamped(enc_pk, plaintext, stamp.ephemeral()),
+                None => seal_envelope(enc_pk, plaintext),
+            };
+            sealed.map(bytes::Bytes::from).map_err(|_| Unsealable)
+        };
+        // Stamps tried, whether the server refused one outright, and whether one was waited for on its request.
+        let (mut tries, mut refused, mut waited) = (0u8, false, false);
+        let mut stamp = self.stamp(false).await;
         loop {
-            let stamp = if tries < MAX_STAMPS_PER_ENVELOPE { self.stamp().await } else { None };
-            let Some(stamp) = stamp else { return self.client.deliver_stamped(recipient, envelope, None).await };
+            let Some(with) = stamp.take() else {
+                let answer = match self.client.deliver_stamped(recipient, seal(None)?, None).await {
+                    Ok(answer) => answer,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let wants_stamp = answer.status == 429 && answer_error(&answer) == Some(STAMP_REQUIRED);
+                let may_wait = !refused && !waited && tries < MAX_STAMPS_PER_ENVELOPE;
+                if wants_stamp && may_wait && self.stamps.as_ref().is_some_and(|reserve| reserve.may_come()) {
+                    waited = true;
+                    stamp = self.stamp(true).await;
+                    if stamp.is_some() {
+                        log::info!("mail: the server wants a send stamp; the delivery goes again with one");
+                        continue;
+                    }
+                }
+                return Ok(Ok(answer));
+            };
             tries += 1;
-            let answer = self.client.deliver_stamped(recipient, envelope.clone(), Some(&stamp)).await?;
+            let envelope = seal(Some(&with))?;
+            let mut unknown = 0;
+            let answer = loop {
+                let answer = match self.client.deliver_stamped(recipient, envelope.clone(), Some(&with)).await {
+                    Ok(answer) => answer,
+                    Err(error) => return Ok(Err(error)),
+                };
+                if answer.status != 503 || answer_error(&answer) != Some(ROOT_UNKNOWN) || unknown >= ROOT_UNKNOWN_RETRIES {
+                    break answer;
+                }
+                unknown += 1;
+                log::info!("mail: the server does not know a send stamp's checkpoint yet; the same goes again");
+                let wait = answer.retry_after.map_or(ROOT_UNKNOWN_WAIT, std::time::Duration::from_secs);
+                tokio::time::sleep(wait.min(ROOT_UNKNOWN_MAX_WAIT)).await;
+            };
             match (answer.status, answer_error(&answer)) {
-                (409, Some(STAMP_USED)) => log::info!("mail: a send stamp was already used; the next one goes"),
+                (409, Some(STAMP_USED)) => {
+                    log::info!("mail: a send stamp was already used; the next one goes");
+                    stamp = if tries < MAX_STAMPS_PER_ENVELOPE { self.stamp(false).await } else { None };
+                }
                 // 431: a server from before stamps (its request head is at most 8 KiB, and a stamp alone is about
                 // 7.9 KB) refuses the head; it would never take the delivery with one.
-                (400, Some(STAMP_INVALID)) | (431, _) => {
+                (400, Some(STAMP_INVALID | STAMP_STALE)) | (431, _) => {
+                    if answer_error(&answer) == Some(STAMP_STALE)
+                        && let Some(reserve) = &self.stamps
+                    {
+                        reserve.forget_checkpoint();
+                    }
                     log::warn!("mail: the server did not take a send stamp; the delivery goes without one");
-                    return self.client.deliver_stamped(recipient, envelope, None).await;
+                    refused = true;
                 }
-                _ => return Ok(answer),
+                _ => return Ok(Ok(answer)),
             }
         }
     }
@@ -763,8 +845,8 @@ impl Outbox {
 impl Outbox {
     /// Delivers the batch of our mailbox `from`: every copy of it waiting to go and at least `min_delay` old
     /// (the privacy mode's), the very mails that were signed for their recipients, packed in age order into one
-    /// envelope ([`first_piece`], `e2e::seal_sent_batch`) sealed to our own `encPk`, and delivered anonymously like
-    /// any mail. What the server answers:
+    /// envelope ([`first_piece`], `e2e::sign_sent_batch`) sealed to our own `encPk`, and delivered anonymously like
+    /// any mail, send stamp included ([`Self::deliver_stamped`]). What the server answers:
     ///
     /// - `200`: the piece's copies are forgotten and their mails are on the server (`LocalStore::copies_delivered`,
     ///   which also releases the copy envelopes a repack was waiting for). A next piece goes after [`piece_spacing`];
@@ -835,9 +917,12 @@ impl Outbox {
         let ids: Vec<i64> = mails.iter().map(|(id, _)| *id).collect();
         let bytes: Vec<&[u8]> = mails.iter().map(|(_, mail)| mail.as_slice()).collect();
         let size = e2e::sent_batch_length(bytes.iter().map(|mail| mail.len()));
-        let answer = match e2e::seal_sent_batch(&from.keys.auth_seed, &addr_key, &from.keys.enc_public, &bytes) {
-            Ok(envelope) => Some(self.client.deliver(&addr_key, envelope).await),
-            Err(_) => None,
+        let own_key = &from.keys.enc_public;
+        let answer = match e2e::sign_sent_batch(&from.keys.auth_seed, &addr_key, &bytes) {
+            Ok(batch) if is_usable_mailbox_public_key(own_key) => {
+                self.deliver_stamped(&addr_key, own_key, &batch).await.ok()
+            }
+            _ => None,
         };
         drop(bytes);
         drop(mails);
@@ -987,24 +1072,23 @@ fn sign_copy(
     e2e::sign_mail(&from.keys.auth_seed, &stored_mail(sent, &recipients)?).ok()
 }
 
-/// The stored message as the same mail again, sealed to `recipient` (one of its list; the first one of a message
-/// sent before v12 gives its key here); the failure to store if the format refuses it now.
-fn seal_again(
+/// The stored message as the same mail again, signed for `recipient` (one of its list; the first one of a message
+/// sent before v12 gives its key here); the failure to store if the format refuses it now, or nothing can be sealed
+/// to the recipient's key.
+fn sign_again(
     sent: &SentMessage,
     list: &[SentRecipient],
     auth_seed: &[u8; 32],
     recipient: &Recipient,
-) -> std::result::Result<Vec<u8>, SendFailure> {
+) -> std::result::Result<Zeroizing<Vec<u8>>, SendFailure> {
     let first_key = list.first().filter(|r| r.address == recipient.address).map(|_| recipient.addr_key);
     let recipients = parties(list, first_key).ok_or(SendFailure::Failed)?;
     let mut mail = stored_mail(sent, &recipients).ok_or(SendFailure::Failed)?;
     if list.iter().any(|r| r.address == recipient.address && r.reply_hidden) {
         mail.in_reply_to = None;
     }
-    e2e::seal_mail(auth_seed, &recipient.enc_pk, &mail).map_err(|error| match error {
-        MailBuildError::RecipientKey => SendFailure::RecipientKey,
-        MailBuildError::Field(_) => SendFailure::Failed,
-    })
+    let signed = e2e::sign_mail(auth_seed, &mail).map_err(|_| SendFailure::Failed)?;
+    if is_usable_mailbox_public_key(&recipient.enc_pk) { Ok(signed) } else { Err(SendFailure::RecipientKey) }
 }
 
 #[cfg(test)]

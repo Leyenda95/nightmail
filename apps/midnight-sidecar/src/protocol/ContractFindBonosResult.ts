@@ -13,4 +13,9 @@ leafCount: number,
 /**
  * One entry per requested leaf, in order: its tree position, or `null` if absent.
  */
-positions: Array<number | null>, };
+positions: Array<number | null>, 
+/**
+ * The registry's current period in that state. A leaf's `validUntil` is the period after the one it was inserted
+ * in, which the core cannot know beforehand: it looks for every expiry up to this period's.
+ */
+period: number, };

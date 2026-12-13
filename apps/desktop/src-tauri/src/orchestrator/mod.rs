@@ -225,6 +225,8 @@ pub struct Orchestrator<C, I, R> {
     /// Slots whose last proof the node or the relayer definitely refused (it cannot land later): their next turn does
     /// not wait for the indexer to catch up first. In memory only.
     pub(crate) refused: std::sync::Mutex<Vec<crate::store::SlotKey>>,
+    /// The registry's period as last read (`chain::Orchestrator::last_period`). In memory only.
+    pub(crate) period: std::sync::atomic::AtomicU32,
 }
 
 /// Is this sidecar usable? Minor ≥ 4 and every required method.
@@ -258,6 +260,7 @@ impl<C: ports::Chain, I: ports::Issuer, R: ports::Relayer> Orchestrator<C, I, R>
             driving: Default::default(),
             stuck: Default::default(),
             refused: Default::default(),
+            period: Default::default(),
         })
     }
 }

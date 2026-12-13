@@ -1,12 +1,12 @@
 // Wires the payer (payer.ts) to the operator wallet and the real chain. No logic of its own: decisions
 // live in payer.ts (unit-tested) and chain/midnight.ts; this glue is exercised on devnet
 // (test-devnet/payer.devnet.ts).
-import { NO_EXPIRY, Plan } from '@nightmail/midnight';
+import { ctx as ctxOf, expiryCandidates, leaf as leafOf, NO_EXPIRY, Plan, registryPeriod } from '@nightmail/midnight';
 import { NotAClientTxError, withClientTx } from '../chain/clientTx.ts';
 import { guaranteedOnly, screenSponsored, type TxStage } from '../chain/relayable.ts';
 import { readRegistryAddress, readTokenContract, type ServerConfig } from '../config.ts';
 import { openChain, type Chain } from '../chain/midnight.ts';
-import { hasBonoLeaf, registryWitnesses, type RegistryPrivateState } from '../chain/registry.ts';
+import { bonoLeafFinder, registryWitnesses, type RegistryPrivateState } from '../chain/registry.ts';
 import type { OperatorWallet } from '../wallet/operatorWallet.ts';
 import { loadOrCreateSecret } from '../wallet/storage.ts';
 import { InvalidTransactionError, type PayerLog, type PayerPorts, type RegistryPort } from './payer.ts';
@@ -65,17 +65,22 @@ export async function openRegistry(
   if (!sameBytes(registry.module.pureCircuits.operatorKey(opSk), (await registry.ledgerState(address)).operatorPk)) {
     throw new PayerConfigError('operator-sk is not the operator key of the deployed registry');
   }
-  // issueBono only reads operatorSecret; the other witnesses are never called.
+  // issueBono and advancePeriod only read operatorSecret; the other witnesses are never called.
   const privateState: RegistryPrivateState = {
     bono: { s: new Uint8Array(32), k: 0n, plan: Plan.free, validUntil: NO_EXPIRY }, j: 0n, opSk,
   };
   return {
     address,
     prepare: (circuit, args) => registry.prepare(address, circuit, privateState, args),
-    hasLeaves: async (leaves) => {
-      const { data } = await registry.state(address);
-      return leaves.map((leaf) => hasBonoLeaf(data, leaf));
+    hasBonos: async (bonos) => {
+      const state = await registry.state(address);
+      const has = bonoLeafFinder(state.data);
+      // A leaf carries the last period it is good for, set from the registry's period when it was inserted.
+      const expiries = expiryCandidates(registryPeriod(state));
+      const ctx = ctxOf(address);
+      return bonos.map(({ id, plan }) => expiries.some((validUntil) => has(leafOf(ctx, id, plan, validUntil))));
     },
+    period: async () => registryPeriod(await registry.state(address)),
     indexedTime: () => chain.indexedTime(),
   };
 }

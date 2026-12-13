@@ -162,7 +162,7 @@ fn pad(message: &[u8]) -> Result<Zeroizing<Vec<u8>>, SealError> {
 }
 
 /// Seals an already padded buffer with the given ephemeral key and nonce, which must never repeat. Outside the vector
-/// tests, only [`seal_envelope`] calls it, with fresh ones.
+/// tests, only [`seal_envelope`] and [`seal_envelope_stamped`] reach it, with fresh ones.
 fn seal_padded(
     recipient: &[u8; 32],
     mut padded: Zeroizing<Vec<u8>>,
@@ -193,7 +193,7 @@ fn seal_padded(
 }
 
 /// [`seal_envelope`] with a given ephemeral key and nonce, which must never repeat. Private: outside the tests only
-/// [`seal_envelope`] calls it, with fresh ones.
+/// [`seal_envelope`] and [`seal_envelope_stamped`] call it, with fresh ones.
 fn seal_envelope_with(
     recipient: &[u8; 32],
     message: &[u8],
@@ -220,6 +220,27 @@ pub fn seal_envelope(recipient: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, Se
     let mut ephemeral = Zeroizing::new([0u8; 32]);
     fill_random(ephemeral.as_mut());
     seal_envelope_with(recipient, message, &ephemeral, &random_bytes())
+}
+
+/// A new ephemeral X25519 key for the envelope a send stamp goes with (`crate::stamp`): its secret and its public
+/// key. The stamp is proved for the public key before the envelope exists; the envelope is then sealed with the
+/// secret ([`seal_envelope_stamped`]).
+pub(crate) fn stamp_ephemeral() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    fill_random(secret.as_mut());
+    let public = PublicKey::from(&StaticSecret::from(*secret)).to_bytes();
+    (secret, public)
+}
+
+/// [`seal_envelope`] with the ephemeral key of a send stamp ([`stamp_ephemeral`]) and a fresh nonce: the envelope
+/// carries the public key the stamp was proved for. Only for that: a stamp goes with one envelope, so its key seals
+/// one message, once (the very same envelope may be handed to the server again; it is never sealed twice).
+pub(crate) fn seal_envelope_stamped(
+    recipient: &[u8; 32],
+    message: &[u8],
+    ephemeral: &[u8; 32],
+) -> Result<Vec<u8>, SealError> {
+    seal_envelope_with(recipient, message, ephemeral, &random_bytes())
 }
 
 // ---------- Mailbox request signing (README §2) ----------
@@ -646,6 +667,22 @@ pub(crate) mod tests {
         }
         assert!(is_usable_mailbox_public_key(&recipient));
         assert_eq!(seal_envelope(&recipient, &too_large), Err(SealError));
+    }
+
+    #[test]
+    fn an_envelope_sealed_for_a_stamp_carries_the_stamps_key_and_opens() {
+        let recipient_secret = [7u8; 32];
+        let recipient = PublicKey::from(&StaticSecret::from(recipient_secret)).to_bytes();
+        let (secret, public) = stamp_ephemeral();
+        let (other, other_public) = stamp_ephemeral();
+        assert_ne!(*secret, *other);
+        assert_ne!(public, other_public);
+        let envelope = seal_envelope_stamped(&recipient, b"hello", &secret).unwrap();
+        assert_eq!(envelope[2..34], public, "the ephemeral public key the stamp was proved for");
+        assert_eq!(open_envelope(&recipient_secret, &envelope).unwrap().as_slice(), b"hello");
+        let again = seal_envelope_stamped(&recipient, b"hello", &secret).unwrap();
+        assert_ne!(envelope[34..46], again[34..46], "a nonce of its own each time");
+        assert!(seal_envelope_stamped(&[0xff; 32], b"hello", &secret).is_err());
     }
 
     #[test]

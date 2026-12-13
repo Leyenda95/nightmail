@@ -48,6 +48,7 @@ export function sameSuffixKey(key: Uint8Array): Uint8Array {
 export function snapshotOf(addresses: RegistryAddress[]): RegistrySnapshot {
   return {
     price: 100n,
+    period: 0n,
     oldPrices: [],
     slotNullifiers: [],
     addresses: [...addresses].sort((a, b) => (a.addrKey < b.addrKey ? -1 : 1)),

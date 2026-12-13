@@ -6,7 +6,7 @@ import { Kind, Plan, pureCircuits as pc } from './contract.ts';
 import { fromHex, InvalidInput, uint } from './input.ts';
 import { nameBytes } from './names.ts';
 
-/** No expiry: the validUntil of every leaf in the MVP (max Uint<32>). */
+/** No expiry: the validUntil of the leaves issued before the registry had periods (max Uint<32>). */
 export const NO_EXPIRY: bigint = pc.noExpiry();
 
 function bytes32(value: Uint8Array, what: string): Uint8Array {

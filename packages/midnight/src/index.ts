@@ -3,6 +3,9 @@ export { Contract, Kind, ledger, Plan, REGISTRY_DIR, type Ledger, type Witnesses
 export { fromHex, InvalidInput, toHex, uint } from './input.ts';
 export { addrKey, aliasAddrKey, ctx, idK, leaf, NO_EXPIRY, slotNul } from './hashes.ts';
 export {
+  BONO_PERIODS, CHECKPOINT_LEAVES, checkpointLeaves, checkpointRoot, expiryCandidates, registryPeriod, rootHex, stampServerId, treeOfFirst,
+} from './checkpoint.ts';
+export {
   mailboxName, NAME_BYTES, nameBytes, type NameProblem, NameRejected, normalizeName, RESERVED_NAMES,
 } from './names.ts';
 export { aliasAddress, aliasSuffix, aliasWords, isAliasShaped, SUFFIX_CHARS, suffixOf } from './alias.ts';

@@ -55,10 +55,9 @@ function fake(seen: Partial<Seen>[], opts: Opts = {}) {
 }
 const entry = (over: Partial<Purchase> = {}): Purchase => ({ id: ID, contractAddress: ADDRESS, ttl: TTL, balancing: 'b1', ...over });
 
-test('orderOf validates contract, id and amount and computes the expected leaf', () => {
+test('orderOf validates contract, id and amount', () => {
   const o = order();
   assert.equal(o.amount, 100n);
-  assert.match(o.leaf, /^[0-9a-f]{64}$/);
   for (const bad of [null, { contractAddress: ADDRESS, id: 'zz', amount: '1' }, { contractAddress: ADDRESS, id: ID, amount: '0' }]) {
     assert.throws(() => orderOf(bad));
   }

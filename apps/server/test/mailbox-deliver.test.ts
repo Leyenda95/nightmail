@@ -418,6 +418,26 @@ test('per-box byte limit: the same 200, nothing stored', async () => {
   assert.equal((await probe.answer).status, 400);
 });
 
+test('per-box byte limit over a day: past it the box stores no more, whoever sends, until the day goes by', async () => {
+  const juan = mailbox('juan.perez');
+  const ana = mailbox('ana.garcia');
+  const max = envelopeLengthFor(10_000);
+  const day = 86_400_000;
+  const api = await apiWith([juan, ana], { limits: { bytesPerBoxDay: { limit: 2 * max, windowMs: day }, bytesPerBox: { limit: max, windowMs: 60_000 }, maxEnvelopeBytes: max } });
+  assert.equal((await deliver(api, juan, envelopeFor(juan, 'g'.repeat(10_000)))).status, 200);
+  api.clock.ms += 60_000; // the hourly-style limit is free again
+  assert.equal((await deliver(api, juan, envelopeFor(juan, 'h'.repeat(10_000)), OTHER_IP)).status, 200);
+  api.clock.ms += 60_000;
+  // The day's bytes are used up: answered like a delivery, as every refusal that depends on the box, and not stored.
+  const over = await deliver(api, juan, envelopeFor(juan, 'más'), OTHER_IP);
+  assert.deepEqual([over.status, over.body], [200, DELIVERED_BODY]);
+  assert.equal(stored(api, juan), 2);
+  assert.equal((await deliver(api, ana, envelopeFor(ana, 'hola'))).status, 200, 'another box is not affected');
+  api.clock.ms += day;
+  assert.equal((await deliver(api, juan, envelopeFor(juan, 'más'))).status, 200);
+  assert.equal(stored(api, juan), 3);
+});
+
 test('a full mailbox answers like a delivery and stores nothing; a probe gets the same answer for both boxes', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
@@ -672,6 +692,7 @@ test('the default delivery limits, and inconsistent ones are refused', () => {
     bytesGlobal: { limit: 1024 * 1024 * 1024, windowMs: 3_600_000 },
     perBox: { limit: 120, windowMs: 3_600_000 },
     bytesPerBox: { limit: 40 * 1024 * 1024, windowMs: 3_600_000 },
+    bytesPerBoxDay: { limit: 100 * 1024 * 1024, windowMs: 86_400_000 },
     unknownBoxes: { limit: 120, windowMs: 60_000 },
     stampFailures: { limit: 600, windowMs: 3_600_000 },
     maxEnvelopeBytes: 62 + 32 * 1024 * 1024,
@@ -690,12 +711,16 @@ test('the default delivery limits, and inconsistent ones are refused', () => {
   const { bytesPerBox } = DEFAULT_DELIVER_LIMITS;
   assert.ok(bytesPerBox.limit >= envelopeLengthFor(25 * 1024 * 1024), 'a box can still get a 25 MiB message every hour');
   assert.ok(DEFAULT_MAILBOX_QUOTA_BYTES / bytesPerBox.limit >= 7, 'filling an empty box quota takes at least 7 hours');
+  const { bytesPerBoxDay } = DEFAULT_DELIVER_LIMITS;
+  assert.ok(bytesPerBoxDay.limit >= 3 * envelopeLengthFor(25 * 1024 * 1024), 'a box can still get three 25 MiB messages a day');
+  assert.ok(DEFAULT_MAILBOX_QUOTA_BYTES / bytesPerBoxDay.limit >= 3, 'filling an empty box quota takes at least three days');
   const { smallSlots, smallEnvelopeBytes, slots, largeSlots, largeEnvelopeBytes, maxEnvelopeBytes } = DEFAULT_DELIVER_LIMITS;
   const uploadMemory = smallSlots * smallEnvelopeBytes + (slots - largeSlots) * largeEnvelopeBytes + largeSlots * maxEnvelopeBytes;
   assert.ok(uploadMemory < 80 * 1024 * 1024, `upload memory bounded: ${uploadMemory}`);
   for (const bad of [
     { maxEnvelopeBytes: MAX_ENVELOPE_LENGTH + 1 }, { maxEnvelopeBytes: SMALL - 1 }, { maxEnvelopeBytes: 1.5 },
     { bytesGlobal: { limit: MAX_ENVELOPE_LENGTH - 1, windowMs: 1000 } }, { bytesPerBox: { limit: 1000, windowMs: 1000 } },
+    { bytesPerBoxDay: { limit: 1000, windowMs: 1000 } },
     { bodyTimeoutMs: 0 }, { inFlightPerBox: 0 }, { discardSlots: 0 }, { largeEnvelopeBytes: -1 },
     { slots: 0 }, { slots: 1.5 }, { largeSlots: 0 }, { smallSlots: 0 }, { slots: 1, largeSlots: 2 }, { largeSlots: 9 },
     { smallEnvelopeBytes: 0 }, { smallEnvelopeBytes: 2 * 1024 * 1024 }, { bodyGraceMs: 0 }, { minUploadBytesPerSecond: -1 },

@@ -233,7 +233,8 @@ pub struct Session {
     sync: Arc<MailSync>,
     /// Sending mail and the sent messages' delivery states ([`send`]).
     outbox: Outbox,
-    /// The send stamps kept ready for deliveries (`crate::stamp`), made by [`stamps::stamps_loop`].
+    /// The send stamps kept ready for deliveries (`crate::stamp`), made by [`stamps::stamps_loop`] against what
+    /// [`stamps::registry_loop`] reads.
     stamps: Arc<crate::stamp::StampReserve>,
     /// The profile's privacy mode, read at every draw of the sent copies and the read marks ([`crate::mail::privacy`]).
     privacy: Arc<Privacy>,
@@ -1839,6 +1840,7 @@ impl Session {
         self.spawn_kept(sync_loop(Arc::clone(self)));
         self.spawn(sent_copies_loop(Arc::clone(self)));
         self.spawn(deliveries_loop(Arc::clone(self)));
+        self.spawn(stamps::registry_loop(Arc::clone(self)));
         self.spawn(stamps::stamps_loop(Arc::clone(self)));
         if resume {
             self.spawn(resume_in_background(Arc::clone(self)));

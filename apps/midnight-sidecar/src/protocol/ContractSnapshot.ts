@@ -13,7 +13,11 @@ export type ContractSnapshot = { blockHeight: number,
 /**
  * Block hash (hex) and time (Unix ms), to detect a reorg.
  */
-blockHash: string, blockTimestamp: number, price: string, oldPrices: Array<OldPrice>, bonos: BonosSummary, totals: SnapshotTotals, slotNullifiers: Array<string>, addresses: Array<AddressEntry>, 
+blockHash: string, blockTimestamp: number, price: string, oldPrices: Array<OldPrice>, bonos: BonosSummary, 
+/**
+ * The registry's current period: a bono leaf issued now is good until the one after it.
+ */
+period: number, totals: SnapshotTotals, slotNullifiers: Array<string>, addresses: Array<AddressEntry>, 
 /**
  * `null` on the last page.
  */

@@ -24,6 +24,7 @@
       "leafCount": 2,
       "root": "1234567890123456789012345678901234567890"
     },
+    "period": 0,
     "totals": {
       "slotNullifiers": 5,
       "addresses": 3

@@ -104,7 +104,7 @@ async fn an_unreadable_name_cipher_keeps_the_address_without_a_name() {
 fn slot_keys_follow_the_contract_quota() {
     assert_eq!(slot_keys(0, Plan::Free).len(), 3);
     assert_eq!(slot_keys(4, Plan::Paid).len(), 25);
-    let found = Found { n: 1, k: 0, plan: Plan::Free, id: "5151".into(), position: 0 };
+    let found = Found { n: 1, k: 0, plan: Plan::Free, id: "5151".into(), position: 0, valid_until: 1 };
     assert!(!format!("{found:?}").contains("5151"));
 }
 
@@ -219,4 +219,30 @@ async fn sent_messages_are_not_restored_and_survive_a_restore_on_the_same_profil
     assert_eq!(b.store.list_addresses().unwrap()[0].addr_key, ana.addr_key);
     assert!(b.store.list_sent(&SentFilter::default()).unwrap().is_empty());
     assert_eq!(b.store.count_sent(None).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn renewed_leaves_are_restored_with_the_period_each_is_good_until() {
+    let a = harness().await;
+    set(&a.world, |w| w.auto_time = true);
+    a.orch.request_free_plan().await.unwrap();
+    // Two periods later the leaf has expired: it is renewed (k = 1), and once more two periods after that (k = 2).
+    for period in [2, 4] {
+        set(&a.world, |w| w.period = period);
+        a.orch.request_free_plan().await.unwrap();
+    }
+    a.orch.create_alias().await.unwrap();
+    let leaves = |h: &Harness| -> Vec<(u32, u32, u32)> {
+        h.store.list_bonos().unwrap().iter().map(|b| (b.n, b.k, b.valid_until)).collect()
+    };
+    assert_eq!(leaves(&a), [(0, 0, 1), (0, 1, 3), (0, 2, 5)]);
+
+    let b = harness_on(a.world.clone(), config()).await;
+    let report = b.orch.recover().await.unwrap();
+    assert_eq!((report.bonos, report.addresses), (1, 1));
+    assert_eq!(leaves(&b), leaves(&a), "every leaf of the bono, past the first two, each with its expiry");
+    assert!(b.store.list_bonos().unwrap().iter().all(|leaf| leaf.status == BonoStatus::Included));
+    // The restored profile goes on where the other was: its next renewal is the next leaf.
+    set(&a.world, |w| w.period = 6);
+    assert_eq!(b.orch.request_free_plan().await.map(|bono| (bono.n, bono.k)), Ok((0, 3)));
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::{
     ChainHead, ContractFindBonosParams, ContractFindBonosResult, ContractHashesParams, ContractHashesResult,
     ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult, Plan,
-    StampProveParams, StampProveResult, WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams,
+    StampCheckpointParams, StampCheckpointResult, StampProveParams, StampProveResult, WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams,
     WalletFaucetResult, WalletOpenParams,
     WalletOpenResult, WalletReleasePurchaseParams, WalletReleasePurchaseResult,
 };
@@ -59,7 +59,13 @@ pub trait Chain: Send + Sync {
         &self,
         p: &ContractProveCallParams,
     ) -> impl Future<Output = Result<ContractProveCallResult, RpcError>> + Send;
-    /// `stamp.prove`: the send stamp of one delivery (`crate::stamp`).
+    /// `stamp.checkpoint`: reads the registry's last checkpoint for the stamps that follow. The only stamp call that
+    /// reaches the indexer.
+    fn stamp_checkpoint(
+        &self,
+        p: &StampCheckpointParams,
+    ) -> impl Future<Output = Result<StampCheckpointResult, RpcError>> + Send;
+    /// `stamp.prove`: the send stamp of one delivery (`crate::stamp`), with what `stamp.checkpoint` last read.
     fn prove_stamp(&self, p: &StampProveParams) -> impl Future<Output = Result<StampProveResult, RpcError>> + Send;
     /// `chain.head`: the time of the node's latest block (no lag, unlike the indexer). Untrusted: see `ChainHead`.
     fn head(&self) -> impl Future<Output = Result<ChainHead, RpcError>> + Send;

@@ -5,4 +5,8 @@ export type StampProveResult = {
  * The proved call to SendStamp serialised as hex. It carries no secret: the core sends it, base64url, in the
  * `NightMail-Stamp` header of one delivery.
  */
-tx: string, };
+tx: string, 
+/**
+ * The checkpoint root and period it was proved for (those of the `stamp.checkpoint` it used).
+ */
+root: string, period: number, };

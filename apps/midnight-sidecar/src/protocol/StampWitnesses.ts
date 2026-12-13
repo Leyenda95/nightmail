@@ -7,6 +7,6 @@ import type { Plan } from "./Plan.ts";
  */
 export type StampWitnesses = { s: string, k: number, plan: Plan, 
 /**
- * `u32::MAX` (no expiry) for now.
+ * The last registry period the leaf is good in (`u32::MAX`: no expiry).
  */
 validUntil: number, };

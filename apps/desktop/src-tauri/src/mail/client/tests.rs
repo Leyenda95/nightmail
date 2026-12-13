@@ -421,7 +421,7 @@ mod pow {
     async fn with_a_stamp_no_work_is_asked_for_first_and_the_stamp_goes_in_its_header() {
         let query = Reply::new(200).body(format!(r#"{{"pow":{}}}"#, challenge(4)));
         let server = TestServer::start(handler(query.clone(), 0, 0)).await;
-        let stamp = crate::stamp::Stamp::new((0, 0), 20_000, 0, &[1, 2, 3]);
+        let stamp = crate::stamp::Stamp::new(0, 20_000, 0, ("aa".into(), 1), &[1, 2, 3], zeroize::Zeroizing::new([9; 32]));
         let answer = client_for(&server).deliver_stamped(&[1; 32], vec![7; 10].into(), Some(&stamp)).await.unwrap();
         assert_eq!(answer.status, 200);
         let requests = server.requests();

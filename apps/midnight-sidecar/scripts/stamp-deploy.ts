@@ -4,6 +4,11 @@
 //
 //   node apps/midnight-sidecar/scripts/stamp-deploy.ts          writes packages/midnight/stamp/deploy.json if missing
 //   node apps/midnight-sidecar/scripts/stamp-deploy.ts --check  checks that its verifier key is the compiled one
+//
+// When SendStamp.compact itself changes (as when it changed to have stamps bound to their envelope and
+// server, bonos that expire) there is no way around a new deployment: delete deploy.json, run this again and follow
+// the list in apps/server/README.md (the pinned address and state hash, the verifier's test stamps). Apps and server
+// are then updated together.
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';

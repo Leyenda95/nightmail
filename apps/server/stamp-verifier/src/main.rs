@@ -1,9 +1,12 @@
 // stamp-verifier <deploy.json>: a long-lived child of the mail server (apps/server/src/stamp/verifier.ts).
 //
-// Loads the fixed SendStamp deployment, writes `{"ready":true}` and then answers one JSON line on stdout per JSON
-// line on stdin, in order:
+// Loads the fixed SendStamp deployment, which must be the one pinned in the binary, checks itself (a real stamp
+// verifies, a tampered one does not) and only then writes
+// `{"ready":true,"address":"<64 hex>","state":"<sha256 of the ledger state>"}`; on any failure it exits with status 1
+// and never says ready. Then it answers one JSON line on stdout per JSON line on stdin, in order:
 //   request   {"id":<n>,"op":"inspect"|"verify","tx":"<base64url, no padding, of the stamp>"}
-//   answer    {"id":<n>,"ok":true,"ctx":"<64 hex>","root":"<64 hex>","day":<n>,"nul":"<64 hex>"}
+//   answer    {"id":<n>,"ok":true,"ctx":"<64 hex>","root":"<64 hex>","day":<n>,"nul":"<64 hex>","period":<n>,
+//              "eph":"<64 hex>","server":"<64 hex>"}
 //             {"id":<n>,"ok":false,"reason":"size"|"encoding"|"deserialize"|"shape"|"transcript"|"ttl"|"proof"|"panic"|"request"}
 // `inspect` runs every check but the proof (cheap: the caller filters on day, root and nullifier first); `verify`
 // runs them all. A line longer than MAX_LINE_BYTES is answered `request` (id 0) and skipped. Exits when stdin closes.
@@ -11,7 +14,7 @@ use std::io::{self, BufRead, Read, Write};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use stamp_verifier::{MAX_STAMP_BYTES, Refusal, Verifier};
+use stamp_verifier::{MAX_STAMP_BYTES, PINNED_ADDRESS, PINNED_STATE_SHA256, Refusal, Verifier};
 
 const MAX_LINE_BYTES: usize = 2 * MAX_STAMP_BYTES;
 
@@ -44,6 +47,7 @@ fn answer(verifier: &Verifier, line: &[u8]) -> serde_json::Value {
     match result {
         Ok(public) => serde_json::json!({
             "id": id, "ok": true, "ctx": public.ctx, "root": public.root, "day": public.day, "nul": public.nul,
+            "period": public.period, "eph": public.eph, "server": public.server,
         }),
         Err(refusal) => refused(refusal.code()),
     }
@@ -54,7 +58,11 @@ fn main() {
         eprintln!("usage: stamp-verifier <deploy.json>");
         std::process::exit(2);
     };
-    let verifier = match std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}")).and_then(|json| Verifier::from_deploy_json(&json)) {
+    let loaded = std::fs::read_to_string(&file)
+        .map_err(|e| format!("{file}: {e}"))
+        .and_then(|json| Verifier::from_deploy_json(&json))
+        .and_then(|verifier| verifier.self_test().map(|()| verifier));
+    let verifier = match loaded {
         Ok(verifier) => verifier,
         Err(error) => {
             eprintln!("stamp-verifier: {error}");
@@ -69,7 +77,7 @@ fn main() {
         writeln!(out, "{value}")?;
         out.flush()
     };
-    if write(&mut out, serde_json::json!({ "ready": true })).is_err() {
+    if write(&mut out, serde_json::json!({ "ready": true, "address": PINNED_ADDRESS, "state": PINNED_STATE_SHA256 })).is_err() {
         return;
     }
     let stdin = io::stdin();

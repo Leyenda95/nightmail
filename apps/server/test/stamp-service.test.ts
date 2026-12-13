@@ -67,37 +67,100 @@ test('a nullifier claimed in the delivery transaction is undone with it, and a c
   assert.equal(roomy.list(addrKey, 0, 10).messages.length, before);
 });
 
-test('bonos roots: read again for an unknown root at most once per minRefreshMs (until then, when it may be read), one read at a time; failures are unavailable', async () => {
+/** A registry whose checkpoint of `m` leaves has root `rootHex(m)`. */
+function registryOf(state: { leaves: number; period: number }, read: () => Promise<void> = async () => {}) {
+  const computed: number[] = [];
+  const load = async () => {
+    await read();
+    return { ...state, rootAt: (leaves: number) => { computed.push(leaves); return rootHex(BigInt(leaves)); } };
+  };
+  return { load, computed };
+}
+
+test('bonos roots: only the roots of the last checkpoints are accepted; an older one for a while after it was seen superseded, then it is stale; no other root of the tree is', async () => {
+  const state = { leaves: 70, period: 4 };
+  const { load, computed } = registryOf(state);
+  const roots = new BonoRoots(load, capturingLogger([]), { minRefreshMs: 30_000, maxAgeMs: 60_000, keep: 3, graceMs: 600_000 });
+  assert.equal(rootHex(255n), `${'0'.repeat(62)}ff`);
+  assert.equal(await roots.refresh(0), true);
+  assert.deepEqual(computed, [64, 48, 32], 'the last three checkpoints, and nothing else, are computed');
+  assert.equal(roots.size, 3);
+  for (const m of [64n, 48n, 32n]) assert.equal(await roots.check(rootHex(m), 4, 1000), 'known');
+  // The root of a checkpoint older than those, and the root of the whole tree (70 leaves): not accepted.
+  assert.deepEqual(await roots.check(rootHex(16n), 4, 1000), { readableInMs: 29_000 });
+  assert.equal(await roots.check(rootHex(16n), 4, 30_000), 'unknown');
+  assert.equal(await roots.check(rootHex(70n), 4, 60_000), 'unknown');
+  // A group closes: 80 leaves. The one that leaves the last three is still good for graceMs, then stale.
+  state.leaves = 81;
+  assert.deepEqual(await roots.check(rootHex(80n), 4, 60_000), { readableInMs: 30_000 });
+  assert.equal(await roots.check(rootHex(80n), 4, 100_000), 'known');
+  assert.deepEqual(computed, [64, 48, 32, 80], 'only the new checkpoint is computed');
+  assert.equal(await roots.check(rootHex(32n), 4, 100_000 + 599_999), 'known');
+  assert.equal(await roots.check(rootHex(32n), 4, 100_000 + 600_000), 'stale');
+  assert.equal(await roots.check(rootHex(48n), 4, 100_000 + 600_000), 'known', 'among the last three: whatever its age');
+  // A tree without a full group has no checkpoint: nothing is accepted.
+  const empty = new BonoRoots(registryOf({ leaves: 15, period: 0 }).load, capturingLogger([]));
+  await empty.refresh(0);
+  assert.equal(empty.size, 0);
+  assert.equal(await empty.check(rootHex(0n), 0, 100_000), 'unknown');
+});
+
+test('bonos roots: the stamp\'s period is the registry\'s, or the one before for a while after it moved; a later one is read for', async () => {
+  const state = { leaves: 32, period: 4 };
   const logs: string[] = [];
+  const roots = new BonoRoots(registryOf(state).load, capturingLogger(logs), { minRefreshMs: 30_000, maxAgeMs: 60_000, graceMs: 600_000 });
+  await roots.refresh(0);
+  assert.equal(roots.currentPeriod, 4);
+  const root = rootHex(32n);
+  assert.equal(await roots.check(root, 4, 1000), 'known');
+  assert.equal(await roots.check(root, 3, 1000), 'stale', 'the period before the first one read: nobody knows since when');
+  assert.deepEqual(await roots.check(root, 5, 1000), { readableInMs: 29_000 }, 'a later period may be newer than the last read');
+  state.period = 5;
+  assert.equal(await roots.check(root, 5, 40_000), 'known');
+  assert.ok(logs.includes('info stamps: the registry is at period 5'));
+  assert.equal(await roots.check(root, 4, 40_000 + 599_999), 'known', 'stamps made just before the period moved');
+  assert.equal(await roots.check(root, 4, 40_000 + 600_000), 'stale');
+  assert.equal(await roots.check(root, 3, 41_000), 'stale');
+  assert.equal(await roots.check(root, 6, 700_000), 'unknown');
+});
+
+test('bonos roots: one read at a time; a stamp checked long after the last read starts one in the background; failures are unavailable', async () => {
+  const logs: string[] = [];
+  const state = { leaves: 16, period: 0 };
   let reads = 0;
-  let current = [rootHex(1n)];
   let fail = false;
   let gate: Promise<void> = Promise.resolve();
-  const roots = new BonoRoots(async () => {
+  const { load } = registryOf(state, async () => {
     reads++;
     await gate;
     if (fail) throw new Error('indexer down');
-    return current;
-  }, capturingLogger(logs), { minRefreshMs: 30_000 });
-  assert.equal(rootHex(255n), `${'0'.repeat(62)}ff`);
+  });
+  const roots = new BonoRoots(load, capturingLogger(logs), { minRefreshMs: 30_000, maxAgeMs: 300_000, graceMs: 600_000 });
   assert.equal(await roots.refresh(0), true);
-  assert.equal(await roots.check(rootHex(1n), 1000), 'known');
-  current = [rootHex(1n), rootHex(2n)];
-  assert.deepEqual(await roots.check(rootHex(2n), 1000), { readableInMs: 29_000 }, 'too soon after the last read: not invalid, read again later');
-  assert.equal(reads, 1);
-  assert.equal(await roots.check(rootHex(2n), 30_000), 'known');
-  assert.equal(reads, 2);
   let release = () => {};
   gate = new Promise<void>((resolve) => { release = resolve; });
-  current = [rootHex(3n)];
-  const both = Promise.all([roots.check(rootHex(3n), 60_000), roots.check(rootHex(9n), 60_001)]);
+  state.leaves = 32;
+  const both = Promise.all([roots.check(rootHex(32n), 0, 60_000), roots.check(rootHex(9n), 0, 60_001)]);
   release();
   assert.deepEqual(await both, ['known', 'unknown']);
-  assert.equal(reads, 3, 'the second joined the read in flight');
-  assert.equal(roots.size, 3, 'roots are kept: the set only grows');
+  assert.equal(reads, 2, 'the second joined the read in flight');
+  // Known, and the last read is old: answered at once, and the registry is read again behind.
+  state.leaves = 96;
+  assert.equal(await roots.check(rootHex(32n), 0, 360_000), 'known');
+  assert.equal(reads, 3);
+  await roots.refresh(360_000);
+  assert.equal(await roots.check(rootHex(96n), 0, 360_001), 'known');
+  assert.equal(await roots.check(rootHex(16n), 0, 360_001), 'known', 'superseded just now');
+  assert.equal(await roots.check(rootHex(16n), 0, 960_000), 'stale');
+  await roots.refresh(960_000); // the read that check started behind
   fail = true;
-  assert.equal(await roots.check(rootHex(4n), 100_000), 'unavailable');
-  assert.ok(logs.includes('warn stamps: cannot read the bonos roots (Error)'));
+  assert.equal(await roots.check(rootHex(4n), 0, 1_000_000), 'unavailable');
+  assert.ok(logs.includes('warn stamps: cannot read the registry\'s bonos (Error)'));
+  // A registry that goes back (fewer leaves, an earlier period) is a failed read: nothing changes.
+  fail = false;
+  state.leaves = 40;
+  assert.equal(await roots.refresh(2_000_000), false);
+  assert.equal(await roots.check(rootHex(96n), 0, 2_000_001), 'known');
 });
 
 test('stamp service: old nullifiers are forgotten once a day, at the first stamp checked', async () => {
@@ -108,11 +171,11 @@ test('stamp service: old nullifiers are forgotten once a day, at the first stamp
     available: () => true, inspect: async () => ({ ok: false, reason: 'shape' }), verify: async () => ({ ok: false, reason: 'shape' }), close: async () => {},
   };
   const service = new StampService({
-    mode: 'optional', verifier, roots: { check: async () => 'known' }, nullifiers, ctx: 'cc'.repeat(32), log: capturingLogger([]),
+    mode: 'optional', verifier, roots: { check: async () => 'known' }, nullifiers, ctx: 'cc'.repeat(32), server: '55'.repeat(32), log: capturingLogger([]),
   });
   assert.deepEqual(await service.check('AAAA', DAY * DAY_MS + 5), { kind: 'invalid', reason: 'shape' });
   assert.equal(nullifiers.count(), 1);
   assert.equal(nullifiers.has('bb'.repeat(32)), true);
   assert.equal(service.usable(), true);
-  assert.equal(new StampService({ mode: 'off', verifier, roots: { check: async () => 'known' }, nullifiers, ctx: '', log: capturingLogger([]) }).usable(), false);
+  assert.equal(new StampService({ mode: 'off', verifier, roots: { check: async () => 'known' }, nullifiers, ctx: '', server: '', log: capturingLogger([]) }).usable(), false);
 });

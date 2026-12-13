@@ -5,7 +5,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { idK, leaf as leafOf, NO_EXPIRY, Plan } from '@nightmail/midnight';
+import { idK, Plan } from '@nightmail/midnight';
 import type { ServerConfig } from '../src/config.ts';
 import { openRegistry, overBlockLimit, PayerConfigError } from '../src/payer/ports.ts';
 import { deployRegistrySim, rand } from './registry-sim.ts';
@@ -78,10 +78,18 @@ test('with everything in order: proves calls with the operator key, checks the l
   assert.deepEqual([address, circuit, args], [s.sim.address, 'issueBono', [id, Plan.paid]]);
   assert.deepEqual(privateState.opSk, s.sim.opSk);
 
-  const leaves = [leafOf(s.sim.ctx, id, Plan.paid, NO_EXPIRY), leafOf(s.sim.ctx, id, Plan.free, NO_EXPIRY)];
-  assert.deepEqual(await registry.hasLeaves(leaves), [false, false]);
+  const bonos = [{ id, plan: Plan.paid }, { id, plan: Plan.free }];
+  assert.deepEqual(await registry.hasBonos(bonos), [false, false]);
+  assert.equal(await registry.period(), 0);
   await s.sim.issue(id, Plan.paid);
-  assert.deepEqual(await registry.hasLeaves(leaves), [true, false], 'reads the current state, not a stored one');
+  assert.deepEqual(await registry.hasBonos(bonos), [true, false], 'reads the current state, not a stored one');
+  // A leaf carries the period it was issued in: it is found whatever periods went by, and so is one issued later.
+  await s.sim.advancePeriod();
+  await s.sim.advancePeriod();
+  assert.equal(await registry.period(), 2);
+  const later = idK(s.sim.ctx, rand(), 0n);
+  await s.sim.issue(later, Plan.free);
+  assert.deepEqual(await registry.hasBonos([...bonos, { id: later, plan: Plan.free }, { id: later, plan: Plan.paid }]), [true, false, true, false]);
   assert.deepEqual(await registry.indexedTime(), new Date(1_234_000), 'the indexer time of the connection');
 });
 

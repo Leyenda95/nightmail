@@ -1300,14 +1300,32 @@ async fn a_deleted_message_is_never_delivered_at_its_moment() {
 
 // ---------- Send stamps ----------
 
+/// The checkpoint the test stamps are proved for.
+fn stamp_checkpoint() -> crate::stamp::Checkpoint {
+    crate::stamp::Checkpoint { root: "ab".repeat(32), period: 3, leaves: 16 }
+}
+
+/// The ephemeral secret of test stamp `index`, and the public key its envelope must carry.
+fn stamp_key(index: u32) -> ([u8; 32], [u8; 32]) {
+    let secret = [0x40 + u8::try_from(index).unwrap(); 32];
+    let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
+    (secret, public)
+}
+
+fn test_stamp(day: u32, index: u32) -> Stamp {
+    let checkpoint = stamp_checkpoint();
+    Stamp::new(0, day, index, (checkpoint.root, checkpoint.period), &stamp_tx(index), Zeroizing::new(stamp_key(index).0))
+}
+
 impl Fixture {
     /// The outbox with a reserve of `count` stamps of the server's day (send numbers 0, 1…), and that day.
     fn with_stamps(&mut self, count: u32) -> (Arc<StampReserve>, u32) {
         let reserve = Arc::new(StampReserve::default());
         reserve.set_server_time(SERVER_TIME);
+        reserve.set_checkpoint(stamp_checkpoint());
         let day = crate::stamp::day_of(SERVER_TIME);
         for index in 0..count {
-            reserve.put(Stamp::new((0, 1), day, index, &stamp_tx(index)));
+            assert!(reserve.put(test_stamp(day, index)));
         }
         self.outbox.stamps = Some(Arc::clone(&reserve));
         (reserve, day)
@@ -1316,6 +1334,11 @@ impl Fixture {
     /// The stamp header of each delivery so far.
     fn stamps_sent(&self) -> Vec<Option<String>> {
         self.deliveries().iter().map(|d| d.header("nightmail-stamp").map(str::to_owned)).collect()
+    }
+
+    /// The ephemeral public key of each delivery's envelope.
+    fn envelope_keys(&self) -> Vec<[u8; 32]> {
+        self.deliveries().iter().map(|d| d.body[2..34].try_into().unwrap()).collect()
     }
 
     fn pow_queries(&self) -> usize {
@@ -1344,7 +1367,7 @@ async fn each_envelope_carries_a_stamp_noted_before_it_goes_and_without_asking_f
     assert_eq!(f.state(id), SentState::Sent);
     assert_eq!(f.stamps_sent(), [stamp_header(0)]);
     assert_eq!(f.pow_queries(), 0, "a stamp spares the proof of work: it is not even asked for");
-    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 1, "its number is never proved again");
+    assert_eq!(f.store.stamp_next(0, day).unwrap(), 1, "its number is never proved again");
     // Another recipient, another envelope, another stamp; then none left: as before, with the query for work.
     let two = f.outbox.send(&f.ctx, &f.ctx.alice.addr_key, &[BOB.into()], "x", Zeroizing::new("y".into()), None).await;
     two.unwrap();
@@ -1352,7 +1375,22 @@ async fn each_envelope_carries_a_stamp_noted_before_it_goes_and_without_asking_f
     assert_eq!(f.state(three), SentState::Sent);
     assert_eq!(f.stamps_sent(), [stamp_header(0), stamp_header(1), None]);
     assert_eq!(f.pow_queries(), 1);
-    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 2);
+    assert_eq!(f.store.stamp_next(0, day).unwrap(), 2);
+}
+
+#[tokio::test]
+async fn an_envelope_is_sealed_with_the_key_its_stamp_was_proved_for() {
+    let mut f = fixture().await;
+    f.with_stamps(2);
+    f.send().await;
+    f.send().await;
+    f.send().await;
+    let keys = f.envelope_keys();
+    assert_eq!(keys[..2], [stamp_key(0).1, stamp_key(1).1], "each stamp's own key, in the envelope it goes with");
+    assert!(keys[2] != stamp_key(0).1 && keys[2] != stamp_key(1).1, "without a stamp, a fresh key");
+    for delivery in f.deliveries() {
+        assert_eq!(f.open_as_bob(&delivery.body).subject.as_str(), "Hola", "sealed with a stamp's key or not, Bob opens it");
+    }
 }
 
 #[tokio::test]
@@ -1362,15 +1400,17 @@ async fn a_stamp_already_used_gives_way_to_the_next_and_one_not_taken_to_none() 
     f.answer_next(stamp_error(409, "stamp_used"));
     let id = f.send().await;
     assert_eq!(f.state(id), SentState::Sent);
-    assert_eq!(f.stamps_sent(), [stamp_header(0), stamp_header(1)], "the same envelope with the next stamp");
-    let bodies: Vec<Vec<u8>> = f.deliveries().iter().map(|d| d.body.clone()).collect();
-    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), stamp_header(1)], "the same mail with the next stamp");
+    assert_eq!(f.envelope_keys(), [stamp_key(0).1, stamp_key(1).1], "sealed again, for the stamp it goes with");
+    let mails: Vec<ReceivedMail> = f.deliveries().iter().map(|d| f.open_as_bob(&d.body)).collect();
+    assert_eq!(mails[0].message_id, mails[1].message_id);
 
     f.answer_next(stamp_error(400, "stamp_invalid"));
     let id = f.send().await;
     assert_eq!(f.state(id), SentState::Sent);
     assert_eq!(f.stamps_sent()[2..], [stamp_header(2), None], "then without one, not with another");
-    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 3);
+    assert_ne!(f.envelope_keys()[3], stamp_key(2).1, "and not sealed with the refused stamp's key");
+    assert_eq!(f.store.stamp_next(0, day).unwrap(), 3);
 
     // Used again and again (another device spends the same numbers): a few stamps, then without.
     for _ in 0..MAX_STAMPS_PER_ENVELOPE {
@@ -1379,6 +1419,48 @@ async fn a_stamp_already_used_gives_way_to_the_next_and_one_not_taken_to_none() 
     let id = f.send().await;
     assert_eq!(f.state(id), SentState::Sent);
     assert_eq!(f.stamps_sent()[4..], [stamp_header(3), stamp_header(4), stamp_header(5), None]);
+}
+
+#[tokio::test]
+async fn a_checkpoint_the_server_does_not_know_yet_gets_the_same_stamp_and_envelope_again() {
+    let mut f = fixture().await;
+    let (_reserve, day) = f.with_stamps(3);
+    f.answer_next(stamp_error(503, "root_unknown").header("Retry-After", "0"));
+    f.answer_next(stamp_error(503, "root_unknown").header("Retry-After", "0"));
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), stamp_header(0), stamp_header(0)], "the same stamp, three times");
+    let bodies: Vec<Vec<u8>> = f.deliveries().iter().map(|d| d.body.clone()).collect();
+    assert!(bodies[0] == bodies[1] && bodies[1] == bodies[2], "and the very same envelope: nothing sealed twice");
+    assert_eq!(f.store.stamp_next(0, day).unwrap(), 1, "one number spent");
+
+    // Still unknown after the retries: the recipient waits like for any `503`, with the stamp gone.
+    for _ in 0..=ROOT_UNKNOWN_RETRIES {
+        f.answer_next(stamp_error(503, "root_unknown").header("Retry-After", "0"));
+    }
+    let id = f.send().await;
+    assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::ChainUnavailable));
+    assert_eq!(f.stamps_sent()[3..], [stamp_header(1), stamp_header(1), stamp_header(1)]);
+    // A `503` that is not about the stamp is not sent again here.
+    f.answer_next(Reply::new(503).header("Retry-After", "0"));
+    let id = f.send().await;
+    assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::ChainUnavailable));
+    assert_eq!(f.stamps_sent()[6..], [stamp_header(2)]);
+}
+
+#[tokio::test]
+async fn a_stale_stamp_goes_without_one_and_the_reserve_is_emptied_until_the_registry_is_read_again() {
+    let mut f = fixture().await;
+    let (reserve, day) = f.with_stamps(3);
+    f.answer_next(stamp_error(400, "stamp_stale"));
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), None]);
+    assert_eq!(reserve.checkpoint(), None);
+    assert_eq!(reserve.missing(day), crate::stamp::RESERVE, "the others were proved for the same checkpoint");
+    assert_eq!(reserve.next_index(0, day, 1), 1, "their numbers, never shown, are made again");
+    f.send().await;
+    assert_eq!(f.stamps_sent()[2..], [None]);
 }
 
 #[tokio::test]
@@ -1397,14 +1479,73 @@ async fn a_server_that_wants_a_stamp_leaves_the_recipient_failed_with_the_daily_
 }
 
 #[tokio::test]
-async fn copies_of_sent_mail_to_our_own_box_never_carry_a_stamp() {
+async fn a_server_that_wants_a_stamp_gets_the_envelope_again_once_one_is_made() {
+    let mut f = fixture().await;
+    let (reserve, day) = f.with_stamps(0);
+    // The background loop: told that a stamp is wanted, it makes one a moment later.
+    let _ = tokio::time::timeout(Duration::from_millis(10), reserve.wanted()).await;
+    let maker = Arc::clone(&reserve);
+    let made = tokio::spawn(async move {
+        maker.wanted().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        maker.put(test_stamp(day, 0));
+    });
+    f.answer_next(stamp_error(429, "stamp_required").header("Retry-After", "3600"));
+    let id = f.send().await;
+    made.await.unwrap();
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.stamps_sent(), [None, stamp_header(0)]);
+    assert_eq!(f.envelope_keys()[1], stamp_key(0).1);
+    assert_eq!(f.store.stamp_next(0, day).unwrap(), 1);
+
+    // None comes in time: the daily limit, after one wait and no second try.
+    f.answer_next(stamp_error(429, "stamp_required").header("Retry-After", "3600"));
+    let started = std::time::Instant::now();
+    let id = f.send().await;
+    assert!(started.elapsed() >= crate::stamp::STAMP_NEEDED_WAIT);
+    assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::DailyLimit));
+    assert_eq!(f.stamps_sent()[2..], [None]);
+
+    // The day's quota is spent (or there is no bono): no wait at all.
+    reserve.none_on(day);
+    f.answer_next(stamp_error(429, "stamp_required").header("Retry-After", "3600"));
+    let started = std::time::Instant::now();
+    let id = f.send().await;
+    assert!(started.elapsed() < crate::stamp::STAMP_NEEDED_WAIT);
+    assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::DailyLimit));
+
+    // The stamp that came was refused as required again (it should not happen): the answer stands, no loop.
+    reserve.put(test_stamp(day, 1));
+    reserve.put(test_stamp(day, 2));
+    f.answer_next(stamp_error(400, "stamp_invalid"));
+    f.answer_next(stamp_error(429, "stamp_required").header("Retry-After", "3600"));
+    let id = f.send().await;
+    assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::DailyLimit));
+    let sent = f.stamps_sent();
+    assert_eq!(sent[sent.len() - 2..], [stamp_header(1), None], "a refused stamp is not followed by another");
+}
+
+#[tokio::test]
+async fn copies_of_sent_mail_to_our_own_box_carry_a_stamp_like_any_envelope() {
     let mut f = fixture().await;
     let (_reserve, day) = f.with_stamps(4);
     f.send().await;
     f.age(120);
     assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
-    assert_eq!(f.stamps_sent(), [stamp_header(0), None], "the mail with one, its copy without");
-    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 1);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), stamp_header(1)], "the mail with one, and its copy with the next");
+    assert_eq!(f.envelope_keys(), [stamp_key(0).1, stamp_key(1).1]);
+    assert_eq!(f.store.stamp_next(0, day).unwrap(), 2, "the copy spends a number of the day too");
+    assert_eq!(f.pow_queries(), 0);
+    // The batch opens as before with our own key.
+    let batch = f.deliveries().pop().unwrap();
+    let plain = crate::crypto::open_envelope(&f.ctx.alice.enc_secret, &batch.body).unwrap();
+    assert!(crate::mail::e2e::is_sent_batch(&plain));
+    // A stamp the server says was used gives way to the next for a batch as well.
+    f.send().await;
+    f.age(120);
+    f.answer_next(stamp_error(409, "stamp_used"));
+    assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert_eq!(f.stamps_sent()[2..], [stamp_header(2), stamp_header(3), None], "mail, batch refused, batch again");
 }
 
 #[tokio::test]
@@ -1415,6 +1556,6 @@ async fn a_server_from_before_stamps_that_refuses_the_long_head_gets_the_envelop
     f.answer_next(Reply::new(431));
     let id = f.send().await;
     assert_eq!(f.state(id), SentState::Sent);
-    assert_eq!(f.stamps_sent(), [stamp_header(0), None], "the same envelope again, without the stamp");
-    assert_eq!(f.store.stamp_next(0, 1, day).unwrap(), 1);
+    assert_eq!(f.stamps_sent(), [stamp_header(0), None], "the same mail again, without the stamp");
+    assert_eq!(f.store.stamp_next(0, day).unwrap(), 1);
 }

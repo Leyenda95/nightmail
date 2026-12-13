@@ -67,6 +67,7 @@ export async function startStubPayer(): Promise<StubPayer> {
       stub.issues.push({ id, plan });
       return answer(stub.issue(id, plan, stub.issues.length));
     },
+    advancePeriod: () => Promise.resolve({ error: "internal" }),
   };
   const log = { info: () => {}, warn: () => {} };
   api = await startPayerApi({ socketPath: stub.socket, payer: () => (stub.ready ? ops : undefined), log });

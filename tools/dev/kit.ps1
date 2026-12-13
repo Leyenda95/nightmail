@@ -31,8 +31,8 @@ $ErrorActionPreference = 'Stop'
 # Node.js pinned: version and SHA-256 of node-v<version>-win-x64.zip from https://nodejs.org/dist/v<version>/SHASUMS256.txt
 $NodeVersion = '24.22.1'
 $NodeZipSha256 = 'd2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5'
-# Fingerprint of the contracts deployed on preprod (infra/preprod/docker-compose.yml, NIGHTMAIL_EXPECTED_CONTRACT_KEYS).
-$ExpectedContractKeys = 'e21c8f59ec7cb84a54cb6dc51a150a38e166589ca8d3e2ec238619efcf842539'
+# Fingerprint of the contracts the preprod image expects (infra/preprod/docker-compose.yml, NIGHTMAIL_EXPECTED_CONTRACT_KEYS).
+$ExpectedContractKeys = 'aaf809d45ef42525133f21f26fb15c8ee76aa6b4ff4e4b8effa9fc64567b2912'
 # Proving keys the app never uses: issueBono and setPrice are the operator's circuits. The app proves registerMailbox,
 # createAlias and buyBono, and the faucet proves the token's mint, so those stay. Every .verifier stays.
 $OperatorOnlyProvers = @('registry\keys\issueBono.prover', 'registry\keys\setPrice.prover')

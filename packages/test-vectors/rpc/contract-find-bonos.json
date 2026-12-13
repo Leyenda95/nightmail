@@ -1,5 +1,5 @@
 {
-  "note": "contract.findBonos: the position of each requested leaf in the bono tree (null if absent), in the same order, with the block that was searched and how many leaves the tree has. minLeafCount (optional): the largest leafCount the core has seen; with fewer leaves, STALE_STATE behind. The leaves are those of contract-hashes.json (free and paid bonoLeaf).",
+  "note": "contract.findBonos: the position of each requested leaf in the bono tree (null if absent), in the same order, with the block that was searched and how many leaves the tree has, and the registry's period in that state (a leaf's validUntil is the period after the one it was inserted in). minLeafCount (optional): the largest leafCount the core has seen; with fewer leaves, STALE_STATE behind. The leaves are those of contract-hashes.json (free and paid bonoLeaf).",
   "params": {
     "contractAddress": "adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad",
     "leaves": [
@@ -11,6 +11,7 @@
   "result": {
     "blockHeight": 100,
     "leafCount": 3,
-    "positions": [0, null]
+    "positions": [0, null],
+    "period": 0
   }
 }

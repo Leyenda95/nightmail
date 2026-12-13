@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Transaction } from '@midnightntwrk/ledger-v9';
-import { ctx as ctxOf, fetchRegistry, idK, NO_EXPIRY, Plan, type RegistryAt } from '@nightmail/midnight';
+import { ctx as ctxOf, fetchRegistry, idK, Plan, type RegistryAt } from '@nightmail/midnight';
 import { loadConfig, readRegistryAddress } from '../src/config.ts';
 import { openChain, sendPrepared, type ChainContract, type Outcome } from '../src/chain/midnight.ts';
 import { registryWitnesses, type RegistryPrivateState as PS } from '../src/chain/registry.ts';
@@ -19,6 +19,9 @@ import { contractActionSource, httpGraphQL } from '../src/registry/indexer.ts';
 import type { ActionNotice } from '../src/registry/sync.ts';
 import { ensureSpendableDust, openOperatorWallet, type OperatorWallet } from '../src/wallet/operatorWallet.ts';
 import { WalletInUseError } from '../src/wallet/storage.ts';
+
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1n;
 
 const ROUNDS = 5;
 const AT_ONCE = 3;
@@ -150,7 +153,7 @@ test('M7: fetchRegistry at the height of a FailFallible issueBono (and at the he
     const prepared = [];
     for (let i = 0; i < AT_ONCE; i++) {
       const s = rand();
-      const ps: PS = { bono: { s, k: 0n, plan: Plan.paid, validUntil: NO_EXPIRY }, j: 0n, opSk };
+      const ps: PS = { bono: { s, k: 0n, plan: Plan.paid, validUntil: ISSUED_UNTIL }, j: 0n, opSk };
       prepared.push(await registry.prepare(R, 'issueBono', ps, [idK(ctx, s, 0n), Plan.paid]));
     }
     round = await Promise.all(prepared.map((p, i) => sendTracked(`round ${r} · ${i + 1}`, p)));

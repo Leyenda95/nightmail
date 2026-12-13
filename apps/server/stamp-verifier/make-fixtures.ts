@@ -4,9 +4,13 @@
 //
 //   npm run compile:sim -w contracts           (the registry simulator)
 //   node apps/server/stamp-verifier/make-fixtures.ts     proof server at PROOF_SERVER (default 127.0.0.1:6300)
+//   PROVER=wasm node apps/server/stamp-verifier/make-fixtures.ts     no proof server: Midnight's WASM prover
+//       (@midnightntwrk/zkir-v3, slower), with the public parameters of MIDNIGHT_PP or ~/.cache/midnight/zk-params
+//       (the Compact compiler leaves them there).
 //
 // Regenerate only when SendStamp or its deployment change: the Rust tests check the values in fixtures.json.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
 import {
@@ -97,6 +101,13 @@ async function prove(unproven: any): Promise<Uint8Array> {
     if (!res.ok) throw new Error(`proof server ${path}: HTTP ${res.status}`);
     return new Uint8Array(await res.arrayBuffer());
   };
+  if (process.env['PROVER'] === 'wasm') {
+    const ZKIR: string = '@midnightntwrk/zkir-v3';
+    const { provingProvider } = await import(ZKIR);
+    const dir = process.env['MIDNIGHT_PP'] ?? `${homedir()}/.cache/midnight/zk-params`;
+    const wasm = provingProvider({ lookupKey, getParams: async (k: number) => new Uint8Array(readFileSync(`${dir}/bls_midnight_2p${k}`)) });
+    return (await unproven.prove(wasm as ProvingProvider, CostModel.initialCostModel())).serialize();
+  }
   const provider = {
     lookupKey,
     getParams: undefined as never,
@@ -107,6 +118,8 @@ async function prove(unproven: any): Promise<Uint8Array> {
 }
 
 const reg = await deploy();
+// A period other than 0, so that the stamps carry a period that shows in the transcript.
+await reg.advancePeriod();
 const ctx: Uint8Array = regPc.ctxOf({ bytes: Buffer.from(reg.address, 'hex') });
 for (let i = 0; i < 3; i++) await reg.issue(Plan.free);
 const bono = await reg.issue(Plan.paid);
@@ -115,22 +128,29 @@ const root = reg.view().bonos.root();
 const path = reg.pathNow(bono);
 const day = BigInt(Math.floor(Date.now() / DAY_MS));
 const endOfDay = new Date(Number(day + 1n) * DAY_MS);
+const period = reg.view().period as bigint;
+/** The envelope and the server each stamp is for: fixed values, so the tests can look for them. */
+const eph = (k: bigint) => new Uint8Array(32).fill(0xe0 + Number(k));
+const server: Uint8Array = stampPc.serverId(new Uint8Array(64).fill(0).map((_, i) => 'nightmail.local'.charCodeAt(i) || 0));
+const args = (k: bigint) => [ctx, root, day, period, eph(k), server];
 
 mkdirSync(OUT, { recursive: true });
 const expected: Record<string, unknown> = {};
 const fieldHex = (f: bigint) => f.toString(16).padStart(64, '0');
 for (const k of [0n, 1n]) {
-  const bytes = await prove(await buildCall(fixedState, fixed.address, [ctx, root, day], { bono, sendIndex: k, path }, endOfDay));
+  const bytes = await prove(await buildCall(fixedState, fixed.address, args(k), { bono, sendIndex: k, path }, endOfDay));
   const nul: Uint8Array = stampPc.sendNullifier(ctx, bono.s, day, k);
   writeFileSync(`${OUT}valid-${k}.bin`, bytes);
-  expected[`valid-${k}.bin`] = { ctx: hex(ctx), root: fieldHex(root.field), day: Number(day), nul: hex(nul) };
+  expected[`valid-${k}.bin`] = {
+    ctx: hex(ctx), root: fieldHex(root.field), day: Number(day), nul: hex(nul), period: Number(period), eph: hex(eph(k)), server: hex(server),
+  };
 }
 // A valid proof whose TTL is not the end of its day (one hour earlier).
 writeFileSync(`${OUT}wrong-ttl.bin`,
-  await prove(await buildCall(fixedState, fixed.address, [ctx, root, day], { bono, sendIndex: 2n, path }, new Date(endOfDay.getTime() - 3_600_000))));
+  await prove(await buildCall(fixedState, fixed.address, args(2n), { bono, sendIndex: 2n, path }, new Date(endOfDay.getTime() - 3_600_000))));
 // A valid proof on another deployment of the same contract (another address).
 const other = await otherDeploy();
 writeFileSync(`${OUT}other-address.bin`,
-  await prove(await buildCall(other.state, other.address, [ctx, root, day], { bono, sendIndex: 3n, path }, endOfDay)));
+  await prove(await buildCall(other.state, other.address, args(3n), { bono, sendIndex: 3n, path }, endOfDay)));
 writeFileSync(`${OUT}fixtures.json`, `${JSON.stringify({ address: fixed.address, otherAddress: other.address, stamps: expected }, null, 2)}\n`);
 console.log(`fixtures written to ${OUT} (day ${day}, root ${fieldHex(root.field).slice(0, 16)}…)`);

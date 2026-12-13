@@ -60,10 +60,10 @@ export ledger price: Uint<64>;                  // exact price of the paid bono 
 export ledger bonos: HistoricMerkleTree<20, Bytes<32>>;  // bono leaves (2^20); accepts past roots
 export ledger slotNullifiers: Set<Bytes<32>>;            // spent slots
 export ledger addresses: Map<Bytes<32>, AddressRecord>;  // addrKey -> address record
-// Reserved for expiry and slot recycling, empty for now:
+// Reserved for expiry and slot recycling, empty for now (all but `period`):
 export ledger priceMonthly: Uint<64>;                     // per-period prices (not sealed)
 export ledger priceAnnual: Uint<64>;
-export ledger period: Counter;                            // current period
+export ledger period: Counter;                            // current period (advancePeriod); bono leaves expire by it
 export ledger renewNullifiers: Set<Bytes<32>>;            // renewAddress
 export ledger addressPaidUntil: Map<Bytes<32>, Uint<32>>; // addrKey -> last paid period
 export ledger releasedSlots: HistoricMerkleTree<20, Bytes<32>>; // tree: recycle without revealing the slot
@@ -93,14 +93,20 @@ constructor(opPk: Bytes<32>, color: Bytes<32>, bonoPrice: Uint<64>) {
 witness bonoSecret(): Bytes<32>;            // bono secret s
 witness bonoLeafIndex(): Uint<32>;          // k: which leaf of the bono is used
 witness bonoPlan(): Plan;                   // plan of that leaf
-witness bonoValidUntil(): Uint<32>;         // expiry of that leaf (currently noExpiry)
+witness bonoValidUntil(): Uint<32>;         // expiry of that leaf (last period it is good in)
 witness slotIndex(): Uint<8>;               // j: which slot is spent
 witness bonoPath(leaf: Bytes<32>): MerkleTreePath<20, Bytes<32>>; // path of the leaf (current root)
 witness operatorSecret(): Bytes<32>;        // operator sk
 
 // --- Pure functions (also used by the app, the server and the tests) -------------------------------
-// Max Uint<32>. validUntil is not checked on chain yet.
+// Max Uint<32>: the validUntil of a leaf that never expires (none is issued any more; kept for leaves
+// issued before periods and for the app, which still looks for them).
 export pure circuit noExpiry(): Uint<32> { return 4294967295; }
+
+// How many periods after the one it is issued in a bono leaf stays good: issued in period p, its
+// validUntil is p + 1, so it lasts between one and two periods and can be renewed (a new leaf of the
+// same secret) during its last one. The operator moves `period` with advancePeriod (monthly).
+export pure circuit bonoPeriods(): Uint<32> { return 1; }
 
 // Grace window of a replaced price, in seconds from the block of the change: at least 15 minutes,
 // at most 20 (slack for the operator's clock and the wait until the block).
@@ -194,10 +200,13 @@ circuit checkSlot(kind: Kind): Bytes<32> {
   return nul;
 }
 
-// Inserts a bono leaf. Single place that fixes plan and expiry, so finite-expiry versions of
-// issueBono and buyBono only need to change this.
+// Inserts a bono leaf. Single place that fixes plan and expiry: the leaf is good until the period after
+// the current one (bonos expire, and not renewing one is how it is revoked). The expiry is
+// checked where the bono gives a recurring right, the daily send quota (SendStamp.compact); address
+// slots are counted per secret and never come back, so checkSlot does not look at it.
 circuit insertBono(id: Bytes<32>, plan: Plan): [] {
-  bonos.insertHash(disclose(bonoLeaf(ctx(), id, plan, noExpiry())));
+  const until = (period.read() + bonoPeriods()) as Uint<32>;
+  bonos.insertHash(disclose(bonoLeaf(ctx(), id, plan, until)));
 }
 
 // --- Bonos -----------------------------------------------------------------------------------------
@@ -250,6 +259,16 @@ export circuit createAlias(encPk: Bytes<32>, authPk: Bytes<32>): [] {
   addresses.insert(key, AddressRecord {
     encPk: disclose(encPk), authPk: disclose(authPk), kind: Kind.alias,
     nameCipher: default<Bytes<104>>, slotNul: nul });
+}
+
+// --- Period ----------------------------------------------------------------------------------------
+// Operator only. Starts the next period: leaves whose validUntil is the period just ended stop giving
+// send stamps (the mail server only takes stamps proved for the current period). Nothing on chain
+// times it; the operator runs it once a month. Running it early only shortens what every bono is worth
+// for sending, which the operator could already do by refusing mail.
+export circuit advancePeriod(): [] {
+  assertOperator();
+  period.increment(1);
 }
 
 // --- Price -----------------------------------------------------------------------------------------

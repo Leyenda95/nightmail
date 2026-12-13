@@ -1,14 +1,19 @@
 //! Bono flows with the Issuer: free plan (simulated CAPTCHA) and simulated card payment. The shielded payment lives
 //! in `wallet.rs`; the shared parts (requested leaf, claimed method, inclusion) live here.
 //!
-//! - `n` is the next free one; upgrading the plan keeps `n`, uses `k + 1` and plan `paid`. An unfinished request
-//!   (leaf `requested`) is repeated with the same `id` (the Issuer and `wallet.buyBono` are idempotent per `id`).
+//! - `n` is the next free one; upgrading the plan keeps `n`, uses `k + 1` and plan `paid`; so does a renewal. An
+//!   unfinished request (leaf `requested`) is repeated with the same `id` (the Issuer and `wallet.buyBono` are
+//!   idempotent per `id`).
 //! - One free plan per seed, counting only included ones (provisional).
 //! - A leaf is paid by exactly one method: the method is claimed in the store (with the leaf, in one transaction)
 //!   before any external call; another method on the same leaf gets `StillPending`. Only inclusion or
 //!   `forget_pending_bono` release it. One bono operation at a time (`bono_lock`).
-//! - After issuance: `findBonos` → position → `mark_bono_included_and_raise` (marks it and raises the ratchet with a
-//!   backed value, in one transaction). The bono is usable at once.
+//! - After issuance: `findBonos` → position and expiry → `mark_bono_included_and_raise` (marks it and raises the
+//!   ratchet with a backed value, in one transaction). The bono is usable at once.
+//! - A leaf is good until the registry period after the one it was issued in (`validUntil`, part of the leaf, read
+//!   back from the registry: `find_bono_leaves`). Addresses do not need a good leaf; send stamps do. A plan whose
+//!   leaf expired is renewed by asking for it again: the same bono's next leaf ([`pick_leaf`]). The UI does not say
+//!   yet that a plan has expired nor offers to renew it.
 
 use serde::Serialize;
 use ts_rs::TS;
@@ -20,7 +25,7 @@ use super::{BusyKind, OrchError, Orchestrator, Progress, Result, bytes32, to_pro
 use crate::protocol::{HashOp, Plan as WirePlan};
 use crate::store::{BonoLeaf, BonoStatus, Plan};
 
-/// `validUntil` for now: no expiry.
+/// `validUntil` of a leaf that never expires (one from before periods), and of one not included yet.
 pub(crate) const NO_EXPIRY: u32 = u32::MAX;
 /// Kind of the shielded purchase journal entries.
 pub(crate) const BUY_JOURNAL_KIND: &str = "buy-bono";
@@ -71,11 +76,31 @@ impl std::fmt::Debug for BonoInfo {
     }
 }
 
-/// Which leaf to request: an unfinished one of the same plan; for a paid plan, upgrade the last included free bono
-/// without a paid leaf; otherwise a new bono.
-pub(crate) fn pick_leaf(bonos: &[BonoLeaf], plan: Plan) -> (u32, u32) {
+/// Is this leaf included and still good in registry period `period`?
+pub(crate) fn is_live(leaf: &BonoLeaf, period: u32) -> bool {
+    leaf.status == BonoStatus::Included && leaf.valid_until >= period
+}
+
+/// Which leaf to request, the registry being in `period`:
+///
+/// 1. An unfinished one of the same plan.
+/// 2. A renewal: the last bono that had an included leaf of this plan and has none of it good any more (expired) gets
+///    its next leaf (same `n`, next `k`). The same secret, so the same addresses and the same daily quota go on.
+/// 3. For a paid plan, the upgrade of the last included free bono without a paid leaf (same `n`, next `k`).
+/// 4. Otherwise a new bono.
+pub(crate) fn pick_leaf(bonos: &[BonoLeaf], plan: Plan, period: u32) -> (u32, u32) {
     if let Some(b) = bonos.iter().find(|b| b.status == BonoStatus::Requested && b.plan == plan) {
         return (b.n, b.k);
+    }
+    let next_k = |n: u32| bonos.iter().filter(|b| b.n == n).map(|b| b.k + 1).max().unwrap_or(0);
+    let of_plan = |n: u32| bonos.iter().filter(move |b| b.n == n && b.plan == plan && b.status == BonoStatus::Included);
+    let expired = bonos
+        .iter()
+        .map(|b| b.n)
+        .filter(|&n| of_plan(n).next().is_some() && !of_plan(n).any(|b| is_live(b, period)))
+        .max();
+    if let Some(n) = expired {
+        return (n, next_k(n));
     }
     let has_paid = |n: u32| bonos.iter().any(|b| b.n == n && b.plan == Plan::Paid);
     let upgradable = bonos
@@ -84,7 +109,7 @@ pub(crate) fn pick_leaf(bonos: &[BonoLeaf], plan: Plan) -> (u32, u32) {
         .map(|b| b.n)
         .max();
     match upgradable {
-        Some(n) => (n, bonos.iter().filter(|b| b.n == n).map(|b| b.k + 1).max().unwrap_or(0)),
+        Some(n) => (n, next_k(n)),
         None => (bonos.iter().map(|b| b.n + 1).max().unwrap_or(0), 0),
     }
 }
@@ -111,11 +136,13 @@ fn issuer_error(error: IssuerError) -> OrchError {
 
 impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Free plan: CAPTCHA (simulated: the configured token) → Issuer → issuance → leaf in the tree. Only one per seed:
-    /// with one already included, `AlreadyHasPlan`.
+    /// with one already included and still good, `AlreadyHasPlan`. One whose period ran out does not count: asking
+    /// again renews it (the bono's next leaf, see [`pick_leaf`]).
     pub async fn request_free_plan(&self) -> Result<BonoInfo> {
         let _guard = self.bono_lock(BusyKind::Payment)?;
         let bonos = self.db(|s| s.list_bonos()).await?;
-        if bonos.iter().any(|b| b.plan == Plan::Free && b.status == BonoStatus::Included) {
+        let period = self.period_for(&bonos).await?;
+        if bonos.iter().any(|b| b.plan == Plan::Free && is_live(b, period)) {
             return Err(OrchError::AlreadyHasPlan);
         }
         let token = self.d.config.captcha_token.clone();
@@ -159,7 +186,18 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
 
     pub(crate) async fn choose_leaf(&self, plan: Plan) -> Result<(u32, u32)> {
         let bonos = self.db(|s| s.list_bonos()).await?;
-        Ok(pick_leaf(&bonos, plan))
+        let period = self.period_for(&bonos).await?;
+        Ok(pick_leaf(&bonos, plan, period))
+    }
+
+    /// The registry's period now, to tell which of `bonos` have expired. Read from the registry only if one of them
+    /// can expire at all (without that, the period changes nothing and 0 is answered).
+    async fn period_for(&self, bonos: &[BonoLeaf]) -> Result<u32> {
+        if bonos.iter().any(|b| b.status == BonoStatus::Included && b.valid_until != NO_EXPIRY) {
+            Ok(self.head().await?.period)
+        } else {
+            Ok(0)
+        }
     }
 
     async fn saved_receipt(&self, n: u32, k: u32) -> Result<bool> {
@@ -178,6 +216,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             status: BonoStatus::Requested,
             position: None,
             requested_at: self.now(),
+            valid_until: NO_EXPIRY,
         };
         let method = method.as_bytes().to_vec();
         if self.db(move |s| s.claim_bono_leaf(&leaf, &method_key(n, k), &method)).await? {
@@ -294,38 +333,34 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         journal: Option<String>,
     ) -> Result<BonoInfo> {
         self.emit(Progress::WaitingInclusion);
-        let leaf = self.leaf_of(id, plan).await?;
-        let position = self.wait_leaf(&leaf).await?;
-        self.settle_leaf(n, k, plan, position, journal).await
+        let found = self.wait_leaf(id, plan).await?;
+        self.settle_leaf(n, k, plan, found, journal).await
     }
 
-    pub(crate) async fn leaf_of(&self, id: &str, plan: Plan) -> Result<String> {
-        self.hash(HashOp::Leaf { id: id.into(), plan: to_protocol_plan(plan), valid_until: NO_EXPIRY }).await
-    }
-
-    /// Polls for the leaf; `behind` answers during the whole wait count towards the persisted global streak (not
-    /// reset here).
-    async fn wait_leaf(&self, leaf: &str) -> Result<u32> {
-        let leaves = [leaf.to_owned()];
+    /// Polls for the leaf: its position and the last period it is good in. `behind` answers during the whole wait
+    /// count towards the persisted global streak (not reset here).
+    async fn wait_leaf(&self, id: &str, plan: Plan) -> Result<(u32, u32)> {
+        let wanted = [(id.to_owned(), plan)];
         for _ in 0..self.d.config.pacing.max_polls {
-            if let Some(position) = self.find_leaves(&leaves).await?.1[0] {
-                return Ok(position);
+            if let Some(found) = self.find_bono_leaves(&wanted).await?.1[0] {
+                return Ok(found);
             }
             self.sleep(self.d.config.pacing.poll).await;
         }
         Err(OrchError::StillPending)
     }
 
-    /// Leaf included at `position`: a single transaction (mark, ratchet, journal); then the claimed method is released.
+    /// Leaf included at `position`, good until period `valid_until`: a single transaction (mark, ratchet, journal);
+    /// then the claimed method is released.
     pub(crate) async fn settle_leaf(
         &self,
         n: u32,
         k: u32,
         plan: Plan,
-        position: u32,
+        (position, valid_until): (u32, u32),
         journal: Option<String>,
     ) -> Result<BonoInfo> {
-        self.db(move |s| s.mark_bono_included_and_raise(n, k, position, journal.as_deref())).await?;
+        self.db(move |s| s.mark_bono_included_and_raise(n, k, (position, valid_until), journal.as_deref())).await?;
         self.db(move |s| s.set_meta(&method_key(n, k), &[])).await?;
         self.emit(Progress::BonoReady { n });
         Ok(BonoInfo { n, k, plan: to_protocol_plan(plan), position })
@@ -342,23 +377,46 @@ mod tests {
     use super::*;
 
     fn leaf(n: u32, k: u32, plan: Plan, status: BonoStatus) -> BonoLeaf {
-        BonoLeaf { n, k, plan, id: [n as u8; 32], status, position: None, requested_at: 0 }
+        BonoLeaf { n, k, plan, id: [n as u8; 32], status, position: None, requested_at: 0, valid_until: NO_EXPIRY }
     }
 
     #[test]
     fn pick_leaf_cases() {
         use BonoStatus::*;
-        assert_eq!(pick_leaf(&[], Plan::Free), (0, 0));
-        assert_eq!(pick_leaf(&[], Plan::Paid), (0, 0));
+        assert_eq!(pick_leaf(&[], Plan::Free, 0), (0, 0));
+        assert_eq!(pick_leaf(&[], Plan::Paid, 0), (0, 0));
         let free0 = leaf(0, 0, Plan::Free, Included);
-        assert_eq!(pick_leaf(std::slice::from_ref(&free0), Plan::Free), (1, 0), "another free one = new bono");
-        assert_eq!(pick_leaf(std::slice::from_ref(&free0), Plan::Paid), (0, 1), "plan upgrade: same n, k + 1");
+        assert_eq!(pick_leaf(std::slice::from_ref(&free0), Plan::Free, 9), (1, 0), "another free one = new bono");
+        assert_eq!(pick_leaf(std::slice::from_ref(&free0), Plan::Paid, 9), (0, 1), "plan upgrade: same n, k + 1");
         let paid1 = leaf(0, 1, Plan::Paid, Included);
-        assert_eq!(pick_leaf(&[free0.clone(), paid1], Plan::Paid), (1, 0), "already upgraded: new bono");
+        assert_eq!(pick_leaf(&[free0.clone(), paid1], Plan::Paid, 9), (1, 0), "already upgraded: new bono");
         let pending = leaf(3, 0, Plan::Paid, Requested);
-        assert_eq!(pick_leaf(&[free0.clone(), pending], Plan::Paid), (3, 0), "unfinished request: same id");
+        assert_eq!(pick_leaf(&[free0.clone(), pending], Plan::Paid, 9), (3, 0), "unfinished request: same id");
         let free_requested = leaf(0, 0, Plan::Free, Requested);
-        assert_eq!(pick_leaf(&[free_requested], Plan::Paid), (1, 0), "a free one not yet included is not upgraded");
+        assert_eq!(pick_leaf(&[free_requested], Plan::Paid, 9), (1, 0), "a free one not yet included is not upgraded");
+    }
+
+    #[test]
+    fn an_expired_leaf_is_renewed_with_the_next_leaf_of_the_same_bono() {
+        use BonoStatus::*;
+        let until = |n, k, plan, valid_until| BonoLeaf { valid_until, ..leaf(n, k, plan, Included) };
+        let free = until(0, 0, Plan::Free, 3);
+        assert!(is_live(&free, 3) && !is_live(&free, 4), "good in its last period, not after");
+        assert!(!is_live(&leaf(0, 0, Plan::Free, Requested), 0), "not before it is included");
+        assert_eq!(pick_leaf(std::slice::from_ref(&free), Plan::Free, 3), (1, 0), "still good: another bono");
+        assert_eq!(pick_leaf(std::slice::from_ref(&free), Plan::Free, 4), (0, 1), "expired: same n, next k");
+        // Renewed once already, and that one expired too.
+        let again = until(0, 1, Plan::Free, 4);
+        assert_eq!(pick_leaf(&[free.clone(), again.clone()], Plan::Free, 4), (1, 0), "the renewal is still good");
+        assert_eq!(pick_leaf(&[free.clone(), again], Plan::Free, 5), (0, 2));
+        // A paid plan that ran out is renewed on its bono, not bought as a new bono nor as another's upgrade.
+        let paid = until(0, 1, Plan::Paid, 4);
+        let other_free = until(1, 0, Plan::Free, 9);
+        assert_eq!(pick_leaf(&[free.clone(), paid.clone(), other_free.clone()], Plan::Paid, 5), (0, 2));
+        assert_eq!(pick_leaf(&[free.clone(), paid, other_free], Plan::Paid, 4), (1, 1), "good: the other's upgrade");
+        // The renewal asked for and not issued yet is the unfinished request.
+        let asked = leaf(0, 1, Plan::Free, Requested);
+        assert_eq!(pick_leaf(&[free, asked], Plan::Free, 4), (0, 1));
     }
 
     #[test]

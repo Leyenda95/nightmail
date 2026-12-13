@@ -25,6 +25,10 @@ const BATCH: usize = 1024;
 /// Walks of the whole state ([`Orchestrator::chain_view`]) before giving up when each one's cursor expires (a newer
 /// state replaced it midway). Not a network failure, so not `max_transient`.
 const MAX_VIEW_WALKS: u32 = 5;
+/// The highest registry period believed. A leaf's expiry is looked for among every period up to the current one
+/// ([`Orchestrator::find_bono_leaves`]), so an indexer answering with a huge period would make that search huge: past
+/// this (far beyond any real period: the operator advances it by hand) the read is refused.
+pub(crate) const MAX_PERIOD: u32 = 4096;
 
 /// Retries already made within one call.
 #[derive(Default)]
@@ -266,6 +270,57 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         self.hash_all(vec![op]).await?.pop().ok_or(OrchError::Internal)
     }
 
+    /// The registry's period as last read (0 before any read). Not trusted for anything but choosing which expiries
+    /// to look a leaf up with.
+    pub(crate) fn last_period(&self) -> u32 {
+        self.period.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Remembers the period a registry read gave; one past [`MAX_PERIOD`] is refused.
+    fn saw_period(&self, period: u32) -> Result<()> {
+        if period > MAX_PERIOD {
+            return Err(OrchError::MidnightUnavailable);
+        }
+        self.period.store(period, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Where each bono leaf `(id, plan)` is in the tree and the last period it is good in:
+    /// `(tree leaf count, (position, validUntil) of each)`.
+    ///
+    /// A leaf's hash includes its `validUntil`, which the contract sets when it inserts the leaf (the period then,
+    /// plus one) and the core cannot know beforehand. So each leaf is looked up with every expiry it may have: from
+    /// two periods after the last period read (the period may have advanced since) down to 1, and no expiry at all
+    /// (leaves from before periods). If the registry turns out to be further ahead than that and a leaf was not
+    /// found, it is looked up once more with the period just read.
+    pub(crate) async fn find_bono_leaves(
+        &self,
+        wanted: &[(String, crate::store::Plan)],
+    ) -> Result<(u32, Vec<Option<(u32, u32)>>)> {
+        let (mut assumed, mut again) = (self.last_period(), true);
+        loop {
+            let expiries: Vec<u32> =
+                (1..=assumed.saturating_add(2)).rev().chain([super::NO_EXPIRY]).collect();
+            let ops = wanted.iter().flat_map(|(id, plan)| {
+                let plan = super::to_protocol_plan(*plan);
+                expiries.iter().map(move |&valid_until| HashOp::Leaf { id: id.clone(), plan, valid_until })
+            });
+            let hashes = self.hash_all(ops.collect()).await?;
+            let (leaf_count, positions) = self.find_leaves(&hashes).await?;
+            // Per wanted leaf, its candidates in `expiries` order: the first found (the latest expiry) is taken.
+            let found: Vec<Option<(u32, u32)>> = positions
+                .chunks(expiries.len())
+                .map(|of_leaf| of_leaf.iter().zip(&expiries).find_map(|(p, &until)| p.map(|p| (p, until))))
+                .collect();
+            let period = self.last_period();
+            if again && period > assumed && found.iter().any(Option::is_none) {
+                (assumed, again) = (period, false);
+                continue;
+            }
+            return Ok((leaf_count, found));
+        }
+    }
+
     /// `contract.findBonos` in batches, with the ratchet: `(tree leaf count, position of each requested leaf)`.
     pub(crate) async fn find_leaves(&self, leaves: &[String]) -> Result<(u32, Vec<Option<u32>>)> {
         let (mut leaf_count, mut positions) = (0, Vec::with_capacity(leaves.len()));
@@ -284,6 +339,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             if result.positions.len() != chunk.len() {
                 return Err(OrchError::Internal);
             }
+            self.saw_period(result.period)?;
             leaf_count = leaf_count.max(result.leaf_count);
             positions.extend(result.positions);
         }
@@ -297,16 +353,21 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         limit: Option<u32>,
     ) -> Result<Option<ContractSnapshot>> {
         let (chain, contract) = (&self.d.chain, self.contract());
-        self.call_sidecar(false, |_| {
-            let params = ContractSnapshotParams { contract_address: contract.clone(), cursor: cursor.clone(), limit };
-            async move {
-                match chain.snapshot(&params).await {
-                    Err(RpcError::Remote { code: codes::SNAPSHOT_EXPIRED, .. }) => Ok(None),
-                    other => other.map(Some),
+        let page = self
+            .call_sidecar(false, |_| {
+                let params = ContractSnapshotParams { contract_address: contract.clone(), cursor: cursor.clone(), limit };
+                async move {
+                    match chain.snapshot(&params).await {
+                        Err(RpcError::Remote { code: codes::SNAPSHOT_EXPIRED, .. }) => Ok(None),
+                        other => other.map(Some),
+                    }
                 }
-            }
-        })
-        .await
+            })
+            .await?;
+        if let Some(page) = &page {
+            self.saw_period(page.period)?;
+        }
+        Ok(page)
     }
 
     /// Minimal first page: height, block time, price.

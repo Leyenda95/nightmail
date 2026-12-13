@@ -15,7 +15,7 @@
 // this one (as before), and the accounting (cap, lost fees) uses the final result; an answer the final result
 // contradicts is counted (`earlyAnswersWrong`, `earlyAnswersUnconfirmed`). Operator transactions (issue, NIGHT
 // registration) always answer only when final.
-import { ctx as ctxOf, fromHex, leaf as leafOf, NO_EXPIRY, Plan } from '@nightmail/midnight';
+import { fromHex, Plan } from '@nightmail/midnight';
 import { EXPIRY_MARGIN_MS } from '../chain/deploy.ts';
 import { nodeRejectionCode, type OnInBlock, type Outcome, type Prepared, type SentTx } from '../chain/midnight.ts';
 import type { RelayProblem, Screened, SponsorKind, TxStage } from '../chain/relayable.ts';
@@ -26,14 +26,22 @@ import { QueueFullError, QueueStoppedError, SerialQueue } from './queue.ts';
 /** The bytes are not a proved, unbalanced transaction of the current protocol version. */
 export class InvalidTransactionError extends Error {}
 
+/** The operator's circuits the payer proves itself. */
+export type OperatorCircuit = 'issueBono' | 'advancePeriod';
+
 export type RegistryPort = {
   /** NightMailRegistry contract address (hex). */
   address: string;
   /** Builds and proves an operator call. Throws if the circuit fails locally or cannot be proved. */
-  prepare(circuit: 'issueBono', args: unknown[]): Promise<Prepared>;
-  /** For each leaf, whether it is already in the `bonos` tree (all checked against the same state). */
-  hasLeaves(leaves: Uint8Array[]): Promise<boolean[]>;
-  /** Time of the last block the indexer has processed (the state `hasLeaves` reads from). */
+  prepare(circuit: OperatorCircuit, args: unknown[]): Promise<Prepared>;
+  /** The registry's current period (`advancePeriod`), from the same indexer state as `hasBonos`. */
+  period(): Promise<number>;
+  /**
+   * For each id and plan, whether its leaf is already in the `bonos` tree, whatever its expiry: a leaf carries the
+   * period it was issued in, which the caller does not know (all checked against the same state).
+   */
+  hasBonos(bonos: { id: Uint8Array; plan: Plan }[]): Promise<boolean[]>;
+  /** Time of the last block the indexer has processed (the state `hasBonos` reads from). */
   indexedTime(): Promise<Date>;
 };
 
@@ -112,6 +120,17 @@ export type IssueResult =
   | { status: 'issued'; txHash: string }
   | { status: 'already-issued' }
   | { status: 'pending'; txHash: string; retryAfterS: number }
+  | Failed;
+
+/**
+ * `advanced`: the registry is now at `period`. `already-advanced`: it was already past `from`. `mismatch`: it is at
+ * `period`, which is not `from` (nothing sent). `unknown`: sent with no known outcome; ask again with the same
+ * `from` later (if it landed the answer is `already-advanced`).
+ */
+export type AdvanceResult =
+  | { status: 'advanced'; period: number; txHash: string }
+  | { status: 'already-advanced' | 'mismatch'; period: number }
+  | { status: 'unknown'; txHash: string }
   | Failed;
 
 export type Health = {
@@ -349,6 +368,30 @@ export class Payer {
     return this.enqueue('issue', () => this.issueNow(registry, id, plan));
   }
 
+  /**
+   * The operator starts the registry's next period (bonos issued two periods before stop being good),
+   * only if it is at `from`: asking twice, or after someone else did, moves it once. Paid from the issue budget.
+   */
+  advancePeriod(from: number): Promise<AdvanceResult | PayerError> {
+    const registry = this.ports.registry;
+    if (!registry) return Promise.resolve({ error: 'no-contract' });
+    return this.enqueue<AdvanceResult>('issue', async () => {
+      const indexed = await this.indexedTime(registry);
+      if (typeof indexed !== 'number') return indexed;
+      const period = await registry.period();
+      if (period === from + 1) return { status: 'already-advanced', period };
+      if (period !== from) return { status: 'mismatch', period };
+      const paid = await this.payCall('issue', registry, 'advancePeriod', []);
+      if ('error' in paid) return paid;
+      if (!('sent' in paid)) return paid.status === 'rejected' ? { status: 'failed', reason: 'rejected' } : paid;
+      const { status, sent: { txHash } } = paid;
+      if (status === 'unknown') return { status: 'unknown', txHash };
+      if (status !== 'SucceedEntirely') return { status: 'failed', reason: 'fee-lost', txHash };
+      this.log.info(`registry: period ${from + 1} started (tx ${txHash})`);
+      return { status: 'advanced', period: from + 1, txHash };
+    });
+  }
+
   private async issueNow(registry: RegistryPort, id: string, plan: IssuePlan): Promise<IssueResult | PayerError> {
     const idBytes = fromHex(id, 32, 'id');
     const indexed = await this.indexedTime(registry);
@@ -386,9 +429,9 @@ export class Payer {
   private async knownIssue(
     registry: RegistryPort, { id, idBytes, plan, indexed }: { id: string; idBytes: Uint8Array; plan: IssuePlan; indexed: number },
   ): Promise<IssueResult | PayerError | undefined> {
-    const leaf = (p: IssuePlan) => leafOf(ctxOf(registry.address), idBytes, PLAN_OF[p], NO_EXPIRY);
+    const bono = (p: IssuePlan) => ({ id: idBytes, plan: PLAN_OF[p] });
     // Check for the leaf before issuing or retrying: a blind retry would duplicate it.
-    const [issued, issuedWithOtherPlan] = await registry.hasLeaves([leaf(plan), leaf(OTHER_PLAN[plan])]);
+    const [issued, issuedWithOtherPlan] = await registry.hasBonos([bono(plan), bono(OTHER_PLAN[plan])]);
     if (issued) {
       this.journal.delete(id);
       return { status: 'already-issued' };
@@ -414,7 +457,7 @@ export class Payer {
   }
 
   private async payCall(
-    kind: Kind, registry: RegistryPort, circuit: 'issueBono', args: unknown[],
+    kind: Kind, registry: RegistryPort, circuit: OperatorCircuit, args: unknown[],
     beforeSubmit: (sent: SentTx) => void = () => {},
   ): Promise<Paid | Rejected | Failed | PayerError> {
     let prepared: Prepared;

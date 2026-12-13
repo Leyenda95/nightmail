@@ -3,7 +3,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
-import { ctx as ctxOf, leaf as leafOf, NO_EXPIRY, Plan, toHex } from '@nightmail/midnight';
+import { Plan, toHex } from '@nightmail/midnight';
 import type { Outcome, Prepared, SentTx } from '../src/chain/midnight.ts';
 import type { RelayProblem, Screened } from '../src/chain/relayable.ts';
 import { dustText } from '../src/payer/accounting.ts';
@@ -14,11 +14,11 @@ import {
 import { tempDir } from './temp-dir.ts';
 
 const R = 'ab'.repeat(32);
-const CTX = ctxOf(R);
 const MIN = 60_000;
 const TTL = 60 * MIN;
 const id = (n: number) => n.toString(16).padStart(64, '0');
-const leafHex = (idHex: string, plan: Plan) => toHex(leafOf(CTX, Buffer.from(idHex, 'hex'), plan, NO_EXPIRY));
+/** A bono of the fake tree: the payer asks by id and plan, whatever the leaf's expiry. */
+const leafHex = (idHex: string, plan: Plan) => `${idHex}:${plan}`;
 const TX = new Uint8Array([1, 2, 3, 4]);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -39,6 +39,8 @@ function world(t: TestContext, o: {
     /** Times the payer reported a stuck job. */
     stuck: 0,
     tree: new Set<string>(),
+    /** The registry's period; a successful advancePeriod moves it. */
+    period: 0,
     fee: 55n,
     estimate: 60n,
     script: [...(o.script ?? [])] as Step[],
@@ -100,10 +102,11 @@ function world(t: TestContext, o: {
         return outcome('record-error');
       }
       w.sends.push({ tx, txHash: sent.txHash });
-      const call = (tx.result ?? {}) as { id?: string; leaf?: string };
+      const call = (tx.result ?? {}) as { id?: string; leaf?: string; advance?: boolean };
       if (call.id) w.journalAtSend = w.journal.get(call.id);
       const status = typeof step === 'function' ? await step() : step;
       if (status === 'SucceedEntirely' && call.leaf) w.tree.add(call.leaf);
+      if (status === 'SucceedEntirely' && call.advance) w.period += 1;
       return outcome(status);
     },
     registry: o.registry === false ? null : {
@@ -111,10 +114,12 @@ function world(t: TestContext, o: {
       prepare: async (circuit, args) => {
         if (w.failPrepare) throw w.failPrepare;
         w.prepared.push({ circuit, args });
-        const result = { id: toHex(args[0] as Uint8Array), leaf: toHex(leafOf(CTX, args[0] as Uint8Array, args[1] as Plan, NO_EXPIRY)) };
+        if (circuit === 'advancePeriod') return { bytes: new Uint8Array(8), proveMs: 2, kinds: ['dust'], result: { advance: true } };
+        const result = { id: toHex(args[0] as Uint8Array), leaf: leafHex(toHex(args[0] as Uint8Array), args[1] as Plan) };
         return { bytes: new Uint8Array(8), proveMs: 2, kinds: ['dust'], result };
       },
-      hasLeaves: async (leaves) => leaves.map((l) => w.tree.has(toHex(l))),
+      hasBonos: async (bonos) => bonos.map((b) => w.tree.has(leafHex(toHex(b.id), b.plan))),
+      period: async () => w.period,
       indexedTime: async () => new Date(w.clock - w.indexerLag),
     },
   };
@@ -734,4 +739,30 @@ test('daily cap: the spending saved by an earlier run counts (a restart is no fr
   assert.equal(w.sends.length, 0);
   const none = world(t);
   assert.equal(none.payer.health().dustSpentLastDay, undefined, 'without a daily cap, nothing about it');
+});
+
+// --- advancePeriod ------------------------------------------------------------------------------------
+
+test('advancePeriod: starts the next period only from the one given; asked again it moves nothing; paid from the issue budget', async (t) => {
+  const w = world(t);
+  w.period = 4;
+  assert.deepEqual(await w.payer.advancePeriod(3), { status: 'already-advanced', period: 4 });
+  assert.deepEqual(await w.payer.advancePeriod(7), { status: 'mismatch', period: 4 });
+  assert.equal(w.sends.length, 0, 'nothing sent for those');
+  assert.deepEqual(await w.payer.advancePeriod(4), { status: 'advanced', period: 5, txHash: id(0xf000) });
+  assert.deepEqual(w.prepared, [{ circuit: 'advancePeriod', args: [] }]);
+  assert.equal(w.period, 5);
+  assert.deepEqual(await w.payer.advancePeriod(4), { status: 'already-advanced', period: 5 }, 'the same command twice moves the registry once');
+  assert.equal(w.sends.length, 1);
+  assert.equal(w.payer.health().dustSpentLastHour.issue, 55n);
+});
+
+test('advancePeriod: an unknown outcome says so (ask again later), a failure in the block is fee-lost, and without a registry there is nothing to advance', async (t) => {
+  const w = world(t, { script: ['unknown', 'FailEntirely'] });
+  assert.deepEqual(await w.payer.advancePeriod(0), { status: 'unknown', txHash: id(0xf000) });
+  assert.deepEqual(await w.payer.advancePeriod(0), { status: 'failed', reason: 'fee-lost', txHash: id(0xf001) });
+  assert.equal(w.period, 0);
+  w.indexerLag = 10 * 60_000;
+  assert.equal(((await w.payer.advancePeriod(0)) as { error: string }).error, 'indexer-behind');
+  assert.deepEqual(await world(t, { registry: false }).payer.advancePeriod(0), { error: 'no-contract' });
 });

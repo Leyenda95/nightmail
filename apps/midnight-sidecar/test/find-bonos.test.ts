@@ -28,7 +28,7 @@ test('contract.findBonos: the position of each requested leaf (null if absent), 
   const requests = fakeChain({ state: stateHex, tip: 321 });
   const unknown = 'ee'.repeat(32);
   assert.deepEqual(await find({ contractAddress: ADDRESS, leaves: [leaves[2], unknown, leaves[0], leaves[2]] }),
-    { blockHeight: 321, leafCount: 3, positions: [2, null, 0, 2] });
+    { blockHeight: 321, leafCount: 3, positions: [2, null, 0, 2], period: 0 });
   // The state is read from the indexer pinned to the latest block; the leaves never leave the sidecar.
   assert.deepEqual(requests.map((r) => r.url), [INDEXER, INDEXER]);
   assert.deepEqual(JSON.parse(String(requests[1].init.body)).variables, { address: ADDRESS, offset: { height: 321 } });
@@ -43,7 +43,7 @@ test('contract.findBonos: a repeated leaf (two purchases of the same id) does no
   await c.buy(undefined, bought.s, 0n);
   fakeChain({ state: hex(contractStateOf(c).serialize()) });
   assert.deepEqual(await find({ contractAddress: ADDRESS, leaves: [hex(c.leafOf(bought)), hex(c.leafOf(other))] }),
-    { blockHeight: 100, leafCount: 3, positions: [1, 0] });
+    { blockHeight: 100, leafCount: 3, positions: [1, 0], period: 0 });
 });
 
 test('contract.findBonos with minLeafCount: with fewer leaves than already seen, STALE_STATE behind, with the same, it answers', async () => {
@@ -63,7 +63,7 @@ test('contract.findBonos with minLeafCount: with fewer leaves than already seen,
 
 test('contract.findBonos: tree without leaves', async () => {
   fakeChain({ state: hex(contractStateOf(await deploy()).serialize()) });
-  assert.deepEqual(await find({ contractAddress: ADDRESS, leaves: ['ee'.repeat(32)] }), { blockHeight: 100, leafCount: 0, positions: [null] });
+  assert.deepEqual(await find({ contractAddress: ADDRESS, leaves: ['ee'.repeat(32)] }), { blockHeight: 100, leafCount: 0, positions: [null], period: 0 });
 });
 
 test('contract.findBonos with the shape of the RPC vector shared with Rust', async () => {

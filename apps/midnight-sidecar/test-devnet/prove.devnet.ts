@@ -23,6 +23,8 @@ import { CALL_REJECTED, eventually, proveCall as proveCallOf, rpcError, seconds,
 
 const rand = (n = 32) => randomBytes(n).toString('hex');
 const NO_EXPIRY = 2 ** 32 - 1;
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1;
 const timings: string[] = [];
 
 // --- The operator wallet: issues the bono and plays the relayer -------------------------------------
@@ -72,7 +74,7 @@ const proveCall = (call: object) => proveCallOf(sidecar, { contractAddress: R, .
 
 // This run's bono: its secret does not leave this process except towards the sidecar.
 const s = rand();
-const witnesses = (j: number) => ({ s, k: 0, plan: 'free', validUntil: NO_EXPIRY, j });
+const witnesses = (j: number) => ({ s, k: 0, plan: 'free', validUntil: ISSUED_UNTIL, j });
 let leaf: string;
 
 before(async () => {
@@ -96,7 +98,7 @@ after(async () => {
 
 test('findBonos: the leaf of a freshly issued bono shows up in the index with its position', async () => {
   const [id] = await hashes([{ op: 'idK', s, k: 0 }]);
-  [leaf] = await hashes([{ op: 'leaf', id, plan: 'free', validUntil: NO_EXPIRY }]);
+  [leaf] = await hashes([{ op: 'leaf', id, plan: 'free', validUntil: ISSUED_UNTIL }]);
   const find = () => sidecar.call('contract.findBonos', { contractAddress: R, leaves: [leaf, rand()] });
   const beforeIssue = await find();
   assert.deepEqual(beforeIssue.positions, [null, null], 'not there before issuing it');

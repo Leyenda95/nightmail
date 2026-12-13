@@ -3,7 +3,8 @@
 // A request timing out does not mean nothing was sent, and a retry must not pay the same `id` twice.
 //
 // How it works:
-// - Proof of purchase is the leaf `leaf(ctx, id, paid, NO_EXPIRY)` in the `bonos` tree. If it is there, we are done.
+// - Proof of purchase is the paid leaf of `id` in the `bonos` tree, with whatever expiry it was inserted with (the
+//   period after the one of its block, which is not known beforehand). If it is there, we are done.
 // - Before the sealed transaction leaves this process, the purchase is written to the encrypted journal (with fsync):
 //   `id`, contract, TTL (that of the intent built here: the sponsor's fee intent cannot make it land later) and the
 //   wallet's part (to give its coins back). The final hash is not known here: the sponsor changes it.
@@ -24,7 +25,9 @@
 //   output is the contract's, and the wallet supplies inputs and change when paying.
 import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { bonoPositions, type CallStates, ctx, leaf, ledger, NO_EXPIRY, Plan, toHex } from '@nightmail/midnight';
+import {
+  bonoPositions, type CallStates, ctx, expiryCandidates, leaf, ledger, Plan, registryPeriod, toHex,
+} from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
 import {
   b32, contractAddress, indexerGql, invalid, isObject, latestStates, MAX_INDEXER_RESPONSE_BYTES, publicErrors,
@@ -47,7 +50,7 @@ export const EXPIRY_MARGIN_MS = 60_000;
 /** Consecutive reads allowed to fail (indexer down, stale state) while waiting before giving up. */
 export const MAX_READ_FAILURES = 5;
 
-export type Order = { address: string; id: Uint8Array; amount: bigint; leaf: string };
+export type Order = { address: string; id: Uint8Array; amount: bigint };
 export type Seen = { blockHeight: number; blockTimestamp: number; included: boolean };
 /** A sealed purchase: what goes to the relayer, the wallet's part and the TTL (ms since 1970). */
 export type Sealed = Paid & { ttl: number };
@@ -56,7 +59,14 @@ export function orderOf(params: unknown): Order {
   if (!isObject(params)) throw invalid();
   const address = contractAddress(params);
   const id = b32(params.id, 'id');
-  return { address, id, amount: amountOf(params.amount), leaf: toHex(leaf(ctx(address), id, Plan.paid, BigInt(NO_EXPIRY))) };
+  return { address, id, amount: amountOf(params.amount) };
+}
+
+/** Whether the paid leaf of the order's `id` is in the tree of `states`, with any expiry a leaf may have by then. */
+export function purchased(order: Order, states: Pick<CallStates, 'state'>): boolean {
+  const { positions } = bonoPositions(states.state);
+  const c = ctx(order.address);
+  return expiryCandidates(registryPeriod(states.state)).some((until) => positions.has(toHex(leaf(c, order.id, Plan.paid, until))));
 }
 
 /** Dependencies of the purchase (replaced in unit tests). */
@@ -86,7 +96,7 @@ function realDeps(wallet: OpenWallet, init: InitializeParams, context: HandlerCo
     read: (order) => publicErrors(async () => {
       const states: CallStates = await latestStates(gql(), order.address);
       requireFresh(states.blockTimestamp);
-      const included = bonoPositions(states.state).positions.has(order.leaf);
+      const included = purchased(order, states);
       return { blockHeight: states.blockHeight, blockTimestamp: states.blockTimestamp, included };
     }),
     seal: async (order) => {

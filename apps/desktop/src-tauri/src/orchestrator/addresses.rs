@@ -342,9 +342,8 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         if wanted == 0 {
             return Ok(true);
         }
-        let hash = self.leaf_of(&hex::encode(leaf.id), leaf.plan).await?;
-        let (count, positions) = self.find_leaves(&[hash]).await?;
-        Ok(positions[0].is_some_and(|position| count.saturating_sub(position + 1) >= wanted))
+        let (count, found) = self.find_bono_leaves(&[(hex::encode(leaf.id), leaf.plan)]).await?;
+        Ok(found[0].is_some_and(|(position, _)| count.saturating_sub(position + 1) >= wanted))
     }
 
     pub(crate) fn slot_nul_op(&self, key: SlotKey) -> Result<HashOp> {
@@ -359,11 +358,13 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     async fn witnesses(&self, key: SlotKey) -> Result<SlotWitnesses> {
         let bonos = self.db(|s| s.list_bonos()).await?;
         let spend = spend_for(&bonos, key)?;
+        // The leaf's hash includes its expiry; the circuit of an address does not check it against the period.
+        let leaf = bonos.iter().find(|b| b.n == spend.n && b.k == spend.k).ok_or(OrchError::Internal)?;
         Ok(SlotWitnesses {
             s: self.bono_secret(key.n),
             k: spend.k,
             plan: to_protocol_plan(spend.plan),
-            valid_until: super::bonos::NO_EXPIRY,
+            valid_until: leaf.valid_until,
             j: u8::try_from(key.j).map_err(|_| OrchError::Internal)?,
         })
     }

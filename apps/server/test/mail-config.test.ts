@@ -36,7 +36,7 @@ test('defaults: nightmail.local, SMTP 2525 and API 8787 on 127.0.0.1, one databa
     databaseFile: path.join(path.dirname(path.dirname(config.dataDir)), 'server', 'undeployed', `${REGISTRY}.sqlite`),
     debug: false,
     powLevels: { minLevel: 0, maxLevel: 4 },
-    stamp: { mode: 'optional', verifierBinary: DEFAULT_STAMP_VERIFIER, deployFile: STAMP_DEPLOY_FILE },
+    stamp: { mode: 'optional', verifierBinary: DEFAULT_STAMP_VERIFIER, groupCloseMs: 3_600_000, deployFile: STAMP_DEPLOY_FILE },
   });
   assert.ok(mail.databaseFile.endsWith(path.join('.data', 'server', 'undeployed', `${REGISTRY}.sqlite`)));
 });
@@ -48,6 +48,9 @@ test('send stamps: optional by default, NIGHTMAIL_STAMP and NIGHTMAIL_STAMP_VERI
   for (const bad of ['', 'on', 'Required', '1']) assert.throws(() => loadStampConfig({ NIGHTMAIL_STAMP: bad }), /NIGHTMAIL_STAMP: expected off, optional, required/);
   assert.equal(loadStampConfig({ NIGHTMAIL_STAMP_VERIFIER: '/usr/local/bin/stamp-verifier' }).verifierBinary, '/usr/local/bin/stamp-verifier');
   assert.throws(() => loadStampConfig({ NIGHTMAIL_STAMP_VERIFIER: 'stamp-verifier' }), /absolute path/);
+  assert.equal(loadStampConfig({ NIGHTMAIL_STAMP_GROUP_CLOSE_MIN: '0' }).groupCloseMs, 0, 'never');
+  assert.equal(loadStampConfig({ NIGHTMAIL_STAMP_GROUP_CLOSE_MIN: '30' }).groupCloseMs, 1_800_000);
+  for (const bad of ['', '-1', '1.5', 'x']) assert.throws(() => loadStampConfig({ NIGHTMAIL_STAMP_GROUP_CLOSE_MIN: bad }), /NIGHTMAIL_STAMP_GROUP_CLOSE_MIN/);
   assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_STAMP: 'yes' }), /NIGHTMAIL_STAMP/);
 });
 

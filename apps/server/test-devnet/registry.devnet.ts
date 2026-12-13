@@ -17,6 +17,8 @@ const rand = () => new Uint8Array(randomBytes(32));
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 const PRICE = 100n;
 const NO_EXPIRY = 2n ** 32n - 1n;
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1n;
 const timings: string[] = [];
 
 let wallet: OperatorWallet;
@@ -66,7 +68,7 @@ async function expectLeaf(b: Bono) {
 }
 
 async function issue(plan: number): Promise<Bono> {
-  const b: Bono = { s: rand(), k: 0n, plan, validUntil: NO_EXPIRY };
+  const b: Bono = { s: rand(), k: 0n, plan, validUntil: ISSUED_UNTIL };
   await expectLeaf(b);
   const o = record(`issueBono (${plan === Plan.paid ? 'pago' : 'gratis'})`, await registry.call(R, 'issueBono', blank(), [pc.bonoId(ctx, b.s, 0n), plan]));
   assert.ok(o.ok, o.error);
@@ -110,7 +112,7 @@ after(async () => {
 test('full flow with real proofs: issue, buy, alias and registerMailbox', async () => {
   const free = await issue(Plan.free);
   await mintAndWait(PRICE);
-  const paid: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: NO_EXPIRY };
+  const paid: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: ISSUED_UNTIL };
   await expectLeaf(paid);
   const buy = record('buyBono', await registry.call(R, 'buyBono', blank(),
     [{ nonce: rand(), color, value: PRICE }, pc.bonoId(ctx, paid.s, 0n)], ['shielded', 'dust']));
@@ -152,8 +154,8 @@ test('two transactions for the same slot (the second arrives later): one wins an
 test('the same coin in two purchases: only one bono is issued', async () => {
   await mintAndWait(2n * PRICE);
   const coin = { nonce: rand(), color, value: PRICE };
-  const b1: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: NO_EXPIRY };
-  const b2: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: NO_EXPIRY };
+  const b1: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: ISSUED_UNTIL };
+  const b2: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: ISSUED_UNTIL };
   const leavesBefore = (await view()).bonos.firstFree();
   const p1 = await registry.prepare(R, 'buyBono', blank(), [coin, pc.bonoId(ctx, b1.s, 0n)], ['shielded', 'dust']);
   const p2 = await registry.prepare(R, 'buyBono', blank(), [coin, pc.bonoId(ctx, b2.s, 0n)], ['shielded', 'dust']);

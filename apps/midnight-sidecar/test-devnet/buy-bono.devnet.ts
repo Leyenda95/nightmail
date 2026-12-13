@@ -15,6 +15,8 @@ import { CALL_REJECTED, eventually, relay, rpcError, seconds, Sidecar } from './
 
 const CANCELLED = -32004;
 const NO_EXPIRY = 2 ** 32 - 1;
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1;
 const config = loadConfig('undeployed');
 const contracts = JSON.parse(readFileSync(path.join(config.dataDir, 'contracts.json'), 'utf8'));
 const R: string = contracts.registry.address;
@@ -32,7 +34,7 @@ const tokens = async () => {
 
 /** Leaf of the paid bono with that id (using the contract's pure circuits, via the sidecar). */
 async function leafOf(id: string): Promise<string> {
-  const { results } = await sidecar.call('contract.hashes', { contractAddress: R, ops: [{ op: 'leaf', id, plan: 'paid', validUntil: NO_EXPIRY }] });
+  const { results } = await sidecar.call('contract.hashes', { contractAddress: R, ops: [{ op: 'leaf', id, plan: 'paid', validUntil: ISSUED_UNTIL }] });
   return results[0];
 }
 

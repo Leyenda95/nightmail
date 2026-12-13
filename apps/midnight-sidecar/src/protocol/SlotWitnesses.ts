@@ -8,6 +8,6 @@ import type { Plan } from "./Plan.ts";
  */
 export type SlotWitnesses = { s: string, k: number, plan: Plan, 
 /**
- * `u32::MAX` (no expiry) for now.
+ * The last registry period the leaf is good in (`u32::MAX`: a leaf from before periods, no expiry).
  */
 validUntil: number, j: number, };

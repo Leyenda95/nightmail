@@ -632,10 +632,24 @@ app does at most effort 65,536, two puzzles and 8 minutes per operation; past th
 ### Send stamps
 
 An app with a local proof server can send each envelope with a **stamp**: a zero-knowledge proof that it holds a
-plan and has not used up its sends of the day (50 free, 1,000 paid), without telling which plan or who. A valid stamp
+plan and has not used up its sends of the day (50 free, 500 paid), without telling which plan or who. A valid stamp
 spares the proof of work. `NIGHTMAIL_STAMP` in `.env` sets the mode: `optional` (default: stamps accepted, mail
 without one works as before), `off` (stamps ignored) or `required` (mail without a stamp is refused until the next
 UTC day; only once every app sends them). The image builds the stamp verifier itself; the server log says
-`stamp verifier: ready` and `stamps: optional, N bonos roots known` at start. If the verifier cannot start the log
-says `stamps: the verifier did not start` and stamps are ignored (in `required` the server does not start). Used
-stamps are kept in the server database for two days (a few dozen bytes each).
+`stamp verifier: ready, checked itself` and `stamps: optional, for @<domain>, N checkpoint roots accepted, registry
+period P` at start. If the verifier cannot start, or does not pass its own check, the log says `STAMPS ARE NOT
+CHECKED` and stamps are ignored (in `required` the server does not start). Used stamps are kept in the server
+database for two days (a few dozen bytes each).
+
+Two things the operator does for stamps (details in `apps/server/README.md`):
+
+- **Once a month, start the registry's next period**: `npm run advance-period -w apps/server -- P`, with `P` the
+  period the log shows. Bonos issued two periods before then need renewing. Until it is run for the first time no
+  bono expires.
+- Nothing for new bonos: after an hour with a group of 16 bonos open, the server fills it with filler leaves so
+  the newest bonos can stamp (`NIGHTMAIL_STAMP_GROUP_CLOSE_MIN`, 0 to switch it off). Each filler is one
+  transaction paid by the operator.
+
+A stamp is tied to its envelope, to this server's mail domain and to the registry's period, so the apps and the
+server must be updated together when the stamp circuit changes (as on 2026-12-13): older apps' stamps are refused
+and, in `optional`, their mail goes through the proof of work as if they had none.

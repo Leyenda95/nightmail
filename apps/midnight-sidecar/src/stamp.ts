@@ -1,6 +1,8 @@
-// `stamp.prove`: the send stamp of one delivery (contracts/src/SendStamp.compact). The proved call
-// `sendStamp(ctx, root, day)` says «I hold a bono of NightMailRegistry's `bonos` tree with root `root`, and this is my
-// send number k of day `day`, below my plan's quota», and publishes its nullifier. The mail server checks it off chain.
+// `stamp.checkpoint` and `stamp.prove`: the send stamp of one delivery (contracts/src/SendStamp.compact).
+// The proved call `sendStamp(ctx, root, day, period, eph, server)` says «I hold a bono of NightMailRegistry's `bonos`
+// tree with root `root`, good in the registry's period `period`, and this is my send number k of day `day`, below my
+// plan's quota», publishes its nullifier and carries the envelope it is for (`eph`, its ephemeral public key) and the
+// mail server it is for (`server`). The mail server checks it off chain.
 //
 // - SendStamp is never on chain. Its address and state are the fixed ones of packages/midnight/stamp/deploy.json
 //   (built once by scripts/stamp-deploy.ts), checked here against STAMP_ADDRESS and the compiled verifier key: a
@@ -11,17 +13,21 @@
 //   `m` gets CALL_REJECTED `checkpoint-pending` (the core delivers without a stamp until its group fills). The
 //   checkpoint tree is rebuilt from the leaves of the state read (the same stored leaves, so the same hashes) and its
 //   root must be one of `bonos.history()`, the roots the registry itself had.
+// - Only `stamp.checkpoint` reads the indexer: the core calls it on a schedule of its own, unrelated to
+//   deliveries, and what it read (the checkpoint tree, the leaf positions below it, the period) stays in memory for
+//   CHECKPOINT_MAX_AGE_MS. `stamp.prove` works on that and on the local proof server alone, so making a stamp right
+//   after a delivery shows nothing to the indexer. Without a recent checkpoint it answers `no-checkpoint`.
 // - The transaction's TTL is the end of `day` (UTC): the same for every stamp of that day, so it does not tell when the
 //   proof was made.
 // - Proved only on the local proof server (prover.ts: through net.ts, cancellable, no redirects, no retries), with the
-//   same freshness rules as contract.proveCall. The bono secret is wiped at the end, as there.
+//   same freshness rules as contract.proveCall for the state read. The bono secret is wiped at the end, as there.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
 import { createUnprovenCallTxFromInitialStates } from '@midnight-ntwrk/midnight-js-contracts';
 import {
-  CompactTypeBytes, CompactTypeMerkleTreeDigest, CompactTypeMerkleTreePath, ContractState, StateValue,
+  CompactTypeBytes, CompactTypeMerkleTreeDigest, CompactTypeMerkleTreePath, ContractState,
 } from '@midnight-ntwrk/compact-runtime';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
 import {
@@ -29,34 +35,38 @@ import {
 } from '@midnight-ntwrk/midnight-js-types';
 import { LedgerState, Transaction } from '@midnightntwrk/ledger-v9';
 import {
-  bonoPositions, type CallStates, ctx, idK, leaf, ledger, type Plan, toHex, uint,
+  bonoPositions, type CallStates, CHECKPOINT_LEAVES, checkpointLeaves, ctx, idK, leaf, ledger, type Plan, registryPeriod,
+  rootHex, stampServerId, toHex, treeOfFirst, uint,
 } from '@nightmail/midnight';
 import deploy from '../../../packages/midnight/stamp/deploy.json' with { type: 'json' };
 import { AppError, codes } from './codes.ts';
 import {
   b32, type ContractHandlerOptions, contractAddress, indexerGql, invalid, isObject, latestStates, MAX_INDEXER_RESPONSE_BYTES,
-  minLeafCountOf, oneOf, PLANS, publicErrors, requireLeaves,
+  minLeafCountOf, oneOf, PLANS, publicErrors, requireLeaves, text,
 } from './contract.ts';
 import { bytes, requireFresh, stage, withTtl } from './prove.ts';
 import { proveTransaction } from './prover.ts';
 import type { Handler, HandlerContext } from './rpc.ts';
 import type { InitializeParams } from './protocol/InitializeParams.ts';
+import type { StampCheckpointResult } from './protocol/StampCheckpointResult.ts';
 import type { StampProblem } from './protocol/StampProblem.ts';
 import type { StampProveResult } from './protocol/StampProveResult.ts';
 
 /** SendStamp's one address, the same in every app and server (packages/midnight/stamp/deploy.json). */
-export const STAMP_ADDRESS = '8d6b98da4229b560891d3397990094b6467523a631894c35a3b1b0fe03caaf66';
+export const STAMP_ADDRESS = 'd474cf11f638bb0e6751e4bd0560772d33234b640a5de3b2049ca68bd5563049';
 /** SendStamp's network id: never on chain, so one fixed id whatever network the registry is on. */
 export const STAMP_NETWORK = 'undeployed';
-/** The checkpoint step: a checkpoint root is the root of the first multiple of this many leaves. */
-export const CHECKPOINT_LEAVES = 16;
+export { CHECKPOINT_LEAVES };
 export const DAY_MS = 86_400_000;
 /** Most send numbers a day (the paid plan's quota, `sendLimit` in the contract): anything above is invalid. */
-const MAX_SEND_INDEX = 1000;
+const MAX_SEND_INDEX = 500;
+/**
+ * How long what `stamp.checkpoint` read serves `stamp.prove`. Longer than the core's longest pause between two
+ * checkpoints, shorter than the time the mail server still takes a checkpoint root after a newer one appeared.
+ */
+export const CHECKPOINT_MAX_AGE_MS = 20 * 60_000;
 
 const STAMP_DIR = fileURLToPath(new URL('../', import.meta.resolve('@nightmail/contracts/managed/stamp/contract/index.js')));
-/** `bonos` in the registry's state: field 3, and the tree in its slot 0 (as packages/midnight's bonoPositions). */
-const BONOS_TREE = [3, 0] as const;
 const HEIGHT = 20;
 const BYTES32 = new CompactTypeBytes(32);
 const PATH = new CompactTypeMerkleTreePath(HEIGHT, BYTES32);
@@ -118,28 +128,56 @@ export async function fixedStamp(): Promise<Fixed> {
 
 const rejected = (reason: StampProblem) => new AppError(codes.CALL_REJECTED, 'Call rejected', { reason });
 
-/** The leaves of the registry's `bonos` tree, by position, as stored (they were inserted already hashed). */
-function treeOf(state: ContractState) {
-  const tree = BONOS_TREE.reduce((value, i) => value.asArray()![i]!, state.data.state).encode();
-  if (tree.tag !== 'boundedMerkleTree') throw new Error('bonos: not a tree');
-  return tree.content;
-}
+/** What `stamp.checkpoint` read of a registry: its last checkpoint and its period. */
+export type Checkpoint = {
+  address: string;
+  /** Leaves below the checkpoint. */
+  leaves: number;
+  root: { field: bigint };
+  period: number;
+  /** Leaf (hex) → position, for every leaf of the tree read (those at `leaves` or later are past the checkpoint). */
+  positions: Map<string, number>;
+  /** The path of the leaf at `position` against the checkpoint root. */
+  pathOf: (position: number, leafBytes: Uint8Array) => unknown;
+  /** When it was read (this device's monotonic clock, ms). */
+  readAt: number;
+};
 
 /**
- * The checkpoint of a tree of `leafCount` leaves for the leaf at `position`: its root and that leaf's path against it.
- * `checkpoint-pending` if the leaf is not below the checkpoint. The root must be one the registry's tree had.
+ * The last checkpoint of the registry in `state`, a tree of `leafCount` leaves: the tree of its first
+ * `checkpointLeaves(leafCount)` leaves. Its root must be one the registry's tree had.
  */
-export function checkpoint(state: ContractState, position: number, leafCount: number, leafBytes: Uint8Array) {
-  const m = Math.floor(leafCount / CHECKPOINT_LEAVES) * CHECKPOINT_LEAVES;
-  if (position >= m) throw rejected('checkpoint-pending');
-  const [height, leaves] = treeOf(state);
-  const first = new Map([...leaves].filter(([at]) => at < BigInt(m)));
-  const tree = StateValue.decode({ tag: 'boundedMerkleTree', content: [height, first] }).asBoundedMerkleTree()!.rehash();
-  const root = CompactTypeMerkleTreeDigest.fromValue(tree.root()!.value);
-  const history = [...(ledger(state.data).bonos.history() as unknown as Iterable<{ field: bigint }>)];
-  if (!history.some((r) => r.field === root.field)) throw new Error('bonos: the checkpoint root is not one of the tree');
-  const path = PATH.fromValue(tree.pathForLeaf(BigInt(position), { value: BYTES32.toValue(leafBytes), alignment: BYTES32.alignment() }).value);
-  return { root, path };
+export function checkpointOf(address: string, state: ContractState, positions: Map<string, number>, leafCount: number, readAt: number): Checkpoint {
+  const leaves = checkpointLeaves(leafCount);
+  const tree = treeOfFirst(state, leaves);
+  const root = { field: 0n };
+  if (leaves > 0) {
+    const digest = PATH_ROOT(tree);
+    const history = [...(ledger(state.data).bonos.history() as unknown as Iterable<{ field: bigint }>)];
+    if (!history.some((r) => r.field === digest)) throw new Error('bonos: the checkpoint root is not one of the tree');
+    root.field = digest;
+  }
+  const pathOf = (position: number, leafBytes: Uint8Array) =>
+    PATH.fromValue(tree.pathForLeaf(BigInt(position), { value: BYTES32.toValue(leafBytes), alignment: BYTES32.alignment() }).value);
+  return { address, leaves, root, period: registryPeriod(state), positions, pathOf, readAt };
+}
+
+const PATH_ROOT = (tree: ReturnType<typeof treeOfFirst>): bigint => CompactTypeMerkleTreeDigest.fromValue(tree.root()!.value).field;
+
+// --- stamp.checkpoint ----------------------------------------------------------------------------------------------
+
+type Options = Required<ContractHandlerOptions>;
+
+async function readCheckpoint(init: InitializeParams, params: unknown, context: HandlerContext, options: Options): Promise<Checkpoint> {
+  if (!isObject(params)) throw invalid();
+  const address = contractAddress(params);
+  const minLeafCount = minLeafCountOf(params);
+  stage(context, 'reading-state');
+  const states = await latestStates(indexerGql(init.endpoints.indexer, context.signal, options.maxIndexerResponseBytes), address);
+  requireFresh(states.blockTimestamp);
+  const { positions, leafCount } = bonoPositions(states.state);
+  requireLeaves(leafCount, minLeafCount, states.blockTimestamp);
+  return checkpointOf(address, states.state, positions, leafCount, performance.now());
 }
 
 // --- stamp.prove ---------------------------------------------------------------------------------------------------
@@ -147,42 +185,40 @@ export function checkpoint(state: ContractState, position: number, leafCount: nu
 /** Each contract assert of sendStamp. */
 const PROBLEMS: Record<string, StampProblem> = {
   'Not a bono': 'not-a-bono',
+  'Bono expired': 'expired',
   'No sends left': 'no-sends-left',
 };
 
-type Options = Required<ContractHandlerOptions>;
-
-async function proveStamp(init: InitializeParams, params: unknown, context: HandlerContext, options: Options): Promise<StampProveResult> {
+async function proveStamp(init: InitializeParams, params: unknown, context: HandlerContext, options: Options, held: Checkpoint | undefined): Promise<StampProveResult> {
   const seen: Uint8Array[] = [];
   try {
     if (!isObject(params) || !isObject(params.witnesses)) throw invalid();
     const address = contractAddress(params);
-    const minLeafCount = minLeafCountOf(params);
     const w = params.witnesses;
     const s = b32(w.s, 's');
     seen.push(s);
     const bono: Bono = { s, k: uint(w.k, 32, 'k'), plan: oneOf(PLANS, w.plan, 'plan'), validUntil: uint(w.validUntil, 32, 'validUntil') };
     const day = Number(uint(params.day, 32, 'day'));
     const sendIndex = uint(params.sendIndex, 32, 'sendIndex');
+    const eph = b32(params.eph, 'eph');
+    const server = stampServerId(text(params.mailDomain, 'mailDomain'));
     if (sendIndex >= MAX_SEND_INDEX) throw rejected('no-sends-left');
     const stamp = await fixedStamp();
+    if (!held || held.address !== address || performance.now() - held.readAt > CHECKPOINT_MAX_AGE_MS) throw rejected('no-checkpoint');
 
-    stage(context, 'reading-state');
-    const states = await latestStates(indexerGql(init.endpoints.indexer, context.signal, options.maxIndexerResponseBytes), address);
-    requireFresh(states.blockTimestamp);
     stage(context, 'building');
-    const { positions, leafCount } = bonoPositions(states.state);
-    requireLeaves(leafCount, minLeafCount, states.blockTimestamp);
     const c = ctx(address);
     const leafBytes = leaf(c, idK(c, bono.s, bono.k), bono.plan, bono.validUntil);
-    const position = positions.get(toHex(leafBytes));
+    const position = held.positions.get(toHex(leafBytes));
     if (position === undefined) throw rejected('not-a-bono');
-    const { root, path } = checkpoint(states.state, position, leafCount, leafBytes);
-    const unproven = await build(stamp, [c, root, BigInt(day)], { bono, sendIndex, path }, day);
+    if (position >= held.leaves) throw rejected('checkpoint-pending');
+    if (BigInt(held.period) > bono.validUntil) throw rejected('expired');
+    const path = held.pathOf(position, leafBytes);
+    const unproven = await build(stamp, [c, held.root, BigInt(day), BigInt(held.period), eph, server], { bono, sendIndex, path }, day);
     stage(context, 'proving');
     const log = (message: string) => options.log(`stamp.prove: ${message}`);
     const tx = await proveTransaction(unproven, stamp.contract.zk, { origin: init.endpoints.proofServer, signal: context.signal, log });
-    return { tx: toHex(tx) };
+    return { tx: toHex(tx), root: rootHex(held.root.field), period: held.period };
   } finally {
     for (const bytes of seen) bytes.fill(0);
   }
@@ -224,8 +260,14 @@ export function stampHandlers(
   initialized: () => InitializeParams,
   { maxIndexerResponseBytes = MAX_INDEXER_RESPONSE_BYTES, log = () => {} }: ContractHandlerOptions = {},
 ): Record<string, Handler> {
+  /** What the last `stamp.checkpoint` read: memory only, replaced by each one. */
+  let held: Checkpoint | undefined;
+  const options = { maxIndexerResponseBytes, log };
   return {
-    'stamp.prove': async (params, context) =>
-      publicErrors(async () => proveStamp(initialized(), params, context, { maxIndexerResponseBytes, log })),
+    'stamp.checkpoint': async (params, context) => publicErrors(async (): Promise<StampCheckpointResult> => {
+      held = await readCheckpoint(initialized(), params, context, options);
+      return { root: rootHex(held.root.field), period: held.period, leaves: held.leaves };
+    }),
+    'stamp.prove': async (params, context) => publicErrors(async () => proveStamp(initialized(), params, context, options, held)),
   };
 }

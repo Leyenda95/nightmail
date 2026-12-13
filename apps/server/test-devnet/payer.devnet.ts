@@ -9,7 +9,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { aliasAddrKey, ctx as ctxOf, idK, Kind, leaf as leafOf, NO_EXPIRY, Plan, slotNul, toHex } from '@nightmail/midnight';
+import { aliasAddrKey, ctx as ctxOf, idK, Kind, leaf as leafOf, Plan, slotNul, toHex } from '@nightmail/midnight';
 import { loadConfig, readRegistryAddress } from '../src/config.ts';
 import { openChain, type ChainContract } from '../src/chain/midnight.ts';
 import { hasBonoLeaf, registryWitnesses, type Bono, type RegistryPrivateState as PS } from '../src/chain/registry.ts';
@@ -17,6 +17,9 @@ import { payerClient, payerSocketPath, type PayerReply } from '../src/payer/clie
 import { Transaction } from '@midnightntwrk/ledger-v9';
 import { httpGraphQL } from '../src/registry/indexer.ts';
 import { checkRelayable, intentTtlMs } from '../src/relayer/validate.ts';
+
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1n;
 
 const rand = () => new Uint8Array(randomBytes(32));
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -35,9 +38,9 @@ let exited: Promise<number | null> | undefined;
 let registry: ChainContract; // the client side: builds and proves, no wallet
 
 /** The test user's `bono`: the operator only sees its id. */
-const bono: Bono = { s: rand(), k: 0n, plan: Plan.free, validUntil: NO_EXPIRY };
+const bono: Bono = { s: rand(), k: 0n, plan: Plan.free, validUntil: ISSUED_UNTIL };
 const id = toHex(idK(ctx, bono.s, 0n));
-const leaf = leafOf(ctx, idK(ctx, bono.s, 0n), Plan.free, NO_EXPIRY);
+const leaf = leafOf(ctx, idK(ctx, bono.s, 0n), Plan.free, ISSUED_UNTIL);
 const alias = { encPk: rand(), authPk: rand() };
 let aliasTx = '';
 let brokenIds: string[] = [];

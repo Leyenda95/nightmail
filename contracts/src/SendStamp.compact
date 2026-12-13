@@ -4,9 +4,21 @@ import CompactStandardLibrary;
 // SendStamp: the anonymous daily send quota of a bono.
 //
 // Proves, without telling which bono, plan or send number: «I know a leaf of NightMailRegistry's `bonos`
-// tree whose root is `root`, and this is my send number k of day `day`, with k < sendLimit(plan)», and
-// publishes the nullifier n = H("nightmail:send:", ctx, s, day, k). The mail server checks the proof off
-// chain, that `root` is a historic root of `bonos` and that n was not used, and keeps n.
+// tree whose root is `root`, not expired in the registry's period `period`, and this is my send number k of
+// day `day`, with k < sendLimit(plan)», and publishes the nullifier n = H("nightmail:send:", ctx, s, day, k).
+// The mail server checks the proof off chain, that `root` is a recent checkpoint root of `bonos`, that
+// `period` is the registry's current one and that n was not used, and keeps n.
+//
+// A stamp is for one envelope and one server: `eph` is the envelope's ephemeral public key
+// (the app draws that key when it makes the stamp, so stamps can still be made ahead) and `server` the
+// identity of the mail server it is for, H("nightmail:stamp-server:", its mail domain). Both are only
+// carried into the public transcript: the proof binds them, and the server refuses a stamp whose `eph`
+// is not the one of the envelope it came with or whose `server` is not itself. So a stamp seen in
+// transit, or received by one server, is worth nothing with another envelope or at another server.
+//
+// Expiry: a leaf's validUntil is the last registry period it is good in (noExpiry for the
+// leaves from before periods). A bono is renewed with a new leaf of the same secret, so renewing never
+// adds quota: the nullifier depends on the secret, not on the leaf.
 //
 // Never deployed on chain: it is "deployed" once on a blank local ledger and its address and state are
 // fixed in the app and the server (packages/midnight/stamp/deploy.json). A per-user address would link
@@ -28,6 +40,9 @@ export struct StampPublic {
   root: MerkleTreeDigest;    // the root of `bonos` proved against
   day: Uint<32>;             // day D: days since 1970-01-01 UTC
   nul: Bytes<32>;            // the send nullifier
+  period: Uint<32>;          // the registry period the bono is proved good in
+  eph: Bytes<32>;            // the ephemeral public key of the envelope the stamp is for
+  server: Bytes<32>;         // the mail server the stamp is for (serverId of its mail domain)
 }
 
 export ledger stamp: StampPublic;
@@ -41,7 +56,7 @@ witness bonoPath(leaf: Bytes<32>): MerkleTreePath<20, Bytes<32>>;
 
 // Sends a day per plan.
 export pure circuit sendLimit(plan: Plan): Uint<32> {
-  return plan == Plan.paid ? 1000 : 50;
+  return plan == Plan.paid ? 500 : 50;
 }
 
 // Literal copies of NightMailRegistry.bonoId / bonoLeaf.
@@ -60,17 +75,27 @@ export pure circuit sendNullifier(ctx: Bytes<32>, s: Bytes<32>, day: Uint<32>, k
   return persistentHash<SendInput>(SendInput { dom: pad(32, "nightmail:send:"), ctx: ctx, s: s, day: day, k: k });
 }
 
+// The identity of a mail server in a stamp: H("nightmail:stamp-server:", its mail domain in lower case,
+// zero-padded to 64 bytes). Computed outside the proof by the app and by the server.
+export pure circuit serverId(domain: Bytes<64>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<64>>>([pad(64, "nightmail:stamp-server:"), domain]);
+}
+
 // Error messages are matched by the app and tests; do not reword them.
-export circuit sendStamp(ctx: Bytes<32>, root: MerkleTreeDigest, day: Uint<32>): Bytes<32> {
+export circuit sendStamp(ctx: Bytes<32>, root: MerkleTreeDigest, day: Uint<32>, period: Uint<32>,
+                         eph: Bytes<32>, server: Bytes<32>): Bytes<32> {
   const s = bonoSecret();
   const plan = bonoPlan();
   const k = sendIndex();
-  const leaf = bonoLeaf(ctx, bonoId(ctx, s, bonoLeafIndex()), plan, bonoValidUntil());
+  const validUntil = bonoValidUntil();
+  const leaf = bonoLeaf(ctx, bonoId(ctx, s, bonoLeafIndex()), plan, validUntil);
   const path = bonoPath(leaf);
   assert(disclose(path.leaf == leaf), "Path is for another bono");
   assert(disclose(merkleTreePathRootNoLeafHash<20>(path) == root), "Not a bono");
+  assert(disclose(period <= validUntil), "Bono expired");
   assert(disclose(k < sendLimit(plan)), "No sends left");
   const nul = disclose(sendNullifier(ctx, s, day, k));
-  stamp = disclose(StampPublic { ctx: ctx, root: root, day: day, nul: nul });
+  stamp = disclose(StampPublic {
+    ctx: ctx, root: root, day: day, nul: nul, period: period, eph: eph, server: server });
   return nul;
 }

@@ -14,7 +14,7 @@ import { AddressDirectory } from '../src/registry/directory.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 import { StampNullifiers } from '../src/stamp/nullifiers.ts';
 import type { RootCheck } from '../src/stamp/roots.ts';
-import { DAY_MS, type StampMode, StampService } from '../src/stamp/stamps.ts';
+import { DAY_MS, serverIdOf, type StampMode, StampService } from '../src/stamp/stamps.ts';
 import { type StampAnswer, type StampVerifier, VerifierBusy } from '../src/stamp/verifier.ts';
 import { mailbox, type TestAddress } from './mail-fixtures.ts';
 import type { DeliverLimits } from '../src/api/deliver.ts';
@@ -26,14 +26,25 @@ const DAY = 20_774;
 const CTX = 'c1'.repeat(32);
 const ROOT = 'a0'.repeat(32);
 const HOUR_MS = 3_600_000;
+const SERVER = serverIdOf('nightmail.test');
+const PERIOD = 3;
 
 /** A stamp the fake verifier knows: its header and the values it gives. */
-type FakeStamp = { header: string; inspect: StampAnswer; verify: StampAnswer };
+type FakeStamp = { header: string; inspect: StampAnswer; verify: StampAnswer; pinned: boolean };
 
-function stamp(header: string, overrides: Partial<{ ctx: string; root: string; day: number; nul: string }> = {}, verify?: StampAnswer): FakeStamp {
-  const values = { ctx: CTX, root: ROOT, day: DAY, nul: header.charCodeAt(0).toString(16).padStart(2, '0').repeat(32), ...overrides };
+/**
+ * A stamp made for the envelope it is first delivered with (the `deliver` helper binds it), unless `overrides`
+ * gives its `eph`.
+ */
+function stamp(
+  header: string, overrides: Partial<{ ctx: string; root: string; day: number; nul: string; period: number; eph: string; server: string }> = {}, verify?: StampAnswer,
+): FakeStamp {
+  const values = {
+    ctx: CTX, root: ROOT, day: DAY, nul: header.charCodeAt(0).toString(16).padStart(2, '0').repeat(32), period: PERIOD, eph: '00'.repeat(32), server: SERVER,
+    ...overrides,
+  };
   const inspect: StampAnswer = { ok: true, ...values };
-  return { header, inspect, verify: verify ?? inspect };
+  return { header, inspect, verify: verify ?? inspect, pinned: overrides.eph !== undefined };
 }
 
 class FakeVerifier implements StampVerifier {
@@ -63,6 +74,13 @@ class FakeVerifier implements StampVerifier {
     return this.find(tx).verify;
   }
   async close() {}
+  /** The stamp of `header`, if not bound yet, is for the envelope of ephemeral key `eph`. */
+  bind(header: string, eph: string) {
+    const found = this.stamps.find((s) => s.header === header);
+    if (!found || found.pinned) return;
+    found.pinned = true;
+    for (const answer of new Set([found.inspect, found.verify])) if (answer.ok) answer.eph = eph;
+  }
 }
 
 type Api = {
@@ -72,7 +90,7 @@ type Api = {
 type Answer = { status: number; headers: http.IncomingHttpHeaders; body: string };
 
 type Options = {
-  mode?: StampMode; stamps?: FakeStamp[]; powMinLevel?: number; quotaBytes?: number; roots?: (root: string) => RootCheck; at?: number;
+  mode?: StampMode; stamps?: FakeStamp[]; powMinLevel?: number; quotaBytes?: number; roots?: (root: string, period: number) => RootCheck; at?: number;
   deliverLimits?: Partial<DeliverLimits>;
 };
 
@@ -94,12 +112,13 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   const verifier = new FakeVerifier(options.stamps ?? []);
   const rootChecks: string[] = [];
   const roots = {
-    check: async (root: string) => {
+    check: async (root: string, period: number) => {
       rootChecks.push(root);
-      return options.roots ? options.roots(root) : root === ROOT ? 'known' as const : 'unknown' as const;
+      if (options.roots) return options.roots(root, period);
+      return root !== ROOT ? 'unknown' as const : period === PERIOD ? 'known' as const : 'stale' as const;
     },
   };
-  const stamps = new StampService({ mode: options.mode ?? 'optional', verifier, roots, nullifiers, ctx: CTX, log });
+  const stamps = new StampService({ mode: options.mode ?? 'optional', verifier, roots, nullifiers, ctx: CTX, server: SERVER, log });
   const deps: ApiDeps = {
     hosts: () => [HOST], directory: new AddressDirectory(index), store, nonceStore: new MemoryNonceStore(0), log, now: () => clock.ms,
     pow: cheapPow('mail', { minLevel: options.powMinLevel ?? 1, maxLevel: 4 }, log), stamps,
@@ -115,9 +134,17 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   return api;
 }
 
-const envelopeFor = (address: TestAddress, text: string) => Buffer.from(sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from(text)));
+/** The envelope of `text` for `address`: the same one each time, as an app sends again the envelope its stamp is for. */
+const sealed = new Map<string, Buffer>();
+function envelopeFor(address: TestAddress, text: string): Buffer {
+  const key = `${address.entry.addrKey} ${text}`;
+  const envelope = sealed.get(key) ?? Buffer.from(sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from(text)));
+  sealed.set(key, envelope);
+  return envelope;
+}
 
 function deliver(api: Api, address: TestAddress, body: Uint8Array, stampHeader?: string, pow?: string): Promise<Answer> {
+  if (stampHeader !== undefined && body.length >= 34) api.verifier.bind(stampHeader, Buffer.from(body.subarray(2, 34)).toString('hex'));
   return new Promise((resolve, reject) => {
     const headers = {
       'content-type': 'application/octet-stream', 'content-length': String(body.length), ...(stampHeader !== undefined && { 'NightMail-Stamp': stampHeader }),
@@ -193,7 +220,7 @@ test('two deliveries racing with the same stamp: one is stored, the other gets 4
   const api = await apiWith([juan], { stamps: [good] });
   let release = () => {};
   api.verifier.gate = new Promise<void>((resolve) => { release = resolve; });
-  const both = Promise.all([deliver(api, juan, envelopeFor(juan, 'uno'), good.header), deliver(api, juan, envelopeFor(juan, 'dos'), good.header)]);
+  const both = Promise.all([deliver(api, juan, envelopeFor(juan, 'uno'), good.header), deliver(api, juan, envelopeFor(juan, 'uno'), good.header)]);
   while (api.verifier.calls.filter((c) => c.startsWith('verify')).length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
   release();
   const statuses = (await both).map((a) => a.status).sort();
@@ -205,7 +232,7 @@ test('two deliveries racing with the same stamp: one is stored, the other gets 4
 test('an invalid stamp is 400 stamp_invalid: bad proof, shape, unknown root, another ctx; nothing stored or spent', async () => {
   const juan = mailbox('juan.perez');
   const badProof = stamp('BBBB', {}, { ok: false, reason: 'proof' });
-  const badShape: FakeStamp = { header: 'CCCC', inspect: { ok: false, reason: 'shape' }, verify: { ok: false, reason: 'shape' } };
+  const badShape: FakeStamp = { header: 'CCCC', inspect: { ok: false, reason: 'shape' }, verify: { ok: false, reason: 'shape' }, pinned: true };
   const unknownRoot = stamp('DDDD', { root: 'ee'.repeat(32) });
   const otherCtx = stamp('EEEE', { ctx: 'dd'.repeat(32) });
   const api = await apiWith([juan], { stamps: [badProof, badShape, unknownRoot, otherCtx] });
@@ -397,4 +424,60 @@ test('operator minimum level: deliveries without a stamp pay the work, a valid s
   const api = await apiWith([juan], { stamps: [good], powMinLevel: 2 });
   assert.equal(error(await deliver(api, juan, envelopeFor(juan, 'hola'))), 'pow_required');
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'hola'), good.header)).status, 200);
+});
+
+test('a stamp is for one envelope: with another one it is 400 stamp_invalid, nothing is stored nor spent, and it counts as a failed stamp', async () => {
+  const juan = mailbox('juan.perez');
+  const ana = mailbox('ana.garcia');
+  const good = stamp('AAAA');
+  const limits = { stampFailures: { limit: 4, windowMs: HOUR_MS } };
+  const api = await apiWith([juan, ana], { stamps: [good], deliverLimits: limits });
+  const envelope = envelopeFor(juan, 'para juan');
+  api.verifier.bind(good.header, envelope.subarray(2, 34).toString('hex'));
+  // Whoever saw the stamp on its way puts it on an envelope of its own, to the same box or to another.
+  for (const [box, other] of [[juan, envelopeFor(juan, 'otro sobre')], [ana, envelopeFor(ana, 'otro sobre')]] as const) {
+    const answer = await deliver(api, box, other, good.header);
+    assert.equal(answer.status, 400);
+    assert.equal(error(answer), 'stamp_invalid');
+  }
+  assert.equal(stored(api, juan) + stored(api, ana), 0);
+  assert.equal(api.nullifiers.count(), 0);
+  assert.ok(api.logs.includes('debug api: delivery rejected (stamp-invalid envelope)'));
+  // Those two were failed stamps: past half of the cap, a stamp is looked at only with the proof of work.
+  const asked = await deliver(api, juan, envelope, good.header);
+  assert.equal(asked.status, 428, 'a stamp that is never spent is not a free pass');
+  // The envelope it was made for is stored, and the stamp spent.
+  const paid = await deliver(api, juan, envelope, good.header, paying(asked));
+  assert.equal(paid.status, 200);
+  assert.equal(stored(api, juan), 1);
+  assert.equal(api.nullifiers.count(), 1);
+});
+
+test('a stamp made for another mail server is 400 stamp_invalid before its proof is checked', async () => {
+  const juan = mailbox('juan.perez');
+  const elsewhere = stamp('AAAA', { server: serverIdOf('otro.example') });
+  const api = await apiWith([juan], { stamps: [elsewhere] });
+  assert.equal(error(await deliver(api, juan, envelopeFor(juan, 'hola'), elsewhere.header)), 'stamp_invalid');
+  assert.ok(api.logs.includes('debug api: delivery rejected (stamp-invalid server)'));
+  assert.ok(!api.verifier.calls.includes('verify AAAA'));
+  assert.equal(api.nullifiers.count(), 0);
+  assert.notEqual(serverIdOf('otro.example'), SERVER);
+});
+
+test('a stamp of a checkpoint root or a period no longer accepted is 400 stamp_stale in both modes, without checking its proof; nothing spent', async () => {
+  const juan = mailbox('juan.perez');
+  for (const mode of ['optional', 'required'] as const) {
+    const oldPeriod = stamp('AAAA', { period: PERIOD - 1 });
+    const oldRoot = stamp('BBBB', { root: 'bb'.repeat(32) });
+    const roots = (root: string, period: number): RootCheck => (root === ROOT && period === PERIOD ? 'known' : 'stale');
+    const api = await apiWith([juan], { mode, stamps: [oldPeriod, oldRoot], roots });
+    for (const old of [oldPeriod, oldRoot]) {
+      const answer = await deliver(api, juan, envelopeFor(juan, 'hola'), old.header);
+      assert.equal(answer.status, 400, mode);
+      assert.equal(error(answer), 'stamp_stale', mode);
+    }
+    assert.ok(!api.verifier.calls.some((c) => c.startsWith('verify')), mode);
+    assert.equal(api.nullifiers.count(), 0);
+    assert.equal(stored(api, juan), 0);
+  }
 });

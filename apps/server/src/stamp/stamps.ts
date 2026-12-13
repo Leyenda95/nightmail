@@ -4,19 +4,25 @@
 // sender's app that it holds a bono of NightMailRegistry's `bonos` tree and that this is its send number k of day D
 // with k below its plan's daily quota, plus the nullifier n = H("nightmail:send:", ctx, s, D, k). The server learns
 // neither the bono, nor the plan, nor k, and two stamps cannot be linked. A valid stamp with an unused n exempts the
-// delivery from the proof of work; n is kept so it cannot be used twice.
+// delivery from the proof of work; n is kept so it cannot be used twice. The proof also binds the stamp to the
+// ephemeral key of ONE envelope and to ONE mail server: whoever sees a stamp on its way cannot use it
+// for another envelope, nor at another server; and it shows the bono was not expired at a registry period.
 //
 // Mode (NIGHTMAIL_STAMP): `off` ignores the header (deliveries as before); `optional` (default) accepts stamps and
 // falls back to the proof of work without one; `required` refuses a delivery without one (429 stamp_required).
 //
 // Checks, from the cheapest: the header's length and alphabet; then the verifier process without the proof
 // (`inspect`: shape, fixed SendStamp address, the transcript, TTL = end of day D); then here: ctx = the registry's,
-// D = today (UTC, server time) or yesterday during the first hour of today, the root a historic root of `bonos`
-// (roots.ts); then the proof (`verify`, ~5 ms); and only then whether n was used. «Used» is answered only for a
-// stamp whose proof holds, so nobody but its holder learns whether a nullifier was spent. A root not known yet while
-// the last read of the roots is too recent is `later` (the sender may come back once they can be read again), not
-// `invalid`. The nullifier is recorded by the delivery, in the same transaction as the stored envelope (deliver.ts),
-// so a stamp is spent only by mail really stored. Checks that do not end valid have a cap of their own (deliver.ts).
+// the server = this one, D = today (UTC, server time) or yesterday during the first hour of today, the root one of
+// the last checkpoint roots of `bonos` and the period the registry's (roots.ts); then the proof (`verify`, ~5 ms);
+// and only then whether n was used. «Used» is answered only for a stamp whose proof holds, so nobody but its holder
+// learns whether a nullifier was spent. A root not known yet while the last read of the registry is too recent is
+// `later` (the sender may come back once it can be read again), not `invalid`; a root or a period no longer
+// accepted is `stale` (the app reads the registry again and makes new stamps). The envelope's ephemeral key is
+// compared by the delivery once the body is in, and the nullifier is recorded in the same transaction as the stored
+// envelope (deliver.ts), so a stamp is spent only by mail really stored. Checks that do not end valid have a cap of
+// their own (deliver.ts).
+import { stampServerId, toHex } from '@nightmail/midnight';
 import type { Logger } from '../log.ts';
 import type { BonoRoots } from './roots.ts';
 import type { StampNullifiers } from './nullifiers.ts';
@@ -55,18 +61,25 @@ export function stampHeader(value: string | string[] | undefined): string | unde
 }
 
 /**
- * What a stamp is worth: `valid` (unused n, to be recorded with the delivery), `used`, `invalid` (any check failed;
- * `reason` only reaches the debug log), `later` (its root is not known yet and the roots cannot be read again for
- * `retryAfterS` seconds), `busy` (too many waiting for the verifier) or `unavailable` (the verifier or the roots
- * cannot be checked now).
+ * What a stamp is worth: `valid` (unused n, to be recorded with the delivery of the envelope whose ephemeral key is
+ * `eph`), `used`, `invalid` (any check failed; `reason` only reaches the debug log), `stale` (its checkpoint root
+ * or its period is no longer accepted), `later` (its root or period is not known yet and the registry cannot be
+ * read again for `retryAfterS` seconds), `busy` (too many waiting for the verifier) or `unavailable` (the verifier
+ * or the registry cannot be checked now).
  */
 export type StampCheck =
-  | { kind: 'valid'; day: number; nul: string }
+  | { kind: 'valid'; day: number; nul: string; eph: string }
   | { kind: 'used' }
   | { kind: 'invalid'; reason: string }
+  | { kind: 'stale' }
   | { kind: 'later'; retryAfterS: number }
   | { kind: 'busy' }
   | { kind: 'unavailable' };
+
+const PUBLIC = ['ctx', 'root', 'day', 'nul', 'period', 'eph', 'server'] as const;
+
+/** This server's identity in a stamp, in hex: the app proves its stamps for the mail domain it delivers to. */
+export const serverIdOf = (mailDomain: string): string => toHex(stampServerId(mailDomain));
 
 export type StampServiceDeps = {
   mode: StampMode;
@@ -75,6 +88,8 @@ export type StampServiceDeps = {
   nullifiers: StampNullifiers;
   /** ctx of the registry the bonos are from (hex): `ctx(registryAddress)`. */
   ctx: string;
+  /** This server's identity in a stamp (hex): `stampServerId(mailDomain)`. */
+  server: string;
   log: Pick<Logger, 'debug'>;
 };
 
@@ -103,9 +118,7 @@ export class StampService {
       const verified = await this.deps.verifier.verify(header);
       if (!verified.ok) return { kind: 'invalid', reason: verified.reason };
       // The same bytes: the same values (checked anyway).
-      if (inspected.ok && (verified.nul !== inspected.nul || verified.day !== inspected.day || verified.root !== inspected.root || verified.ctx !== inspected.ctx)) {
-        return { kind: 'invalid', reason: 'mismatch' };
-      }
+      if (inspected.ok && PUBLIC.some((field) => verified[field] !== inspected[field])) return { kind: 'invalid', reason: 'mismatch' };
       // Only now: whether a nullifier was spent is told only to whoever holds a stamp with a valid proof for it.
       if (this.deps.nullifiers.has(cheap.nul)) return { kind: 'used' };
       return cheap;
@@ -117,12 +130,14 @@ export class StampService {
   private async cheapChecks(answer: StampAnswer, now: number): Promise<StampCheck> {
     if (!answer.ok) return { kind: 'invalid', reason: answer.reason };
     if (answer.ctx !== this.deps.ctx) return { kind: 'invalid', reason: 'ctx' };
+    if (answer.server !== this.deps.server) return { kind: 'invalid', reason: 'server' };
     if (!acceptedDays(now).includes(answer.day)) return { kind: 'invalid', reason: 'day' };
-    const root = await this.deps.roots.check(answer.root, now);
+    const root = await this.deps.roots.check(answer.root, answer.period, now);
     if (root === 'unavailable') return { kind: 'unavailable' };
     if (root === 'unknown') return { kind: 'invalid', reason: 'root' };
+    if (root === 'stale') return { kind: 'stale' };
     if (root !== 'known') return { kind: 'later', retryAfterS: Math.max(1, Math.ceil(root.readableInMs / 1000)) };
-    return { kind: 'valid', day: answer.day, nul: answer.nul };
+    return { kind: 'valid', day: answer.day, nul: answer.nul, eph: answer.eph };
   }
 
   /**

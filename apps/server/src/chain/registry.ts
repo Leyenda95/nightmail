@@ -43,8 +43,15 @@ const BONOS_FIELD = 3;
  * Verified on the simulator and on the devnet (compact-runtime 0.21.0).
  */
 export function hasBonoLeaf(data: ChargedState | StateValue, leaf: Uint8Array): boolean {
-  if (!(leaf instanceof Uint8Array) || leaf.length !== 32) throw new Error('hasBonoLeaf: expected a leaf of 32 bytes');
+  return bonoLeafFinder(data)(leaf);
+}
+
+/** `hasBonoLeaf` for several leaves of the same state: the tree is hashed once. */
+export function bonoLeafFinder(data: ChargedState | StateValue): (leaf: Uint8Array) => boolean {
   const state = data instanceof StateValue ? data : data.state;
   const tree = state.asArray()![BONOS_FIELD]!.asArray()![0]!.asBoundedMerkleTree()!.rehash();
-  return tree.findPathForLeaf({ value: LEAF.toValue(leaf), alignment: LEAF.alignment() }, undefined, undefined, true) !== undefined;
+  return (leaf) => {
+    if (!(leaf instanceof Uint8Array) || leaf.length !== 32) throw new Error('hasBonoLeaf: expected a leaf of 32 bytes');
+    return tree.findPathForLeaf({ value: LEAF.toValue(leaf), alignment: LEAF.alignment() }, undefined, undefined, true) !== undefined;
+  };
 }

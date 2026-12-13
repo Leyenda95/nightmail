@@ -33,8 +33,8 @@ import type { RetryPolicy } from './retry.ts';
 import { createSmtpServer, type IngressLimits, type SmtpTls } from './smtp/ingress.ts';
 import { compact, type Database, MEMORY, openDatabase, snapshotFile, snapshotLogged } from './storage/db.ts';
 import { StampNullifiers } from './stamp/nullifiers.ts';
-import { BonoRoots, indexerBonoRoots } from './stamp/roots.ts';
-import { StampService } from './stamp/stamps.ts';
+import { BonoRoots, indexerStampRegistry, type StampRegistry } from './stamp/roots.ts';
+import { serverIdOf, StampService } from './stamp/stamps.ts';
 import { ProcessStampVerifier, type StampVerifier } from './stamp/verifier.ts';
 
 /**
@@ -44,7 +44,7 @@ import { ProcessStampVerifier, type StampVerifier } from './stamp/verifier.ts';
 export type ChainAccess = {
   source: ActionSource;
   fetchAt: (height?: number) => Promise<RegistryAt | null>;
-  bonoRoots?: () => Promise<Iterable<string>>;
+  stampRegistry?: () => Promise<StampRegistry>;
 };
 
 /** How often the database is compacted. Provisional default. */
@@ -59,7 +59,7 @@ export function indexerChain(indexer: string, indexerWS: string, registryAddress
   return {
     source: contractActionSource(indexerWS, registryAddress),
     fetchAt: (height) => fetchRegistry(gql, registryAddress, height),
-    bonoRoots: indexerBonoRoots(gql, registryAddress),
+    stampRegistry: indexerStampRegistry(gql, registryAddress),
   };
 }
 
@@ -174,8 +174,8 @@ async function startStamps(
     log.info('stamps: off (NIGHTMAIL_STAMP=off), deliveries ignore NightMail-Stamp');
     return undefined;
   }
-  const load = options.chain.bonoRoots;
-  if (!load) throw new Error('stamps: the chain access cannot read the bonos roots');
+  const load = options.chain.stampRegistry;
+  if (!load) throw new Error('stamps: the chain access cannot read the registry\'s bonos');
   let verifier = options.stampVerifier;
   if (!verifier) {
     const process = new ProcessStampVerifier({ binary: stamp.verifierBinary, args: [stamp.deployFile], log });
@@ -185,16 +185,16 @@ async function startStamps(
       await process.start();
     } catch (error) {
       if (mode === 'required') throw new Error(`stamps: NIGHTMAIL_STAMP=required and the verifier ${stamp.verifierBinary} did not start (${(error as Error).message})`);
-      log.warn(`stamps: the verifier did not start (${(error as Error).message}); stamps are ignored until it runs`);
+      log.warn(`STAMPS ARE NOT CHECKED: the verifier did not start or did not pass its own check (${(error as Error).message}); stamps are ignored until it runs`);
     }
   } else {
     started(verifier);
   }
   const roots = new BonoRoots(load, log);
   await roots.refresh(now());
-  log.info(`stamps: ${mode}, ${roots.size} bonos roots known`);
+  log.info(`stamps: ${mode}, for @${options.mailDomain}, ${roots.size} checkpoint roots accepted, registry period ${roots.currentPeriod ?? 'unknown'}`);
   return new StampService({
-    mode, verifier, roots, nullifiers: new StampNullifiers(db), ctx: toHex(ctx(options.registryAddress)), log,
+    mode, verifier, roots, nullifiers: new StampNullifiers(db), ctx: toHex(ctx(options.registryAddress)), server: serverIdOf(options.mailDomain), log,
   });
 }
 

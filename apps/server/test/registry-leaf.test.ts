@@ -9,7 +9,8 @@ import { deployRegistrySim, rand } from './registry-sim.ts';
 test('hasBonoLeaf: finds the issued leaves (by id and plan) and not the ones that are not', async () => {
   const c = await deployRegistrySim();
   const [a, b, absent] = [rand(), rand(), rand()].map((s) => idK(c.ctx, s, 0n));
-  const leaf = (id: Uint8Array, plan: Plan) => leafOf(c.ctx, id, plan, NO_EXPIRY);
+  // Issued in period 0: good until period 1.
+  const leaf = (id: Uint8Array, plan: Plan) => leafOf(c.ctx, id, plan, 1n);
   assert.equal(hasBonoLeaf(c.state(), leaf(a!, Plan.free)), false, 'empty tree');
   await c.issue(a!, Plan.free);
   await c.issue(b!, Plan.paid);
@@ -18,6 +19,7 @@ test('hasBonoLeaf: finds the issued leaves (by id and plan) and not the ones tha
   assert.equal(hasBonoLeaf(c.state(), leaf(b!, Plan.paid)), true);
   assert.equal(hasBonoLeaf(c.state(), leaf(a!, Plan.paid)), false, 'the same id with another plan is another leaf');
   assert.equal(hasBonoLeaf(c.state(), leaf(absent!, Plan.free)), false);
+  assert.equal(hasBonoLeaf(c.state(), leafOf(c.ctx, a!, Plan.free, NO_EXPIRY)), false, 'the expiry is part of the leaf');
   // Also accepts the StateValue (what the ChargedState wraps).
   assert.equal(hasBonoLeaf((c.state() as any).state, leaf(b!, Plan.paid)), true);
 });

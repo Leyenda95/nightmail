@@ -1,9 +1,10 @@
 // NightMail send stamp verifier: checks a `sendStamp` call of the fixed SendStamp deployment
 // (contracts/src/SendStamp.compact, packages/midnight/stamp/deploy.json) off chain and returns its public values.
 //
-// A stamp is the serialized, unsigned transaction of the call `sendStamp(ctx, root, day)`, proved by the sender's
-// app. Nothing is applied: the server only reads the call's public transcript, which is the write
-// `stamp = StampPublic { ctx, root, day, nul }`, and checks the proof binds it. The checks, cheapest first:
+// A stamp is the serialized, unsigned transaction of the call `sendStamp(ctx, root, day, period, eph, server)`,
+// proved by the sender's app. Nothing is applied: the server only reads the call's public transcript, which is the
+// write `stamp = StampPublic { ctx, root, day, nul, period, eph, server }`, and checks the proof binds it. The
+// checks, cheapest first:
 //   1. size and deserialization (a tagged `Transaction<Signature, Proof, PreBinding>`);
 //   2. shape: the fixed network id, no Zswap offers, one intent with no unshielded offers nor DUST actions, one action
 //      which is a call to the fixed address's `sendStamp`, a guaranteed transcript and no fallible one;
@@ -12,9 +13,15 @@
 //   4. the TTL is the end of day `day` (UTC), the same for everyone, so it does not tell when the proof was made;
 //   5. (verify only) `well_formed` with proof verification against the fixed ledger state, which holds the verifier
 //      key, at block time TTL - 1 s. This is the only expensive step (~5 ms).
-// What is left to the caller (it needs the time, the registry and the database): whether `day` is acceptable, `ctx`
-// is the registry's, `root` a historic root of its `bonos` tree, and `nul` unused.
+// What is left to the caller (it needs the time, the registry, the envelope and the database): whether `day` is
+// acceptable, `ctx` is the registry's, `root` a recent checkpoint root of its `bonos` tree, `period` the registry's,
+// `eph` the ephemeral key of the envelope delivered, `server` this server's identity, and `nul` unused.
+//
+// The deployment is pinned in this binary: the address and the hash of the ledger state, which holds
+// the verifier key. A deploy file that is not that one is refused, and `self_test` proves at start that a real
+// stamp verifies and a tampered one does not, so a build without proof verification cannot go unnoticed.
 use base_crypto::fab::{AlignedValue, Alignment, AlignmentAtom, AlignmentSegment, Value, ValueAtom};
+use base_crypto::hash::persistent_hash;
 use base_crypto::time::Timestamp;
 use ledger::structure::{ContractAction, LedgerState, ProofMarker, Signature, Transaction};
 use ledger::verify::WellFormedStrictness;
@@ -33,6 +40,13 @@ pub const MAX_STAMP_BYTES: usize = 12 * 1024;
 /** The circuit called. */
 pub const ENTRY_POINT: &[u8] = b"sendStamp";
 const DAY_SECS: u64 = 86_400;
+/** The fixed deployment's address (packages/midnight/stamp/deploy.json). Changes only with SendStamp.compact. */
+pub const PINNED_ADDRESS: &str = "d474cf11f638bb0e6751e4bd0560772d33234b640a5de3b2049ca68bd5563049";
+/** SHA-256 of the deployment's serialized ledger state: it holds the verifier key the proofs are checked with. */
+pub const PINNED_STATE_SHA256: &str = "43247e0a718bfb67d3660d57603852079bd1fe949eb2ec1675e62654937f0d42";
+/** A real stamp of the pinned deployment (tests/fixtures/valid-0.bin), for `self_test`. Valid for ever: a stamp is
+ * checked at its own day, not at the current time. */
+const SELF_TEST_STAMP: &[u8] = include_bytes!("selftest.bin");
 
 /** The stamp's public values. `root` is the field element as 64 hex digits, most significant first. */
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -41,6 +55,12 @@ pub struct StampPublic {
     pub root: String,
     pub day: u32,
     pub nul: String,
+    /** The registry period the bono was shown not to be expired at. */
+    pub period: u32,
+    /** The ephemeral public key of the one envelope the stamp is for. */
+    pub eph: String,
+    /** The identity of the one mail server the stamp is for (`serverId` of its mail domain). */
+    pub server: String,
 }
 
 /** Why a stamp is refused. Short fixed codes: they reach the server's debug log only. */
@@ -83,8 +103,22 @@ struct DeployFile {
 }
 
 impl Verifier {
-    /** From packages/midnight/stamp/deploy.json. Checks the state really holds `sendStamp` at that address. */
+    /** From packages/midnight/stamp/deploy.json, which must be the deployment pinned in this binary. */
     pub fn from_deploy_json(json: &str) -> Result<Verifier, String> {
+        let file: DeployFile = serde_json::from_str(json).map_err(|e| format!("deploy file: {e}"))?;
+        if file.address != PINNED_ADDRESS {
+            return Err(format!("deploy file: address {} is not the pinned {PINNED_ADDRESS}", file.address));
+        }
+        let state = hex::decode(&file.ledger_state).map_err(|_| "deploy file: bad ledgerState")?;
+        let found = hex::encode(persistent_hash(&state).0);
+        if found != PINNED_STATE_SHA256 {
+            return Err(format!("deploy file: ledger state {found} is not the pinned {PINNED_STATE_SHA256}"));
+        }
+        Verifier::from_any_deploy_json(json)
+    }
+
+    /** From a deploy file that need not be the pinned one (tests). Checks the state holds `sendStamp` at its address. */
+    pub fn from_any_deploy_json(json: &str) -> Result<Verifier, String> {
         let file: DeployFile = serde_json::from_str(json).map_err(|e| format!("deploy file: {e}"))?;
         let address: [u8; 32] = hex::decode(&file.address)
             .ok()
@@ -100,6 +134,27 @@ impl Verifier {
             return Err("deploy file: no sendStamp operation".into());
         }
         Ok(Verifier { address, network: file.network, state })
+    }
+
+    /**
+     * Proves this build really verifies proofs: the embedded real stamp must verify, and the same
+     * stamp with one proof byte changed, or with its nullifier changed, must be refused as a bad proof.
+     */
+    pub fn self_test(&self) -> Result<(), String> {
+        let public = self.verify(SELF_TEST_STAMP).map_err(|r| format!("self test: the real stamp is refused ({})", r.code()))?;
+        let mut forged = SELF_TEST_STAMP.to_vec();
+        forged[SELF_TEST_STAMP.len() / 2] ^= 1;
+        if self.verify(&forged) != Err(Refusal::Proof) {
+            return Err("self test: a stamp with a changed proof byte is not refused as a bad proof".into());
+        }
+        let nul = hex::decode(&public.nul).map_err(|_| "self test: nullifier")?;
+        let at = SELF_TEST_STAMP.windows(nul.len()).position(|w| w == nul).ok_or("self test: nullifier not in the stamp")?;
+        let mut forged = SELF_TEST_STAMP.to_vec();
+        forged[at + 5] ^= 1;
+        if self.verify(&forged) != Err(Refusal::Proof) {
+            return Err("self test: a stamp with a changed nullifier is not refused as a bad proof".into());
+        }
+        Ok(())
     }
 
     /** Checks 1-4 (no proof): the public values of a well-shaped stamp. */
@@ -159,12 +214,16 @@ pub fn end_of_day(day: u32) -> u64 {
     (u64::from(day) + 1) * DAY_SECS
 }
 
-/** StampPublic's alignment: ctx Bytes<32>, root (MerkleTreeDigest) Field, day Uint<32>, nul Bytes<32>. */
+/** StampPublic's alignment: ctx Bytes<32>, root (MerkleTreeDigest) Field, day Uint<32>, nul Bytes<32>, period
+ * Uint<32>, eph Bytes<32>, server Bytes<32>. */
 fn stamp_alignment() -> Alignment {
     Alignment(vec![
         AlignmentSegment::Atom(AlignmentAtom::Bytes { length: 32 }),
         AlignmentSegment::Atom(AlignmentAtom::Field),
         AlignmentSegment::Atom(AlignmentAtom::Bytes { length: 4 }),
+        AlignmentSegment::Atom(AlignmentAtom::Bytes { length: 32 }),
+        AlignmentSegment::Atom(AlignmentAtom::Bytes { length: 4 }),
+        AlignmentSegment::Atom(AlignmentAtom::Bytes { length: 32 }),
         AlignmentSegment::Atom(AlignmentAtom::Bytes { length: 32 }),
     ])
 }
@@ -197,20 +256,35 @@ fn read_program(program: &[Op<ResultModeVerify, InMemoryDB>]) -> Result<StampPub
     if aligned.alignment != stamp_alignment() {
         return Err(Refusal::Transcript);
     }
-    let [ctx, root, day, nul] = aligned.value.0.as_slice() else { return Err(Refusal::Transcript) };
+    let [ctx, root, day, nul, period, eph, server] = aligned.value.0.as_slice() else { return Err(Refusal::Transcript) };
     let ctx = atom_bytes::<32>(ctx).ok_or(Refusal::Transcript)?;
     let mut root_be = atom_bytes::<32>(root).ok_or(Refusal::Transcript)?;
     root_be.reverse();
     let day = u32::from_le_bytes(atom_bytes::<4>(day).ok_or(Refusal::Transcript)?);
     let nul = atom_bytes::<32>(nul).ok_or(Refusal::Transcript)?;
+    let period = u32::from_le_bytes(atom_bytes::<4>(period).ok_or(Refusal::Transcript)?);
+    let eph = atom_bytes::<32>(eph).ok_or(Refusal::Transcript)?;
+    let server = atom_bytes::<32>(server).ok_or(Refusal::Transcript)?;
     // Rebuilt from the values read, normalized: any other encoding of them, or any extra operation, differs.
     let rebuilt = AlignedValue {
-        value: Value([ctx.to_vec(), root.0.clone(), day.to_le_bytes().to_vec(), nul.to_vec()].map(|b| ValueAtom(b).normalize()).to_vec()),
+        value: Value(
+            [ctx.to_vec(), root.0.clone(), day.to_le_bytes().to_vec(), nul.to_vec(), period.to_le_bytes().to_vec(), eph.to_vec(), server.to_vec()]
+                .map(|b| ValueAtom(b).normalize())
+                .to_vec(),
+        ),
         alignment: stamp_alignment(),
     };
     let rebuilt = AlignedValueChecked::try_from(rebuilt).map_err(|_| Refusal::Transcript)?;
     if program != expected_program(rebuilt).as_slice() {
         return Err(Refusal::Transcript);
     }
-    Ok(StampPublic { ctx: hex::encode(ctx), root: hex::encode(root_be), day, nul: hex::encode(nul) })
+    Ok(StampPublic {
+        ctx: hex::encode(ctx),
+        root: hex::encode(root_be),
+        day,
+        nul: hex::encode(nul),
+        period,
+        eph: hex::encode(eph),
+        server: hex::encode(server),
+    })
 }

@@ -70,9 +70,12 @@ x-backend: &backend
   environment: &environment
     NIGHTMAIL_NETWORK: preprod
     NIGHTMAIL_PROOF_SERVER_URL: http://proof-server:6300
-    # Fingerprint of the contracts deployed on preprod on 2026-12-04 (verifier keys, as infra/backend/deploy.sh
-    # computes it). The precheck refuses an image compiled from other contract sources.
-    NIGHTMAIL_EXPECTED_CONTRACT_KEYS: e21c8f59ec7cb84a54cb6dc51a150a38e166589ca8d3e2ec238619efcf842539
+    # Fingerprint of the contracts this image is built from (verifier keys, as infra/backend/deploy.sh computes it).
+    # The precheck refuses an image compiled from other contract sources than the deployed ones. Since 2026-12-12
+    # (bonos expire by period: issueBono and buyBono changed, advancePeriod is new) this is NOT
+    # the fingerprint of the registry deployed on preprod on 2026-12-04 (e21c8f59…2539): the registry has to be
+    # deployed again, or its circuits updated, before this image passes the precheck.
+    NIGHTMAIL_EXPECTED_CONTRACT_KEYS: aaf809d45ef42525133f21f26fb15c8ee76aa6b4ff4e4b8effa9fc64567b2912
     NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER: ${NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER:-1}
 
 services:

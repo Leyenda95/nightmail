@@ -19,7 +19,7 @@ import { CompactTypeBytes } from '@midnight-ntwrk/compact-runtime';
 import { budgetUsage, callOf, devnetParams, fillMap, findMap, initialParams, seededRand, partitionProgram, type Usage } from './cost.ts';
 import { deploy, pc, Plan, PRICE, rand } from './sim.ts';
 
-const CIRCUITS = ['issueBono', 'buyBono', 'setPrice', 'createAlias', 'registerMailbox'];
+const CIRCUITS = ['issueBono', 'buyBono', 'setPrice', 'advancePeriod', 'createAlias', 'registerMailbox'];
 /** Circuits whose transcript went through `partition` (and its `ckpt` check). */
 const partitioned = new Set<string>();
 
@@ -53,6 +53,8 @@ for (const [name, params] of [['initial', initialParams()], ['devnet', devnetPar
     assertAllGuaranteed('buyBono at the new price', await buy(50n), params);
     assertAllGuaranteed('setPrice (second change)', await c.runFull('setPrice', { opSk: c.opSk }, 70n, c.time() + pc.oldPriceGraceMax()), params);
     assertAllGuaranteed('buyBono with two old prices', await buy(50n), params);
+    assertAllGuaranteed('advancePeriod', await c.runFull('advancePeriod', { opSk: c.opSk }), params);
+    assertAllGuaranteed('buyBono in the next period', await buy(50n), params);
 
     assertAllGuaranteed('createAlias', await c.runFull('createAlias', { bono, j: 0n }, rand(), rand()), params);
     const m = c.mailbox('ana', bono, 0n);

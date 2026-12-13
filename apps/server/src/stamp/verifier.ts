@@ -7,12 +7,21 @@
 // kills the process, every pending request fails with VerifierUnavailable and the process is started again, after a
 // pause that grows while it keeps failing. While it is not running (or never started) nothing is sent to it:
 // `available()` says so and the requests fail at once with VerifierUnavailable.
+//
+// The process says it is ready only after checking itself (a real stamp verifies, tampered ones do not), and its
+// ready line names the deployment it is built for: one that is not the server's (stamp/deployment.ts) is never
+// used, and the operator is told loudly.
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Logger } from '../log.ts';
+import { STAMP_ADDRESS, STAMP_STATE_SHA256 } from './deployment.ts';
 
-/** The stamp's public values: ctx, nul and root as 64 hex digits (root: the field element, most significant first). */
-export type StampPublic = { ctx: string; root: string; day: number; nul: string };
+/**
+ * The stamp's public values. ctx, nul, root, eph and server as 64 hex digits (root: the field element, most
+ * significant first); `period`: the registry period it was proved for; `eph`: the ephemeral key of the one envelope
+ * it is for; `server`: the identity of the one mail server it is for.
+ */
+export type StampPublic = { ctx: string; root: string; day: number; nul: string; period: number; eph: string; server: string };
 /** The verifier's answer. `reason` is a short fixed code (debug log only). */
 export type StampAnswer = ({ ok: true } & StampPublic) | { ok: false; reason: string };
 
@@ -63,10 +72,27 @@ function parseAnswer(line: string): { id: number; answer: StampAnswer } | undefi
   if (typeof v !== 'object' || v === null || !Number.isSafeInteger(v['id'])) return undefined;
   const id = v['id'] as number;
   if (v['ok'] === false && typeof v['reason'] === 'string' && REASON.test(v['reason'])) return { id, answer: { ok: false, reason: v['reason'] } };
-  const { ctx, root, day, nul } = v;
-  if (v['ok'] !== true || typeof ctx !== 'string' || typeof root !== 'string' || typeof nul !== 'string') return undefined;
-  if (!HEX64.test(ctx) || !HEX64.test(root) || !HEX64.test(nul) || !Number.isSafeInteger(day) || (day as number) < 0) return undefined;
-  return { id, answer: { ok: true, ctx, root, day: day as number, nul } };
+  const { ctx, root, day, nul, period, eph, server } = v;
+  if (v['ok'] !== true) return undefined;
+  for (const hex of [ctx, root, nul, eph, server]) if (typeof hex !== 'string' || !HEX64.test(hex)) return undefined;
+  for (const n of [day, period]) if (!Number.isSafeInteger(n) || (n as number) < 0 || (n as number) > 0xffff_ffff) return undefined;
+  return {
+    id,
+    answer: { ok: true, ctx: ctx as string, root: root as string, day: day as number, nul: nul as string, period: period as number, eph: eph as string, server: server as string },
+  };
+}
+
+/** The ready line: `ready` if it is for the server's deployment, `other` if for another one, else undefined. */
+function parseReady(line: string): 'ready' | 'other' | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  const v = value as Record<string, unknown> | null;
+  if (typeof v !== 'object' || v === null || v['ready'] !== true) return undefined;
+  return v['address'] === STAMP_ADDRESS && v['state'] === STAMP_STATE_SHA256 ? 'ready' : 'other';
 }
 
 type Pending = { resolve: (answer: StampAnswer) => void; reject: (error: Error) => void; timer: NodeJS.Timeout };
@@ -143,12 +169,17 @@ export class ProcessStampVerifier implements StampVerifier {
     createInterface({ input: child.stderr }).on('line', (line) => log.warn(`stamp verifier: ${line.slice(0, 200)}`));
     createInterface({ input: child.stdout }).on('line', (line) => {
       if (!this.ready) {
-        if (line.trim() === '{"ready":true}') {
+        const ready = parseReady(line);
+        if (ready === 'ready') {
           clearTimeout(startDeadline);
           this.ready = true;
           this.restartDelay = this.options.restartDelayMs;
-          log.info('stamp verifier: ready');
+          log.info(`stamp verifier: ready, checked itself (SendStamp ${STAMP_ADDRESS.slice(0, 16)}…)`);
           readyNow();
+        } else if (ready === 'other') {
+          log.warn('STAMP VERIFIER NOT USED: it is built for another SendStamp deployment than this server (rebuild apps/server/stamp-verifier from the same commit)');
+          failed(new VerifierUnavailable('stamp verifier: built for another SendStamp deployment'));
+          child.kill('SIGKILL');
         }
         return;
       }

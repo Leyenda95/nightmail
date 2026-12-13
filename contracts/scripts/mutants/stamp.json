@@ -1,0 +1,102 @@
+[
+ [
+  "the path need not be for the bono's leaf",
+  "assert(disclose(path.leaf == leaf), \"Path is for another bono\");",
+  "assert(disclose(path.leaf == leaf || path.leaf != leaf), \"Path is for another bono\");"
+ ],
+ [
+  "the path need not lead to the root given",
+  "assert(disclose(merkleTreePathRootNoLeafHash<20>(path) == root), \"Not a bono\");",
+  "assert(disclose(merkleTreePathRootNoLeafHash<20>(path) == root || k < 1000000), \"Not a bono\");"
+ ],
+ [
+  "an expired bono stamps",
+  "assert(disclose(period <= validUntil), \"Bono expired\");",
+  "assert(disclose(period <= validUntil || period > validUntil), \"Bono expired\");"
+ ],
+ [
+  "a bono stamps in the period after its last",
+  "assert(disclose(period <= validUntil), \"Bono expired\");",
+  "assert(disclose(period <= validUntil + 1), \"Bono expired\");"
+ ],
+ [
+  "a bono does not stamp in its last period",
+  "assert(disclose(period <= validUntil), \"Bono expired\");",
+  "assert(disclose(period < validUntil), \"Bono expired\");"
+ ],
+ [
+  "no daily quota",
+  "assert(disclose(k < sendLimit(plan)), \"No sends left\");",
+  "assert(disclose(k < sendLimit(plan) || k >= sendLimit(plan)), \"No sends left\");"
+ ],
+ [
+  "one send more than the quota",
+  "assert(disclose(k < sendLimit(plan)), \"No sends left\");",
+  "assert(disclose(k <= sendLimit(plan)), \"No sends left\");"
+ ],
+ [
+  "the free plan sends as the paid one",
+  "return plan == Plan.paid ? 500 : 50;",
+  "return plan == Plan.paid ? 500 : 500;"
+ ],
+ [
+  "the paid plan sends as the free one",
+  "return plan == Plan.paid ? 500 : 50;",
+  "return plan == Plan.paid ? 50 : 50;"
+ ],
+ [
+  "the paid quota is the old 1000",
+  "return plan == Plan.paid ? 500 : 50;",
+  "return plan == Plan.paid ? 1000 : 50;"
+ ],
+ [
+  "the nullifier does not depend on the send number",
+  "const nul = disclose(sendNullifier(ctx, s, day, k));",
+  "const nul = disclose(sendNullifier(ctx, s, day, 0));"
+ ],
+ [
+  "the nullifier does not depend on the day",
+  "const nul = disclose(sendNullifier(ctx, s, day, k));",
+  "const nul = disclose(sendNullifier(ctx, s, 0, k));"
+ ],
+ [
+  "the nullifier depends on the leaf, not on the secret alone",
+  "const nul = disclose(sendNullifier(ctx, s, day, k));",
+  "const nul = disclose(sendNullifier(ctx, bonoId(ctx, s, bonoLeafIndex()), day, k));"
+ ],
+ [
+  "the stamp does not carry the envelope's key",
+  "nul: nul, period: period, eph: eph, server: server });",
+  "nul: nul, period: period, eph: server, server: server });"
+ ],
+ [
+  "the stamp does not carry the server",
+  "nul: nul, period: period, eph: eph, server: server });",
+  "nul: nul, period: period, eph: eph, server: eph });"
+ ],
+ [
+  "the stamp does not carry the period proved",
+  "nul: nul, period: period, eph: eph, server: server });",
+  "nul: nul, period: 0, eph: eph, server: server });"
+ ],
+ [
+  "the stamp does not carry the root proved",
+  "ctx: ctx, root: root, day: day, nul: nul,",
+  "ctx: ctx, root: default<MerkleTreeDigest>, day: day, nul: nul,"
+ ],
+ [
+  "the leaf ignores the plan",
+  "const leaf = bonoLeaf(ctx, bonoId(ctx, s, bonoLeafIndex()), plan, validUntil);",
+  "const leaf = bonoLeaf(ctx, bonoId(ctx, s, bonoLeafIndex()), Plan.free, validUntil);"
+ ],
+ [
+  "the leaf ignores the expiry",
+  "const leaf = bonoLeaf(ctx, bonoId(ctx, s, bonoLeafIndex()), plan, validUntil);",
+  "const leaf = bonoLeaf(ctx, bonoId(ctx, s, bonoLeafIndex()), plan, 4294967295);"
+ ],
+ [
+  "the server identity has another domain separator",
+  "pad(64, \"nightmail:stamp-server:\")",
+  "pad(64, \"nightmail:stamp-server\")"
+ ]
+]

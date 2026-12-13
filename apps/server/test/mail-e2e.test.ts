@@ -375,16 +375,16 @@ test('if there is no registry at the configured address, it does not start (and 
 
 test('send stamps: required with a verifier that does not start stops the startup; optional starts and reads the roots', async () => {
   await server.close();
-  const stamp = { mode: 'required' as const, verifierBinary: '/nonexistent/stamp-verifier', deployFile: STAMP_DEPLOY_FILE };
-  const chain: ChainAccess = { ...net.chain, bonoRoots: async () => ['0a'.repeat(32)] };
+  const stamp = { mode: 'required' as const, verifierBinary: '/nonexistent/stamp-verifier', groupCloseMs: 0, deployFile: STAMP_DEPLOY_FILE };
+  const chain: ChainAccess = { ...net.chain, stampRegistry: async () => ({ leaves: 20, period: 2, rootAt: () => '0a'.repeat(32) }) };
   await assert.rejects(startMailServer({ ...options(), chain, stamp }), /NIGHTMAIL_STAMP=required and the verifier \/nonexistent\/stamp-verifier did not start/);
   server = await startMailServer({ ...options(), chain, stamp: { ...stamp, mode: 'optional' } });
-  assert.ok(logs.some((l) => l.startsWith('warn stamps: the verifier did not start')));
-  assert.ok(logs.includes('info stamps: optional, 1 bonos roots known'));
+  assert.ok(logs.some((l) => l.startsWith('warn STAMPS ARE NOT CHECKED: the verifier did not start')));
+  assert.ok(logs.some((l) => l.startsWith('info stamps: optional, for @') && l.endsWith(', 1 checkpoint roots accepted, registry period 2')));
   await server.close();
   if (existsSync(DEFAULT_STAMP_VERIFIER)) {
     server = await startMailServer({ ...options(), chain, stamp: { ...stamp, verifierBinary: DEFAULT_STAMP_VERIFIER } });
-    assert.ok(logs.includes('info stamp verifier: ready'));
+    assert.ok(logs.some((l) => l.startsWith('info stamp verifier: ready, checked itself')));
     await server.close();
   }
   server = await startMailServer(options());

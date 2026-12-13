@@ -19,6 +19,8 @@ import { type Hit, nodeHttp, summary, trafficProblems, walletSecrets } from '../
 import { eventually, proveCall, relay, Sidecar } from './sidecar-process.ts';
 
 const NO_EXPIRY = 2 ** 32 - 1;
+/** validUntil of a leaf issued in the registry's first period (0): good until the next one (bonoPeriods). */
+const ISSUED_UNTIL = 1;
 const init = JSON.parse(readFileSync(new URL('../../../packages/test-vectors/rpc/initialize.json', import.meta.url), 'utf8'));
 const contracts = JSON.parse(readFileSync(path.join(loadConfig('undeployed').dataDir, 'contracts.json'), 'utf8'));
 const R: string = contracts.registry.address;
@@ -69,14 +71,14 @@ test('a new profile mints, buys the plan and registers a mailbox sending only th
     const bought = await sidecar.call('wallet.buyBono', { contractAddress: R, id, amount: price.toString() });
     assert.equal(bought.outcome, 'sealed', JSON.stringify(bought));
     assert.equal((await relay(bought.tx)).outcome, 'included');
-    const [leaf] = (await sidecar.call('contract.hashes', { contractAddress: R, ops: [{ op: 'leaf', id, plan: 'paid', validUntil: NO_EXPIRY }] })).results;
+    const [leaf] = (await sidecar.call('contract.hashes', { contractAddress: R, ops: [{ op: 'leaf', id, plan: 'paid', validUntil: ISSUED_UNTIL }] })).results;
     await eventually('the bono is in the tree', () => sidecar.call('contract.findBonos', { contractAddress: R, leaves: [leaf] }),
       (r: any) => r.positions[0] !== null, 60, 2000);
 
     const mailbox = await proveCall(sidecar, {
       contractAddress: R, circuit: 'registerMailbox',
       args: { name: `traffic.${Date.now().toString(36)}`, encPk: rand(), authPk: rand(), nameCipher: rand(104) },
-      witnesses: { s, k: 0, plan: 'paid', validUntil: NO_EXPIRY, j: 0 },
+      witnesses: { s, k: 0, plan: 'paid', validUntil: ISSUED_UNTIL, j: 0 },
     });
     assert.equal((await relay(mailbox.tx)).outcome, 'included');
     assert.ok((await sidecar.call('chain.head', {})).timestamp > 0, 'the node answered chain.head');

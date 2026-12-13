@@ -13,7 +13,7 @@ use super::ports::Chain;
 use crate::protocol::{
     ChainHead, ContractFindBonosParams, ContractFindBonosResult, ContractHashesParams, ContractHashesResult,
     ContractProveCallParams, ContractProveCallResult, ContractSnapshot, ContractSnapshotParams, InitializeResult, ProgressParams,
-    StampProveParams, StampProveResult, WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams,
+    StampCheckpointParams, StampCheckpointResult, StampProveParams, StampProveResult, WalletBalance, WalletBuyBonoParams, WalletBuyBonoResult, WalletFaucetParams,
     WalletFaucetResult, WalletOpenParams,
     WalletOpenResult, WalletReleasePurchaseParams, WalletReleasePurchaseResult,
 };
@@ -28,8 +28,8 @@ const SHORT: Duration = crate::deadlines::SIDECAR_SHORT;
 const HEAD: Duration = crate::deadlines::SIDECAR_HEAD;
 const FIND: Duration = crate::deadlines::SIDECAR_FIND;
 const PROVE: Duration = Duration::from_secs(600);
-/// A stamp takes about 2 s on the local proof server, plus a read of the registry: a stamp that takes much longer is
-/// not worth waiting for (it is made in the background, and tried again later).
+/// A stamp takes about 2 s on the local proof server (the registry was read before, `stamp.checkpoint`): one that
+/// takes much longer is not worth waiting for (it is made in the background, and tried again later).
 const STAMP: Duration = Duration::from_secs(120);
 const WALLET_LONG: Duration = Duration::from_secs(45 * 60);
 /// `wallet.open` on preprod searches for the ledger-v9 fork (up to 30 s), reads the chain and the saved state (up to
@@ -129,6 +129,10 @@ impl Chain for SidecarChain {
 
     async fn prove_call(&self, p: &ContractProveCallParams) -> Result<ContractProveCallResult, RpcError> {
         self.call("contract.proveCall", p, PROVE).await
+    }
+
+    async fn stamp_checkpoint(&self, p: &StampCheckpointParams) -> Result<StampCheckpointResult, RpcError> {
+        self.call("stamp.checkpoint", p, FIND).await
     }
 
     async fn prove_stamp(&self, p: &StampProveParams) -> Result<StampProveResult, RpcError> {
@@ -239,7 +243,9 @@ mod tests {
     fn result_for(method: &str) -> Value {
         match method {
             "contract.hashes" => json!({ "ctx": "c", "results": ["aa"] }),
-            "contract.findBonos" => json!({ "blockHeight": 1, "leafCount": 2, "positions": [1] }),
+            "contract.findBonos" => json!({ "blockHeight": 1, "leafCount": 2, "period": 4, "positions": [1] }),
+            "stamp.checkpoint" => json!({ "root": "ab", "period": 4, "leaves": 16 }),
+            "stamp.prove" => json!({ "tx": "5e", "root": "ab", "period": 4 }),
             "contract.proveCall" => json!({ "tx": "ff", "blockHeight": 3 }),
             "chain.head" => json!({ "timestamp": 1_800_000_006_000_u64 }),
             "wallet.sync" => json!({ "synced": true, "tokens": [{ "color": "cc", "amount": "7" }] }),
@@ -290,7 +296,25 @@ mod tests {
             leaves: vec!["aa".into()],
             min_leaf_count: Some(1),
         };
-        assert_eq!(chain.find_bonos(&find).await.unwrap().positions, [Some(1)]);
+        let found = chain.find_bonos(&find).await.unwrap();
+        assert_eq!((found.positions, found.period), (vec![Some(1)], 4));
+        let checkpoint = crate::protocol::StampCheckpointParams { contract_address: "c".into(), min_leaf_count: Some(1) };
+        assert_eq!(chain.stamp_checkpoint(&checkpoint).await.unwrap().leaves, 16);
+        let stamp = StampProveParams {
+            contract_address: "c".into(),
+            witnesses: crate::protocol::StampWitnesses {
+                s: SecretHex::new("00"),
+                k: 0,
+                plan: crate::protocol::Plan::Free,
+                valid_until: 5,
+            },
+            day: 1,
+            send_index: 0,
+            eph: "ee".into(),
+            mail_domain: "nightmail.local".into(),
+        };
+        let proved = chain.prove_stamp(&stamp).await.unwrap();
+        assert_eq!((proved.tx.as_str(), proved.period), ("5e", 4));
         let witnesses =
             SlotWitnesses { s: SecretHex::new("00"), k: 0, plan: crate::protocol::Plan::Free, valid_until: 1, j: 0 };
         let args = crate::protocol::CreateAliasArgs { enc_pk: "a".into(), auth_pk: "b".into() };
@@ -320,6 +344,8 @@ mod tests {
         let expected = [
             "contract.hashes",
             "contract.findBonos",
+            "stamp.checkpoint",
+            "stamp.prove",
             "contract.proveCall",
             "chain.head",
             "contract.snapshot",

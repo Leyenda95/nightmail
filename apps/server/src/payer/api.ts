@@ -19,7 +19,7 @@ import { ensurePrivateDir, InsecurePermissionsError } from '../wallet/storage.ts
 import { ISSUE_PLANS, type IssuePlan } from './journal.ts';
 import type { Payer, PayerError, PayerLog } from './payer.ts';
 
-export type PayerOps = Pick<Payer, 'health' | 'relay' | 'issue'>;
+export type PayerOps = Pick<Payer, 'health' | 'relay' | 'issue' | 'advancePeriod'>;
 
 export type ApiError = {
   error: 'bad-request' | 'not-found' | 'method-not-allowed' | 'payload-too-large' | 'unsupported-media-type' | 'not-ready' | 'internal';
@@ -108,6 +108,12 @@ const ROUTES: Record<string, Handler> = {
     const input = fields(body, ['id', 'plan']);
     if (!input || !HEX32.test(input.id) || !ISSUE_PLANS.includes(input.plan as IssuePlan)) return BAD_REQUEST;
     return replyOf(await payer.issue(input.id, input.plan as IssuePlan));
+  },
+  // The operator's own command (bin/advance-period.ts): `from` is the period the registry must be at, in decimal.
+  '/advance-period': async (payer, body) => {
+    const input = fields(body, ['from']);
+    if (!input || !/^(?:0|[1-9][0-9]{0,8})$/.test(input.from)) return BAD_REQUEST;
+    return replyOf(await payer.advancePeriod(Number(input.from)));
   },
 };
 

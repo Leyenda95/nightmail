@@ -1926,6 +1926,7 @@ fn requested(n: u32, id: &str) -> crate::store::BonoLeaf {
         status: BonoStatus::Requested,
         position: None,
         requested_at: 0,
+        valid_until: u32::MAX,
     }
 }
 
@@ -1993,6 +1994,7 @@ fn an_included_paid_leaf_spends_every_slot_of_its_bono() {
         status: BonoStatus::Included,
         position: Some(k),
         requested_at: 0,
+        valid_until: u32::MAX,
     };
     let bonos = [leaf(0, Plan::Free), leaf(1, Plan::Paid)];
     let spend = |bonos: &[BonoLeaf], j| addresses::spend_for(bonos, key(SlotKind::Alias, j));
@@ -2050,51 +2052,204 @@ fn stamps_made(h: &Harness) -> Vec<(u32, u32, u32)> {
     h.world.lock().unwrap().stamps.clone()
 }
 
+/// The registry read again (`stamp.checkpoint`) into `reserve`, as the app's calendar does.
+async fn read_into(h: &Harness, reserve: &crate::stamp::StampReserve) {
+    reserve.set_checkpoint(h.orch.read_checkpoint().await.expect("checkpoint"));
+}
+
+async fn fresh_reserve(h: &Harness) -> crate::stamp::StampReserve {
+    let reserve = crate::stamp::StampReserve::default();
+    read_into(h, &reserve).await;
+    reserve
+}
+
 #[tokio::test]
-async fn stamps_take_the_next_number_never_handed_to_the_server_paid_bono_first() {
+async fn stamps_take_the_bonos_next_number_never_handed_to_the_server_with_its_best_leaf() {
     let mut h = harness().await;
     let reserve = crate::stamp::StampReserve::default();
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::NoCheckpoint, "the registry was not read yet");
+    read_into(&h, &reserve).await;
     assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::NoBono);
     assert_eq!(h.calls("stamp.prove"), 0);
     free_bono(&h).await;
+    read_into(&h, &reserve).await;
     assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
     assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
     assert_eq!(stamps_made(&h), [(0, DAY, 0), (0, DAY, 1)], "the free leaf, numbers 0 and 1");
-    // The paid leaf has the larger quota: it goes first from now on, from its own 0.
+    // Both go out with deliveries.
+    reserve.set_server_time(u64::from(DAY) * crate::stamp::DAY_S + 60);
+    for _ in 0..2 {
+        let stamp = reserve.take().unwrap();
+        h.store.stamp_spent(stamp.bono(), stamp.day(), stamp.index()).unwrap();
+    }
+    // The paid leaf of the same bono has the larger quota: it proves from now on. The numbers go on: they are the
+    // bono's, whichever leaf proves (the nullifier comes from the bono's secret, the day and the number).
     h.orch.pay_fiat().await.unwrap();
+    read_into(&h, &reserve).await;
     assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
-    assert_eq!(stamps_made(&h)[2], (1, DAY, 0));
+    assert_eq!(stamps_made(&h)[2], (1, DAY, 2));
     // After a restart (a fresh reserve) the numbers already handed to the server are skipped, not the others.
-    h.store.stamp_spent(0, 1, DAY, 6).unwrap();
-    let fresh = crate::stamp::StampReserve::default();
+    h.store.stamp_spent(0, DAY, 6).unwrap();
+    let fresh = fresh_reserve(&h).await;
     assert_eq!(h.orch.make_stamp(DAY, &fresh).await, StampMade::Made);
     assert_eq!(stamps_made(&h)[3], (1, DAY, 7));
-    assert!(h.world.lock().unwrap().min_leaf_seen.last().unwrap().is_some(), "with the ratchet");
+    // Each stamp is proved for an envelope key of its own and for the mail domain.
+    let bindings = h.world.lock().unwrap().stamp_bindings.clone();
+    let keys: std::collections::BTreeSet<&str> = bindings.iter().map(|(eph, _)| eph.as_str()).collect();
+    assert_eq!(keys.len(), 4);
+    assert!(bindings.iter().all(|(eph, domain)| eph.len() == 64 && domain == "nightmail.local"));
+    let taken = fresh.take();
+    assert!(taken.is_none(), "no server time in this reserve: nothing to take, but the stamp is there");
+    assert_eq!(fresh.missing(DAY), crate::stamp::RESERVE - 1);
     h.progress();
-    let fresh = crate::stamp::StampReserve::default();
-    h.orch.make_stamp(DAY + 1, &fresh).await;
+    let other = fresh_reserve(&h).await;
+    h.orch.make_stamp(DAY + 1, &other).await;
     assert!(h.progress().is_empty(), "nothing reaches the UI");
 }
 
 #[tokio::test]
-async fn no_stamp_with_the_quota_spent_a_group_not_complete_or_midnight_down() {
+async fn only_the_checkpoint_read_reaches_the_registry_and_it_uses_the_ratchet() {
     let h = harness().await;
     free_bono(&h).await;
-    let reserve = crate::stamp::StampReserve::default();
-    h.store.stamp_spent(0, 0, DAY, 49).unwrap();
+    let finds = h.calls("contract.findBonos");
+    let snapshots = h.calls("contract.snapshot");
+    let reserve = fresh_reserve(&h).await;
+    assert_eq!(h.calls("stamp.checkpoint"), 1);
+    assert_eq!(h.world.lock().unwrap().min_leaf_seen.last(), Some(&Some(1)), "with the ratchet");
+    for _ in 0..3 {
+        assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    }
+    assert_eq!(h.calls("stamp.checkpoint"), 1, "making stamps reads nothing");
+    assert_eq!((h.calls("contract.findBonos"), h.calls("contract.snapshot")), (finds, snapshots));
+    // A read that fails is not retried here: the calendar reads again at its next moment.
+    set(&h, |w| w.script_checkpoint.push_back(unavailable()));
+    assert_eq!(h.orch.read_checkpoint().await, None);
+    assert_eq!(h.calls("stamp.checkpoint"), 2);
+}
+
+#[tokio::test]
+async fn no_stamp_with_the_quota_spent_a_group_not_complete_or_the_prover_down() {
+    let h = harness().await;
+    free_bono(&h).await;
+    let reserve = fresh_reserve(&h).await;
+    h.store.stamp_spent(0, DAY, 49).unwrap();
     assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Spent);
     assert_eq!(h.calls("stamp.prove"), 0, "known spent: the sidecar is not asked");
     assert_eq!(h.orch.make_stamp(DAY + 1, &reserve).await, StampMade::Made, "a new day, a new quota");
+    // The paid plan's quota is 500 a day, counted from what the bono already sent.
+    h.orch.pay_fiat().await.unwrap();
+    read_into(&h, &reserve).await;
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    assert_eq!(stamps_made(&h).last(), Some(&(1, DAY, 50)));
+    h.store.stamp_spent(0, DAY, 499).unwrap();
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Spent);
+    assert_eq!(crate::orchestrator::stamps::send_limit(Plan::Paid), 500);
+    // The checkpoint covers the free leaf only: the bono proves with it, and has its quota, until the paid one is in.
+    set(&h, |w| w.stamp_checkpoint = Some(1));
+    read_into(&h, &reserve).await;
+    let proved = h.calls("stamp.prove");
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Spent, "50 a day, and the bono sent more");
+    assert_eq!(h.orch.make_stamp(DAY + 2, &reserve).await, StampMade::Made);
+    assert_eq!(stamps_made(&h).last(), Some(&(0, DAY + 2, 0)), "with the free leaf");
+    // It covers no leaf of ours: nothing can be proved yet, and the sidecar is not asked.
     set(&h, |w| w.stamp_checkpoint = Some(0));
+    read_into(&h, &reserve).await;
     assert_eq!(h.orch.make_stamp(DAY + 2, &reserve).await, StampMade::Pending);
+    assert_eq!(h.calls("stamp.prove"), proved + 1);
     set(&h, |w| {
         w.stamp_checkpoint = None;
         w.script_stamp.push_back(unavailable());
     });
+    read_into(&h, &reserve).await;
     assert_eq!(h.orch.make_stamp(DAY + 2, &reserve).await, StampMade::Unavailable, "no retries here");
-    assert_eq!(h.calls("stamp.prove"), 3);
+    assert_eq!(h.calls("stamp.prove"), proved + 2);
     // Never while an address operation holds the turn.
     let _turn = h.orch.ops.lock().await;
     assert_eq!(h.orch.make_stamp(DAY + 2, &reserve).await, StampMade::Busy);
-    assert_eq!(h.calls("stamp.prove"), 3);
+    assert_eq!(h.calls("stamp.prove"), proved + 2);
+}
+
+#[tokio::test]
+async fn a_stamp_proved_for_another_checkpoint_is_not_kept_and_its_number_is_made_again() {
+    let h = harness().await;
+    free_bono(&h).await;
+    let reserve = fresh_reserve(&h).await;
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    // The registry moves and is read again, but the reserve has not been told yet (the two loops crossing).
+    h.orch.pay_fiat().await.unwrap();
+    let newer = h.orch.read_checkpoint().await.unwrap();
+    assert_ne!(Some(&newer), reserve.checkpoint().as_ref());
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Busy, "proved for the newer one: not kept");
+    assert_eq!(reserve.missing(DAY), crate::stamp::RESERVE - 1);
+    // Told: the stamp of the old checkpoint goes too, and both numbers are made again, the lowest first.
+    reserve.set_checkpoint(newer);
+    assert_eq!(reserve.missing(DAY), crate::stamp::RESERVE);
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    let numbers: Vec<u32> = stamps_made(&h).iter().map(|&(_, _, index)| index).collect();
+    assert_eq!(numbers, [0, 1, 0, 1, 2]);
+    // The sidecar lost what it had read (it restarted): nothing is made until the registry is read again.
+    set(&h, |w| w.checkpoint = None);
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::NoCheckpoint);
+    assert_eq!(reserve.checkpoint(), None);
+    assert_eq!(reserve.missing(DAY), crate::stamp::RESERVE, "and the stamps proved for it are dropped");
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::NoCheckpoint);
+}
+
+#[tokio::test]
+async fn an_expired_bono_gives_no_stamp_until_it_is_renewed_with_its_next_leaf() {
+    let h = harness().await;
+    let first = free_bono(&h).await;
+    assert_eq!(h.store.get_bono(0, 0).unwrap().unwrap().valid_until, 1, "issued in period 0: good until period 1");
+    set(&h, |w| w.period = 1);
+    let reserve = fresh_reserve(&h).await;
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made, "still good in its last period");
+    assert_eq!(h.orch.request_free_plan().await, Err(OrchError::AlreadyHasPlan));
+    // The operator advances the period: the leaf is no longer good.
+    set(&h, |w| w.period = 2);
+    read_into(&h, &reserve).await;
+    assert_eq!(reserve.missing(DAY), crate::stamp::RESERVE, "a stamp of the period before is dropped");
+    let proved = h.calls("stamp.prove");
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::NoBono);
+    assert_eq!(h.calls("stamp.prove"), proved, "known expired: the sidecar is not asked");
+    // Asking for the free plan again renews it: the same bono, its next leaf, good until the period after this one.
+    let renewed = h.orch.request_free_plan().await.unwrap();
+    assert_eq!((first.n, first.k, renewed.n, renewed.k), (0, 0, 0, 1));
+    assert_eq!(h.store.get_bono(0, 1).unwrap().unwrap().valid_until, 3);
+    assert_eq!(h.orch.request_free_plan().await, Err(OrchError::AlreadyHasPlan));
+    read_into(&h, &reserve).await;
+    assert_eq!(h.orch.make_stamp(DAY, &reserve).await, StampMade::Made);
+    assert_eq!(stamps_made(&h).last(), Some(&(1, DAY, 0)), "the new leaf, the bono's dropped number first");
+    // Addresses do not expire with the leaf: the bono's slots are still spent with a leaf of it.
+    h.orch.create_alias().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_leaf_is_found_whatever_period_it_was_issued_in() {
+    let h = harness().await;
+    assert_eq!(h.orch.last_period(), 0);
+    let id = id_k(h.orch.bono_secret(0).expose(), 0);
+    set(&h, |w| {
+        w.period = 5;
+        w.issue(&id, crate::protocol::Plan::Free);
+    });
+    let wanted = [(id.clone(), Plan::Free), (id.clone(), Plan::Paid)];
+    // The period was never read: the first look misses the leaf, learns the period and looks once more.
+    assert_eq!(h.orch.find_bono_leaves(&wanted).await.unwrap(), (1, vec![Some((0, 6)), None]));
+    assert_eq!((h.calls("contract.findBonos"), h.orch.last_period()), (2, 5));
+    assert_eq!(h.orch.find_bono_leaves(&wanted[..1]).await.unwrap().1, [Some((0, 6))]);
+    assert_eq!(h.calls("contract.findBonos"), 3, "known period: one look");
+    // The period advanced by one since: still one look.
+    let later = id_k(h.orch.bono_secret(0).expose(), 1);
+    set(&h, |w| {
+        w.period = 6;
+        w.issue(&later, crate::protocol::Plan::Paid);
+    });
+    assert_eq!(h.orch.find_bono_leaves(&[(later, Plan::Paid)]).await.unwrap(), (2, vec![Some((1, 7))]));
+    assert_eq!(h.calls("contract.findBonos"), 4);
+    // An indexer that answers with an absurd period is not followed into an endless search.
+    set(&h, |w| w.period = chain::MAX_PERIOD + 1);
+    assert_eq!(h.orch.find_bono_leaves(&wanted).await, Err(OrchError::MidnightUnavailable));
+    assert_eq!(h.orch.last_period(), 6);
 }

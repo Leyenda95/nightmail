@@ -33,5 +33,12 @@ export async function deployRegistrySim() {
       } as any);
       state = (await contract.impureCircuits.issueBono(cx, id, plan)).context.callContext.currentQueryContext.state;
     },
+    /** The operator starts the next period. */
+    async advancePeriod(): Promise<void> {
+      const cx = createCircuitContext({
+        circuitId: 'advancePeriod', contractAddress: address, coinPublicKeyOrZswapState: COIN_PK, contractState: state, privateState: ps,
+      } as any);
+      state = (await contract.impureCircuits.advancePeriod(cx)).context.callContext.currentQueryContext.state;
+    },
   };
 }

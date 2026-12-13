@@ -1,18 +1,24 @@
 {
-  "address": "8d6b98da4229b560891d3397990094b6467523a631894c35a3b1b0fe03caaf66",
-  "otherAddress": "85fd5f7547b0b192dfc78c87c9eee57af75a0374a45ec3ad3845926a372dbf7f",
+  "address": "d474cf11f638bb0e6751e4bd0560772d33234b640a5de3b2049ca68bd5563049",
+  "otherAddress": "88ced100578e942033abe91aa25545d0a8a970c559e3e6a1cb6c6c5436398023",
   "stamps": {
     "valid-0.bin": {
-      "ctx": "7e5c2289879c19405f90c7a4d51baaa3a4af74dd7dbe7090537239e86d75e796",
-      "root": "6a55875ed899bb85e145db9565ab673540132aa74be9fd39dc8bbc844d4f2969",
-      "day": 20798,
-      "nul": "d0e22b577caf8756981549c48dbdd36d9ad4a2c1122704e10cee0afb7742206e"
+      "ctx": "3fc2b6f075ecb018971fb308f0f46bab81cbd4fefab4a894c262b93cb97cd192",
+      "root": "0cd7829310cf0aefe7636bd2613e944ba59c01be3fa01d81d5539b9831ebe190",
+      "day": 20800,
+      "nul": "874f6f571d0f8c0daf4c7abb1a1e7f64f92d7e1ec011b5cffb38792147deff56",
+      "period": 1,
+      "eph": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "server": "4220261c169d77e13ee0e771fab1858426cda6b121b3e5c968c26de95b15daf5"
     },
     "valid-1.bin": {
-      "ctx": "7e5c2289879c19405f90c7a4d51baaa3a4af74dd7dbe7090537239e86d75e796",
-      "root": "6a55875ed899bb85e145db9565ab673540132aa74be9fd39dc8bbc844d4f2969",
-      "day": 20798,
-      "nul": "f6a66eb838e68c0cc18367b542f7d92319edb75dce17af1742e1f4c2d186818b"
+      "ctx": "3fc2b6f075ecb018971fb308f0f46bab81cbd4fefab4a894c262b93cb97cd192",
+      "root": "0cd7829310cf0aefe7636bd2613e944ba59c01be3fa01d81d5539b9831ebe190",
+      "day": 20800,
+      "nul": "1c0619c1a72396f2061192e6071216b84743a1cccaefce6a5107055870d7878b",
+      "period": 1,
+      "eph": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+      "server": "4220261c169d77e13ee0e771fab1858426cda6b121b3e5c968c26de95b15daf5"
     }
   }
 }
