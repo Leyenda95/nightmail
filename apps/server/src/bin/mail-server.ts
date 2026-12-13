@@ -1,10 +1,11 @@
 // NightMail operator server: `npm run mail-server -w apps/server`.
-// Network from NIGHTMAIL_NETWORK (undeployed | preprod); the contract comes from .data/operator/<network>/contracts.json.
+// Network from NIGHTMAIL_NETWORK (undeployed | preprod); the contract comes from contracts.json in the payer's shared
+// folder (NIGHTMAIL_PAYER_SHARED_DIR, by default .data/operator/<network>). The server never needs the operator keys.
 // Starts the receiving server (SMTP + Mailbox API) and, once it is in sync with the chain, the `bono` issuer and the
 // public relayer. Those two pay through the payer, a separate process
 // (`npm run operator-wallet`); without it they still start and retry. Anything that cannot be fixed without a config
 // change (an invalid value, a payer for another registry) is checked before the mail server opens.
-import { loadConfig, loadMailServerConfig, readTokenContract, redactUrl } from '../config.ts';
+import { loadConfig, loadMailServerConfig, loadOperatorPaths, readTokenContract, redactUrl } from '../config.ts';
 import { createLogger, errorKind } from '../log.ts';
 import { GaveUpError, loadRetryPolicy } from '../retry.ts';
 import { indexerChain, startMailServer } from '../mail-server.ts';
@@ -16,6 +17,7 @@ import { settlingWindow } from '../registry/settling.ts';
 const config = loadConfig();
 installOutputRedaction(config.secrets);
 const mail = loadMailServerConfig(config);
+const paths = loadOperatorPaths(config);
 const log = createLogger(mail.debug);
 log.info(`network ${config.network}, registry ${mail.registryAddress}, indexer ${redactUrl(config.indexer)}`);
 
@@ -49,7 +51,7 @@ const gaveUp = (error: unknown) => {
 };
 
 const syncBackoff = loadRetryPolicy();
-const setup = await prepareOperatorServices({ dataDir: config.dataDir, registry: mail.registryAddress, log, env: process.env });
+const setup = await prepareOperatorServices({ dataDir: paths.sharedDir, registry: mail.registryAddress, log, env: process.env });
 // With the payer's early answer on, the relayer tells the mail server when an address may have just been created
 // (registry/settling.ts). With it off there is no window: unknown recipients are answered as before.
 const inclusions = settlingWindow(loadEarlyRelayAnswer());
@@ -64,7 +66,8 @@ try {
   });
   closers.push(() => server.close());
   const services = await startOperatorServices({
-    dataDir: config.dataDir, registry: mail.registryAddress, token: readTokenContract(config), log, setup, host: mail.listenHost,
+    dataDir: paths.sharedDir, issuerDir: paths.issuerDir, registry: mail.registryAddress,
+    token: readTokenContract({ network: config.network, dataDir: paths.sharedDir }), log, setup, host: mail.listenHost,
     ...(inclusions && { onRelayIncluded: () => inclusions.note() }),
   });
   closers.push(() => services.close());

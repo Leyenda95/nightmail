@@ -251,7 +251,7 @@ Run them after `npm run demo` (or the manual setup below): some packages need th
 The first time, on Linux or WSL:
 
 ```bash
-npm ci                                   # dependencies of all packages
+npm ci --ignore-scripts                  # dependencies of all packages, without running their install scripts
 bash tools/vendor-base-styles.sh         # base stylesheet
 npm run compile -w contracts             # contracts with ZK keys
 npm run compile:sim -w contracts         # simulator version
@@ -280,7 +280,7 @@ bash tools/dev/down.sh                   # stops the payer and the server (add -
 Native Windows app by hand, only if you do not use `npm run demo:windows`. It expects a WSL copy at `~/nightmail` in the default WSL distribution, already set up as above.
 
 1. Set up mirrored networking, so that the WSL ports answer on Windows: add `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` and run `wsl --shutdown`. Install on Windows Node.js 24.12.0 or later, Rust (MSVC) 1.92 or later, Visual Studio Build Tools, WebView2 and [Strawberry Perl](https://strawberryperl.com).
-2. In the Windows copy, run `npm ci` and copy `vendor/base-styles` and `contracts/managed` into it from the WSL copy. In WSL, run `bash tools/dev/up.sh`.
+2. In the Windows copy, run `npm ci --ignore-scripts` and copy `vendor/base-styles` and `contracts/managed` into it from the WSL copy. In WSL, run `bash tools/dev/up.sh`.
 3. On Windows, with the app closed:
 
 ```powershell
@@ -302,7 +302,7 @@ cp .env.example .env
 
 - `.env` only holds secrets and is not versioned. Today there is just one: `BLOCKFROST_PROJECT_ID`, needed on preprod. The server reads it at startup and the desktop app embeds it when it is built (without it the app still builds, and preprod stays offline).
 - The remaining options (ports, domain, relayer and payer limits, plan issuer and app options) are read from the shell environment. `.env.example` lists them with their default values (the purchase and mint caps of the payer are in `infra/preprod/.env.example`).
-- The payer limits the DUST it spends on each kind of operation: `NIGHTMAIL_PAYER_{RELAY,PURCHASE,MINT,ISSUE}_DUST_PER_HOUR` per hour and `NIGHTMAIL_PAYER_{CALL,PURCHASE,MINT}_MAX_FEE` (in DUST) per transaction. A purchase or request that would cost more than its limit is not sent.
+- The payer limits the DUST it spends on each kind of operation: `NIGHTMAIL_PAYER_{RELAY,PURCHASE,MINT,ISSUE}_DUST_PER_HOUR` per hour, `NIGHTMAIL_PAYER_DUST_PER_DAY` in the last 24 hours for all of them together (kept on disk, so a restart does not reset it) and `NIGHTMAIL_PAYER_{CALL,PURCHASE,MINT}_MAX_FEE` (in DUST) per transaction. A purchase or request that would cost more than its limit is not sent.
 - The desktop app needs `NIGHTMAIL_ISSUER_RECEIPT_KEY`, the fingerprint of the key the server signs receipts with. The server prints it on startup and the `tools/dev` scripts pass it automatically.
 
 ### Local network and preprod

@@ -82,3 +82,68 @@ export class LostFees {
     };
   }
 }
+
+const DAY_MS = 24 * HOUR_MS;
+
+/** What `DailyCap` keeps (and the payer writes to disk): DUST spent per hour, keyed by the hour's start (Unix ms). */
+export type DailySpends = ReadonlyMap<number, bigint>;
+
+/**
+ * Spending cap over the last 24 hours, for every kind together, kept by the hour so that it can be written to disk
+ * and survive a restart (`onChange` is told after each spend; payer/spend-log.ts saves it). Only the hour of each
+ * spend is kept, never its exact time: it is the operator's own figure, and the chain has the transactions anyway.
+ * The window is counted in whole hours: a spend leaves it 24 to 25 hours later.
+ */
+export class DailyCap {
+  readonly cap: bigint;
+  private readonly hours = new Map<number, bigint>();
+  private readonly onChange: (spends: DailySpends) => void;
+
+  constructor(cap: bigint, saved: DailySpends = new Map(), onChange: (spends: DailySpends) => void = () => {}) {
+    if (cap < 0n) throw new RangeError('cap: expected a non-negative amount');
+    this.cap = cap;
+    this.onChange = onChange;
+    for (const [hour, amount] of saved) if (amount > 0n) this.hours.set(hour, amount);
+  }
+
+  private static hourOf(now: number): number {
+    return Math.floor(now / HOUR_MS) * HOUR_MS;
+  }
+
+  /** Drops the hours that ended a day ago or more (a spend counts for at least 24 hours). */
+  private prune(now: number): void {
+    for (const hour of this.hours.keys()) if (hour + DAY_MS + HOUR_MS <= now) this.hours.delete(hour);
+  }
+
+  spent(now: number): bigint {
+    this.prune(now);
+    let sum = 0n;
+    for (const amount of this.hours.values()) sum += amount;
+    return sum;
+  }
+
+  /** Whether `amount` more fits under the cap right now. Records nothing. */
+  allows(amount: bigint, now: number): boolean {
+    return this.spent(now) + amount <= this.cap;
+  }
+
+  /** Whether `amount` fits with an empty window. If not, waiting won't help: the cap must be raised. */
+  fits(amount: bigint): boolean {
+    return amount <= this.cap;
+  }
+
+  /** Records a spend in its hour and tells `onChange` (which may throw: the spend stays recorded in memory). */
+  record(amount: bigint, now: number): void {
+    this.prune(now);
+    const hour = DailyCap.hourOf(now);
+    this.hours.set(hour, (this.hours.get(hour) ?? 0n) + amount);
+    this.onChange(new Map(this.hours));
+  }
+
+  /** Milliseconds until the oldest hour leaves the window (0 if there is none). */
+  retryAfterMs(now: number): number {
+    this.prune(now);
+    const oldest = Math.min(...this.hours.keys());
+    return Number.isFinite(oldest) ? Math.max(1, oldest + DAY_MS + HOUR_MS - now) : 0;
+  }
+}

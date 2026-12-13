@@ -6,7 +6,7 @@ import path from 'node:path';
 import { envelopeLengthFor, MAX_PLAINTEXT_LENGTH, openMailbox } from '@nightmail/core-ts';
 import { sendMail, SmtpError } from '../../../tools/demo-mailer/src/smtp-client.ts';
 import { silentLogger } from '../src/log.ts';
-import { createSmtpServer, DEFAULT_INGRESS_LIMITS, localPartOf } from '../src/smtp/ingress.ts';
+import { createSmtpServer, DEFAULT_INGRESS_LIMITS, loadSmtpTls, localPartOf } from '../src/smtp/ingress.ts';
 import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, type TestAddress } from './mail-fixtures.ts';
 import { deliverRaw, DOMAIN, SmtpDialog, startIngress, type TestIngress, type TestIngressOptions } from './smtp-helpers.ts';
 
@@ -45,6 +45,7 @@ test('a mail for a registered mailbox and alias is stored sealed for each of the
   const [forJuan] = ingress.store.list(juan.addrKey, 0, 10).messages;
   const [forNube] = ingress.store.list(nube.addrKey, 0, 10).messages;
   assert.equal(forJuan!.size, 4096);
+  assert.equal(forJuan!.origin, 'smtp', 'the listing says it came in by SMTP');
   assert.notDeepEqual(ingress.store.get(juan.addrKey, forJuan!.id), ingress.store.get(nube.addrKey, forNube!.id), 'a different envelope for each one');
   assert.throws(() => openMailbox(nube.encSecretKey, ingress.store.get(juan.addrKey, forJuan!.id)!), 'each envelope opens only for its owner');
 });
@@ -211,7 +212,7 @@ test('a slot is released only once even if the message is rejected and then fini
   await stalled.dialog.drop();
 });
 
-test('box quota by envelope size: when full it answers 552 at RCPT, if this message does not fit, 552 at the end and nothing is stored for anyone', async () => {
+test('box quota by envelope size: a recipient without room is accepted like the others and its copy dropped', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
   const small = envelopeLengthFor(0);
@@ -219,14 +220,14 @@ test('box quota by envelope size: when full it answers 552 at RCPT, if this mess
   // A 9000-byte message needs the 16 KiB tier, which does not fit in a quota of two small envelopes.
   const tooBigForQuota = await deliverRaw(ingress.port, [at(juan), at(ana)], 'q'.repeat(9000));
   assert.deepEqual(tooBigForQuota.rcpt, ['250 2.1.5 Accepted', '250 2.1.5 Accepted']);
-  assert.equal(tooBigForQuota.final, '552 5.2.2 Mailbox full');
+  assert.match(tooBigForQuota.final, /^250 /, 'accepted: nobody can ask whether a box is full');
   assert.equal(ingress.store.usedBytes(juan.addrKey), 0);
   assert.equal(ingress.store.usedBytes(ana.addrKey), 0);
 
   for (let i = 0; i < 2; i++) assert.match((await deliverRaw(ingress.port, [at(juan)], 'hola')).final, /^250 /);
   assert.equal(ingress.store.usedBytes(juan.addrKey), 2 * small, 'counts the whole envelope, not the 6 bytes of the message');
   const full = await deliverRaw(ingress.port, [at(juan), at(ana)], 'hola');
-  assert.deepEqual(full.rcpt, ['552 5.2.2 Mailbox full', '250 2.1.5 Accepted'], 'the full one is rejected per recipient');
+  assert.deepEqual(full.rcpt, ['250 2.1.5 Accepted', '250 2.1.5 Accepted'], 'the full one is not told apart');
   assert.match(full.final, /^250 /);
   assert.equal(inbox(ingress, ana).length, 1);
   assert.equal(inbox(ingress, juan).length, 2);
@@ -322,7 +323,9 @@ test('the plaintext message and the addresses reach neither the disk nor the log
       }
     }
     const logs = ingress.logs.join('\n');
-    assert.deepEqual(ingress.logs, ['debug smtp: message stored in 1 mailbox(es)']);
+    assert.deepEqual(ingress.logs, [
+      'info smtp: no STARTTLS (no certificate): never publish this port to the internet', 'debug smtp: message stored in 1 mailbox(es)',
+    ]);
     for (const secret of [marker, 'remitente', 'juan', 'nadie']) assert.equal(logs.includes(secret), false, secret);
   } finally {
     await Promise.all(open.splice(0).map((i) => i.close()));
@@ -390,4 +393,52 @@ test('with an unhealthy sync, an unknown address gets 451 (retry), not the final
   healthy = true;
   assert.equal(await dialog.send(`RCPT TO:<recien.creada@${DOMAIN}>`), NO_SUCH);
   await dialog.quit();
+});
+
+test('an IP holding the most connections gets 421 on the next one until one closes', async () => {
+  const ingress = await ingressWith({ limits: { maxClientsPerIp: 2 } });
+  const first = await SmtpDialog.open(ingress.port);
+  const second = await SmtpDialog.open(ingress.port);
+  const { greeting } = await SmtpDialog.open(ingress.port);
+  assert.match(greeting, /^421 /);
+  await first.dialog.quit();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const again = await SmtpDialog.open(ingress.port);
+  assert.match(again.greeting, /^220 /);
+  await second.dialog.quit();
+  await again.dialog.quit();
+});
+
+test('VRFY, EXPN and AUTH are refused and STARTTLS is not offered without a certificate', async () => {
+  const ingress = await ingressWith({ addresses: [mailbox('juan.perez')] });
+  const { dialog, ehlo } = await SmtpDialog.open(ingress.port);
+  assert.doesNotMatch(ehlo, /STARTTLS|AUTH/);
+  assert.match(await dialog.send('VRFY juan.perez'), /^50[02] /);
+  assert.match(await dialog.send('EXPN juan.perez'), /^50[02] /);
+  assert.match(await dialog.send('STARTTLS'), /^50[02] /);
+  await dialog.quit();
+});
+
+test('a box over its hourly bytes gets the mail answered 250 and silently dropped', async () => {
+  const juan = mailbox('juan.perez');
+  const ingress = await ingressWith({ addresses: [juan], limits: { bytesPerBox: { limit: envelopeLengthFor(100) + 10, windowMs: 3_600_000 } } });
+  assert.match((await deliverRaw(ingress.port, [at(juan)], 'Subject: 1\r\n\r\nuno')).final, /^250 /);
+  assert.match((await deliverRaw(ingress.port, [at(juan)], 'Subject: 2\r\n\r\ndos')).final, /^250 /);
+  assert.equal(inbox(ingress, juan).length, 1);
+});
+
+test('the server-wide hourly bytes cap answers 451 and keeps nothing', async () => {
+  const juan = mailbox('juan.perez');
+  const ingress = await ingressWith({ addresses: [juan], limits: { bytesGlobal: { limit: 10, windowMs: 3_600_000 } } });
+  assert.match((await deliverRaw(ingress.port, [at(juan)], 'Subject: 1\r\n\r\nuno')).final, /^451 /);
+  assert.equal(inbox(ingress, juan).length, 0);
+});
+
+test('the SMTP certificate needs both files or neither', () => {
+  const read = (file: string) => Buffer.from(file);
+  assert.equal(loadSmtpTls({}, read), undefined);
+  assert.deepEqual(loadSmtpTls({ NIGHTMAIL_SMTP_TLS_CERT_FILE: 'c.pem', NIGHTMAIL_SMTP_TLS_KEY_FILE: 'k.pem' }, read),
+    { cert: Buffer.from('c.pem'), key: Buffer.from('k.pem') });
+  assert.throws(() => loadSmtpTls({ NIGHTMAIL_SMTP_TLS_CERT_FILE: 'c.pem' }, read));
+  assert.throws(() => loadSmtpTls({ NIGHTMAIL_SMTP_TLS_KEY_FILE: 'k.pem' }, read));
 });

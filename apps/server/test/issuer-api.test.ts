@@ -373,3 +373,39 @@ test('pow: a full pending queue gives the work back, so the same header works la
   s.issuer.pendingCount = real;
   assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(), { [PoW]: header })).status, 200);
 });
+
+// The demo words are public, so the paid plan can be switched off and the free plan asks fixed work.
+test('with the paid plan off, a paid sign-up gets 402 payment_unavailable before any work or card check', async (t) => {
+  const s = await start(t, { paidPlan: false, pow: powIssuer(2) });
+  const r = await call(s.port, 'POST', '/v1/bono/fiat', { id: ID, cardToken: CARD });
+  assert.deepEqual([r.status, r.body], [402, { error: 'payment_unavailable' }]);
+  assert.deepEqual(s.checks.card.seen, []);
+  assert.equal(s.calls.length, 0);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free())).status, 428, 'the free plan is still there');
+});
+
+test('the free plan always asks its own level, even when calm; the paid plan follows the load only', async (t) => {
+  const s = await start(t, { freePowLevel: 3, pow: powIssuer(0) });
+  const asked = await call(s.port, 'POST', '/v1/bono/free', free());
+  assert.equal(asked.status, 428);
+  assert.equal(asked.body.pow.effort, 3);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/free', free(), { [PoW]: powHeader(asked.body.pow) })).status, 200);
+  assert.equal((await call(s.port, 'POST', '/v1/bono/fiat', { id: 'bb'.repeat(32), cardToken: CARD })).status, 200, 'no work asked of the paid plan');
+});
+
+test('an asynchronous check (a real provider) holds a check slot; with none free the answer is 503 busy', async (t) => {
+  let release!: (ok: boolean) => void;
+  const pending = new Promise<boolean>((resolve) => { release = resolve; });
+  const checks = { captcha: () => pending, card: async () => { throw new Error('provider down, token tok_secret'); } };
+  const s = await start(t, { checks, limits: { checkSlots: 1 } });
+  const [a, b] = ids(2);
+  const first = call(s.port, 'POST', '/v1/bono/free', free(a));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const busy = await call(s.port, 'POST', '/v1/bono/free', free(b));
+  assert.deepEqual([busy.status, busy.body.error], [503, 'busy']);
+  release(true);
+  assert.equal((await first).status, 200);
+  const failed = await call(s.port, 'POST', '/v1/bono/fiat', { id: 'cc'.repeat(32), cardToken: CARD });
+  assert.deepEqual([failed.status, failed.body], [402, { error: 'payment_failed' }], 'a check that throws is a refusal');
+  assert.ok(!s.logs.join('\n').includes('tok_secret'), 'its error is not logged');
+});

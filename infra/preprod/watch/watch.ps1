@@ -127,9 +127,12 @@ function Get-LogFindings([string]$PayerLog, [string]$ServerLog) {
     LostFee        = & $count $PayerLog 'WARN lost fee:'
     EarlyWrong     = & $count $PayerLog 'ANSWERED AS INCLUDED BUT'
     HourlyCap      = & $count $PayerLog 'hourly DUST cap reached'
+    DailyCap       = & $count $PayerLog 'daily DUST cap reached'
+    DailyHalf      = & $count $PayerLog 'half of the daily DUST cap spent'
     Fallible       = & $count $ServerLog 'relayer: refused, not-relayable \(fallible-transcript\)'
     Busy           = & $count $ServerLog 'relayer: refused, busy'
     SnapshotFailed = & $count $ServerLog 'storage: snapshot to .* failed'
+    IndexerLies    = & $count $ServerLog 'registry: the indexer contradicts the index'
     GlobalCaps     = @($caps)
     PowRaised      = $pow
     Registry       = $registry
@@ -237,6 +240,9 @@ function Get-EventAlerts($Findings, $Health, $State, [string]$PayerStartedAt) {
   if ($n -gt 0) {
     $alerts += New-Alert 'early-wrong' "El pagador dio por hechos $n envíos que al final no se confirmaron. Guarde el registro con docker compose logs payer." -Repeat 'always'
   }
+  if ($Findings.IndexerLies -gt 0) {
+    $alerts += New-Alert 'indexer-lies' 'El indexador ha dado claves distintas para direcciones que ya tenía, o ha dejado de darlas. El servidor sigue usando las primeras. Guarde el registro con docker compose logs server y avise al equipo.' -Repeat 'always'
+  }
   if ($Findings.Fallible -gt 0) {
     $alerts += New-Alert 'fallible' "El servidor ha rechazado $($Findings.Fallible) operaciones de un tipo que no debería llegar (fallible-transcript). Anote la hora para revisarlo." -Repeat 'always'
   }
@@ -246,6 +252,11 @@ function Get-EventAlerts($Findings, $Health, $State, [string]$PayerStartedAt) {
   if ($parts.Count -gt 0) { $alerts += New-Alert 'queue' ($parts -join ' ') }
   if ($Findings.HourlyCap -gt 0) {
     $alerts += New-Alert 'hourly-cap' 'El pagador ha llegado a su límite de gasto por hora y deja de pagar un rato. Puede ser mucho uso o un abuso.'
+  }
+  if ($Findings.DailyCap -gt 0) {
+    $alerts += New-Alert 'daily-cap' 'El pagador ha llegado a su límite de gasto de 24 horas y no paga nada más hasta que baje. Puede ser mucho uso o un abuso.'
+  } elseif ($Findings.DailyHalf -gt 0) {
+    $alerts += New-Alert 'daily-half' 'El pagador ya ha gastado la mitad de su límite de 24 horas: el ritmo de gasto es alto. Puede ser mucho uso o un abuso.'
   }
   foreach ($name in @($Findings.GlobalCaps)) {
     $what = if ($GlobalCapNames.ContainsKey($name)) { $GlobalCapNames[$name] } else { $name }

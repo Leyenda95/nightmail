@@ -1,0 +1,71 @@
+# cargo-deny for the Rust crates of the server side: apps/server/stamp-verifier and
+# packages/pow-wasm. Checked in CI (job "Rust dependencies") and by hand with tools/dev/check-deps.sh:
+#   cargo deny --manifest-path <crate>/Cargo.toml --config deny.toml check
+# - advisories: no crate with a RustSec advisory or yanked, unless listed in `ignore` with its reason.
+# - licenses: only the permissive licenses the tree uses today; a new one has to be accepted here on purpose.
+# - sources: crates.io only, no git dependency.
+# The desktop app (apps/desktop/src-tauri) has its own tree; it is added when ready.
+
+[graph]
+# The crates are built for these targets (the server's Linux image, the desktop app's three systems, the browser).
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin",
+  "wasm32-unknown-unknown",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+# "No longer maintained" fails only for our own direct dependencies: Midnight's tree brings some (paste, bincode)
+# that only Midnight can replace.
+unmaintained = "workspace"
+# Each accepted advisory with why it does not reach us. Review when the Midnight crates are updated.
+ignore = [
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint through Midnight's curves (k256): its timing leaks matter for secret values, and the stamp verifier only checks public proofs, it holds no secret" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 through Midnight's curves: the faulty AVX-512 backend is only built by a nightly compiler; the image and CI build with a pinned stable one" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# One list for both crates: a license only one of them uses is not a warning.
+unused-allowed-license = "allow"
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-1-Clause",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+# Equi-X and HashX (Tor's proof of work, in packages/pow-wasm) are LGPL-3.0-only: used unmodified as libraries.
+exceptions = [
+  { allow = ["LGPL-3.0-only"], crate = "equix" },
+  { allow = ["LGPL-3.0-only"], crate = "hashx" },
+]
+
+[licenses.private]
+# Our own unpublished crates (publish = false).
+ignore = true
+
+[bans]
+# The Midnight tree carries several versions of some crates; that is not a security finding.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

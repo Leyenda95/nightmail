@@ -105,7 +105,7 @@ Write-Host "Carpeta del servidor: $Target"
 if (-not (Test-Path -LiteralPath (Join-Path $Target '.env'))) {
   Stop-Update "No existe $Target\.env. Este programa solo actualiza un servidor ya instalado (README.md, pasos 2 a 5)."
 }
-foreach ($f in 'images.tar', 'docker-compose.yml', 'Caddyfile') {
+foreach ($f in 'images.tar', 'docker-compose.yml', 'Caddyfile', 'prepare-volumes.sh') {
   if (-not (Test-Path -LiteralPath (Join-Path $Source $f))) { Stop-Update "Falta el archivo $f en el paquete $Source." }
 }
 $info = Invoke-DockerCapture @('info', '--format', '{{.ServerVersion}}') 60
@@ -150,7 +150,7 @@ if ($SameFolder) {
   Write-Host 'El paquete ya está en la carpeta del servidor. No hay nada que copiar.'
 } else {
   try {
-    foreach ($f in 'images.tar', 'docker-compose.yml', 'Caddyfile', 'README.md', 'COMMIT.txt', 'actualizar.ps1') {
+    foreach ($f in 'images.tar', 'docker-compose.yml', 'Caddyfile', 'prepare-volumes.sh', 'README.md', 'COMMIT.txt', 'actualizar.ps1') {
       $from = Join-Path $Source $f
       if (Test-Path -LiteralPath $from) {
         Write-Host "  $f"

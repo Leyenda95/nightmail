@@ -7,7 +7,14 @@
 // after each block; resume starts at the saved height (indexer offsets are inclusive).
 // Retries follow the network policy (retry.ts): growing waits up to one attempt every 5 min, and after 1 h without an
 // answer `run` gives up (GaveUpError) so the process can stop instead of retrying forever.
-import type { RegistryAt, ResolutionIndex } from '@nightmail/midnight';
+//
+// The registry state comes from the indexer as is, without a proof. The contract only ever adds addresses, so
+// every block's state must hold every address already indexed, unchanged. Each read checks that: an address missing or
+// with other keys means the indexer contradicts what it said before. The index keeps what it saw first (`addBlock`
+// ignores entries it already has) and the server logs REGISTRY_CONTRADICTION_ALARM, which the preprod watch reports.
+// This cannot catch a lie about an address the server sees for the first time; an indexer of our own (before mainnet)
+// and the app checking that its own mail is sealed to its key cover that.
+import type { RegistryAddress, RegistryAt, ResolutionIndex } from '@nightmail/midnight';
 import type { Logger } from '../log.ts';
 import { DEFAULT_RETRY_POLICY, durationText, GaveUpError, giveUpMessage, RetryClock, type RetryPolicy } from '../retry.ts';
 
@@ -32,6 +39,33 @@ export type SyncStore = {
  * break the ordering.
  */
 export const CIRCUITS_NOT_READ: ReadonlySet<string> = new Set(['issueBono', 'buyBono', 'setPrice']);
+
+/** Logged (warn) when the indexer's registry state contradicts the index: see the header. */
+export const REGISTRY_CONTRADICTION_ALARM = 'registry: the indexer contradicts the index';
+
+const sameEntry = (a: RegistryAddress, b: RegistryAddress) =>
+  a.encPk === b.encPk && a.authPk === b.authPk && a.kind === b.kind && a.nameCipher === b.nameCipher && a.slotNul === b.slotNul;
+
+/** How many indexed addresses `addresses` (a registry state) leaves out or gives other keys. */
+export function contradictions(index: ResolutionIndex, addresses: readonly RegistryAddress[]): { missing: number; changed: number } {
+  const given = new Map(addresses.map((a) => [a.addrKey, a]));
+  let missing = 0;
+  let changed = 0;
+  for (const known of index.exportState().addresses) {
+    const now = given.get(known.addrKey);
+    if (!now) missing++;
+    else if (!sameEntry(known, now)) changed++;
+  }
+  return { missing, changed };
+}
+
+/** Logs the alarm if `addresses` contradicts the index; returns whether it did. */
+export function checkAgainstIndex(index: ResolutionIndex, addresses: readonly RegistryAddress[], height: number, log: Logger): boolean {
+  const { missing, changed } = contradictions(index, addresses);
+  if (missing === 0 && changed === 0) return false;
+  log.warn(`${REGISTRY_CONTRADICTION_ALARM}: block ${height}, ${missing} address(es) missing and ${changed} with other keys; the index keeps what it saw first`);
+  return true;
+}
 
 const needsState = (notice: ActionNotice) => notice.entryPoint !== null && !CIRCUITS_NOT_READ.has(notice.entryPoint);
 
@@ -202,6 +236,7 @@ export class RegistrySync {
     const at = await fetchAt(notice.height);
     if (!at) throw new Error('registry sync: the indexer has no registry at that block');
     if (at.blockHash !== notice.hash) throw new Error('registry sync: the block changed between the action and its state');
+    checkAgainstIndex(index, at.snapshot.addresses, notice.height, log);
     const before = index.size;
     index.addBlock(notice.height, at.snapshot.addresses); // already-seen entries are ignored, leaving this block's
     const cursor = Math.max(this.cursor, notice.height);
@@ -240,6 +275,7 @@ export async function waitForHead(index: ResolutionIndex, fetchHead: () => Promi
   const wait = options.sleep ?? sleep;
   const head = await fetchHead();
   if (!head) throw new Error('There is no registry contract at the configured address');
+  checkAgainstIndex(index, head.snapshot.addresses, head.blockHeight, log);
   const missing = () => head.snapshot.addresses.filter((a) => !index.get(a.addrKey)).length;
   log.info(`registry sync: chain head is block ${head.blockHeight} with ${head.snapshot.addresses.length} address(es), ${missing()} to sync`);
   const pollsPerReport = Math.max(1, Math.round(reportEveryMs / pollMs));

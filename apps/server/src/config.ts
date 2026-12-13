@@ -10,6 +10,7 @@ import path from 'node:path';
 import { parseChoice } from './env.ts';
 import { loadPowLevels, type PowLevels } from './pow.ts';
 import { DEFAULT_STAMP_MODE, STAMP_MODES, type StampMode } from './stamp/stamps.ts';
+import { loadSmtpTls, type SmtpTls } from './smtp/ingress.ts';
 
 export const NETWORKS = ['undeployed', 'preprod'] as const;
 export type NetworkName = (typeof NETWORKS)[number];
@@ -98,6 +99,27 @@ export function loadConfig(
   };
 }
 
+/**
+ * Where the payer and the mail server meet, apart from the operator folder:
+ * - `sharedDir` (NIGHTMAIL_PAYER_SHARED_DIR): the payer's socket and a copy of contracts.json the payer writes there.
+ *   The mail server needs nothing else of the operator folder, so in preprod it never mounts the keys' volume.
+ * - `issuerDir` (NIGHTMAIL_ISSUER_DIR): the issuer's database, its snapshot and its receipt key, which only the mail
+ *   server uses.
+ * Both default to the operator folder (`dataDir`), as before: one folder, as on the developer's machine and in the
+ * local demo. A given path must be absolute.
+ */
+export type OperatorPaths = { sharedDir: string; issuerDir: string };
+
+export function loadOperatorPaths(config: Pick<ServerConfig, 'dataDir'>, env: Record<string, string | undefined> = process.env): OperatorPaths {
+  const dir = (name: string) => {
+    const value = env[name];
+    if (value === undefined || value === '') return config.dataDir;
+    if (!path.isAbsolute(value)) throw new Error(`${name} must be an absolute path`);
+    return path.normalize(value);
+  };
+  return { sharedDir: dir('NIGHTMAIL_PAYER_SHARED_DIR'), issuerDir: dir('NIGHTMAIL_ISSUER_DIR') };
+}
+
 /** Genesis seed of the local devnet (node dev preset): public, and already holds NIGHT and DUST. */
 export const DEVNET_GENESIS_SEED = '0'.repeat(63) + '1';
 
@@ -117,7 +139,7 @@ export function redactUrl(url: string): string {
 // --- Mail server (SMTP ingress, Mailbox API and RegistrySync): src/bin/mail-server.ts ---
 
 export type MailServerConfig = {
-  /** NightMailRegistry contract address (hex), from `<dataDir>/contracts.json`. */
+  /** NightMailRegistry contract address (hex), from `contracts.json` in the shared folder (loadOperatorPaths). */
   registryAddress: string;
   /** Mail domain, lowercase. */
   mailDomain: string;
@@ -142,6 +164,8 @@ export type MailServerConfig = {
   powLevels: PowLevels;
   /** Send stamps on deliveries (stamp/stamps.ts). */
   stamp: StampConfig;
+  /** STARTTLS for SMTP (NIGHTMAIL_SMTP_TLS_CERT_FILE, NIGHTMAIL_SMTP_TLS_KEY_FILE); absent: not offered. */
+  smtpTls?: SmtpTls;
 };
 
 export type StampConfig = {
@@ -175,6 +199,8 @@ function portFrom(value: string | undefined, fallback: number, name: string): nu
   if (port < 1 || port > 65535) throw new Error(`${name} must be a port number (1-65535)`);
   return port;
 }
+
+const given = (tls: SmtpTls | undefined) => (tls ? { smtpTls: tls } : {});
 
 /** Docker creates this file in every container. */
 export const inDockerContainer = (): boolean => existsSync('/.dockerenv');
@@ -261,7 +287,8 @@ export function loadMailServerConfig(
   env: Record<string, string | undefined> = process.env,
   inContainer: () => boolean = inDockerContainer,
 ): MailServerConfig {
-  const registryAddress = readRegistryAddress(config);
+  // contracts.json: the copy the payer keeps in the shared folder (the operator folder itself when there is none).
+  const registryAddress = readRegistryAddress({ network: config.network, dataDir: loadOperatorPaths(config, env).sharedDir });
   const mailDomain = (env['NIGHTMAIL_MAIL_DOMAIN'] ?? DEFAULT_MAIL_DOMAIN).toLowerCase();
   if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(mailDomain)) throw new Error('NIGHTMAIL_MAIL_DOMAIN is not a domain name');
   const apiPort = portFrom(env['NIGHTMAIL_API_PORT'], DEFAULT_API_PORT, 'NIGHTMAIL_API_PORT');
@@ -279,5 +306,6 @@ export function loadMailServerConfig(
     debug: env['NIGHTMAIL_DEBUG'] === '1',
     powLevels: loadPowLevels(env),
     stamp: loadStampConfig(env),
+    ...given(loadSmtpTls(env)),
   };
 }

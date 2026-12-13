@@ -29,8 +29,11 @@
 	{$ACME_EMAIL_OPTION}
 	# No admin API: nothing here uses it (configuration changes recreate the container, README).
 	admin off
-	# Only HTTPS is published (port 443); the HTTP redirect listener is not needed.
+	# Only HTTPS is published (port 443 of this machine, docker-compose.yml); the HTTP redirect listener is not needed.
 	auto_https disable_redirects
+	# Inside the container HTTPS listens on 8443, so caddy runs as a plain user without the capability to bind ports
+	# under 1024; compose publishes it as 443. The names keep port 443 for the clients.
+	https_port 8443
 	# HTTP/1.1 only, over TCP: HTTP/2 would keep one connection for several requests (see above), and HTTP/3 would
 	# need UDP 443, which is not published.
 	servers {

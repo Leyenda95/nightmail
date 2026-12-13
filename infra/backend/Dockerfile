@@ -96,10 +96,15 @@ COPY infra/backend/deploy.sh infra/backend/healthcheck.mjs infra/backend/receipt
 # Check run before the payer of the preprod server starts (infra/preprod/docker-compose.yml).
 COPY infra/preprod/precheck.mjs infra/preprod/
 # Mount points of the data volumes. A new volume takes this owner and mode (0700): the operator
-# folder holds private keys, and the server refuses to use it if others can read it.
-RUN mkdir -p .data/operator .data/server \
- && chown node:node .data .data/operator .data/server \
- && chmod 700 .data .data/operator .data/server
+# folder holds private keys, and the server refuses to use it if others can read it. .data itself
+# can be crossed by other users (0711, nothing listed): on preprod the mail server runs as its own user
+# and reaches only its own volume. /run/nightmail-payer is the mount point of the
+# payer's shared folder there.
+RUN mkdir -p .data/operator .data/server /run/nightmail-payer \
+ && chown node:node .data .data/operator .data/server /run/nightmail-payer \
+ && chmod 711 .data \
+ && chmod 700 .data/operator .data/server \
+ && chmod 750 /run/nightmail-payer
 USER node
 ENV NODE_ENV=production
 ENV NIGHTMAIL_STAMP_VERIFIER=/usr/local/bin/stamp-verifier

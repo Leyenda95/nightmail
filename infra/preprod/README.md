@@ -52,7 +52,7 @@ docker image inspect midnightntwrk/proof-server:9.0.2 --format '{{join .RepoDige
 mkdir -p /mnt/d/nightmail-preprod
 docker save -o /mnt/d/nightmail-preprod/images.tar nightmail-backend:preprod nightmail-caddy:preprod nightmail-tor:preprod midnightntwrk/proof-server:9.0.2
 git rev-parse --short HEAD > /mnt/d/nightmail-preprod/COMMIT.txt   # the code inside the images
-cp infra/preprod/docker-compose.yml infra/preprod/Caddyfile infra/preprod/.env.example infra/preprod/README.md infra/preprod/actualizar.ps1 /mnt/d/nightmail-preprod/
+cp infra/preprod/docker-compose.yml infra/preprod/Caddyfile infra/preprod/prepare-volumes.sh infra/preprod/.env.example infra/preprod/README.md infra/preprod/actualizar.ps1 /mnt/d/nightmail-preprod/
 mkdir -p /mnt/d/nightmail-preprod/watch
 cp infra/preprod/watch/*.ps1 infra/preprod/watch/*.cjs /mnt/d/nightmail-preprod/watch/   # alerts and backups, see "Watch and backups"
 ```
@@ -251,7 +251,33 @@ docker exec nightmail-preprod-tor onion             # the .onion addresses, and 
 
 At every start and then every 24 h the server writes consistent copies of its databases: mailboxes and address index
 to `/app/.data/server/preprod/snapshots/<registry-address>.sqlite`, issuer requests to
-`/app/.data/operator/preprod/snapshots/issuer.sqlite`. Those copies, not the live `.sqlite` files, are what the daily backup takes.
+`/app/.data/server/preprod/issuer/snapshots/issuer.sqlite`. Those copies, not the live `.sqlite` files, are what the daily backup takes.
+
+### The server never sees the operator keys
+
+Only `precheck` and `payer` mount the operator volume (wallet seed, contract keys, wallet state). The mail server runs
+as another user (1001) and gets from the payer only its socket and a copy of `contracts.json`, through the
+`nightmail-preprod-payer-shared` volume (read-only for it). The issuer's files (`issuer.sqlite`, its snapshot and
+`issuer-receipt-key`) live in the server volume, under `preprod/issuer/`.
+
+Before every start, the one-shot `prepare` service (`prepare-volumes.sh`, as root, without network) gives each volume
+its owner and, the first time, moves the issuer's files from the operator volume to the server volume. Do that first
+start with everything stopped (`actualizar.ps1` stops it all first). If a file is in both places, `prepare` stops
+and moves nothing (`docker compose logs prepare` says which): that happens only if an older image ran again after
+the move. Keep the newer file by hand and delete the other.
+
+The images must be rebuilt for this (`.data` must be crossable by the server's user, Dockerfile).
+
+### Hardened containers
+
+Every container runs with a read-only root filesystem (it writes only to its volumes and to a `/tmp` in memory),
+without Linux capabilities, unable to gain privileges, and with caps on memory and processes (memory caps in `.env`,
+`*_MEM_LIMIT`). caddy no longer runs as root: it listens on 8443 inside its container, published as 443 (`prepare`
+gives its volume to its user). Two networks: `front` (caddy, tor, the mail server) and `back` (payer, precheck,
+proof server), so neither caddy nor the server can reach the proof server, which receives the payer's witnesses.
+
+The proof server is Midnight's image: it is not read-only (its writes outside its volume are not known), the rest
+applies. tor keeps its SOCKS port on the loopback it shares with caddy, which only `onion check` uses.
 
 Nothing starts by itself: not after a crash, not after a restart of the PC or of Docker Desktop. If a container
 stops, it stays stopped (`docker compose ps -a` shows it as exited, `docker compose logs <name>` says why). After a
@@ -299,7 +325,9 @@ Two scheduled tasks of Windows, for your user, in the folder `C:\nightmail-prepr
   Every alert is also written to `C:\nightmail-preprod\watch\alerts.log`.
 - **NightMail copia** (`backup.ps1`): every day at 04:00 (or as soon as the PC is on, if it was off) it copies the
   mailboxes and the address index, the issuer's database and the small payer and contract files into the backup
-  folder, one folder per day, and keeps the newest 14. It copies the daily snapshots the server writes itself (at
+  folder, one folder per day, and keeps the newest 3. The databases and the payer's journal are encrypted to the
+  backup key (W2), whose secret part is never on this PC: a mail deleted from a mailbox is gone
+  from every copy within 4 days. It copies the daily snapshots the server writes itself (at
   every start and every 24 h), so the server is never stopped for it. It never copies the wallet seed, the operator
   keys, the onion keys or the wallet state (those are backed up elsewhere, step 4 and step 5). Of the onion services it
   keeps only the three addresses and a fingerprint (SHA-256) of each key: once tor runs, the day is an ERROR (and the
@@ -338,6 +366,18 @@ the watch's check after you sign in shows "El ordenador se ha reiniciado..." and
 
 ### W2. Install the watch and the daily backup (normal PowerShell, not administrator)
 
+First the backup key, **on the Main PC, never on this one**. In WSL, from the repository:
+
+```bash
+node infra/preprod/watch/backup-key.cjs new ~/nightmail-backup-key.txt
+```
+
+It prints the public key, `age1...` (not secret: note it for the install command below). The file
+`nightmail-backup-key.txt` is the secret key: copy it to the USB key backup next to the operator keys, check the copy
+(`node infra/preprod/watch/backup-key.cjs public <copy>` prints the same `age1...`) and keep it off the Server PC.
+Without it the backups cannot be opened; with it and a backup, anybody can. The standard `age-keygen` makes the same
+kind of key.
+
 The scripts came in the `watch` folder of step 1. Choose the backup folder: a second disk is better than `C:` (if the
 Windows disk breaks, the copies survive). The example uses `D:\nightmail-backups`; change the letter to your second
 disk (`Get-PSDrive -PSProvider FileSystem` lists them).
@@ -346,11 +386,14 @@ disk (`Get-PSDrive -PSProvider FileSystem` lists them).
 cd C:\nightmail-preprod\watch
 Unblock-File C:\nightmail-preprod\watch\*
 Get-ChildItem C:\nightmail-preprod\watch
-powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\install-tasks.ps1 -BackupFolder D:\nightmail-backups
+powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\install-tasks.ps1 -BackupFolder D:\nightmail-backups -BackupRecipient age1...
 ```
 
-- `Get-ChildItem` must list exactly `backup-copy.cjs`, `backup.ps1`, `common.ps1`, `install-tasks.ps1`,
-  `payer-health.cjs` and `watch.ps1`. Windows hides file extensions in the file explorer, so check the names here, not
+- Put the `age1...` printed above after `-BackupRecipient`. Already installed without it (an older version): run the
+  same command again with it; the tasks and the folder stay as they were. Without a key every backup is an ERROR and
+  writes nothing.
+- `Get-ChildItem` must list exactly `aceptar-llaves-onion.ps1`, `age.cjs`, `backup-copy.cjs`, `backup-key.cjs`,
+  `backup.ps1`, `common.ps1`, `install-tasks.ps1`, `payer-health.cjs` and `watch.ps1`. Windows hides file extensions in the file explorer, so check the names here, not
   there.
 - The last command creates the backup folder (only your user can read it), registers both tasks and shows a test
   notification ("La vigilancia y la copia diaria están instaladas..."). Running it again (for example with another
@@ -423,11 +466,10 @@ arrived intact. With the USB drive as `E:` (change the letter):
 $Last = Get-ChildItem D:\nightmail-backups -Directory | Sort-Object Name | Select-Object -Last 1
 New-Item -ItemType Directory -Force E:\nightmail-backups | Out-Null
 Copy-Item $Last.FullName "E:\nightmail-backups\$($Last.Name)" -Recurse
-Get-FileHash "$($Last.FullName)\server\*.sqlite", "E:\nightmail-backups\$($Last.Name)\server\*.sqlite" | Format-Table Hash, Path
+Get-FileHash "$($Last.FullName)\server\*.sqlite.age", "E:\nightmail-backups\$($Last.Name)\server\*.sqlite.age" | Format-Table Hash, Path
 ```
 
-The hashes of the two lines must be equal. The copies hold the (encrypted) mailboxes: keep them as private as the
-keys.
+The hashes of the two lines must be equal. The copies are encrypted to the backup key; still keep them private.
 
 ### W6. Once only: the issuer's receipt key to the offline key backup
 
@@ -436,7 +478,7 @@ does not copy it, and it exists nowhere else. If it were lost, the app would nee
 hand, to the same offline place as the other operator keys (the USB key backup), right after the first start:
 
 ```powershell
-docker run --rm --network none --user root -v nightmail-preprod-operator:/v:ro -v "C:\nightmail-secrets:/dst" --entrypoint sh nightmail-backend:preprod -c 'test ! -e /dst/issuer-receipt-key && cp /v/preprod/issuer-receipt-key /dst/ && sha256sum /v/preprod/issuer-receipt-key'
+docker run --rm --network none --user root -v nightmail-preprod-server:/v:ro -v "C:\nightmail-secrets:/dst" --entrypoint sh nightmail-backend:preprod -c 'test ! -e /dst/issuer-receipt-key && cp /v/preprod/issuer/issuer-receipt-key /dst/ && sha256sum /v/preprod/issuer/issuer-receipt-key'
 icacls "C:\nightmail-secrets\issuer-receipt-key" /reset
 Copy-Item C:\nightmail-secrets\issuer-receipt-key E:\
 Get-FileHash C:\nightmail-secrets\issuer-receipt-key, E:\issuer-receipt-key | Format-Table Hash, Path
@@ -452,26 +494,38 @@ Nothing else needs to be done again.
 Only if the server's database is lost or damaged. Mail that arrived after the copy is lost (at most about a day); the
 address index catches up with preprod by itself. The current database is set aside in the volume, never deleted.
 
+The copy is encrypted: open it first where the backup key is (the Main PC, with the USB key backup). Bring the day's
+folder there (for example to `D:\restaurar\2026-12-10`) and, in WSL from the repository:
+
+```bash
+node infra/preprod/watch/backup-key.cjs open /mnt/e/nightmail-backup-key.txt /mnt/d/restaurar/2026-12-10 /mnt/d/restaurar/2026-12-10-abierta
+```
+
+It checks the day's SHA256SUMS first and refuses a damaged copy (choose another day). The `-abierta` folder holds the
+opened files and their own SHA256SUMS: carry it to the Server PC (for example to `D:\nightmail-backups\2026-12-10-abierta`)
+and delete it from both PCs once restored. Then, on the Server PC:
+
 ```powershell
 cd C:\nightmail-preprod
 New-Item -ItemType File C:\nightmail-preprod\watch\PAUSA
 docker compose stop server
-$B = 'D:\nightmail-backups\2026-12-10'
+$B = 'D:\nightmail-backups\2026-12-10-abierta'
 docker run --rm --network none -v "${B}:/b:ro" --entrypoint sh nightmail-backend:preprod -c 'cd /b && sha256sum -c SHA256SUMS'
 ```
 
-`$B` is the day to restore. Every line of the last command must end with `OK`; if not, choose another day. Then:
+`$B` is the opened day to restore. Every line of the last command must end with `OK`; if not, open it again. Then:
 
 ```powershell
-docker run --rm --network none --user root -v nightmail-preprod-server:/v -v "${B}:/b:ro" --entrypoint sh nightmail-backend:preprod -c 'set -e; cd /v/preprod; A=aside-$(date +%Y%m%d-%H%M%S); mkdir $A; for f in *.sqlite *.sqlite-wal *.sqlite-shm; do if [ -e $f ]; then mv $f $A/; fi; done; cp /b/server/*.sqlite .; chown -R node:node /v; chmod 700 /v/preprod; chmod 600 /v/preprod/*.sqlite; ls -la /v/preprod'
+docker run --rm --network none --user root -v nightmail-preprod-server:/v -v "${B}:/b:ro" --entrypoint sh nightmail-backend:preprod -c 'set -e; cd /v/preprod; A=aside-$(date +%Y%m%d-%H%M%S); mkdir $A; for f in *.sqlite *.sqlite-wal *.sqlite-shm; do if [ -e $f ]; then mv $f $A/; fi; done; cp /b/server/*.sqlite .; chown -R 1001:1001 /v; chmod 700 /v/preprod; chmod 600 /v/preprod/*.sqlite; ls -la /v/preprod'
 docker compose up -d server
 docker compose logs --tail 50 server
 Remove-Item C:\nightmail-preprod\watch\PAUSA
 ```
 
 The old files stay in the volume in a folder `aside-<date and time>`. The server is started again by hand, as every
-day (the payer keeps running). The issuer and payer files of the backup (`operator\`) are restored only if the whole
-operator volume is lost, together with the keys from the offline backup (step 4), and never while the payer runs.
+day (the payer keeps running). The issuer and payer files of the backup (`operator\`) are restored only if they are
+lost: the issuer's database goes to `preprod/issuer/` of the server volume (with the server stopped), the payer's files
+to the operator volume together with the keys from the offline backup (step 4), and never while the payer runs.
 
 A restore drill on a throwaway volume, once after the setup, is a good idea (nothing running is touched). Create the
 volume, run the second command with `nightmail-restore-test` in place of `nightmail-preprod-server` (skip the
@@ -531,8 +585,8 @@ server log gets a line `limits: global cap reached, <name>` and the watch shows 
 | Issuer: plans | 100 an hour; of them at most 30 free and 30 paid | `NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR`, `NIGHTMAIL_ISSUER_FREE_PER_HOUR`, `NIGHTMAIL_ISSUER_PAID_PER_HOUR` |
 | Issuer: requests (real routes) | 3,000 a minute | none |
 | Relayer: operations accepted | 300 an hour | `NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR` |
-| Relayer: attempts (valid or not) | 600 an hour | `NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR` |
-| Relayer: refused by the network | 100 an hour, then "busy" for everyone | `NIGHTMAIL_RELAYER_REJECTED_PER_HOUR` |
+| Relayer: attempts (valid or not) | 600 an hour, then each operation must bring the most proof of work (level 4) | `NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR` |
+| Relayer: refused by the network | 100 an hour, then each operation must bring the most proof of work (level 4) | `NIGHTMAIL_RELAYER_REJECTED_PER_HOUR` |
 | Relayer: test-token requests | 20 an hour | `NIGHTMAIL_RELAYER_MINTS_PER_HOUR` |
 | Relayer: requests (real routes) | 3,000 a minute | none |
 | Mail: signed requests (mailbox downloads) | 6,000 a minute | none |

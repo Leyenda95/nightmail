@@ -6,15 +6,26 @@
 // Abuse: every limit is a cap shared by every client (the server never reads client addresses: through the onion
 // service every client is tor itself), and reaching one raises the operator's alarm (limits.ts). Attempts are
 // counted before deserializing, the expensive step. Node rejections cost the sender nothing, so each one refunds
-// the accepted quota but counts in a cap of its own, past which the relayer is busy for the rest of the hour.
-// Test-token mints (the faucet) have their own cap inside the accepted one, so the faucet cannot use the whole hour
-// of plain relays (the payer also caps their DUST per hour). Validating proofs here is required before opening the
-// service to the public. Proof of work (pow.ts) comes only under heavy use: the `relay` gate is checked before the
-// attempt is counted and watches the attempts, accepted and rejected caps; the `relay-mint` gate, after
-// deserializing (only then is a mint known), watches the mint cap, so abusing the faucet does not make creating
-// addresses or buying harder. A request that needs work gets `pow-required` with a challenge (HTTP 428).
+// the accepted quota but counts in a cap of its own (`rejected`) and raises the proof of work, like a cap refusing a
+// request that did its work.
+// The two caps that junk can fill, attempts and rejections, never close the service (100
+// transactions the node rejects used to leave the relayer busy for everyone for the rest of the hour): while either
+// is full, every new submission must bring the proof of work at the operator's maximum level, and one that does goes
+// on without counting in the attempts. So each junk transaction costs its sender the dearest work there is, while an
+// honest app still gets through by doing it. Only with the proof of work switched off (maximum level 0) does a full
+// cap refuse, as before. The accepted cap, which bounds the operator's DUST, always refuses.
+// Proofs are still checked by the node, not here: verifying them would need the Rust ledger with the registry's and
+// the token's verifier keys (as apps/server/stamp-verifier does for send stamps); that is left for later. Test-token mints (the faucet) have their own cap inside the accepted one, so the faucet cannot use the
+// whole hour of plain relays (the payer also caps their DUST per hour). Proof of work (pow.ts) otherwise comes only
+// under heavy use: the `relay` gate is checked before the attempt is counted and watches the attempts, accepted and
+// rejected caps; the `relay-mint` gate, after deserializing (only then is a mint known), watches the mint cap, so
+// abusing the faucet does not make creating addresses or buying harder. A request that needs work gets `pow-required`
+// with a challenge (HTTP 428).
 //
-// Privacy: IPs, tickets and included transaction hashes are never logged.
+// Privacy: IPs and tickets are never logged, nor are the hashes of included transactions (only those of transactions
+// with an unknown or failed outcome, which the operator must follow up). The payer, a separate process, logs one line
+// per relayed transaction without its hash (kind, outcome, fee and time to block; payer.ts); with the log's timestamp
+// that line can be matched to the transaction on chain, which is public anyway, so it tells nothing about the client.
 import { createHash, randomBytes } from 'node:crypto';
 import { GlobalCap } from '../limits.ts';
 import { errorKind, type Logger, silentLogger } from '../log.ts';
@@ -27,7 +38,7 @@ export type RelayerLimits = {
   globalPerHour: number;
   /** Submissions that reach deserialization per hour in total, valid or not. */
   attemptsPerHour: number;
-  /** Rejections (node, or payer 422 but fee-over-cap) per hour in total; on reaching it, `busy` for everyone for the rest of the hour. */
+  /** Rejections (node, or payer 422 but fee-over-cap) per hour in total; while full, every submission must bring the most work. */
   rejectedPerHour: number;
   /** Accepted test-token mints per hour in total (also counted in `globalPerHour`, and refunded like it). */
   mintsPerHour: number;
@@ -213,7 +224,10 @@ export class Relayer {
     this.rejected = perHour('relayer-rejected', limits.rejectedPerHour);
     this.mints = perHour('relayer-mints', limits.mintsPerHour);
     this.pow = deps.pow ?? new PowService('relayer', POW_OFF, this.log);
-    this.relayGate = this.pow.gate('relay', [this.attempts, this.global, this.rejected]);
+    // While junk fills the attempts or the rejections, the most work instead of a closed door (see the top of the file).
+    this.relayGate = this.pow.gate('relay', [this.attempts, this.global, this.rejected], {
+      floor: (now) => (this.junkFull(now) ? this.pow.levels.maxLevel : 0),
+    });
     this.mintGate = this.pow.gate('relay-mint', [this.mints]);
   }
 
@@ -268,15 +282,35 @@ export class Relayer {
     return ticket !== undefined && this.tickets.has(ticket) ? ticket : undefined;
   }
 
-  /** The service accepts nothing right now (closing, queue full, or hourly rejection cap); checked before deserializing. */
-  private unavailable(time: number): Refused | undefined {
-    if (this.closing || this.queue.length >= this.maxInFlight * 4) return BUSY;
-    return this.rejected.allows(time) ? undefined : { error: 'busy', retryAfterS: seconds(this.rejected.resetIn(time)) };
+  /** Whether a cap that junk can fill (attempts, rejections) is full: then the `relay` gate asks the most work. */
+  private junkFull(time: number): boolean {
+    return !this.attempts.allows(time) || !this.rejected.allows(time);
   }
 
-  /** Too many attempts this hour, from everyone (the attempt is counted if it passes). */
-  private overAttempts(time: number): Refused | undefined {
-    return this.attempts.hit(time) ? undefined : rateLimited(seconds(this.attempts.resetIn(time)));
+  /**
+   * The service accepts nothing right now (closing or queue full); checked before deserializing. With the proof of
+   * work off, also while the rejections are full (nothing else would stop junk then).
+   */
+  private unavailable(time: number): Refused | undefined {
+    if (this.closing || this.queue.length >= this.maxInFlight * 4) return BUSY;
+    if (this.pow.levels.maxLevel > 0 || this.rejected.allows(time)) return undefined;
+    return { error: 'busy', retryAfterS: seconds(this.rejected.resetIn(time)) };
+  }
+
+  /**
+   * Too many attempts this hour, from everyone (the attempt is counted if it passes). A submission that did the most
+   * work there is goes on uncounted when they are full: the work is what holds junk back then.
+   */
+  private overAttempts(time: number, proof: PowProof | null): Refused | undefined {
+    if (this.attempts.hit(time)) return undefined;
+    if (this.paidMost(proof)) return undefined;
+    return rateLimited(seconds(this.attempts.resetIn(time)));
+  }
+
+  /** The proof was spent on this request and pays for the operator's maximum level (which is above 0). */
+  private paidMost(proof: PowProof | null): boolean {
+    const most = this.pow.efforts[this.pow.levels.maxLevel]!;
+    return proof?.spent === true && most > 0 && proof.effort >= most;
   }
 
   /**
@@ -309,7 +343,7 @@ export class Relayer {
     const proof = this.pow.check(powHeader, time);
     const work = this.work(this.relayGate, proof, time);
     if (work) return work;
-    const over = this.overAttempts(time);
+    const over = this.overAttempts(time, proof);
     if (over) return this.paidRefused(over, proof, time);
     const inspected = this.inspect(bytes, time);
     if ('error' in inspected) return inspected;
@@ -423,6 +457,8 @@ export class Relayer {
     this.global.refund(job.acceptedAt);
     if (charge === 'fault') {
       this.rejected.hit(time);
+      // A rejection is a refused request too: the work asked of everyone may go up (at most every few minutes).
+      this.relayGate.paidRefused(time);
       return;
     }
     if (job.mint) this.mints.refund(job.acceptedAt);

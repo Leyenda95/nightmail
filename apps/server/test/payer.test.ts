@@ -27,6 +27,7 @@ type Step = string | (() => Promise<string> | string);
 /** Fake wallet and chain. `script`: the outcome of each submission, in order (SucceedEntirely by default). */
 function world(t: TestContext, o: {
   limits?: Partial<PayerLimits>; registry?: boolean; dir?: string; script?: Step[]; jobDeadlineMs?: number;
+  dailySpends?: Map<number, bigint>;
 } = {}) {
   const dir = o.dir ?? tempDir(t);
   const w = {
@@ -62,6 +63,8 @@ function world(t: TestContext, o: {
     journalAtSend: undefined as unknown,
     journal: undefined as unknown as IssueJournal,
     payer: undefined as unknown as Payer,
+    /** What the payer last asked to save of the daily spending (spend-log.ts). */
+    savedDaily: undefined as Map<number, bigint> | undefined,
   };
   const ports: PayerPorts = {
     status: () => w.wallet,
@@ -124,6 +127,8 @@ function world(t: TestContext, o: {
     log: { info: (m) => { w.infos.push(m); }, warn: (m) => { w.warnings.push(m); } },
     ...(o.jobDeadlineMs !== undefined && { jobDeadlineMs: o.jobDeadlineMs }),
     onStuck: () => { w.stuck += 1; },
+    ...(o.dailySpends && { dailySpends: o.dailySpends }),
+    saveDailySpends: (spends) => { w.savedDaily = new Map(spends); },
   });
   return w;
 }
@@ -569,19 +574,19 @@ test('purchase and mint: without a configured hourly cap nothing of that kind is
   assert.equal(w.sends.length, 0);
 });
 
-test('purchase and mint: per-transaction fee caps, 2 and 1 DUST by default, on the estimate (nothing balanced)', async (t) => {
+test('purchase and mint: per-transaction fee caps, 1.5 and 0.6 DUST by default, on the estimate (nothing balanced)', async (t) => {
   const w = world(t, { limits: { purchaseDustPerHour: 100n * D, mintDustPerHour: 100n * D } });
   w.fee = 5n;
   w.screened = PURCHASE;
-  w.estimate = 2n * D;
+  w.estimate = 3n * D / 2n;
   assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'exactly the cap');
-  w.estimate = 2n * D + 1n;
+  w.estimate = 3n * D / 2n + 1n;
   assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' });
   w.screened = MINT;
-  w.estimate = 1n * D + 1n;
+  w.estimate = 6n * D / 10n + 1n;
   assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' });
   assert.equal(w.sends.length, 1);
-  assert.match(w.warnings.join('\n'), /mint: the estimated fee \(1\.000000000000001 DUST\) is over the per-transaction cap \(1 DUST\)/);
+  assert.match(w.warnings.join('\n'), /mint: the estimated fee \(0\.600000000000001 DUST\) is over the per-transaction cap \(0\.6 DUST\)/);
 });
 
 test('purchase: a real fee over the per-transaction cap once balanced → fee-over-cap, not sent (its DUST is released)', async (t) => {
@@ -595,13 +600,13 @@ test('purchase: a real fee over the per-transaction cap once balanced → fee-ov
   assert.match(w.warnings.join('\n'), /purchase: the fee \(0\.000000000000051 DUST\) is over the per-transaction cap/);
 });
 
-test('plain calls: default per-transaction cap of 2 DUST (the fee follows gas the client declares), configurable', async (t) => {
-  assert.equal(DEFAULT_MAX_FEE.call, 2n * D);
+test('plain calls: default per-transaction cap of 1 DUST (the fee follows gas the client declares), configurable', async (t) => {
+  assert.equal(DEFAULT_MAX_FEE.call, 1n * D);
   const plain = world(t, { limits: { relayDustPerHour: 100n * D } });
-  plain.fee = 2n * D;
-  plain.estimate = 2n * D;
+  plain.fee = 1n * D;
+  plain.estimate = 1n * D;
   assert.equal(((await plain.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'exactly the cap is paid');
-  plain.estimate = 2n * D + 1n;
+  plain.estimate = 1n * D + 1n;
   assert.deepEqual(await plain.payer.relay(TX), { error: 'fee-over-cap' }, 'an inflated gas budget is not paid');
   assert.equal(plain.sends.length, 1);
   const raised = world(t, { limits: { relayDustPerHour: 100n * D, maxFeePerTx: { call: 3n * D } } });
@@ -691,4 +696,42 @@ test('health: ready only with a synced wallet and spendable DUST, exposes coins,
   assert.equal(w.payer.health().ready, false);
   w.wallet = { synced: true, dustCoins: 0, dustBalance: 1n };
   assert.equal(w.payer.health().ready, false);
+});
+
+// --- daily cap --------------------------------------------------------------------------------
+
+test('daily cap: every kind counts by its real fee, past it dust-cap with the wait, and half of it is warned once', async (t) => {
+  const w = world(t, { limits: { dustPerDay: 200n } });
+  w.estimate = 60n;
+  w.fee = 55n;
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely');
+  assert.equal(w.payer.health().dustSpentLastDay, 55n);
+  assert.equal(w.payer.health().dustCapPerDay, 200n);
+  assert.deepEqual([...w.savedDaily!], [[Math.floor(w.clock / 3_600_000) * 3_600_000, 55n]], 'saved by the hour, not the exact time');
+  w.screened = PURCHASE;
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'a purchase counts in the same day');
+  assert.match(w.warnings.join('\n'), /half of the daily DUST cap spent \(0\.00000000000011 of 0\.0000000000002 DUST in 24 h\)/);
+  w.clock += 2 * 3_600_000; // the hourly caps are empty again; the day is not
+  w.screened = { kind: 'call', stage: 'Unbound' };
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely');
+  const refused = await w.payer.relay(TX);
+  assert.equal((refused as { error: string }).error, 'dust-cap');
+  // The first spend's hour leaves the window 24 to 25 hours after it.
+  assert.equal((refused as { retryAfterS: number }).retryAfterS, 23 * 3600 - 1000);
+  assert.match(w.warnings.join('\n'), /relay: daily DUST cap reached, not paying/);
+  assert.equal(w.warnings.filter((m) => m.includes('half of the daily')).length, 1, 'once per day window');
+  w.clock += 23 * 3600_000;
+  assert.equal(((await w.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'a day later it pays again');
+});
+
+test('daily cap: the spending saved by an earlier run counts (a restart is no fresh day), and a fee over it is never paid', async (t) => {
+  const hour = Math.floor(1_000_000 / 3_600_000) * 3_600_000;
+  const w = world(t, { limits: { dustPerDay: 100n }, dailySpends: new Map([[hour, 90n]]) });
+  assert.equal(w.payer.health().dustSpentLastDay, 90n);
+  assert.equal(((await w.payer.relay(TX)) as { error: string }).error, 'dust-cap');
+  w.estimate = 101n;
+  assert.deepEqual(await w.payer.relay(TX), { error: 'fee-over-cap' });
+  assert.equal(w.sends.length, 0);
+  const none = world(t);
+  assert.equal(none.payer.health().dustSpentLastDay, undefined, 'without a daily cap, nothing about it');
 });

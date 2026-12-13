@@ -293,7 +293,7 @@ $installed = Join-Path $Repo 'node_modules\.package-lock.json'
 if (-not (Test-Path $installed) -or (Get-Item $lock).LastWriteTime -gt (Get-Item $installed).LastWriteTime) {
     Write-Host "[2/$Steps] Installing dependencies (npm ci)"
     Push-Location $Repo
-    & npm.cmd ci
+    & npm.cmd ci --ignore-scripts  # no dependency runs code at install time
     $code = $LASTEXITCODE
     Pop-Location
     if ($code -ne 0) { exit 1 }

@@ -787,3 +787,40 @@ test('relayer pow: a mint needs the mint gate\'s effort; plain relays only the r
   assert.equal(askedFor(relayer.submit(mint(4))).effort, 2, 'raised to level 2');
   ticketOf(relayer.submit(tx(6))); // plain relays still ask nothing
 });
+
+// Junk that fills the rejections or the attempts no longer closes the relayer; it asks the most work.
+test('relayer: with the rejection cap full, every submission must do the maximum work, and one that does goes in', async () => {
+  const rejecting = setup({ pow: cheapPow('relayer', { minLevel: 0, maxLevel: 4 }, capturingLogger([])), limits: { rejectedPerHour: 2 } }, REJECTED);
+  for (const n of [1, 2]) {
+    const first = rejecting.relayer.submit(tx(n));
+    ticketOf('ticket' in first ? first : rejecting.relayer.submit(tx(n), powHeader(askedFor(first))));
+    await flush();
+  }
+  const challenge = askedFor(rejecting.relayer.submit(tx(3)));
+  assert.equal(challenge.effort, 4, 'the operator\'s maximum level, not busy for the rest of the hour');
+  askedFor(rejecting.relayer.submit(tx(3), powHeader(challenge, 3))); // less than the maximum is not enough
+  ticketOf(rejecting.relayer.submit(tx(3), powHeader(askedFor(rejecting.relayer.submit(tx(3))))));
+});
+
+test('relayer: with the attempts full, a submission that did the maximum work goes in without counting; less is refused', async () => {
+  const { relayer } = setup({ pow: cheapPow('relayer', { minLevel: 0, maxLevel: 4 }, capturingLogger([])), limits: { attemptsPerHour: 2 } });
+  ticketOf(relayer.submit(tx(1))); // 1 of 2: half full, the gate turns on
+  ticketOf(relayer.submit(tx(2), powHeader(askedFor(relayer.submit(tx(2))))));
+  const most = askedFor(relayer.submit(tx(3)));
+  assert.equal(most.effort, 4);
+  ticketOf(relayer.submit(tx(3), powHeader(most)));
+  ticketOf(relayer.submit(tx(4), powHeader(askedFor(relayer.submit(tx(4))))));
+  // With the proof of work switched off, a full cap still refuses (nothing else holds junk back).
+  const off = setup({ limits: { attemptsPerHour: 1 } });
+  ticketOf(off.relayer.submit(tx(1)));
+  assert.equal((off.relayer.submit(tx(2)) as { error: string }).error, 'rate-limited');
+});
+
+test('relayer: a node rejection raises the relay gate like a refused paid request', async () => {
+  const pow = cheapPow('relayer', { minLevel: 1, maxLevel: 4 }, capturingLogger([]));
+  const { relayer, clock } = setup({ pow, limits: { rejectedPerHour: 100 } }, REJECTED);
+  clock.now += 5 * MIN;
+  ticketOf(relayer.submit(tx(1), powHeader(askedFor(relayer.submit(tx(1))))));
+  await flush();
+  assert.equal(askedFor(relayer.submit(tx(2))).effort, 2, 'one level up after the rejection');
+});

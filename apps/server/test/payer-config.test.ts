@@ -3,11 +3,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_PAYER_LIMITS, DUST_UNIT, loadEarlyRelayAnswer, loadPayerLimits } from '../src/payer/config.ts';
 
-test('without variables: default caps of 100 DUST/h for relay, 50 for issue, 50 for purchases, 10 for mints, a queue of 32, early answer on', () => {
+test('without variables: default caps of 100 DUST/h for relay, 50 for issue, 50 for purchases, 10 for mints, 1000 a day, a queue of 32, early answer on', () => {
   assert.deepEqual(loadPayerLimits({}), { ...DEFAULT_PAYER_LIMITS, maxFeePerTx: {} });
   assert.deepEqual(DEFAULT_PAYER_LIMITS, {
     relayDustPerHour: 100n * 10n ** 15n, issueDustPerHour: 50n * 10n ** 15n, purchaseDustPerHour: 50n * 10n ** 15n,
-    mintDustPerHour: 10n * 10n ** 15n, maxQueue: 32, earlyRelayAnswer: true,
+    mintDustPerHour: 10n * 10n ** 15n, dustPerDay: 1000n * 10n ** 15n, maxQueue: 32, earlyRelayAnswer: true,
   });
   assert.equal(DUST_UNIT, 10n ** 15n);
 });
@@ -15,15 +15,17 @@ test('without variables: default caps of 100 DUST/h for relay, 50 for issue, 50 
 test('the variables give the caps in whole DUST and the queue size', () => {
   const limits = loadPayerLimits({
     NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR: '7', NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR: '0', NIGHTMAIL_PAYER_MAX_QUEUE: '5',
-    NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR: '3', NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR: '0',
+    NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR: '3', NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR: '0', NIGHTMAIL_PAYER_DUST_PER_DAY: '40',
   });
   assert.deepEqual(limits, {
-    relayDustPerHour: 7n * DUST_UNIT, issueDustPerHour: 0n, purchaseDustPerHour: 3n * DUST_UNIT, mintDustPerHour: 0n, maxQueue: 5, earlyRelayAnswer: true,
+    relayDustPerHour: 7n * DUST_UNIT, issueDustPerHour: 0n, purchaseDustPerHour: 3n * DUST_UNIT, mintDustPerHour: 0n,
+    dustPerDay: 40n * DUST_UNIT, maxQueue: 5, earlyRelayAnswer: true,
     maxFeePerTx: {},
   });
   for (const name of ['PURCHASE', 'MINT']) {
     assert.throws(() => loadPayerLimits({ [`NIGHTMAIL_PAYER_${name}_DUST_PER_HOUR`]: '-1' }), new RegExp(name));
   }
+  assert.throws(() => loadPayerLimits({ NIGHTMAIL_PAYER_DUST_PER_DAY: '1.5' }), /NIGHTMAIL_PAYER_DUST_PER_DAY/);
   assert.equal(loadPayerLimits({ NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR: '1000000000' }).relayDustPerHour, 10n ** 9n * DUST_UNIT);
   // The queue size accepts 1 to 10000, inclusive.
   assert.equal(loadPayerLimits({ NIGHTMAIL_PAYER_MAX_QUEUE: '1' }).maxQueue, 1);

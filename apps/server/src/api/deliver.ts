@@ -20,13 +20,17 @@
 // replaces the proof of work: one that is not counts against a cap of its own and never against the delivery caps,
 // and once those failures pile up a stamp is looked at only with the proof of work as well (see `stamped`). Then
 // the global cap on delivery attempts from everyone, the box (404, or 503 while the address index is stale; past a
-// global number of unknown boxes those get 429 at once, without reading their body), per-box limits, the global
-// byte cap (checked, not yet counted), quota (507), upload slots and uploads in flight to that box (429 busy, which
-// gives back the attempt: a full server is not the sender's fault). Only then is the body read into a buffer of the declared length, under a deadline that grows
+// global number of unknown boxes those get 429 at once, without reading their body), the global byte cap (checked,
+// not yet counted), upload slots and uploads in flight to that box (429 busy, which gives back the attempt: a full
+// server is not the sender's fault). Only then is the body read into a buffer of the declared length, under a deadline that grows
 // with that length (a few seconds for a small envelope, so a client that declares one and sends nothing does not
 // hold its slot for long). Bytes, per box and from everyone, are counted only once the whole body is in: a declared
 // Content-Length that never arrives (or is refused) costs nothing, so it cannot use up the global byte cap.
-// A stamp's nullifier is recorded in the same transaction that stores the envelope: a delivery refused for any
+// The box's own limits (deliveries and bytes per hour) and its quota are looked at only once the body is in, and a
+// delivery they refuse gets the same answer as one stored, 200 delivered, and is dropped:
+// answering 429 or 507, before the body or after it, told anyone who asked whether a box had received many megabytes
+// this hour or was nearly full. The price is that a sender to a full box is not told; its owner sees the box full.
+// A stamp's nullifier is recorded in the same transaction that stores the envelope: a delivery not stored for any
 // reason (box limits once the body is in, a full mailbox, an upload cut) does not spend the stamp, and of two
 // deliveries racing with the same stamp only one is stored (the other gets 409 stamp_used).
 // Small envelopes, most mail, have many slots of their own; larger ones share a few, and the largest fewer still.
@@ -38,7 +42,7 @@
 // Senders are anonymous, so nothing tells a known sender apart; the slot deadline is what frees a box.
 //
 // Answers to malformed or rate-limited requests are sent at once and close the connection without reading the
-// body. 404, 503 and 507 are sent after discarding the body, so a well-behaved client can read them; that
+// body. 404 and 503 are sent after discarding the body, so a well-behaved client can read them; that
 // discarding holds one of a few discard slots and has the same deadline as an upload of that length, so it cannot
 // hold connections longer. The API server also caps its open connections (`maxConnections`).
 import type { IncomingMessage } from 'node:http';
@@ -82,9 +86,9 @@ export type DeliverLimits = {
   slots: number;
   /** Concurrent large uploads (at most `slots`). */
   largeSlots: number;
-  /** Concurrent uploads (and body discards before a 507) to one same box, counted apart for small envelopes and the rest. */
+  /** Concurrent uploads to one same box, counted apart for small envelopes and the rest. */
   inFlightPerBox: number;
-  /** Concurrent body discards before a 404, 503 or 507 (no memory held); with none free the reply goes at once. */
+  /** Concurrent body discards before a 404 or 503 (no memory held); with none free the reply goes at once. */
   discardSlots: number;
   /** Fixed part of the deadline to receive a body. */
   bodyGraceMs: number;
@@ -163,7 +167,7 @@ export function bodyDeadlineMs(limits: Pick<DeliverLimits, 'bodyGraceMs' | 'minU
 
 export type DeliverDeps = {
   directory: Pick<AddressDirectory, 'box'>;
-  store: Pick<MailboxStore, 'deliver' | 'hasRoomFor'>;
+  store: Pick<MailboxStore, 'deliver'>;
   log: Logger;
   limits?: Partial<DeliverLimits>;
   /** Current time in milliseconds. */
@@ -181,7 +185,6 @@ const DELIVERED = json(200, { status: 'delivered' });
 const BAD_REQUEST = json(400, { error: 'bad_request' });
 const TOO_LARGE = json(413, { error: 'too_large' });
 const UNAVAILABLE = json(503, { error: 'unavailable' }, { 'Retry-After': '30' });
-const MAILBOX_FULL = json(507, { error: 'mailbox_full' });
 const STAMP_INVALID = json(400, { error: 'stamp_invalid' });
 const STAMP_USED = json(409, { error: 'stamp_used' });
 /** A stamp whose root is not known yet, in `required` mode: come back once the roots can be read again. */
@@ -332,7 +335,7 @@ export class Deliveries {
   }
 
   /**
-   * A refusal a well-behaved client should be able to read (404, 503, 507): sent once the body has been read and
+   * A refusal a well-behaved client should be able to read (404, 503): sent once the body has been read and
    * discarded, holding a discard slot (and, for an existing `box`, one of its uploads in flight) under the deadline of
    * an upload of that length (null if it never arrived whole). Nothing is kept in memory. With no discard slot (or
    * upload of that box) free, the reply is sent at once and the connection closed without reading the body, like a
@@ -475,7 +478,7 @@ export class Deliveries {
 
   /**
    * A delivery admitted by its proof of work (`proof`, null if none was asked) or by a valid `stamp`: the global cap
-   * on attempts, the box, its limits, the global byte cap and the quota, then the upload.
+   * on attempts, the box and the global byte cap, then the upload. The box's own limits and quota come after the body.
    */
   private admitted(
     req: IncomingMessage, addrKeyHex: string, length: number, proof: PowProof | null, stamp: StampClaim | undefined, time: number,
@@ -494,14 +497,12 @@ export class Deliveries {
         ? this.afterBody(req, undefined, length, 'unknown-box', NOT_FOUND)
         : this.afterBody(req, undefined, length, 'stale-directory', UNAVAILABLE);
     }
-    if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit', this.rateLimited);
     if (!this.bytesGlobal.allows(time, length)) {
       this.global.refund(time); // refused for bytes, not for the attempt
       this.paidRefused(proof, time);
       this.pow.refund(proof);
       return this.rejected('global-limit', this.rateLimited);
     }
-    if (!this.deps.store.hasRoomFor(box.addrKey, length)) return this.afterBody(req, addrKeyHex, length, 'quota', MAILBOX_FULL);
     return this.upload(req, box, addrKeyHex, length, proof, stamp, time);
   }
 
@@ -535,8 +536,8 @@ export class Deliveries {
       return null;
     }
     const time = this.deps.now();
-    // Counted only once there is something to store; other uploads may have used the room meanwhile.
-    if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit', this.rateLimited);
+    // The box's limits only now, and a refusal is answered like a delivery (see the top of the file): nothing counted.
+    if (!this.boxAllows(addrKeyHex, time, length)) return this.rejected('box-limit, dropped', DELIVERED);
     if (!this.bytesGlobal.hit(time, length)) {
       this.paidRefused(proof, time);
       this.pow.refund(proof);
@@ -553,8 +554,11 @@ export class Deliveries {
       this.deps.store.deliver([{ addrKey: box.addrKey, envelope }], Math.floor(time / 1000), claim);
     } catch (error) {
       if (error instanceof QuotaExceeded) {
+        // Answered like a delivery too; nothing stored, so neither the bytes nor the box's counts stay.
         this.bytesGlobal.refund(time, length);
-        return this.rejected('quota', MAILBOX_FULL);
+        this.perBox.refund(addrKeyHex, time);
+        this.bytesPerBox.refund(addrKeyHex, time, length);
+        return this.rejected('quota, dropped', DELIVERED);
       }
       if (error instanceof StampUsed) {
         this.bytesGlobal.refund(time, length);

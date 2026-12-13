@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { type RegistryAddress, type RegistryAt, ResolutionIndex } from '@nightmail/midnight';
 import { silentLogger } from '../src/log.ts';
 import {
-  type ActionNotice, type ActionSource, CIRCUITS_NOT_READ, RegistrySync, sleep, waitForHead,
+  type ActionNotice, type ActionSource, CIRCUITS_NOT_READ, contradictions, REGISTRY_CONTRADICTION_ALARM, RegistrySync, sleep, waitForHead,
 } from '../src/registry/sync.ts';
 import { DEFAULT_RETRY_POLICY } from '../src/retry.ts';
 import { alias, blockHashOf as hashOf, mailbox, registryAt, sameSuffixKey } from './mail-fixtures.ts';
@@ -498,4 +498,32 @@ test('waitForHead: with a report interval shorter than the wait, warns on every 
     sleep: async () => { if (++polls === 3) index.addBlock(1, [a.entry]); },
   });
   assert.equal(warnings.length, 2, 'after the 1st and 2nd wait (by the 3rd it is up to date)');
+});
+
+test('an indexer that later drops an address or gives it other keys raises the alarm, and the index keeps what it saw first', async () => {
+  const [juan, nube, ana] = [mailbox('juan.perez'), alias(), mailbox('ana')];
+  const h = harness({ 5: [juan.entry, nube.entry], 9: [ana.entry] });
+  const swapped = { ...juan.entry, encPk: ana.entry.encPk };
+  h.net.failNext(9, registryAt(9, [swapped, ana.entry]));
+  await h.run([call(5, 'registerMailbox'), call(9, 'registerMailbox')]);
+  assert.deepEqual(h.index.resolve('juan.perez'), juan.entry, 'the first keys stay');
+  assert.deepEqual(h.index.resolve('ana'), ana.entry, 'new addresses still get in');
+  assert.deepEqual(h.logs.filter((l) => l.startsWith('warn')), [
+    `warn ${REGISTRY_CONTRADICTION_ALARM}: block 9, 1 address(es) missing and 1 with other keys; the index keeps what it saw first`,
+  ]);
+});
+
+test('contradictions counts only indexed addresses, and waitForHead checks the head too', async () => {
+  const [a, b] = [alias(), mailbox('juan.perez')];
+  const index = new ResolutionIndex();
+  index.addBlock(1, [a.entry]);
+  assert.deepEqual(contradictions(index, [a.entry, b.entry]), { missing: 0, changed: 0 });
+  assert.deepEqual(contradictions(index, [{ ...a.entry, slotNul: b.entry.slotNul }]), { missing: 0, changed: 1 });
+  assert.deepEqual(contradictions(index, [b.entry]), { missing: 1, changed: 0 });
+  const logs: string[] = [];
+  await waitForHead(index, async () => chain({ 2: [b.entry] }).stateAt(2), {
+    signal: new AbortController().signal, log: { info: () => {}, warn: (m) => logs.push(m), debug: () => {} },
+    sleep: async () => { index.addBlock(2, [b.entry]); },
+  });
+  assert.deepEqual(logs, [`${REGISTRY_CONTRADICTION_ALARM}: block 2, 1 address(es) missing and 0 with other keys; the index keeps what it saw first`]);
 });

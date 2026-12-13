@@ -175,3 +175,12 @@ test('proof-of-work levels: NIGHTMAIL_POW_MIN_LEVEL and NIGHTMAIL_POW_MAX_LEVEL,
   }
   assert.throws(() => levels({ NIGHTMAIL_POW_MIN_LEVEL: '5' }), /NIGHTMAIL_POW_MIN_LEVEL is above NIGHTMAIL_POW_MAX_LEVEL/);
 });
+
+test('with a shared folder the contract comes from the copy there, and the database stays where it was', () => {
+  const keys = operatorDir('undeployed'); // the operator folder is not even readable by the server
+  const shared = deployed();
+  const mail = loadMailServerConfig(keys, { NIGHTMAIL_PAYER_SHARED_DIR: shared.dataDir });
+  assert.equal(mail.registryAddress, REGISTRY);
+  assert.equal(mail.databaseFile, path.join(path.dirname(path.dirname(keys.dataDir)), 'server', 'undeployed', `${REGISTRY}.sqlite`));
+  assert.throws(() => loadMailServerConfig(keys, {}), /deploy-contracts/);
+});

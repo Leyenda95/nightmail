@@ -334,3 +334,21 @@ test('the client fails with a clear error if nobody is on the socket', async (t)
   const dir = tempDir(t);
   await assert.rejects(payerClient(path.join(dir, 'payer.sock')).health(), /ENOENT|ECONNREFUSED/);
 });
+
+test('in a shared folder the socket is 0660, and the folder may open to the group but never to others or group writes', async (t) => {
+  const quiet = { info: () => {}, warn: () => {} };
+  const { ops } = fakeOps();
+  const dir = tempDir(t);
+  chmodSync(dir, 0o750);
+  const socketPath = path.join(dir, 'payer.sock');
+  const api = await startPayerApi({ socketPath, payer: () => ops, log: quiet, shared: true });
+  assert.equal(statSync(socketPath).mode & 0o777, 0o660);
+  assert.equal((await payerClient(socketPath).health()).status, 200);
+  await api.close();
+  for (const mode of [0o755, 0o770]) {
+    chmodSync(dir, mode);
+    await assert.rejects(startPayerApi({ socketPath, payer: () => ops, log: quiet, shared: true }), InsecurePermissionsError);
+  }
+  chmodSync(dir, 0o750);
+  await assert.rejects(startPayerApi({ socketPath, payer: () => ops, log: quiet }), InsecurePermissionsError, 'without shared, still 0700 only');
+});

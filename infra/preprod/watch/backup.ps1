@@ -12,14 +12,19 @@
 # onion-keys-expected.sha256 in the backup folder): every later day is an ERROR as well, until the keys are back (README
 # W8) or that file is deleted (the new keys were wanted).
 #
-# Result: <backup folder>\<yyyy-MM-dd>\ with server\<registry>.sqlite, operator\issuer.sqlite (both from the snapshots), operator\
-# payer-issues.json, operator\contracts.json, onion\<correo|emisor|direcciones>\hostname, onion\secret-keys.sha256 and
-# SHA256SUMS. The newest $Keep folders are kept. Every run adds one
+# Result: <backup folder>\<yyyy-MM-dd>\ with server\<registry>.sqlite.age, operator\issuer.sqlite.age (both from the
+# snapshots), operator\payer-issues.json.age, operator\contracts.json, onion\<correo|emisor|direcciones>\hostname,
+# onion\secret-keys.sha256 and SHA256SUMS. The .age files are encrypted to the backup key
+# (config.json BackupRecipient, README "Backup key"): without that key nothing is written and the run is an ERROR.
+# The newest $Keep folders are kept: 3, so a message deleted from a mailbox is gone from every copy within 4 days
+# (one day in the server's own snapshot, three in these folders). Every run adds one
 # line to <backup folder>\backup.log (OK, STALE or ERROR), which watch.ps1 reads.
 param(
   # Backup folder. Default: the one chosen when install-tasks.ps1 ran (config.json next to this script).
   [string]$Destination,
-  [int]$Keep = 14,
+  [int]$Keep = 3,
+  # Public key the copy is encrypted to. Default: config.json (install-tasks.ps1 -BackupRecipient).
+  [string]$Recipient,
   [string]$ServerVolume = 'nightmail-preprod-server',
   [string]$OperatorVolume = 'nightmail-preprod-operator',
   [string]$OnionVolume = 'nightmail-preprod-onion',
@@ -32,19 +37,18 @@ param(
 # preprod data dir is /app/.data/server/preprod.
 $ServerSnapshotDir = 'preprod/snapshots'
 # Operator folder of preprod, relative to the root of the operator volume (/app/.data/operator in the container), and
-# where the server writes the issuer's daily snapshot inside it (<operator folder>/snapshots/issuer.sqlite).
+# the issuer's folder, relative to the root of the server volume (/app/.data/server/preprod/issuer in the container), where the server writes the issuer's daily snapshot (<issuer folder>/snapshots/issuer.sqlite).
 $OperatorDir = 'preprod'
-$IssuerSnapshotDir = 'snapshots'
+$IssuerDir = 'preprod/issuer'
 # A snapshot older than this is reported as STALE (the server writes one at start and every 24 h).
 $SnapshotMaxAgeHours = 26
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
 
-if (-not $Destination) {
-  $config = Get-WatchConfig $PSScriptRoot
-  if ($config) { $Destination = $config.BackupFolder }
-}
+$config = Get-WatchConfig $PSScriptRoot
+if (-not $Destination -and $config) { $Destination = $config.BackupFolder }
+if (-not $Recipient -and $config -and $config.BackupRecipient) { $Recipient = $config.BackupRecipient }
 if (-not $Destination) { throw 'No backup folder: run install-tasks.ps1 first, or pass -Destination.' }
 
 $log = Join-Path $Destination 'backup.log'
@@ -60,7 +64,6 @@ try {
   if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
   New-Item -ItemType Directory -Path $partial | Out-Null
 
-  $script = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'backup-copy.cjs') -Raw -Encoding UTF8
   $docker = Get-DockerExe
   # Right after boot (a catch-up run of the task) the Docker engine may not be ready yet: wait for it, 30 tries 10 s apart (about 5 min or more).
   $dockerReady = $false
@@ -107,12 +110,14 @@ try {
       throw "the onion volume $OnionVolume is missing although tor has been deployed: the .onion keys may be lost (README W8)"
     }
   }
+  if (-not $Recipient) { throw 'no backup key: set it with install-tasks.ps1 -BackupRecipient age1... (README, "Backup key")' }
   # --network none: the container reaches nothing. :ro: it cannot change the volumes. --rm: it leaves nothing behind.
-  $arguments = @('run', '--rm', '-i', '--network', 'none', '--user', 'root',
+  # This folder is mounted read-only at /watch for backup-copy.cjs and age.cjs.
+  $arguments = @('run', '--rm', '--network', 'none', '--user', 'root', '-e', "NIGHTMAIL_BACKUP_RECIPIENT=$Recipient",
     '-v', "${ServerVolume}:/server:ro", '-v', "${OperatorVolume}:/operator:ro") + $onionMount + @('-v', "`"${partial}:/dst`"",
-    '--entrypoint', 'node', $Image, '--no-warnings', '-',
-    '/server', $ServerSnapshotDir, "/operator/$OperatorDir", $IssuerSnapshotDir, '/dst', $onionRoot)
-  $r = Invoke-Native -Exe $docker -Arguments $arguments -StdIn $script -TimeoutSec 1800
+    '-v', "`"${PSScriptRoot}:/watch:ro`"", '--entrypoint', 'node', $Image, '--no-warnings', '/watch/backup-copy.cjs',
+    '/server', $ServerSnapshotDir, "/operator/$OperatorDir", "/server/$IssuerDir", '/dst', $onionRoot)
+  $r = Invoke-Native -Exe $docker -Arguments $arguments -TimeoutSec 1800
   if ($r.Code -ne 0) {
     $why = ($r.Err.Trim() -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 3) -join ' | '
     throw "docker exit $($r.Code): $why"

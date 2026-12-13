@@ -1,6 +1,8 @@
 // Local API of the payer (a separate process, sole holder of the operator wallet): HTTP over a Unix socket
-// `<dataDir>/payer.sock` (0600, inside a 0700 dir). Only the operator's server uses it, on the same
-// machine and as the same user. Routes:
+// `<dataDir>/payer.sock` (0600, inside a 0700 dir). Only the operator's server uses it, on the same machine. By
+// default it runs as the same user. With a shared folder (NIGHTMAIL_PAYER_SHARED_DIR) the server
+// runs as another user that shares only a group with the payer: the folder is the payer's, group-readable and never
+// open to others (0750, or 2750 so the socket takes its group), and the socket is 0660. Routes:
 //
 //   GET  /health                               readiness, DUST coins and balance, queue, lost fees
 //   POST /relay          { tx: hex }           pays for and submits a client-proved transaction
@@ -8,12 +10,12 @@
 //
 // JSON only, size-capped, with exactly each route's fields. Errors are fixed codes (`{ error }`): SDK or
 // exception messages never leave the process (only the error type is logged).
-import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { errorKind } from '../log.ts';
-import { ensurePrivateDir } from '../wallet/storage.ts';
+import { ensurePrivateDir, InsecurePermissionsError } from '../wallet/storage.ts';
 import { ISSUE_PLANS, type IssuePlan } from './journal.ts';
 import type { Payer, PayerError, PayerLog } from './payer.ts';
 
@@ -167,8 +169,9 @@ function isListening(socketPath: string): Promise<boolean> {
  * socket or anything else at that path is left alone and reported as an error. The dir must be private
  * (0700), so nobody else can have put anything there.
  */
-async function claimSocketPath(socketPath: string): Promise<void> {
-  ensurePrivateDir(path.dirname(socketPath));
+async function claimSocketPath(socketPath: string, shared: boolean): Promise<void> {
+  if (shared) ensureSharedDir(path.dirname(socketPath));
+  else ensurePrivateDir(path.dirname(socketPath));
   let existing;
   try {
     existing = lstatSync(socketPath); // don't follow symlinks
@@ -181,16 +184,31 @@ async function claimSocketPath(socketPath: string): Promise<void> {
   unlinkSync(socketPath);
 }
 
-/** Listens on a socket created with mode 0600 (the umask only changes around the synchronous `bind`). */
-function listenPrivately(server: http.Server, socketPath: string): Promise<void> {
+/**
+ * A shared folder: created 0750 if missing; it must belong to this process's user and give nothing to others nor
+ * let the group write (so only the payer can put a socket there). Unix only: the shared folder is for containers.
+ */
+export function ensureSharedDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o750 });
+  const { mode, uid } = statSync(dir);
+  if (process.getuid && uid !== process.getuid()) throw new InsecurePermissionsError(`${dir} must belong to the payer's user`);
+  if (mode & 0o027) throw new InsecurePermissionsError(`${dir} must be writable only by its owner and closed to others (chmod 750); it is ${(mode & 0o7777).toString(8)}`);
+}
+
+/**
+ * Listens on a socket created with mode 0600, or 0660 when shared with the server's group (the umask only changes
+ * around the synchronous `bind`).
+ */
+function listenPrivately(server: http.Server, socketPath: string, shared: boolean): Promise<void> {
+  const mode = shared ? 0o660 : 0o600;
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.once('listening', () => {
       server.off('error', reject);
-      chmodSync(socketPath, 0o600); // in case the platform ignored the umask for sockets
+      chmodSync(socketPath, mode); // in case the platform ignored the umask for sockets
       resolve();
     });
-    const umask = process.umask(0o177);
+    const umask = process.umask(0o777 & ~mode);
     try {
       server.listen(socketPath);
     } finally {
@@ -206,8 +224,13 @@ export type PayerApi = { close(): Promise<void> };
  * /health answers `{ ready: false }` and the other routes 503 `not-ready`.
  * The caller must already hold the data dir's single-instance lock (wallet/storage.ts).
  */
-export async function startPayerApi(opts: { socketPath: string; payer: () => PayerOps | undefined; log: PayerLog }): Promise<PayerApi> {
-  await claimSocketPath(opts.socketPath);
+export async function startPayerApi(opts: {
+  socketPath: string; payer: () => PayerOps | undefined; log: PayerLog;
+  /** The socket is in a folder shared with the server's group (see the header). */
+  shared?: boolean;
+}): Promise<PayerApi> {
+  const shared = opts.shared ?? false;
+  await claimSocketPath(opts.socketPath, shared);
   const server = http.createServer((req, res) => {
     route(req, opts.payer())
       .catch((e: unknown): Reply => {
@@ -220,7 +243,7 @@ export async function startPayerApi(opts: { socketPath: string; payer: () => Pay
   server.headersTimeout = 10_000;
   server.requestTimeout = 30_000; // only for receiving the request; the response waits on the chain as long as needed
   server.maxConnections = 64;
-  await listenPrivately(server, opts.socketPath);
+  await listenPrivately(server, opts.socketPath, shared);
   let closing: Promise<void> | undefined;
   return {
     close: () => (closing ??= new Promise<void>((resolve) => {

@@ -1,7 +1,11 @@
 ﻿# NightMail preprod: set up the watch and the daily backup on the server PC. Run it once in a normal PowerShell
 # (not as administrator), from the folder the scripts are in:
 #
-#   powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\install-tasks.ps1 -BackupFolder D:\nightmail-backups
+#   powershell -ExecutionPolicy Bypass -File C:\nightmail-preprod\watch\install-tasks.ps1 -BackupFolder D:\nightmail-backups -BackupRecipient age1...
+#
+# -BackupRecipient is the public key the backups are encrypted to (README, "Backup key"). Its
+# secret key never comes to this PC. Without it the daily backup writes nothing and reports an ERROR. Running the
+# script again without it keeps the one already set.
 #
 # It creates the backup folder (readable only by this Windows user), writes config.json next to the scripts and
 # registers two scheduled tasks for this user, which only run while the user is signed in (as Docker Desktop):
@@ -12,7 +16,8 @@
 # Remove both tasks:  Unregister-ScheduledTask -TaskName 'NightMail vigilancia', 'NightMail copia' -Confirm:$false
 param(
   [Parameter(Mandatory = $true, HelpMessage = 'Folder for the daily backups, for example D:\nightmail-backups')]
-  [string]$BackupFolder
+  [string]$BackupFolder,
+  [string]$BackupRecipient
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -31,7 +36,15 @@ New-Item -ItemType Directory -Force -Path $BackupFolder | Out-Null
 icacls $BackupFolder /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls failed on $BackupFolder" }
 
-$config = [ordered]@{ BackupFolder = $BackupFolder; InstalledAt = (Get-Date).ToUniversalTime().ToString('o') }
+if (-not $BackupRecipient) {
+  $old = Get-WatchConfig $PSScriptRoot
+  if ($old -and $old.BackupRecipient) { $BackupRecipient = $old.BackupRecipient }
+}
+if ($BackupRecipient -and $BackupRecipient -notmatch '^age1[02-9ac-hj-np-z]{58}$') {
+  throw "The backup key must be an age public key, age1 and 58 more letters and digits (got: $BackupRecipient)"
+}
+if (-not $BackupRecipient) { Write-Warning 'No backup key (-BackupRecipient): the daily backup will report ERROR and write nothing until one is set.' }
+$config = [ordered]@{ BackupFolder = $BackupFolder; BackupRecipient = $BackupRecipient; InstalledAt = (Get-Date).ToUniversalTime().ToString('o') }
 $config | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot $ConfigFileName) -Encoding UTF8
 
 $user = "$env:USERDOMAIN\$env:USERNAME"

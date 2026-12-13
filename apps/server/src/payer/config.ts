@@ -9,9 +9,11 @@
 //   NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR   hard cap on what `relay` pays per hour for purchases (buyBono)
 //   NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR       hard cap on what `relay` pays per hour for test-token mints
 //   NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR      hard cap on what `issue` pays per hour
-//   NIGHTMAIL_PAYER_CALL_MAX_FEE             most one plain call may cost (DUST, up to 3 decimals; default 2)
-//   NIGHTMAIL_PAYER_PURCHASE_MAX_FEE         most one purchase may cost (default 2)
-//   NIGHTMAIL_PAYER_MINT_MAX_FEE             most one test-token mint may cost (default 1)
+//   NIGHTMAIL_PAYER_DUST_PER_DAY             hard cap on what the payer pays in the last 24 hours, every kind together
+//                                            (default 1000), kept on disk across restarts (spend-log.ts)
+//   NIGHTMAIL_PAYER_CALL_MAX_FEE             most one plain call may cost (DUST, up to 3 decimals; default 1)
+//   NIGHTMAIL_PAYER_PURCHASE_MAX_FEE         most one purchase may cost (default 1.5)
+//   NIGHTMAIL_PAYER_MINT_MAX_FEE             most one test-token mint may cost (default 0.6)
 //                                            (defaults: DEFAULT_MAX_FEE in payer.ts, with the measurements; "0" pays none of that kind)
 //   NIGHTMAIL_PAYER_MAX_QUEUE             running plus waiting operations (1-10000)
 //   NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER    1 or unset: answer guaranteed-only relays once in a block, before
@@ -32,6 +34,9 @@ export const DEFAULT_PAYER_LIMITS: PayerLimits = {
   issueDustPerHour: 50n * DUST_UNIT,
   purchaseDustPerHour: 50n * DUST_UNIT,
   mintDustPerHour: 10n * DUST_UNIT,
+  // The hourly caps add up to 210 DUST an hour, about 5000 a day if someone kept them all full.
+  // A day of preprod testing spends far less; past this, every kind waits until the day's spending drops.
+  dustPerDay: 1000n * DUST_UNIT,
   maxQueue: 32,
   earlyRelayAnswer: true,
 };
@@ -78,6 +83,7 @@ export function loadPayerLimits(env: Record<string, string | undefined> = proces
     issueDustPerHour: dust('NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR', DEFAULT_PAYER_LIMITS.issueDustPerHour),
     purchaseDustPerHour: dust('NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR', DEFAULT_PAYER_LIMITS.purchaseDustPerHour!),
     mintDustPerHour: dust('NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR', DEFAULT_PAYER_LIMITS.mintDustPerHour!),
+    dustPerDay: dust('NIGHTMAIL_PAYER_DUST_PER_DAY', DEFAULT_PAYER_LIMITS.dustPerDay!),
     // Only those set; the rest keep payer.ts's DEFAULT_MAX_FEE. '0' switches that kind off (every fee is over it).
     maxFeePerTx: Object.fromEntries(
       (['call', 'purchase', 'mint'] as const)

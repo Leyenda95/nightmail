@@ -1,6 +1,7 @@
 // NightMail payer process: the sole holder of the operator wallet.
 // - Keeps the wallet synced and registers incoming NIGHT (fund-night, send-night, official faucet) for DUST generation.
-// - Serves the local API (Unix socket `<dataDir>/payer.sock`, 0600; payer/api.ts) through which the server
+// - Serves the local API (Unix socket `payer.sock` in the shared folder, by default `<dataDir>`; payer/api.ts) through
+//   which the server
 //   asks it to pay: relay and issueBono. Everything that spends DUST, NIGHT registration
 //   included, goes through a single serial queue (payer/payer.ts).
 //
@@ -11,12 +12,14 @@
 //   78 permanent configuration error (permissions, seed, network, keys, journal) → systemd does not restart
 //   69 no answer from the indexer or the node for the give-up time (retry.ts, 1 h) → nothing restarts it, so it
 //      never keeps hammering them (Blockfrost on preprod); it is started again by hand
-import { loadConfig, redactUrl } from '../config.ts';
+import { loadConfig, loadOperatorPaths, type OperatorPaths, redactUrl } from '../config.ts';
 import { installOutputRedaction } from '../redact.ts';
 import { PayerSocketError, startPayerApi, type PayerApi } from '../payer/api.ts';
 import { payerClient, payerSocketPath } from '../payer/client.ts';
 import { loadPayerLimits } from '../payer/config.ts';
 import { IssueJournal, JournalUnreadableError } from '../payer/journal.ts';
+import { publishContracts } from '../payer/shared.ts';
+import { readSpendLog, SpendLogUnreadableError, writeSpendLog } from '../payer/spend-log.ts';
 import { Payer, type PayerLimits, type PayerLog } from '../payer/payer.ts';
 import { openPayerPorts, PayerConfigError } from '../payer/ports.ts';
 import { giveUpMessage, loadRetryPolicy, type RetryPolicy, watchSilence } from '../retry.ts';
@@ -49,10 +52,12 @@ const log: PayerLog = {
 };
 
 let config: ReturnType<typeof loadConfig>;
+let paths: OperatorPaths;
 let limits: PayerLimits;
 let retry: RetryPolicy;
 try {
   config = loadConfig();
+  paths = loadOperatorPaths(config);
   limits = loadPayerLimits();
   retry = loadRetryPolicy();
 } catch (err) {
@@ -132,20 +137,21 @@ const giveUp = (what: string) => {
   void shutdown(EX_GAVE_UP);
 };
 
-const PERMANENT = [InsecurePermissionsError, PayerConfigError, JournalUnreadableError, PayerSocketError];
+const PERMANENT = [InsecurePermissionsError, PayerConfigError, JournalUnreadableError, SpendLogUnreadableError, PayerSocketError];
 
 console.log(`[payer] network ${config.network}, indexer ${redactUrl(config.indexer)}`);
 // Another payer answering on the socket holds the wallet. The lock cannot always tell: a second container of the
 // same service (`docker compose run payer`) has the same host name and pid. A socket that does not answer in
 // time is not proof that nobody is there either.
-const other = await payerClient(payerSocketPath(config.dataDir), 3000).health().then(() => 'answers', (err: unknown) =>
+const other = await payerClient(payerSocketPath(paths.sharedDir), 3000).health().then(() => 'answers', (err: unknown) =>
   (err as NodeJS.ErrnoException).code === 'ENOENT' || (err as NodeJS.ErrnoException).code === 'ECONNREFUSED' ? null : describe(err));
 if (other) {
-  console.error(`[payer] another payer seems to be running on ${payerSocketPath(config.dataDir)} (${other}). Not starting.`);
+  console.error(`[payer] another payer seems to be running on ${payerSocketPath(paths.sharedDir)} (${other}). Not starting.`);
   process.exit(EX_CONFIG);
 }
 try {
   const journal = IssueJournal.open(config.dataDir); // first: if it cannot be understood, do not start
+  const dailySpends = readSpendLog(config.dataDir); // the same: forgetting it would give the payer a fresh day
   // The node used for submissions: a failed connection waits out the backoff, and 1 h without an answer stops the payer.
   const wallet: OperatorWallet = await openOperatorWallet(config, { node: { policy: retry, onGiveUp: () => giveUp('the node') } });
   closeOnShutdown('the wallet (saving its state)', 10_000, wallet); // (opening it takes the directory's single-instance lock)
@@ -162,9 +168,12 @@ try {
   // The API answers right away (/health with ready:false) even if the first sync takes hours.
   let payer: Payer | undefined;
   closeOnShutdown('the payer queue (waiting for the operation in progress)', PAYER_STOP_MS, { close: async () => payer?.stop() });
-  const api: PayerApi = await startPayerApi({ socketPath: payerSocketPath(config.dataDir), payer: () => payer, log });
+  // Shared folder apart from the keys: the server reads the contracts' copy there.
+  const shared = paths.sharedDir !== config.dataDir;
+  const api: PayerApi = await startPayerApi({ socketPath: payerSocketPath(paths.sharedDir), payer: () => payer, log, shared });
+  if (shared && publishContracts(config.dataDir, paths.sharedDir)) log.info(`contracts.json copied to ${paths.sharedDir}`);
   closeOnShutdown('the local API', 2_000, api);
-  log.info(`local API listening on ${payerSocketPath(config.dataDir)}`);
+  log.info(`local API listening on ${payerSocketPath(paths.sharedDir)}`);
 
   // With the indexer unreachable, the connection watch stops the payer first; this catches a sync that is connected
   // but makes no progress.
@@ -172,11 +181,13 @@ try {
   console.log(`[payer] ${balancesLine(state)}`);
   const active = new Payer({
     ports: await openPayerPorts(config, wallet, log), journal, limits, log,
+    dailySpends, saveDailySpends: (spends) => writeSpendLog(config.dataDir, spends),
     // A hung job blocks the queue: exit so systemd restarts (the journal covers issuances).
     onStuck: () => void shutdown(1),
   });
   payer = active;
   log.info(`paying: relay cap ${limits.relayDustPerHour} and issue cap ${limits.issueDustPerHour} DUST units per hour, `
+    + `${limits.dustPerDay ?? 'no'} DUST units per day in all (${active.health().dustSpentLastDay ?? 0n} spent in the last 24 h), `
     + `queue of ${limits.maxQueue}, ${journal.size} issue(s) in flight, registry ${active.health().contract ?? 'not deployed'}, `
     + `early relay answer ${limits.earlyRelayAnswer ? 'ON (in a block)' : 'off (when final)'}`);
 

@@ -199,7 +199,9 @@ export class Issuer {
   private issued(id: string): void {
     this.deps.store.setState(id, 'issued');
     this.forget(id);
-    this.deps.log.info('issuer: bono issued');
+    // Debug only (off in production): an info line per bono would carry, in the log's timestamp, the exact time that
+    // `createdAt` rounds to the hour so that it is never stored (the block time on chain is public anyway).
+    this.deps.log.debug('issuer: bono issued');
   }
 
   private failed(id: string, reason: string): void {

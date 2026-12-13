@@ -30,7 +30,7 @@ import { contractActionSource, httpGraphQL } from './registry/indexer.ts';
 import { RegistryStore } from './registry/store.ts';
 import { type ActionSource, RegistrySync, waitForHead } from './registry/sync.ts';
 import type { RetryPolicy } from './retry.ts';
-import { createSmtpServer, type IngressLimits } from './smtp/ingress.ts';
+import { createSmtpServer, type IngressLimits, type SmtpTls } from './smtp/ingress.ts';
 import { compact, type Database, MEMORY, openDatabase, snapshotFile, snapshotLogged } from './storage/db.ts';
 import { StampNullifiers } from './stamp/nullifiers.ts';
 import { BonoRoots, indexerBonoRoots } from './stamp/roots.ts';
@@ -81,6 +81,8 @@ export type MailServerOptions = {
   chain: ChainAccess;
   log: Logger;
   ingressLimits?: Partial<IngressLimits>;
+  /** STARTTLS certificate and key for SMTP (absent: not offered; smtp/ingress.ts). */
+  smtpTls?: SmtpTls;
   apiLimits?: Partial<ApiLimits>;
   /** Limits of the anonymous delivery route of the API. */
   deliverLimits?: Partial<DeliverLimits>;
@@ -263,6 +265,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     const smtp = createSmtpServer({
       domain: options.mailDomain, directory, store: mailboxes, log, now, directoryHealthy,
       ...given('limits', options.ingressLimits),
+      ...given('tls', options.smtpTls),
     });
     const api = createApiServer({
       hosts, directory, store: mailboxes, log, now, directoryHealthy, bulletin,

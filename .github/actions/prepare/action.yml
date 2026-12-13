@@ -13,9 +13,11 @@ runs:
         node-version-file: .nvmrc
         cache: npm
 
+    # Exactly the lockfile, and no install scripts: no dependency runs code at install time.
+    # Only two optional packages have one (fsevents, macOS only, and msgpackr-extract, whose pure JS fallback is used).
     - name: npm dependencies
       shell: bash
-      run: npm ci --no-audit --no-fund
+      run: npm ci --ignore-scripts --no-audit --no-fund
 
     # The Compact CLI, a fixed release checked against its SHA-256 (same release and hash as infra/backend/Dockerfile).
     - name: Compact CLI

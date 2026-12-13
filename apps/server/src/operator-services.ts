@@ -19,7 +19,7 @@ export type OperatorPayer = RawPayer & RelayerDeps['payer'] & { health(): Promis
 export const PAYER_CHECK_TIMEOUT_MS = 5_000;
 
 export type PrepareOptions = {
-  /** Operator data directory, where the payer socket lives. */
+  /** Folder of the payer socket: the shared folder (config.ts loadOperatorPaths), by default the operator folder. */
   dataDir: string;
   /** Registry address (32-byte hex). */
   registry: string;
@@ -34,7 +34,10 @@ export type PrepareOptions = {
 export type OperatorSetup = { payer: OperatorPayer; issuerConfig: IssuerConfig; relayerConfig: RelayerConfig; powLevels?: PowLevels };
 
 export type StartOptions = {
+  /** Folder of the payer socket, as in PrepareOptions. */
   dataDir: string;
+  /** The issuer's folder (receipt key, database): config.ts loadOperatorPaths. Defaults to `dataDir`. */
+  issuerDir?: string;
   registry: string;
   /** Test token whose mint the relayer forwards (test networks only, config.ts readTokenContract); null or absent elsewhere. */
   token?: { address: string; color: string } | null;
@@ -104,7 +107,7 @@ export async function startOperatorServices(options: StartOptions): Promise<Runn
   const host = options.host === undefined ? {} : { host: options.host };
   const pow = options.setup.powLevels === undefined ? {} : { powLevels: options.setup.powLevels };
   const issuer = await startIssuer({
-    dataDir, contract: registry, payer: adaptPayer(payer, log), log, config: issuerConfig, ...host, ...pow,
+    dataDir: options.issuerDir ?? dataDir, contract: registry, payer: adaptPayer(payer, log), log, config: issuerConfig, ...host, ...pow,
   });
   try {
     const relayer = await startRelayer({

@@ -9,7 +9,10 @@
 // Order: validate -> known id (same receipt, skips CAPTCHA and limits; other plan: 409) -> proof of work, when the
 // plan's gate asks one (428 with a challenge; the app solves it and repeats with the NightMail-PoW header, pow.ts)
 // -> too many pending (503, so no receipt is signed that the payer cannot honor in time; gives the work back)
-// -> CAPTCHA/card -> rate limits -> create.
+// -> CAPTCHA/card (checks.ts; an asynchronous check holds one of a few check slots) -> rate limits -> create.
+// The paid plan can be switched off (`paidPlan`: 402 payment_unavailable before anything else),
+// which is the default outside the local network while the card check is a public word, and the free plan can ask a
+// fixed proof of work of its own on top of the load-driven one (`freePowLevel`).
 // A failed request is not "known": a new POST goes through CAPTCHA and limits again.
 // The limits are caps shared by every client: the server never reads client addresses (through the onion service
 // every client is tor itself). Per bono, the id is the key: asking again for a known id costs no quota. A refusal by
@@ -22,6 +25,8 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
 import { POW_OFF, POW_HEADER, type PowGate, type PowProof, powRequiredBody, PowService } from '../pow.ts';
+import { Slots } from '../limits.ts';
+import type { SignupChecks } from './checks.ts';
 import { fail, json, readJsonObject, type Reply, respond } from './http.ts';
 import type { Issuer } from './issuer.ts';
 import type { IssuePlan } from './payer-client.ts';
@@ -48,6 +53,8 @@ export type IssuerLimits = {
   maxConnections: number;
   maxBodyBytes: number;
   responseTimeoutMs: number;
+  /** CAPTCHA or payment checks waiting at once (only asynchronous ones hold a slot); past it, 503 busy. */
+  checkSlots: number;
 };
 
 export const DEFAULT_ISSUER_LIMITS: IssuerLimits = {
@@ -63,14 +70,19 @@ export const DEFAULT_ISSUER_LIMITS: IssuerLimits = {
   maxConnections: 256,
   maxBodyBytes: 4096,
   responseTimeoutMs: 30_000,
+  checkSlots: 16,
 };
 
 export type IssuerApiDeps = {
   issuer: Pick<Issuer, 'submit' | 'lookup' | 'pendingCount'>;
   /** Ed25519 public key and contract of the receipts. */
   signer: Pick<ReceiptSigner, 'publicKey' | 'contract'>;
-  /** CAPTCHA and card checks (simulated in the MVP). */
-  checks: { captcha(token: string): boolean; card(token: string): boolean };
+  /** CAPTCHA and card checks (simulated in the MVP: checks.ts). */
+  checks: SignupChecks;
+  /** Whether the paid plan can be had (default: yes). Off: 402 payment_unavailable. */
+  paidPlan?: boolean;
+  /** Lowest proof-of-work level a free sign-up must always bring (default 0; never above the operator's maximum). */
+  freePowLevel?: number;
   log: Logger;
   limits?: Partial<IssuerLimits>;
   now?: () => number;
@@ -93,6 +105,8 @@ export const parseRoute = (url: string | undefined): RouteKind | undefined => RO
 const NOT_FOUND = fail(404, 'not_found');
 const BAD_REQUEST = fail(400, 'bad_request');
 const CONFLICT = fail(409, 'id_conflict');
+const PAYMENT_UNAVAILABLE = fail(402, 'payment_unavailable');
+const CHECKS_BUSY = json(503, { error: 'busy', retryAfterS: 30 }, { 'Retry-After': '30' });
 const METHOD_NOT_ALLOWED = fail(405, 'method_not_allowed', { Allow: 'POST' });
 const rateLimited = (limit: RateLimit) => fail(429, 'rate_limited', { 'Retry-After': String(Math.ceil(limit.windowMs / 1000)) });
 
@@ -119,6 +133,7 @@ class IssuerApi {
   private readonly global: GlobalCap;
   private readonly pow: PowService;
   private readonly gates: Record<IssuePlan, PowGate>;
+  private readonly checkSlots: Slots;
 
   constructor(deps: IssuerApiDeps) {
     this.deps = deps;
@@ -131,10 +146,12 @@ class IssuerApi {
     this.global = new GlobalCap('issuer-signups', this.limits.global, log);
     this.pow = deps.pow ?? new PowService('issuer', POW_OFF, log);
     // Each plan watches its own cap and the total: a flood of free sign-ups does not make buying harder.
+    const freeFloor = deps.freePowLevel ?? 0;
     this.gates = {
-      free: this.pow.gate('bono-free', [this.perPlan.free.cap, this.global]),
+      free: this.pow.gate('bono-free', [this.perPlan.free.cap, this.global], { floor: () => freeFloor }),
       paid: this.pow.gate('bono-paid', [this.perPlan.paid.cap, this.global]),
     };
+    this.checkSlots = new Slots(this.limits.checkSlots);
   }
 
   /** 428 with a challenge, 503 busy (memory of used work full), or undefined (go on; the proof, if needed, spent). */
@@ -172,10 +189,31 @@ class IssuerApi {
     return json(503, { error: 'busy', retryAfterS }, { 'Retry-After': String(retryAfterS) });
   }
 
-  private unpaid(signup: Signup): Reply | undefined {
+  /**
+   * The CAPTCHA or card check: undefined if it passed, its refusal (to count as a miss) or `busy` with every check
+   * slot taken. A check that throws is a refusal (its error is not logged: it might carry the token).
+   */
+  private async unpaid(signup: Signup): Promise<Reply | 'busy' | undefined> {
     const { checks } = this.deps;
-    if (signup.plan === 'free') return checks.captcha(signup.token) ? undefined : fail(403, 'captcha_failed');
-    return checks.card(signup.token) ? undefined : fail(402, 'payment_failed');
+    const failed = signup.plan === 'free' ? fail(403, 'captcha_failed') : fail(402, 'payment_failed');
+    let answer: boolean | Promise<boolean>;
+    try {
+      answer = signup.plan === 'free' ? checks.captcha(signup.token) : checks.card(signup.token);
+    } catch {
+      return failed;
+    }
+    if (typeof answer === 'boolean') return answer ? undefined : failed;
+    if (!this.checkSlots.tryAcquire()) {
+      answer.catch(() => {});
+      return 'busy';
+    }
+    try {
+      return (await answer) === true ? undefined : failed;
+    } catch {
+      return failed;
+    } finally {
+      this.checkSlots.release();
+    }
   }
 
   /**
@@ -200,9 +238,10 @@ class IssuerApi {
     return this.all.hit(time) ? reply : rateLimited(this.limits.all);
   }
 
-  private signup(kind: 'free' | 'fiat', body: Record<string, unknown>, powHeader: string | string[] | undefined, time: number): Reply {
+  private async signup(kind: 'free' | 'fiat', body: Record<string, unknown>, powHeader: string | string[] | undefined, time: number): Promise<Reply> {
     const signup = parseSignup(kind, body);
     if (!signup) return this.miss(BAD_REQUEST, time);
+    if (signup.plan === 'paid' && this.deps.paidPlan === false) return this.miss(PAYMENT_UNAVAILABLE, time);
     const known = this.known(signup);
     if (known) return known; // a retry of an admitted id does no work
     const proof = this.pow.check(powHeader, time);
@@ -213,8 +252,18 @@ class IssuerApi {
       this.pow.refund(proof); // a full queue is not the client's fault
       return busy;
     }
-    const unpaid = this.unpaid(signup);
+    const unpaid = await this.unpaid(signup);
+    if (unpaid === 'busy') {
+      this.pow.refund(proof); // not the client's fault either
+      return CHECKS_BUSY;
+    }
     if (unpaid) return this.miss(unpaid, time);
+    // An asynchronous check let other requests run: the same id may have been admitted meanwhile.
+    const meanwhile = this.known(signup);
+    if (meanwhile) {
+      this.pow.refund(proof);
+      return meanwhile;
+    }
     const reply = this.admit(signup.plan, proof, time);
     if (reply) return reply;
     const result = this.deps.issuer.submit(signup.id, signup.plan, null);

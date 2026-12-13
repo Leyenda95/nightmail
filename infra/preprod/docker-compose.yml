@@ -3,12 +3,17 @@
 # (wallet seed, contract keys, contracts.json) is copied into the `nightmail-preprod-operator` volume by hand
 # (README.md, "Copy the operator keys").
 #
+#   prepare       one-shot step as root, without network (prepare-volumes.sh): gives each volume its owner and moves the
+#                 issuer's files out of the operator folder once.
 #   proof-server  Midnight proof server, for the payer's own transactions (bonos). Published on 127.0.0.1:6300 only,
 #                 so that the app on this same PC (the kit) uses it too instead of starting a second one.
 #   precheck      one-shot check before the payer starts (precheck.mjs): keys present and closed, contracts.json on
 #                 preprod, contracts of the image = deployed ones. Never deploys or writes keys.
 #   payer         operator wallet: pays the DUST of the issuer's bonos and of relayed transactions. Not published.
+#                 User 1000. The only service, with precheck, that mounts the operator keys.
 #   server        mail server: mailbox API (8787), issuer (8788), relayer (8789). Not published: only through caddy.
+#                 User 1001, in group 1100 with the payer's shared folder: it reaches the payer only through its socket
+#                 and never sees the wallet seed or the contract keys.
 #                 Its SMTP port (2525) is not published either: no mail from outside.
 #   caddy         HTTPS on port 443 with Let's Encrypt certificates by the Cloudflare DNS challenge (Caddyfile).
 #   tor           C tor publishing three onion services (tor/torrc), the same three servers as the HTTPS names, through
@@ -25,8 +30,9 @@
 # through Blockfrost, run only when the operator starts them (README.md), and a crash cannot become a restart loop.
 #
 # Volumes (`docker compose down -v` would delete them, the operator keys included: never use -v here):
-#   nightmail-preprod-operator  operator folder (keys, wallet state, issuer database, payer socket)
-#   nightmail-preprod-server    mail server database (mailboxes, address index)
+#   nightmail-preprod-operator  operator folder (keys, wallet state, payer journal and spend log): payer and precheck
+#   nightmail-preprod-payer-shared  the payer's socket and its copy of contracts.json: payer, and the server read-only
+#   nightmail-preprod-server    mail server database (mailboxes, address index) and the issuer's folder (issuer/)
 #   nightmail-preprod-zk-params proof server parameters (downloaded once)
 #   nightmail-preprod-caddy     certificates and the ACME account
 #   nightmail-preprod-onion     tor state and the onion service keys (the keys ARE the .onion addresses: exported once
@@ -41,12 +47,22 @@ x-logging: &logging
     max-size: 10m
     max-file: '5'
 
+# Hardening of every service: a read-only root filesystem (writes only to its volumes and to a
+# /tmp in memory), no Linux capabilities and no way to gain privileges. Memory and process caps per service, each one
+# a setting of .env (the defaults suit a PC with 16 GB).
+x-hardening: &hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+
 x-backend: &backend
+  <<: *hardening
   image: ${BACKEND_IMAGE:-nightmail-backend:preprod}
   pull_policy: never
   logging: *logging
-  volumes:
-    - operator:/app/.data/operator
+  # Each service lists its own volumes: only payer and precheck mount the operator keys.
   secrets:
     # The servers read the Blockfrost key from /app/.env (apps/server/src/config.ts), never from the environment.
     - source: blockfrost
@@ -60,6 +76,27 @@ x-backend: &backend
     NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER: ${NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER:-1}
 
 services:
+  prepare:
+    image: ${BACKEND_IMAGE:-nightmail-backend:preprod}
+    pull_policy: never
+    container_name: nightmail-preprod-prepare
+    logging: *logging
+    user: '0:0'
+    network_mode: none
+    <<: *hardening
+    # Root, but only to change owners and modes and to move files between volumes.
+    cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    mem_limit: 256m
+    pids_limit: 64
+    entrypoint: ['/bin/sh', '/prepare-volumes.sh']
+    volumes:
+      - ./prepare-volumes.sh:/prepare-volumes.sh:ro
+      - operator:/operator
+      - payer-shared:/payer-shared
+      - server:/server
+      - caddy:/caddy
+    restart: 'no'
+
   proof-server:
     # By tag: a digest may not survive `docker save`/`docker load`. The digest is checked on the Main PC when the image
     # is pulled (README, step 1), and this machine never pulls it.
@@ -67,6 +104,13 @@ services:
     pull_policy: never
     container_name: nightmail-preprod-proof-server
     logging: *logging
+    # Not read-only: an image of Midnight's whose writes outside its volume are not known. The rest of the hardening.
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    mem_limit: ${PROOF_SERVER_MEM_LIMIT:-8g}
+    pids_limit: 1024
+    # Only the payer talks to it (and the app on this PC, through the published port).
+    networks: [back]
     volumes:
       - zk-params:/var/cache/midnight/zk-params
     ports:
@@ -81,6 +125,15 @@ services:
     container_name: nightmail-preprod-precheck
     # Runs again on every `docker compose up`. It accepts the lock of the running payer (host nightmail-payer).
     command: ['node', 'infra/preprod/precheck.mjs']
+    user: '1000:1000'
+    mem_limit: 1g
+    pids_limit: 128
+    networks: [back]
+    volumes:
+      - operator:/app/.data/operator
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
     restart: 'no'
 
   payer:
@@ -90,15 +143,26 @@ services:
     # commands next to it with `docker compose exec payer ...`, never `docker compose run payer`.
     hostname: nightmail-payer
     command: ['node', '--max-old-space-size=4096', 'apps/server/src/bin/operator-wallet.ts']
+    user: '1000:1000'
+    mem_limit: ${PAYER_MEM_LIMIT:-6g}
+    pids_limit: 256
+    # With the proof server, never with caddy or the mail server: the server reaches it only through its socket.
+    networks: [back]
+    volumes:
+      - operator:/app/.data/operator
+      - payer-shared:/run/nightmail-payer
     environment:
       <<: *environment
+      # Socket and contracts.json copy for the server, apart from the keys.
+      NIGHTMAIL_PAYER_SHARED_DIR: /run/nightmail-payer
       NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR: ${NIGHTMAIL_PAYER_RELAY_DUST_PER_HOUR:-100}
       NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR: ${NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR:-50}
       NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR: ${NIGHTMAIL_PAYER_PURCHASE_DUST_PER_HOUR:-50}
       NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR: ${NIGHTMAIL_PAYER_MINT_DUST_PER_HOUR:-10}
-      NIGHTMAIL_PAYER_CALL_MAX_FEE: ${NIGHTMAIL_PAYER_CALL_MAX_FEE:-2}
-      NIGHTMAIL_PAYER_PURCHASE_MAX_FEE: ${NIGHTMAIL_PAYER_PURCHASE_MAX_FEE:-2}
-      NIGHTMAIL_PAYER_MINT_MAX_FEE: ${NIGHTMAIL_PAYER_MINT_MAX_FEE:-1}
+      NIGHTMAIL_PAYER_DUST_PER_DAY: ${NIGHTMAIL_PAYER_DUST_PER_DAY:-1000}
+      NIGHTMAIL_PAYER_CALL_MAX_FEE: ${NIGHTMAIL_PAYER_CALL_MAX_FEE:-1}
+      NIGHTMAIL_PAYER_PURCHASE_MAX_FEE: ${NIGHTMAIL_PAYER_PURCHASE_MAX_FEE:-1.5}
+      NIGHTMAIL_PAYER_MINT_MAX_FEE: ${NIGHTMAIL_PAYER_MINT_MAX_FEE:-0.6}
       NIGHTMAIL_PAYER_MAX_QUEUE: ${NIGHTMAIL_PAYER_MAX_QUEUE:-32}
     depends_on:
       precheck:
@@ -123,13 +187,25 @@ services:
     container_name: nightmail-preprod-server
     hostname: nightmail-server
     command: ['node', 'apps/server/src/bin/mail-server.ts']
+    # Its own user, in the group of the payer's shared folder (prepare-volumes.sh): not the payer's user, so the 0600
+    # keys would stay closed to it even if a volume were mounted by mistake.
+    user: '1001:1001'
+    group_add: ['1100']
+    mem_limit: ${SERVER_MEM_LIMIT:-3g}
+    pids_limit: 256
+    # With caddy only: it never reaches the proof server or the payer's network.
+    networks: [front]
     volumes:
-      - operator:/app/.data/operator
       - server:/app/.data/server
+      # The payer's socket and contracts.json, read-only (connecting to a socket works on a read-only mount).
+      - payer-shared:/run/nightmail-payer:ro
       # The onion addresses written by tor (no key), read-only.
       - onion-names:/run/nightmail-onion:ro
     environment:
       <<: *environment
+      NIGHTMAIL_PAYER_SHARED_DIR: /run/nightmail-payer
+      # The issuer's database, snapshot and receipt key, in the server's own volume.
+      NIGHTMAIL_ISSUER_DIR: /app/.data/server/preprod/issuer
       NIGHTMAIL_MAIL_DOMAIN: ${NIGHTMAIL_MAIL_DOMAIN:?set NIGHTMAIL_MAIL_DOMAIN in infra/preprod/.env}
       # The origin the app uses for the mailbox API: its host is the one signed requests carry.
       NIGHTMAIL_API_URL: https://correo.${PREPROD_BASE_DOMAIN:?set PREPROD_BASE_DOMAIN in infra/preprod/.env}
@@ -143,6 +219,11 @@ services:
       NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR: ${NIGHTMAIL_ISSUER_GLOBAL_PER_HOUR:-100}
       NIGHTMAIL_ISSUER_FREE_PER_HOUR: ${NIGHTMAIL_ISSUER_FREE_PER_HOUR:-30}
       NIGHTMAIL_ISSUER_PAID_PER_HOUR: ${NIGHTMAIL_ISSUER_PAID_PER_HOUR:-30}
+      # The CAPTCHA and the card are simulated with public words: no paid plan by card, and
+      # every free plan asks proof of work at level 4. NIGHTMAIL_ISSUER_PAID=on also needs a NIGHTMAIL_ISSUER_CARD_TOKEN
+      # of the operator's own in this environment, or the server does not start.
+      NIGHTMAIL_ISSUER_PAID: ${NIGHTMAIL_ISSUER_PAID:-off}
+      NIGHTMAIL_ISSUER_FREE_POW_LEVEL: ${NIGHTMAIL_ISSUER_FREE_POW_LEVEL:-4}
       NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR: ${NIGHTMAIL_RELAYER_GLOBAL_PER_HOUR:-300}
       NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR: ${NIGHTMAIL_RELAYER_ATTEMPTS_PER_HOUR:-600}
       NIGHTMAIL_RELAYER_REJECTED_PER_HOUR: ${NIGHTMAIL_RELAYER_REJECTED_PER_HOUR:-100}
@@ -172,6 +253,19 @@ services:
     image: ${CADDY_IMAGE:-nightmail-caddy:preprod}
     pull_policy: never
     container_name: nightmail-preprod-caddy
+    <<: *hardening
+    # Not root: it listens on 8443 (Caddyfile, https_port), published as 443 below. Its volume
+    # is given to this user by `prepare`; its configuration autosave goes to a /config in memory.
+    user: '1002:1002'
+    tmpfs:
+      - /tmp
+      - /config:uid=1002,gid=1002,mode=0700
+    mem_limit: 512m
+    pids_limit: 256
+    networks: [front]
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
     # A smaller log than the others: it only holds certificates and start-up, never a request (Caddyfile). Changing this also recreates caddy at the next update, which empties the log it had before.
     logging:
       driver: json-file
@@ -195,7 +289,7 @@ services:
     ports:
       # Every interface of this machine: the other devices of the local network connect here. Nothing is opened on
       # the router, so it is not reachable from the internet.
-      - '443:443'
+      - '443:8443'
     restart: 'no'
 
   tor:
@@ -203,6 +297,9 @@ services:
     pull_policy: never
     container_name: nightmail-preprod-tor
     logging: *logging
+    <<: *hardening
+    mem_limit: 512m
+    pids_limit: 128
     # caddy's network namespace: tor's 127.0.0.1 is caddy's loopback, where caddy listens for the onion services
     # (Caddyfile, ports 8081-8083, bound to 127.0.0.1). tor needs IP addresses for its targets, and this way the
     # target never changes. A recreated caddy needs tor recreated too (`up -d --force-recreate caddy tor`).
@@ -234,9 +331,19 @@ secrets:
   cloudflare_token:
     file: ${CLOUDFLARE_TOKEN_FILE:?set CLOUDFLARE_TOKEN_FILE in infra/preprod/.env}
 
+# Two networks: `front` for caddy (and tor, in its namespace) and the mail server, `back` for the
+# payer, the precheck and the proof server. Both reach the internet (Blockfrost, Let's Encrypt, the Tor network).
+networks:
+  front:
+    name: nightmail-preprod-front
+  back:
+    name: nightmail-preprod-back
+
 volumes:
   operator:
     name: nightmail-preprod-operator
+  payer-shared:
+    name: nightmail-preprod-payer-shared
   server:
     name: nightmail-preprod-server
   zk-params:

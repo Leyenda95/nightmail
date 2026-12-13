@@ -19,7 +19,7 @@ import { ctx as ctxOf, fromHex, leaf as leafOf, NO_EXPIRY, Plan } from '@nightma
 import { EXPIRY_MARGIN_MS } from '../chain/deploy.ts';
 import { nodeRejectionCode, type OnInBlock, type Outcome, type Prepared, type SentTx } from '../chain/midnight.ts';
 import type { RelayProblem, Screened, SponsorKind, TxStage } from '../chain/relayable.ts';
-import { dustText, HourlyCap, LostFees, type LostFeesSnapshot } from './accounting.ts';
+import { DailyCap, type DailySpends, dustText, HourlyCap, LostFees, type LostFeesSnapshot } from './accounting.ts';
 import type { InFlightIssue, IssueJournal, IssuePlan } from './journal.ts';
 import { QueueFullError, QueueStoppedError, SerialQueue } from './queue.ts';
 
@@ -77,6 +77,11 @@ export type PayerLimits = {
    * once balanced (then its DUST is released). Absent: DEFAULT_MAX_FEE.
    */
   maxFeePerTx?: Partial<Record<SponsorKind, bigint>>;
+  /**
+   * Hard DUST cap over the last 24 hours for every kind together (base units), kept on disk so that a restart does not
+   * start a fresh day (payer/spend-log.ts). Absent: no daily cap (config.ts sets the real default).
+   */
+  dustPerDay?: bigint;
   /** Running plus waiting operations the queue accepts. */
   maxQueue: number;
   /** Answer guaranteed-only relays once in a block (see the top of this file). Off when absent. */
@@ -117,6 +122,9 @@ export type Health = {
   lostFees: LostFeesSnapshot;
   dustSpentLastHour: Record<Kind, bigint>;
   dustCapPerHour: Record<Kind, bigint>;
+  /** DUST spent in the last 24 hours (every kind) and the daily cap; absent without a daily cap. */
+  dustSpentLastDay?: bigint;
+  dustCapPerDay?: bigint;
   issuesInFlight: number;
   /** Relays answered as included (in a block) whose final result says otherwise: each one is a wrong answer. */
   earlyAnswersWrong: number;
@@ -136,18 +144,23 @@ const DUST = 10n ** 15n;
  * and 0.81 DUST on the devnet (it depends on where the bono lands in the tree), estimated up to 1.05; a mint 0.33; a
  * plain call 0.31 to 0.4 in the 4.0 rehearsal, and up to 0.716 (createAlias; registerMailbox 0.341) in the end-to-end
  * run (the fee depends on the bytes written, so on where the key lands in the tries). About
- * twice the worst case or more: 2 DUST is 2.8 times the dearest call seen, yet a tenth of what an inflated gas
- * budget can reach.
+ * 1.4 to 1.8 times the worst case seen (it was 2 DUST for calls and purchases and
+ * 1 for mints): 1 DUST for a call, 1.5 for a purchase, 0.6 for a mint. A client choosing an inflated gas budget can
+ * then make a transaction cost the operator at most that, instead of five times a real one.
  * The fee follows the transcript gas the client declares (a budget it chooses, up to the block limit: about 22 DUST),
- * so every kind needs one.
+ * so every kind needs one. The hourly and daily caps count each transaction by its real fee, not as one.
  */
-export const DEFAULT_MAX_FEE: Record<SponsorKind, bigint> = { call: 2n * DUST, purchase: 2n * DUST, mint: 1n * DUST };
+export const DEFAULT_MAX_FEE: Record<SponsorKind, bigint> = { call: 1n * DUST, purchase: 3n * DUST / 2n, mint: 6n * DUST / 10n };
 /** Outcome of a transaction the wallet got as far as signing. */
 type Paid = { status: string; sent: SentTx };
 
 /** A send with unknown outcome may keep DUST coins reserved until it expires (30 min). */
 const UNKNOWN_HOLD_MS = 30 * 60_000;
 const RETRY_AFTER_S = 60;
+const DAY_MS = 24 * 60 * 60_000;
+/** Texts the server watch (infra/preprod/watch/watch.ps1) looks for in the payer log. */
+export const DAILY_CAP_ALARM = 'daily DUST cap reached';
+export const DAILY_HALF_ALARM = 'half of the daily DUST cap spent';
 /**
  * If the indexer's last block is older than this, don't issue: its view of the tree is stale (blocks,
  * empty ones included, are produced every few seconds).
@@ -178,6 +191,10 @@ export class Payer {
   private readonly log: PayerLog;
   private readonly queue: SerialQueue;
   private readonly caps: Record<Kind, HourlyCap>;
+  /** Every kind together over the last 24 hours, on disk (null: no daily cap). */
+  private readonly daily: DailyCap | null;
+  /** The start of the day window in which half of the daily cap was last reported spent (one warning per window). */
+  private dailyHalfWarnedAt = Number.NEGATIVE_INFINITY;
   private readonly maxFee: Partial<Record<Kind, bigint>>;
   private readonly lostFees = new LostFees();
   private readonly jobDeadlineMs: number;
@@ -193,6 +210,8 @@ export class Payer {
   constructor(deps: {
     ports: PayerPorts; journal: IssueJournal; limits: PayerLimits; log: PayerLog; now?: () => number;
     jobDeadlineMs?: number; onStuck?: () => void;
+    /** The spends of the last 24 hours saved by an earlier run, and where to save them after each spend (spend-log.ts). */
+    dailySpends?: DailySpends; saveDailySpends?: (spends: DailySpends) => void;
   }) {
     this.ports = deps.ports;
     this.journal = deps.journal;
@@ -207,6 +226,15 @@ export class Payer {
       relay: new HourlyCap(l.relayDustPerHour), purchase: new HourlyCap(l.purchaseDustPerHour ?? 0n),
       mint: new HourlyCap(l.mintDustPerHour ?? 0n), issue: new HourlyCap(l.issueDustPerHour),
     };
+    const save = deps.saveDailySpends;
+    this.daily = l.dustPerDay === undefined ? null : new DailyCap(l.dustPerDay, deps.dailySpends, save && ((spends) => {
+      // Not saved means a restart would forget it, not that it was not spent: warn and go on.
+      try {
+        save(spends);
+      } catch (e) {
+        this.log.warn(`could not save the daily DUST spending: ${describe(e)}`);
+      }
+    }));
     const perTx = { ...DEFAULT_MAX_FEE, ...l.maxFeePerTx };
     this.maxFee = Object.fromEntries(Object.entries(perTx).map(([k, v]) => [KIND_OF[k as SponsorKind], v]));
   }
@@ -224,6 +252,7 @@ export class Payer {
         relay: this.caps.relay.spent(now), purchase: this.caps.purchase.spent(now), mint: this.caps.mint.spent(now), issue: this.caps.issue.spent(now),
       },
       dustCapPerHour: { relay: this.caps.relay.cap, purchase: this.caps.purchase.cap, mint: this.caps.mint.cap, issue: this.caps.issue.cap },
+      ...(this.daily && { dustSpentLastDay: this.daily.spent(now), dustCapPerDay: this.daily.cap }),
       issuesInFlight: this.journal.size,
       earlyAnswersWrong: this.earlyAnswersWrong,
       earlyAnswersUnconfirmed: this.earlyAnswersUnconfirmed,
@@ -463,7 +492,19 @@ export class Payer {
       this.log.warn(`${kind}: the estimated fee (${dustText(estimate)} DUST) is over the per-transaction cap (${dustText(maxFee)} DUST), not paying`);
       return { error: 'fee-over-cap' };
     }
-    return cap && this.overCap(kind, cap, estimate);
+    return (cap && this.overCap(kind, cap, estimate)) ?? this.overDailyCap(kind, estimate);
+  }
+
+  /** The daily cap, like the hourly one: `dust-cap` until enough of the day's spending leaves the window. */
+  private overDailyCap(kind: Kind, estimate: bigint): PayerError | undefined {
+    const daily = this.daily;
+    if (!daily || daily.allows(estimate, this.now())) return undefined;
+    if (!daily.fits(estimate)) {
+      this.log.warn(`${kind}: the estimated fee (${estimate}) is over the daily DUST cap (${daily.cap}), never paying it`);
+      return { error: 'fee-over-cap' };
+    }
+    this.log.warn(`${kind}: ${DAILY_CAP_ALARM}, not paying`);
+    return { error: 'dust-cap', retryAfterS: seconds(daily.retryAfterMs(this.now())) };
   }
 
   /**
@@ -483,6 +524,7 @@ export class Payer {
   /** A sent transaction counts toward the cap; if it landed in a block without applying, the fee is lost. */
   private account(kind: Kind, cap: HourlyCap | undefined, outcome: Outcome, sent: SentTx): void {
     cap?.record(sent.fee, this.now());
+    this.recordDaily(sent.fee);
     if (outcome.status === 'unknown') {
       this.lastUnknownAt = this.now();
       this.log.warn(`${kind}: sent but the result is unknown (tx ${sent.txHash}): ${outcome.error ?? ''}`);
@@ -491,6 +533,20 @@ export class Payer {
       this.lostFees.add(cause, sent.fee);
       this.log.warn(`lost fee: ${cause}, ${sent.fee} DUST units, tx ${sent.txHash} (the node log has the reason)`);
     }
+  }
+
+  /**
+   * Counts a fee in the daily cap. The first time in a day window that half of it is spent, a warning: the rate of
+   * spending, not only the balance, tells the operator something is wrong (the watch alerts on it).
+   */
+  private recordDaily(fee: bigint): void {
+    const daily = this.daily;
+    if (!daily) return;
+    const now = this.now();
+    daily.record(fee, now);
+    if (daily.spent(now) * 2n < daily.cap || now - this.dailyHalfWarnedAt < DAY_MS) return;
+    this.dailyHalfWarnedAt = now;
+    this.log.warn(`${DAILY_HALF_ALARM} (${dustText(daily.spent(now))} of ${dustText(daily.cap)} DUST in 24 h)`);
   }
 
   /** The node did not answer, so nothing was sent (no fee, nothing in flight): the caller may try again later. */

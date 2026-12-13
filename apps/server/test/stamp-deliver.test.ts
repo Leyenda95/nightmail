@@ -262,15 +262,16 @@ test('required mode: without a stamp 429 stamp_required at once, Retry-After unt
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'hola'), good.header)).status, 200);
 });
 
-test('a mailbox full is 507 and does not spend the stamp: the same stamp works once there is room', async () => {
+test('a mailbox full answers like a delivery and does not spend the stamp: the same stamp works once there is room', async () => {
   const juan = mailbox('juan.perez');
   const good = stamp('AAAA');
   const first = envelopeFor(juan, 'uno');
   const api = await apiWith([juan], { stamps: [good], powMinLevel: 0, quotaBytes: first.length });
   assert.equal((await deliver(api, juan, first)).status, 200, 'fills the box (no proof of work asked at level 0)');
   const full = await deliver(api, juan, envelopeFor(juan, 'dos'), good.header);
-  assert.equal(full.status, 507);
+  assert.equal(full.status, 200);
   assert.equal(api.nullifiers.count(), 0);
+  assert.equal(api.store.list(Buffer.from(juan.entry.addrKey, 'hex'), 0, 10).messages.length, 1, 'dropped');
   const [message] = api.store.list(Buffer.from(juan.entry.addrKey, 'hex'), 0, 10).messages;
   api.store.delete(Buffer.from(juan.entry.addrKey, 'hex'), [message!.id]);
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'dos'), good.header)).status, 200);

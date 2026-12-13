@@ -54,7 +54,7 @@ When each Tor circuit reads the chain, the indexer sees that something connects 
 
 - Their database and logs: everything in the server list above.
 - The issuer: it sees the IP of a free-plan request made without Tor (for the per-IP limit) and, once payments are real, who paid. That ties a person to "has a plan", never to any address. The requests it stores carry no IP and are purged after 7 days.
-- Backups: a deleted message can survive in backups for up to 14 days, and in the database journal until the daily compaction [these periods may change].
+- Backups: a deleted message can survive for up to 4 days, in the server's daily snapshot (up to 1 day) and in the daily backups (the last 3 days), and in the database journal until the daily compaction [these periods may change]. The backups are encrypted to a key kept off the server PC; whoever holds that key and a backup can still see the envelopes and per-mailbox figures of those days.
 - Spent-stamp nullifiers for 2 days. They identify nobody.
 
 ### What nobody sees
@@ -65,7 +65,7 @@ When each Tor circuit reads the chain, the indexer sees that something connects 
 
 ### What we could be forced to hand over today
 
-- The encrypted envelopes and the per-mailbox figures above, and backups up to 14 days old.
+- The encrypted envelopes and the per-mailbox figures above, and backups up to 3 days old (encrypted to a key that is not on the server PC).
 - What the issuer and the relayer hold (see above), and the relayer's transactions.
 - We could be ordered, for the future, to copy outside mail before it is encrypted, or to log IP addresses (with Tor we would only see Tor nodes).
 - We **cannot** hand over the content of end-to-end mail, nor a list of the addresses of a person, except by the timing inference described above.

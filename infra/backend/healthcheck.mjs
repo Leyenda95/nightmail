@@ -29,9 +29,11 @@ function connect(port) {
 
 const checks = {
   async payer() {
-    // The payer socket is in the folder of its network (the preprod server sets NIGHTMAIL_NETWORK=preprod).
+    // The payer socket is in the shared folder when there is one (preprod), else in the folder of
+    // its network (the preprod server sets NIGHTMAIL_NETWORK=preprod).
     const network = process.env.NIGHTMAIL_NETWORK ?? 'undeployed';
-    const res = await get({ socketPath: `/app/.data/operator/${network}/payer.sock`, path: '/health' });
+    const dir = process.env.NIGHTMAIL_PAYER_SHARED_DIR || `/app/.data/operator/${network}`;
+    const res = await get({ socketPath: `${dir}/payer.sock`, path: '/health' });
     if (res.status !== 200 || JSON.parse(res.body).ready !== true) throw new Error(`payer not ready: ${res.body}`);
   },
   async server() {

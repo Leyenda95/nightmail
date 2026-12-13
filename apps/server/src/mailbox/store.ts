@@ -9,7 +9,11 @@
 // each box was given, so a deleted message's `seq` is never given again: a client whose cursor already passed it
 // would otherwise never list the new message. `secure_delete` overwrites the freed bytes in the database file. Copies
 // can still sit in old WAL frames (automatic checkpoints do not truncate it) until they are overwritten or the daily
-// `compact` (VACUUM and `wal_checkpoint(TRUNCATE)`) runs; they stay in the daily backups for up to 14 days.
+// `compact` (VACUUM and `wal_checkpoint(TRUNCATE)`) runs; they stay in the daily snapshot (up to 1 day) and in the
+// encrypted daily backups of preprod (the last 3 days): gone from every copy within 4 days.
+// `origin` is 'smtp' for mail the server took in by SMTP and NULL for envelopes posted to /deliver. Anyone can seal
+// an envelope for a box and post it, so only the server can say a MIME mail came through its SMTP intake; the app
+// treats MIME without this mark as from an unchecked sender. The cost: at rest the database tells SMTP mail apart.
 import { randomBytes } from 'node:crypto';
 import { bucketOfEnvelope } from '@nightmail/core-ts';
 import { type Database, inTransaction } from '../storage/db.ts';
@@ -33,6 +37,7 @@ CREATE TABLE IF NOT EXISTS message (
   size INTEGER NOT NULL,
   envelope BLOB NOT NULL,
   is_read INTEGER CHECK (is_read IN (0, 1)),
+  origin TEXT CHECK (origin = 'smtp'),
   PRIMARY KEY (addr_key, seq)
 ) WITHOUT ROWID, STRICT;
 CREATE TABLE IF NOT EXISTS mailbox_seq (
@@ -50,6 +55,8 @@ const SYNC_SEQ = `INSERT INTO mailbox_seq (addr_key, last) SELECT addr_key, max(
 
 /** Added after the first deployments: a database made before it gets the column, NULL (never said) everywhere. */
 const ADD_IS_READ = 'ALTER TABLE message ADD COLUMN is_read INTEGER CHECK (is_read IN (0, 1))';
+/** Added later still, the same way: mail stored before it has NULL (not known to come from SMTP). */
+const ADD_ORIGIN = "ALTER TABLE message ADD COLUMN origin TEXT CHECK (origin = 'smtp')";
 
 /** Most ids one request may mark (`setRead`): with them the signed path stays within its 2048 characters. */
 export const MAX_READ_MARKS = 60;
@@ -59,10 +66,12 @@ export const MAX_DELETES = 60;
 /** The envelope does not fit in the mailbox quota. */
 export class QuotaExceeded extends Error {}
 
-export type Delivery = { addrKey: Uint8Array; envelope: Uint8Array };
-/** What a listing shows of a message: id, size bucket, rounded date (Unix seconds) and, once the owner has said it,
- *  whether it is read. */
-export type MessageSummary = { id: string; size: number; receivedAt: number; read?: boolean };
+/** Where a message came in: 'smtp' when the server's own SMTP intake sealed it. */
+export type Origin = 'smtp';
+export type Delivery = { addrKey: Uint8Array; envelope: Uint8Array; origin?: Origin };
+/** What a listing shows of a message: id, size bucket, rounded date (Unix seconds), once the owner has said it
+ *  whether it is read, and `origin: 'smtp'` for mail taken in by SMTP. */
+export type MessageSummary = { id: string; size: number; receivedAt: number; read?: boolean; origin?: Origin };
 export type MessagePage = { messages: MessageSummary[]; /** Cursor for the next request. */ next: number };
 
 export type MailboxStoreOptions = {
@@ -79,7 +88,7 @@ function requireAddrKey(addrKey: Uint8Array): Uint8Array {
 
 const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
 
-type Row = { seq: number; id: Uint8Array; received_at: number; size: number; is_read: number | null };
+type Row = { seq: number; id: Uint8Array; received_at: number; size: number; is_read: number | null; origin: string | null };
 
 export class MailboxStore {
   private readonly db: Database;
@@ -95,6 +104,7 @@ export class MailboxStore {
     db.exec(SCHEMA);
     const columns = db.prepare("SELECT name FROM pragma_table_info('message')").all() as { name: string }[];
     if (!columns.some((column) => column.name === 'is_read')) db.exec(ADD_IS_READ);
+    if (!columns.some((column) => column.name === 'origin')) db.exec(ADD_ORIGIN);
     // Deleted envelopes are overwritten with zeros in the file instead of left in free pages.
     db.exec('PRAGMA secure_delete = ON');
     inTransaction(db, () => db.exec(SYNC_SEQ));
@@ -134,7 +144,7 @@ export class MailboxStore {
     if (this.onDelivered) for (const addrKey of stored) this.onDelivered(addrKey, receivedAt);
   }
 
-  private insert({ addrKey, envelope }: Delivery, receivedAt: number): void {
+  private insert({ addrKey, envelope, origin }: Delivery, receivedAt: number): void {
     bucketOfEnvelope(envelope.length); // only `sealMailbox` envelopes are stored (throws on other sizes)
     if (this.usedBytes(addrKey) + envelope.length > this.quotaBytes) throw new QuotaExceeded('mailbox quota exceeded');
     // Inside `deliver`'s transaction: a failed insert gives the number back too.
@@ -143,19 +153,20 @@ export class MailboxStore {
         ON CONFLICT (addr_key) DO UPDATE SET last = last + 1 RETURNING last`)
       .get(addrKey) as { last: number };
     this.db
-      .prepare('INSERT INTO message (addr_key, seq, id, received_at, size, envelope) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(addrKey, last, this.randomId(), receivedAt, envelope.length, envelope);
+      .prepare('INSERT INTO message (addr_key, seq, id, received_at, size, envelope, origin) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(addrKey, last, this.randomId(), receivedAt, envelope.length, envelope, origin === 'smtp' ? 'smtp' : null);
   }
 
   /** Mailbox messages after cursor `since` (0: all), in arrival order, up to `limit`. */
   list(addrKey: Uint8Array, since: number, limit: number): MessagePage {
     if (!isCount(since) || !isCount(limit) || limit === 0) throw new RangeError('list: invalid cursor or limit');
     const rows = this.db
-      .prepare('SELECT seq, id, received_at, size, is_read FROM message WHERE addr_key = ? AND seq > ? ORDER BY seq LIMIT ?')
+      .prepare('SELECT seq, id, received_at, size, is_read, origin FROM message WHERE addr_key = ? AND seq > ? ORDER BY seq LIMIT ?')
       .all(requireAddrKey(addrKey), since, limit) as Row[];
     const messages = rows.map((row) => ({
       id: Buffer.from(row.id).toString('hex'), size: bucketOfEnvelope(row.size), receivedAt: row.received_at,
       ...(row.is_read !== null && { read: row.is_read === 1 }),
+      ...(row.origin === 'smtp' && { origin: 'smtp' as const }),
     }));
     return { messages, next: rows.at(-1)?.seq ?? since };
   }

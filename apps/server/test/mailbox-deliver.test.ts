@@ -180,6 +180,7 @@ test('an envelope sealed by the sender is stored like SMTP mail, and the owner d
 
   const [summary] = api.store.list(juan.addrKey, 0, 10).messages;
   assert.deepEqual({ size: summary!.size, receivedAt: summary!.receivedAt }, { size: 4096, receivedAt: T0 + 1200 }, 'bucket and date rounded to the minute (T0 + 20 min 34 s)');
+  assert.equal(summary!.origin, undefined, 'an envelope posted here is never marked as SMTP mail');
   const [downloaded] = await downloadAll(api, juan);
   assert.ok(downloaded!.equals(envelope), 'stored byte for byte, nothing added');
   assert.equal(Buffer.from(openMailbox(juan.encSecretKey, downloaded!)).toString(), 'Hola Juan, esto lo cifró mi app.');
@@ -199,7 +200,7 @@ test('nothing about the sender is stored or logged: no IP, no request headers', 
   await deliver(api, mailbox('no.existe'), envelopeFor(juan, 'tres')); // a rejection is not logged with details either
 
   const columns = (api.db.prepare('PRAGMA table_info(message)').all() as { name: string }[]).map((c) => c.name);
-  assert.deepEqual(columns, ['addr_key', 'seq', 'id', 'received_at', 'size', 'envelope', 'is_read']);
+  assert.deepEqual(columns, ['addr_key', 'seq', 'id', 'received_at', 'size', 'envelope', 'is_read', 'origin']);
   const tables = (api.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   const everything = tables.flatMap((t) => api.db.prepare(`SELECT * FROM "${t}"`).all()).map((row) =>
     Object.values(row as Record<string, unknown>).map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString('latin1') : String(v))).join('|')).join('\n');
@@ -382,41 +383,56 @@ test('X-Forwarded-For plays no part: every client, whatever it claims, shares th
   assert.equal(stored(api, juan), 1);
 });
 
-test('per-box limits: count only stored envelopes, whatever the IP', async () => {
+// The box's own limits and its quota answer like a delivery (200, same body) and drop the
+// envelope, so that nobody can ask how much a box received this hour or whether it is full.
+const DELIVERED_BODY = '{"status":"delivered"}';
+
+test('per-box limits: count only stored envelopes, whatever the IP; over them the same 200 and nothing stored', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
   const api = await apiWith([juan, ana], { limits: { perBox: { limit: 2, windowMs: 3_600_000 } } });
   const bad = envelopeFor(juan, 'malo');
   bad[0] = 0x07;
   assert.equal((await deliver(api, juan, bad)).status, 400, 'a rejected envelope does not count');
-  assert.equal((await deliver(api, juan, envelopeFor(juan, 'uno'))).status, 200);
+  const first = await deliver(api, juan, envelopeFor(juan, 'uno'));
+  assert.equal(first.status, 200);
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'dos'), OTHER_IP)).status, 200);
   const limited = await deliver(api, juan, envelopeFor(juan, 'tres'), OTHER_IP);
-  assert.equal(limited.status, 429);
-  assert.equal(limited.body, RATE_LIMITED);
-  assert.equal(limited.headers['retry-after'], '3600');
+  assert.deepEqual([limited.status, limited.body, limited.headers['content-length']], [200, DELIVERED_BODY, first.headers['content-length']]);
+  assert.equal(limited.headers['retry-after'], undefined);
   assert.equal((await deliver(api, ana, envelopeFor(ana, 'para ana'))).status, 200, 'each box has its own');
   assert.equal(stored(api, juan), 2);
 });
 
-test('per-box byte limit', async () => {
+test('per-box byte limit: the same 200, nothing stored', async () => {
   const juan = mailbox('juan.perez');
   const max = envelopeLengthFor(10_000);
   const api = await apiWith([juan], { limits: { bytesPerBox: { limit: max, windowMs: 60_000 }, maxEnvelopeBytes: max } });
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'g'.repeat(10_000)))).status, 200);
-  assert.equal((await deliver(api, juan, envelopeFor(juan, 'más'), OTHER_IP)).status, 429);
+  const over = await deliver(api, juan, envelopeFor(juan, 'más'), OTHER_IP);
+  assert.deepEqual([over.status, over.body], [200, DELIVERED_BODY]);
   assert.equal(stored(api, juan), 1);
+  // A probe: a large declared length and a wrong header. Before, a box over its byte budget got
+  // 429 at once and any other box 400; now both get 400 once the two header bytes are in.
+  const probe = await rawSocket(api, head(deliverPath(juan), octets(max)) + '\x07\x07');
+  assert.equal((await probe.answer).status, 400);
 });
 
-test('a full mailbox is 507, also checked before the body is accepted', async () => {
+test('a full mailbox answers like a delivery and stores nothing; a probe gets the same answer for both boxes', async () => {
   const juan = mailbox('juan.perez');
-  const api = await apiWith([juan], { quotaBytes: 2 * SMALL });
+  const ana = mailbox('ana.garcia');
+  const api = await apiWith([juan, ana], { quotaBytes: 2 * SMALL });
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'uno'))).status, 200);
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'dos'))).status, 200);
   const full = await deliver(api, juan, envelopeFor(juan, 'tres'));
-  assert.equal(full.status, 507);
-  assert.equal(full.body, '{"error":"mailbox_full"}');
+  const empty = await deliver(api, ana, envelopeFor(ana, 'tres'));
+  assert.deepEqual([full.status, full.body], [empty.status, empty.body]);
+  assert.equal(full.body, DELIVERED_BODY);
   assert.equal(stored(api, juan), 2);
+  assert.equal(stored(api, ana), 1);
+  // A probe with a wrong header: 400 for both, full or not (before, the full one got its 507 before the body).
+  const probe = (who: TestAddress) => { const e = envelopeFor(who, 'sonda'); e[0] = 0x07; return deliver(api, who, e); };
+  assert.deepEqual([(await probe(juan)).status, (await probe(ana)).status], [400, 400]);
 });
 
 /** An upload that passed every check before its body and waits with part of it sent; `finish` sends the rest. */
@@ -427,17 +443,16 @@ async function halfSent(api: Api, address: TestAddress, envelope: Buffer) {
   return { answer: upload.answer, finish: () => upload.socket.write(envelope.subarray(100)) };
 }
 
-test('the quota is checked again when storing: a box filled during an upload gets 507 (QuotaExceeded after hasRoomFor)', async () => {
+test('the quota is checked when storing: a box filled during an upload drops it with the same 200', async () => {
   const juan = mailbox('juan.perez');
   const api = await apiWith([juan], { quotaBytes: SMALL });
   const slow = await halfSent(api, juan, envelopeFor(juan, 'llego tarde'));
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'llego antes'), OTHER_IP)).status, 200, 'this one takes the last room');
   slow.finish();
   const answer = await slow.answer;
-  assert.equal(answer.status, 507);
-  assert.equal(answer.body, '{"error":"mailbox_full"}');
+  assert.deepEqual([answer.status, answer.body], [200, DELIVERED_BODY]);
   assert.equal(stored(api, juan), 1);
-  assert.deepEqual(api.logs, ['debug api: envelope delivered', 'debug api: delivery rejected (quota)']);
+  assert.deepEqual(api.logs, ['debug api: envelope delivered', 'debug api: delivery rejected (quota, dropped)']);
 });
 
 test('the per-box limits are checked again once the body is in: what others stored meanwhile counts', async () => {
@@ -447,10 +462,9 @@ test('the per-box limits are checked again once the body is in: what others stor
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'llego antes'), OTHER_IP)).status, 200);
   slow.finish();
   const answer = await slow.answer;
-  assert.equal(answer.status, 429);
-  assert.equal(answer.body, RATE_LIMITED);
+  assert.deepEqual([answer.status, answer.body], [200, DELIVERED_BODY]);
   assert.equal(stored(api, juan), 1);
-  assert.deepEqual(api.logs, ['debug api: envelope delivered', 'debug api: delivery rejected (box-limit)']);
+  assert.deepEqual(api.logs, ['debug api: envelope delivered', 'debug api: delivery rejected (box-limit, dropped)']);
 });
 
 test('a body that does not arrive in time is cut: nothing stored, slot freed', async () => {
@@ -485,7 +499,7 @@ test('a busy answer does not spend the global attempts or bytes', async () => {
   assert.equal(spent.body, RATE_LIMITED, 'a stored delivery does count');
 });
 
-test('the global byte cap counts only stored bodies: empty, cut, unknown box, oversized, 507, 400 and busy cost nothing', async () => {
+test('the global byte cap counts only stored bodies: empty, cut, unknown box, oversized, full box, 400 and busy cost nothing', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
   const nobody = mailbox('nadie');
@@ -501,7 +515,7 @@ test('the global byte cap counts only stored bodies: empty, cut, unknown box, ov
     cut.socket.destroy();
     assert.equal((await deliver(api, nobody, envelopeFor(nobody, 'a nadie'))).status, 404, 'unknown box');
     assert.equal((await headOnly(api, deliverPath(juan), octets(envelopeLengthFor(5000)))).status, 413, 'over the size limit');
-    assert.equal((await deliver(api, ana, envelopeFor(ana, 'no cabe'))).status, 507, 'full box');
+    assert.equal((await deliver(api, ana, envelopeFor(ana, 'no cabe'))).body, DELIVERED_BODY, 'full box (dropped)');
     const bad = envelopeFor(juan, 'malo');
     bad[0] = 0x07;
     assert.equal((await deliver(api, juan, bad)).status, 400, 'bad envelope');
@@ -591,26 +605,22 @@ test('the body deadline grows with the declared length: a small envelope that ne
   assert.equal(stored(api, juan), 0);
 });
 
-test('404 and 507 discard the body holding a discard slot, under the upload deadline; with none free they answer at once', async () => {
+test('404 discards the body holding a discard slot, under the upload deadline; with none free it answers at once', async () => {
   const juan = mailbox('juan.perez');
   const stranger = mailbox('no.registrado');
-  const api = await apiWith([juan], { quotaBytes: SMALL - 1, limits: { bodyGraceMs: 100, minUploadBytesPerSecond: 4096, discardSlots: 1 } });
+  const api = await apiWith([juan], { limits: { bodyGraceMs: 100, minUploadBytesPerSecond: 4096, discardSlots: 1 } });
   const started = performance.now();
   const stalled = await rawSocket(api, head(deliverPath(stranger), octets(SMALL)));
   await delay(50);
-  // No discard slot left: the same answers, at once, without reading the body.
+  // No discard slot left: the same answer, at once, without reading the body.
   const notFound = await headOnly(api, deliverPath(stranger), octets(SMALL), OTHER_IP);
   assert.equal(notFound.status, 404);
   assert.equal(notFound.body, '{"error":"not_found"}');
-  const full = await headOnly(api, deliverPath(juan), octets(SMALL), THIRD_IP);
-  assert.equal(full.status, 507);
-  assert.equal(full.body, '{"error":"mailbox_full"}');
 
   assert.equal((await stalled.answer).status, 0, 'the body that never comes is cut with no answer');
   const elapsed = Math.round(performance.now() - started);
   assert.ok(elapsed >= 900 && elapsed < 3000, `cut after ${elapsed} ms, not after bodyTimeoutMs`);
-  assert.equal((await deliver(api, juan, envelopeFor(juan, 'ahora sí'))).status, 507, 'the slot is free again: read after its body');
-  assert.equal((await deliver(api, stranger, envelopeFor(juan, 'ahora sí'))).status, 404);
+  assert.equal((await deliver(api, stranger, envelopeFor(juan, 'ahora sí'))).status, 404, 'the slot is free again');
 });
 
 test('bodyDeadlineMs: grace plus the declared length at the slowest rate, capped', () => {

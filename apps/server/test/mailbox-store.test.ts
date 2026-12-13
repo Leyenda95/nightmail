@@ -327,7 +327,7 @@ test('an old database: every box gets its last seq when the store opens, so dele
 test('messages an older server stored after mailbox_seq existed: the next open catches up, never goes back', () => {
   const db = openDatabase(MEMORY);
   new MailboxStore(db).deliver([{ addrKey: key(1), envelope: envelope() }], NOW); // last = 1
-  db.prepare('INSERT INTO message VALUES (?, 7, ?, ?, ?, ?, NULL)').run(key(1), new Uint8Array(16).fill(9), NOW, SMALL, envelope());
+  db.prepare('INSERT INTO message VALUES (?, 7, ?, ?, ?, ?, NULL, NULL)').run(key(1), new Uint8Array(16).fill(9), NOW, SMALL, envelope());
   const store = new MailboxStore(db);
   store.delete(key(1), ['09'.repeat(16)]);
   store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
@@ -368,4 +368,16 @@ test('on disk: a deleted envelope is gone from the file after a checkpoint, with
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('origin: only mail the SMTP intake stored is listed as smtp, and an old database gets the column empty', () => {
+  const db = legacyDatabase();
+  const store = new MailboxStore(db);
+  assert.equal(store.list(key(1), 0, 10).messages.some((m) => 'origin' in m), false, 'older mail is not marked');
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW);
+  store.deliver([{ addrKey: key(1), envelope: envelope(), origin: 'smtp' }], NOW);
+  const [, , , posted, smtp] = store.list(key(1), 0, 10).messages;
+  assert.equal(posted!.origin, undefined);
+  assert.equal(smtp!.origin, 'smtp');
+  assert.throws(() => db.prepare("UPDATE message SET origin = 'deliver'").run(), 'no other value fits');
 });

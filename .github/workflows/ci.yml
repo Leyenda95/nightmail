@@ -113,3 +113,29 @@ jobs:
             echo "::error::cargo test changed the TypeScript bindings: run it locally and commit the result"
             exit 1
           fi
+
+  rust-dependencies:
+    name: Rust dependencies (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      # Built from crates.io with its own lockfile, at a fixed version (no third-party action to trust).
+      - name: cargo-deny
+        run: cargo install --locked cargo-deny@0.21.0
+
+      # Advisories (RustSec), licenses and sources of the server's crates, as deny.toml says.
+      - name: Stamp verifier and Equi-X module
+        run: |
+          for crate in apps/server/stamp-verifier packages/pow-wasm; do
+            cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml check
+          done

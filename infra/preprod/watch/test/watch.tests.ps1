@@ -20,6 +20,8 @@ $payerLog = @'
 [payer] NIGHT 1000, DUST 48211.2 (12 spendable coin(s))
 [payer] WARN lost fee: relay:FailFallible, 1234567 DUST units, tx 00ab (the node log has the reason)
 [payer] WARN relay: hourly DUST cap reached, not paying
+[payer] WARN half of the daily DUST cap spent (500 of 1000 DUST in 24 h)
+[payer] WARN relay: daily DUST cap reached, not paying
 [payer] WARN relay: ANSWERED AS INCLUDED BUT THE FINAL RESULT IS FailEntirely (tx 00cd): the client was told it succeeded
 [payer] WARN lost fee: issue:FailFallible, 99 DUST units, tx 00ef (the node log has the reason)
 '@
@@ -31,6 +33,7 @@ $serverLog = @'
 [mail] registry sync: block 1201, 3 new address(es), 643 in total (state of 81234 bytes)
 [mail] relayer: refused, not-relayable (fallible-transcript)
 [mail] registry sync: block 1202, 200 new address(es), 843 in total (state of 99999 bytes)
+[mail] warn registry: the indexer contradicts the index: block 1203, 0 address(es) missing and 1 with other keys; the index keeps what it saw first
 [mail] warn storage: snapshot to /app/.data/server/preprod/snapshots/x.sqlite failed (ENOSPC)
 [mail] WARN limits: global cap reached, issuer-free-signups (30 per hour)
 [mail] WARN limits: global cap reached, deliver-attempts (1200 per hour)
@@ -45,9 +48,11 @@ $f = Get-LogFindings $payerLog $serverLog
 Check 'lost fee lines' ($f.LostFee -eq 2)
 Check 'early wrong lines' ($f.EarlyWrong -eq 1)
 Check 'hourly cap lines' ($f.HourlyCap -eq 1)
+Check 'daily cap lines' ($f.DailyCap -eq 1 -and $f.DailyHalf -eq 1)
 Check 'fallible lines' ($f.Fallible -eq 2)
 Check 'busy lines (not rate-limited)' ($f.Busy -eq 1)
 Check 'snapshot failed' ($f.SnapshotFailed -eq 1)
+Check 'indexer contradiction' ($f.IndexerLies -eq 1 -and (Get-LogFindings '' '').IndexerLies -eq 0)
 Check 'registry: last count wins' ($f.Registry -eq 843)
 Check 'global caps: each name once, in order' ((@($f.GlobalCaps) -join ',') -eq 'issuer-free-signups,deliver-attempts,some-new-cap')
 Check 'no global cap in empty logs' (@((Get-LogFindings '' '').GlobalCaps).Count -eq 0)

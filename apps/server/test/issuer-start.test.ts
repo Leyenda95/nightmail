@@ -18,11 +18,27 @@ const CONFIG: IssuerConfig = {
   port: 0, captchaToken: 'cap', cardToken: 'card', globalPerHour: 100, freePerHour: 30, paidPerHour: 30, maxPending: 100,
 };
 
-test('loadIssuerConfig: demo defaults', () => {
-  assert.deepEqual(loadIssuerConfig({}), {
+test('loadIssuerConfig: demo defaults; on the local network the paid plan is on and the free one asks no fixed work', () => {
+  assert.deepEqual(loadIssuerConfig({ NIGHTMAIL_NETWORK: 'undeployed' }), {
     port: 8788, captchaToken: 'nightmail-demo-captcha', cardToken: 'tok_nightmail_demo',
-    globalPerHour: 100, freePerHour: 30, paidPerHour: 30, maxPending: 100,
+    globalPerHour: 100, freePerHour: 30, paidPerHour: 30, maxPending: 100, paidPlan: true, freePowLevel: 0,
   });
+});
+
+test('loadIssuerConfig: outside the local network the demo card word gives no paid plan and the free plan asks level 4', () => {
+  for (const env of [{}, { NIGHTMAIL_NETWORK: 'preprod' }]) {
+    const config = loadIssuerConfig(env);
+    assert.equal(config.paidPlan, false, JSON.stringify(env));
+    assert.equal(config.freePowLevel, 4);
+  }
+  assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_PAID: 'on' }), /NIGHTMAIL_ISSUER_CARD_TOKEN set to a secret of your own/);
+  const own = loadIssuerConfig({ NIGHTMAIL_ISSUER_CARD_TOKEN: 'a-secret-of-the-operator' });
+  assert.equal(own.paidPlan, true, 'an operator token turns it on');
+  assert.equal(loadIssuerConfig({ NIGHTMAIL_ISSUER_CARD_TOKEN: 'x', NIGHTMAIL_ISSUER_PAID: 'off' }).paidPlan, false);
+  assert.equal(loadIssuerConfig({ NIGHTMAIL_NETWORK: 'undeployed', NIGHTMAIL_ISSUER_PAID: 'off' }).paidPlan, false);
+  assert.equal(loadIssuerConfig({ NIGHTMAIL_ISSUER_FREE_POW_LEVEL: '0' }).freePowLevel, 0);
+  for (const bad of ['7', '-1', 'x', '']) assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_FREE_POW_LEVEL: bad }), /NIGHTMAIL_ISSUER_FREE_POW_LEVEL/);
+  assert.throws(() => loadIssuerConfig({ NIGHTMAIL_ISSUER_PAID: 'yes' }), /NIGHTMAIL_ISSUER_PAID/);
 });
 
 test('loadIssuerConfig: everything can be changed through the environment', () => {
@@ -33,6 +49,7 @@ test('loadIssuerConfig: everything can be changed through the environment', () =
   };
   assert.deepEqual(loadIssuerConfig(env), {
     port: 9000, captchaToken: 'a', cardToken: 'b', globalPerHour: 40, freePerHour: 12, paidPerHour: 8, maxPending: 30,
+    paidPlan: true, freePowLevel: 4,
   });
   assert.equal('trustedProxy' in loadIssuerConfig({ NIGHTMAIL_ISSUER_TRUSTED_PROXY: '1' }), false, 'no longer read: no client address is');
 });

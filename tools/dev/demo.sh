@@ -182,7 +182,7 @@ fi
 # ---------- 2. Dependencies ----------
 if [ ! -d node_modules ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
   echo "[2/8] Installing dependencies (npm ci)"
-  npm ci || exit 1
+  npm ci --ignore-scripts || exit 1  # no dependency runs code at install time
 else
   echo "[2/8] Dependencies already installed"
 fi

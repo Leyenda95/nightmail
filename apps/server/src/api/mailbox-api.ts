@@ -39,7 +39,9 @@
 //                                                 400 bad_request, 404 not_found, 413 too_large,
 //                                                 428 pow_required (with a challenge: solve it and send the same
 //                                                 request with the NightMail-PoW header), 429 rate_limited | busy,
-//                                                 503 unavailable, 507 mailbox_full.
+//                                                 503 unavailable. Over the box's own limits or quota the answer is
+//                                                 the same 200 and the envelope is dropped (no 507 any more: it told
+//                                                 anyone whether a box was full).
 //                                                 Optional header `NightMail-Stamp: <base64url without padding of the
 //                                                 serialized sendStamp transaction>` (anonymous send stamp, stamp/stamps.ts; at most 16 KiB): a valid stamp whose
 //                                                 nullifier is new is stored WITHOUT asking the proof of work, and the
@@ -78,8 +80,8 @@
 // Known risk, to be solved with the anonymous sender stamp once it is `required` (a zero-knowledge proof of holding
 // a plan, limited per sender and day without telling who; `optional` by default, which only spares the proof of
 // work): anyone can use up the per-box limits or
-// the quota of one given box with junk, so that legitimate senders get 429 or 507 until its owner deletes mail
-// or the window passes. Delivery is anonymous, so there is no sender to block. The per-box byte limit only slows
+// the quota of one given box with junk, so that legitimate senders' mail is dropped (answered as delivered) until its
+// owner deletes mail or the window passes. Delivery is anonymous, so there is no sender to block. The per-box byte limit only slows
 // it down (at least 7.5 hours to fill an empty 300 MiB box); it does not prevent it.
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { authenticateRequest, MAILBOX_API_VERSION, type NonceStore, parseAuthHeaders } from '@nightmail/core-ts';

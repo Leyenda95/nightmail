@@ -4,7 +4,9 @@
 const http = require('node:http');
 
 const network = process.env.NIGHTMAIL_NETWORK || 'undeployed';
-const socketPath = process.env.NIGHTMAIL_PAYER_SOCKET || `/app/.data/operator/${network}/payer.sock`;
+// The shared folder of the payer container when it has one, else the operator folder.
+const dir = process.env.NIGHTMAIL_PAYER_SHARED_DIR || `/app/.data/operator/${network}`;
+const socketPath = process.env.NIGHTMAIL_PAYER_SOCKET || `${dir}/payer.sock`;
 const req = http.get({ socketPath, path: '/health', timeout: 4000 }, (res) => {
   let body = '';
   res.setEncoding('utf8');
