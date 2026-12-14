@@ -653,6 +653,18 @@ pub async fn set_privacy_mode(state: State<'_>, mode: crate::mail::privacy::Priv
     state.profile().await.app()?.session().await?.set_privacy_mode(mode).await
 }
 
+/// Whether the experimental «Casilleros privados» are on for the open profile (off by default).
+#[tauri::command]
+pub async fn get_private_boxes(state: State<'_>) -> Reply<bool> {
+    state.profile().await.app()?.session().await?.private_boxes()
+}
+
+/// Turns the experimental «Casilleros privados» on or off for the open profile.
+#[tauri::command]
+pub async fn set_private_boxes(state: State<'_>, on: bool) -> Reply<()> {
+    state.profile().await.app()?.session().await?.set_private_boxes(on).await
+}
+
 /// «Subir todo ahora»: each address with anything waiting to go up uploads it at its own moment of the next minute.
 /// Refused while the profile is locked; already running, nothing new starts. The card's state.
 #[tauri::command]
@@ -1321,6 +1333,8 @@ pub const COMMANDS: &[&str] = &[
     "count_sent",
     "get_privacy_mode",
     "set_privacy_mode",
+    "get_private_boxes",
+    "set_private_boxes",
     "upload_all",
     "upload_status",
     "profile_restored",

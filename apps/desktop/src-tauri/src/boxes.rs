@@ -1,0 +1,435 @@
+//! Private boxes ("casilleros privados"): conversation channels the mail server cannot tell apart
+//! nor link, by blinding keys and handing out capabilities.
+//!
+//! A channel is a sequence of boxes written by one party and read by whoever holds its read capability:
+//!
+//! - **Write capability** ([`WriteCap`]): the channel's root secret `a` (an Ed25519 scalar) and the ratchet state
+//!   `H`. **Read capability** ([`ReadCap`]): the root public key `P = a·B` and the same state. The read capability
+//!   is what travels to the other party; nobody can write with it.
+//! - **Each box** takes its values from the state with HKDF-SHA256 (`info` = `"nightmail/box/v1/" ‖ label ‖ P`): a
+//!   blinding factor `k`, an encryption key, a nonce key, a collect secret, and the next state. Its **id** is the
+//!   blinded public key `k·P`. The state then moves on: an old state cannot be worked out from a newer one.
+//! - Without the state, `k` is unknown and uniformly random, so `k·P` is a random point: the server (or anyone)
+//!   cannot tell that two ids belong to one channel, nor whose they are ([`tests`] check what can be checked).
+//! - **One writer:** the box is signed with the blinded secret `k·a`, whose public key is the id itself. The server
+//!   checks an ordinary Ed25519 signature against the id and learns nothing else; a reader knows `k` and `P` but not
+//!   `a`, so it cannot sign.
+//! - **Content:** ChaCha20-Poly1305 under the box's key, the nonce derived from the nonce key and the plaintext (the
+//!   same box sealed twice gives the same bytes; two different contents never share a nonce). Always
+//!   [`BOX_PLAINTEXT`] bytes: every box is [`RECORD_LENGTH`] bytes, the smallest mailbox envelope.
+//! - **Collect secret:** the record carries `SHA-256("nightmail/box-collect/v1" ‖ id ‖ secret)`; a reader shows the
+//!   secret to have the box deleted once it has it. **Tombstone:** the writer's signature that deletes it early.
+//! - **Send stamp:** a box written with one names the stamp's key in the record and brings that key's signature
+//!   over the box's id ([`stamp_for`]): the stamp is good for that box only.
+//!
+//! Record layout and the server's side: `apps/server/src/boxes/format.ts`. Vectors:
+//! `packages/test-vectors/crypto/box.json` (written by the tests here, checked by the server's).
+
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::{Scalar, clamp_integer};
+use curve25519_dalek::traits::IsIdentity;
+use ed25519_dalek::{Signature, VerifyingKey};
+use hkdf::Hkdf;
+use sha2::{Digest, Sha256, Sha512};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::crypto::fill_random;
+
+/// Bytes of a box as the server stores it: the smallest mailbox envelope (62 + 4096).
+pub const RECORD_LENGTH: usize = 4158;
+const BIND_LENGTH: usize = 32;
+const COLLECT_TAG_LENGTH: usize = 32;
+const SIGNATURE_LENGTH: usize = 64;
+const NONCE_LENGTH: usize = 12;
+const TAG_LENGTH: usize = 16;
+const SIGNATURE_START: usize = BIND_LENGTH + COLLECT_TAG_LENGTH;
+const NONCE_START: usize = SIGNATURE_START + SIGNATURE_LENGTH;
+const CIPHERTEXT_START: usize = NONCE_START + NONCE_LENGTH;
+/// Bytes of plaintext in every box.
+pub const BOX_PLAINTEXT: usize = RECORD_LENGTH - CIPHERTEXT_START - TAG_LENGTH;
+/// Bytes of a read capability: root public key and state.
+pub const READ_CAP_LENGTH: usize = 64;
+
+const KDF_DOMAIN: &[u8] = b"nightmail/box/v1/";
+const RECORD_DOMAIN: &[u8] = b"nightmail/box/v1";
+const TOMBSTONE_DOMAIN: &[u8] = b"nightmail/box-tombstone/v1";
+const COLLECT_DOMAIN: &[u8] = b"nightmail/box-collect/v1";
+const STAMP_FOR_DOMAIN: &[u8] = b"nightmail/box-stamp/v1";
+const ROOT_DOMAIN: &[u8] = b"nightmail/box/root/v1";
+const SIGN_DOMAIN: &[u8] = b"nightmail/box/sign-nonce/v1";
+const CAP_ID_DOMAIN: &[u8] = b"nightmail/box/cap-id/v1";
+
+/// A box or a capability that is not what it should be. It never says which check failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxError;
+
+impl std::fmt::Display for BoxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid private box")
+    }
+}
+
+impl std::error::Error for BoxError {}
+
+/// HKDF-SHA256 of the state for one label.
+fn expand(state: &[u8; 32], root: &[u8; 32], label: &[u8], out: &mut [u8]) {
+    let info = [KDF_DOMAIN, label, root].concat();
+    Hkdf::<Sha256>::new(None, state).expand(&info, out).expect("an HKDF output of at most 64 bytes");
+}
+
+/// What a state gives for its box.
+struct Position {
+    blind: Scalar,
+    id: [u8; 32],
+    key: Zeroizing<[u8; 32]>,
+    nonce_key: Zeroizing<[u8; 32]>,
+    collect: [u8; 32],
+    next: Zeroizing<[u8; 32]>,
+}
+
+fn position(root: &[u8; 32], state: &[u8; 32]) -> Result<Position, BoxError> {
+    // A point of the prime-order group and not its identity: blinded, any other would give ids out of a few values.
+    let usable = |point: &EdwardsPoint| point.is_torsion_free() && !point.is_identity();
+    let point = CompressedEdwardsY(*root).decompress().filter(usable).ok_or(BoxError)?;
+    let mut wide = Zeroizing::new([0u8; 64]);
+    expand(state, root, b"blind", wide.as_mut());
+    let blind = Scalar::from_bytes_mod_order_wide(&wide);
+    let (mut key, mut nonce_key, mut next) = (Zeroizing::new([0; 32]), Zeroizing::new([0; 32]), Zeroizing::new([0; 32]));
+    let mut collect = [0u8; 32];
+    expand(state, root, b"key", key.as_mut());
+    expand(state, root, b"nonce", nonce_key.as_mut());
+    expand(state, root, b"collect", &mut collect);
+    expand(state, root, b"next", next.as_mut());
+    Ok(Position { blind, id: (blind * point).compress().to_bytes(), key, nonce_key, collect, next })
+}
+
+fn collect_tag(id: &[u8; 32], secret: &[u8; 32]) -> [u8; 32] {
+    Sha256::new().chain_update(COLLECT_DOMAIN).chain_update(id).chain_update(secret).finalize().into()
+}
+
+/// The capability to read a channel from one box on: what the other party is given.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReadCap {
+    root: [u8; 32],
+    state: Zeroizing<[u8; 32]>,
+}
+
+/// Leaves the capability out of logs.
+impl std::fmt::Debug for ReadCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadCap(…)")
+    }
+}
+
+/// A box read with a [`ReadCap`].
+pub struct OpenedBox {
+    pub plaintext: Zeroizing<Vec<u8>>,
+    /// What tells the server this reader has the box ([`ReadCap::collect_secret`]).
+    pub collect_secret: [u8; 32],
+}
+
+impl ReadCap {
+    /// From its [`READ_CAP_LENGTH`] bytes; refused if the root is not a usable key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BoxError> {
+        let (root, state) = bytes.split_at_checked(32).ok_or(BoxError)?;
+        let cap = Self {
+            root: root.try_into().map_err(|_| BoxError)?,
+            state: Zeroizing::new(state.try_into().map_err(|_| BoxError)?),
+        };
+        position(&cap.root, &cap.state).map(|_| cap)
+    }
+
+    pub fn to_bytes(&self) -> Zeroizing<[u8; READ_CAP_LENGTH]> {
+        let mut bytes = Zeroizing::new([0u8; READ_CAP_LENGTH]);
+        bytes[..32].copy_from_slice(&self.root);
+        bytes[32..].copy_from_slice(self.state.as_ref());
+        bytes
+    }
+
+    /// A name for this capability that gives nothing of it away: what the other party sends back to say it has it.
+    pub fn id(&self) -> [u8; 32] {
+        Sha256::new().chain_update(CAP_ID_DOMAIN).chain_update(self.root).chain_update(self.state.as_ref()).finalize().into()
+    }
+
+    fn position(&self) -> Position {
+        position(&self.root, &self.state).expect("a capability checked when it was built")
+    }
+
+    /// The id of the box at the current position.
+    pub fn box_id(&self) -> [u8; 32] {
+        self.position().id
+    }
+
+    /// The collect secret of the box at the current position.
+    #[cfg(test)]
+    pub fn collect_secret(&self) -> [u8; 32] {
+        self.position().collect
+    }
+
+    /// Moves to the next box.
+    pub fn advance(&mut self) {
+        let next = self.position().next;
+        self.state = next;
+    }
+
+    /// Opens the record the server gave for the current position: signed by the box's key, and its content.
+    pub fn open(&self, record: &[u8]) -> Result<OpenedBox, BoxError> {
+        if record.len() != RECORD_LENGTH {
+            return Err(BoxError);
+        }
+        let at = self.position();
+        let key = VerifyingKey::from_bytes(&at.id).map_err(|_| BoxError)?;
+        let signature = Signature::from_slice(&record[SIGNATURE_START..NONCE_START]).map_err(|_| BoxError)?;
+        let message = [RECORD_DOMAIN, &at.id, &record[..SIGNATURE_START], &record[NONCE_START..]].concat();
+        key.verify_strict(&message, &signature).map_err(|_| BoxError)?;
+        let mut plaintext = Zeroizing::new(record[CIPHERTEXT_START..RECORD_LENGTH - TAG_LENGTH].to_vec());
+        let nonce = Nonce::from_slice(&record[NONCE_START..CIPHERTEXT_START]);
+        let tag = Tag::from_slice(&record[RECORD_LENGTH - TAG_LENGTH..]);
+        let aad = [RECORD_DOMAIN, &at.id[..]].concat();
+        ChaCha20Poly1305::new(Key::from_slice(at.key.as_ref()))
+            .decrypt_in_place_detached(nonce, &aad, plaintext.as_mut_slice(), tag)
+            .map_err(|_| BoxError)?;
+        Ok(OpenedBox { plaintext, collect_secret: at.collect })
+    }
+}
+
+/// The capability to write a channel: its only writer keeps it.
+pub struct WriteCap {
+    /// The root secret scalar, canonical bytes.
+    secret: Zeroizing<[u8; 32]>,
+    read: ReadCap,
+}
+
+/// Leaves the capability out of logs.
+impl std::fmt::Debug for WriteCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteCap(…)")
+    }
+}
+
+/// An Ed25519 signature (`R ‖ S`) by the secret scalar `secret`, whose public key is `public`: what any Ed25519
+/// verifier takes. The nonce comes from `nonce_key` (a secret only the signer has), the key and the message, so the
+/// same message always gets the same signature and no two messages share a nonce.
+fn sign_with(secret: &Scalar, public: &[u8; 32], nonce_key: &[u8], message: &[u8]) -> [u8; 64] {
+    let mut wide = Zeroizing::new([0u8; 64]);
+    let nonce_hash = Sha512::new().chain_update(SIGN_DOMAIN).chain_update(nonce_key).chain_update(public);
+    wide.copy_from_slice(&nonce_hash.chain_update(message).finalize());
+    let r = Scalar::from_bytes_mod_order_wide(&wide);
+    let big_r = EdwardsPoint::mul_base(&r).compress().to_bytes();
+    let mut challenge = [0u8; 64];
+    challenge.copy_from_slice(&Sha512::new().chain_update(big_r).chain_update(public).chain_update(message).finalize());
+    let s = r + Scalar::from_bytes_mod_order_wide(&challenge) * secret;
+    let mut signature = [0u8; 64];
+    signature[..32].copy_from_slice(&big_r);
+    signature[32..].copy_from_slice(&s.to_bytes());
+    signature
+}
+
+/// What ties a send stamp to the one box it pays for: the stamp was proved for the X25519 public key of
+/// `ephemeral`, and here that same key signs the box's id. Returns the key (the record's `bind` field) and the
+/// signature (the `NightMail-Stamp-For` header). Whoever sees the stamp on its way has neither the secret to sign
+/// for another box nor any use for this one.
+///
+/// An X25519 key names a point and its negative alike, so the signature is by whichever of the two has the Ed25519
+/// key with sign bit 0 (as XEdDSA does): the server works that key out from the X25519 one
+/// (`apps/server/src/boxes/format.ts`) and checks an ordinary Ed25519 signature.
+pub fn stamp_for(ephemeral: &[u8; 32], id: &[u8; 32]) -> ([u8; 32], [u8; 64]) {
+    let mut secret = Scalar::from_bytes_mod_order(clamp_integer(*ephemeral));
+    let mut point = EdwardsPoint::mul_base(&secret);
+    let bind = point.to_montgomery().to_bytes();
+    if point.compress().to_bytes()[31] & 0x80 != 0 {
+        secret = -secret;
+        point = -point;
+    }
+    let message = [STAMP_FOR_DOMAIN, &id[..]].concat();
+    let signature = sign_with(&secret, &point.compress().to_bytes(), ephemeral, &message);
+    secret.zeroize();
+    (bind, signature)
+}
+
+/// Bytes of a stored write capability: the secret scalar, the root key and the state.
+pub const WRITE_CAP_LENGTH: usize = 96;
+
+/// A box ready for the server.
+pub struct SealedBox {
+    pub id: [u8; 32],
+    pub record: Vec<u8>,
+    /// The writer's signature that deletes the box early (`POST /v1/boxes/<id>/tombstone`).
+    pub tombstone: [u8; 64],
+}
+
+impl WriteCap {
+    /// A new channel, from fresh randomness.
+    pub fn generate() -> Self {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        fill_random(seed.as_mut());
+        Self::from_seed(&seed)
+    }
+
+    /// The channel of a seed: the same seed gives the same channel (a profile's own channels).
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let mut wide = Zeroizing::new([0u8; 64]);
+        wide.copy_from_slice(&Sha512::new().chain_update(ROOT_DOMAIN).chain_update(seed).finalize());
+        let secret = Scalar::from_bytes_mod_order_wide(&wide);
+        let root = EdwardsPoint::mul_base(&secret).compress().to_bytes();
+        let mut state = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, seed).expand(b"nightmail/box/state/v1", state.as_mut()).expect("32 bytes");
+        Self { secret: Zeroizing::new(secret.to_bytes()), read: ReadCap { root, state } }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BoxError> {
+        let (secret, read) = bytes.split_at_checked(32).ok_or(BoxError)?;
+        let secret: [u8; 32] = secret.try_into().map_err(|_| BoxError)?;
+        let scalar = Option::<Scalar>::from(Scalar::from_canonical_bytes(secret)).ok_or(BoxError)?;
+        let read = ReadCap::from_bytes(read)?;
+        if EdwardsPoint::mul_base(&scalar).compress().to_bytes() != read.root {
+            return Err(BoxError);
+        }
+        Ok(Self { secret: Zeroizing::new(secret), read })
+    }
+
+    pub fn to_bytes(&self) -> Zeroizing<[u8; WRITE_CAP_LENGTH]> {
+        let mut bytes = Zeroizing::new([0u8; WRITE_CAP_LENGTH]);
+        bytes[..32].copy_from_slice(self.secret.as_ref());
+        bytes[32..].copy_from_slice(self.read.to_bytes().as_ref());
+        bytes
+    }
+
+    /// The read capability from the current position on: what the other party is given.
+    pub fn read_cap(&self) -> ReadCap {
+        self.read.clone()
+    }
+
+    /// The id of the box at the current position.
+    #[cfg(test)]
+    pub fn box_id(&self) -> [u8; 32] {
+        self.read.box_id()
+    }
+
+    /// Moves to the next box.
+    pub fn advance(&mut self) {
+        self.read.advance();
+    }
+
+    /// Ed25519 with the blinded secret `blind · a` (whose public key is `id`): `R ‖ S`, the nonce derived from the
+    /// root secret and the message, so the same message always gets the same signature.
+    fn sign(&self, at: &Position, message: &[u8]) -> [u8; 64] {
+        let root = Scalar::from_canonical_bytes(*self.secret).expect("a scalar checked when it was built");
+        sign_with(&(at.blind * root), &at.id, self.secret.as_ref(), message)
+    }
+
+    /// Seals `plaintext` (exactly [`BOX_PLAINTEXT`] bytes, already padded) in the box at the current position, bound
+    /// to `bind` (the key of the send stamp the write goes with, [`stamp_for`], or random bytes without one). The position
+    /// does not move: [`Self::advance`] once the server has the box.
+    pub fn seal(&self, bind: &[u8; 32], plaintext: &[u8]) -> Result<SealedBox, BoxError> {
+        if plaintext.len() != BOX_PLAINTEXT {
+            return Err(BoxError);
+        }
+        let at = self.read.position();
+        let mut record = Vec::with_capacity(RECORD_LENGTH);
+        record.extend_from_slice(bind);
+        record.extend_from_slice(&collect_tag(&at.id, &at.collect));
+        record.extend_from_slice(&[0; SIGNATURE_LENGTH]);
+        let nonce: [u8; 32] = Sha256::new().chain_update(at.nonce_key.as_ref()).chain_update(plaintext).finalize().into();
+        record.extend_from_slice(&nonce[..NONCE_LENGTH]);
+        record.extend_from_slice(plaintext);
+        let aad = [RECORD_DOMAIN, &at.id[..]].concat();
+        let tag = ChaCha20Poly1305::new(Key::from_slice(at.key.as_ref()))
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce[..NONCE_LENGTH]), &aad, &mut record[CIPHERTEXT_START..])
+            .map_err(|_| BoxError)?;
+        record.extend_from_slice(&tag);
+        let message = [RECORD_DOMAIN, &at.id, &record[..SIGNATURE_START], &record[NONCE_START..]].concat();
+        let signature = self.sign(&at, &message);
+        record[SIGNATURE_START..NONCE_START].copy_from_slice(&signature);
+        let tombstone = self.sign(&at, &[TOMBSTONE_DOMAIN, &at.id[..]].concat());
+        Ok(SealedBox { id: at.id, record, tombstone })
+    }
+}
+
+// ---------- A message over several boxes ----------
+
+/// First byte of a box's plaintext: the first box of a message (then its length, 4 bytes big-endian, and its start).
+pub const FIRST: u8 = 0x01;
+/// A box that goes on with the message the last [`FIRST`] began.
+const NEXT: u8 = 0x02;
+/// A box that carries nothing (cover traffic): read and dropped.
+pub const EMPTY: u8 = 0x00;
+const FIRST_ROOM: usize = BOX_PLAINTEXT - 5;
+const NEXT_ROOM: usize = BOX_PLAINTEXT - 1;
+
+/// How many boxes a message of `length` bytes takes.
+pub fn boxes_for(length: usize) -> usize {
+    1 + length.saturating_sub(FIRST_ROOM).div_ceil(NEXT_ROOM)
+}
+
+/// Largest message that fits in `boxes` boxes.
+pub fn room_in(boxes: usize) -> usize {
+    if boxes == 0 { 0 } else { FIRST_ROOM + (boxes - 1) * NEXT_ROOM }
+}
+
+/// The plaintexts of the boxes that carry `message`, each exactly [`BOX_PLAINTEXT`] bytes (zeros after the end).
+pub fn split(message: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let length = u32::try_from(message.len()).expect("a message far below 4 GiB");
+    let (head, mut rest) = message.split_at(message.len().min(FIRST_ROOM));
+    let mut first = Zeroizing::new(Vec::with_capacity(BOX_PLAINTEXT));
+    first.push(FIRST);
+    first.extend_from_slice(&length.to_be_bytes());
+    first.extend_from_slice(head);
+    let mut boxes = vec![first];
+    while !rest.is_empty() {
+        let (piece, left) = rest.split_at(rest.len().min(NEXT_ROOM));
+        let mut next = Zeroizing::new(Vec::with_capacity(BOX_PLAINTEXT));
+        next.push(NEXT);
+        next.extend_from_slice(piece);
+        boxes.push(next);
+        rest = left;
+    }
+    for plaintext in &mut boxes {
+        plaintext.resize(BOX_PLAINTEXT, 0);
+    }
+    boxes
+}
+
+/// The message being put together from a channel's boxes, as stored between reads: empty, or the total length (4
+/// bytes big-endian) and what has arrived of it.
+#[derive(Default)]
+pub struct Partial(pub Zeroizing<Vec<u8>>);
+
+impl Partial {
+    /// Takes the next box's plaintext; `Some(message)` once one is whole. A box out of place (a continuation with
+    /// nothing begun, an unknown kind, a length no message can have) drops what was begun.
+    pub fn push(&mut self, plaintext: &[u8], max_message: usize) -> Option<Zeroizing<Vec<u8>>> {
+        let (&kind, body) = plaintext.split_first()?;
+        match kind {
+            FIRST if body.len() >= 4 => {
+                let (length, body) = body.split_at(4);
+                self.0.clear();
+                if u32::from_be_bytes(length.try_into().ok()?) as usize > max_message {
+                    return None;
+                }
+                self.0.extend_from_slice(length);
+                self.0.extend_from_slice(body);
+            }
+            NEXT if self.0.len() >= 4 => self.0.extend_from_slice(body),
+            EMPTY => return None,
+            _ => {
+                self.0.zeroize();
+                self.0.clear();
+                return None;
+            }
+        }
+        let total = u32::from_be_bytes(self.0[..4].try_into().ok()?) as usize;
+        if self.0.len() - 4 < total {
+            return None;
+        }
+        let message = Zeroizing::new(self.0[4..4 + total].to_vec());
+        self.0.zeroize();
+        self.0.clear();
+        Some(message)
+    }
+}
+
+#[cfg(test)]
+mod tests;

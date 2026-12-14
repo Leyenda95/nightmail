@@ -19,12 +19,16 @@ import { canonicalHost, MemoryNonceStore } from '@nightmail/core-ts';
 import { ctx, fetchRegistry, type RegistryAt, toHex } from '@nightmail/midnight';
 import type { StampConfig } from './config.ts';
 import type { DeliverLimits } from './api/deliver.ts';
+import { type BoxLimits, Boxes } from './api/boxes.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
+import { BoxStore, type BoxStoreOptions } from './boxes/store.ts';
 import { loadPowLevels, type PowLevels, PowService } from './pow.ts';
 import { errorKind, type Logger } from './log.ts';
 import { OnionHost } from './onion-host.ts';
 import { Bulletin } from './mailbox/bulletin.ts';
+import { DEFAULT_ROUND_S, HeldMailboxes, startRounds } from './mailbox/rounds.ts';
 import { MailboxStore } from './mailbox/store.ts';
+import { Sink, type SinkLimits } from './api/sink.ts';
 import { AddressDirectory } from './registry/directory.ts';
 import { contractActionSource, httpGraphQL } from './registry/indexer.ts';
 import { RegistryStore } from './registry/store.ts';
@@ -94,6 +98,18 @@ export type MailServerOptions = {
   stamp?: StampConfig;
   /** Tests only: a verifier of their own instead of the process of `stamp.verifierBinary`. */
   stampVerifier?: StampVerifier;
+  /** Private boxes (NIGHTMAIL_BOXES=on). Absent or false: off, nothing of them exists. */
+  boxes?: boolean;
+  boxLimits?: Partial<BoxLimits>;
+  boxStore?: BoxStoreOptions;
+  /**
+   * Rounds and the sink of cover traffic (NIGHTMAIL_ROUNDS=on). Absent or false: off, received
+   * mail is published at once, as before, and nothing of them exists.
+   */
+  rounds?: boolean;
+  /** Length of a round in seconds (NIGHTMAIL_ROUND_S; default 300). */
+  roundS?: number;
+  sinkLimits?: Partial<SinkLimits>;
   quotaBytes?: number;
   /** Retries of the registry sync (retry.ts). */
   syncBackoff?: RetryPolicy;
@@ -212,11 +228,13 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
   const servers: { close(done: () => void): unknown }[] = [];
   let stopCompaction = () => {};
   let stopOnion = () => {};
+  let stopRounds = () => {};
   let stampVerifier: StampVerifier | undefined;
   const close = async () => {
     stop.abort();
     stopCompaction();
     stopOnion();
+    stopRounds();
     await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     await stampVerifier?.close();
     await syncing;
@@ -262,18 +280,35 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
 
     const settling = options.settling ?? (() => false);
     const directoryHealthy = () => sync.healthy() && !settling();
+    // Rounds: what is received waits for the next round; reads see only what was published.
+    const held = options.rounds ? new HeldMailboxes(db, mailboxes) : undefined;
+    const intake = held ?? mailboxes;
     const smtp = createSmtpServer({
-      domain: options.mailDomain, directory, store: mailboxes, log, now, directoryHealthy,
+      domain: options.mailDomain, directory, store: intake, log, now, directoryHealthy,
       ...given('limits', options.ingressLimits),
       ...given('tls', options.smtpTls),
     });
+    const pow = options.pow ?? new PowService('mail', options.powLevels ?? loadPowLevels({}), log);
+    // Private boxes: their table and routes exist only with the switch on.
+    const boxStore = options.boxes ? new BoxStore(db, { ...options.boxStore, ...(options.rounds && { held: true }) }) : undefined;
+    const boxes = boxStore && new Boxes({ store: boxStore, log, now, pow, ...given('stamps', stamps), ...given('limits', options.boxLimits) });
+    if (boxStore) log.info(`boxes: on (NIGHTMAIL_BOXES=on), private boxes kept ${boxStore.retentionS / 3600} hours`);
+    const sink = options.rounds ? new Sink(log, options.sinkLimits) : undefined;
+    if (held) {
+      const roundS = options.roundS ?? DEFAULT_ROUND_S;
+      stopRounds = startRounds(roundS, (seconds) => {
+        held.flush(seconds);
+        boxStore?.publish(seconds);
+      }, now, log);
+      log.info(`rounds: on (NIGHTMAIL_ROUNDS=on), received mail${boxStore ? ' and boxes' : ''} published every ${roundS} s; cover traffic dropped`);
+    }
     const api = createApiServer({
-      hosts, directory, store: mailboxes, log, now, directoryHealthy, bulletin,
+      hosts, directory, store: intake, log, now, directoryHealthy, bulletin,
       // In memory: it records its start time, so the API rejects requests that could predate it (replays).
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),
-      pow: options.pow ?? new PowService('mail', options.powLevels ?? loadPowLevels({}), log),
-      ...given('stamps', stamps),
+      pow,
+      ...given('stamps', stamps), ...given('boxes', boxes), ...given('sink', sink),
     });
     servers.push(smtp, { close: (done) => { api.closeAllConnections(); api.close(done); } });
     await listen(smtp, options.smtpPort, options.listenHost);

@@ -46,6 +46,7 @@ use serde::Serialize;
 use ts_rs::TS;
 use zeroize::Zeroizing;
 
+use super::channels::Channels;
 use super::client::{MailboxClient, local_now};
 use super::directory::{DirectoryError, Recipient};
 use super::privacy::Privacy;
@@ -54,11 +55,12 @@ use super::sync::SyncTarget;
 use super::e2e::{
     self, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
 };
+use crate::boxes::{self, SealedBox, WriteCap};
 use crate::crypto::random_bytes;
 use crate::crypto::{is_usable_mailbox_public_key, seal_envelope, seal_envelope_stamped};
 use crate::stamp::{STAMP_NEEDED_WAIT, STAMP_WAIT, Stamp, StampReserve};
 use crate::store::{
-    Address, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
+    Address, BoxReceipt, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
     SentRecipient, SentState, StoreError,
 };
 use crate::transport::{HttpResponse, TransportError};
@@ -343,6 +345,9 @@ pub struct Outbox {
     first_delay: (std::time::Duration, std::time::Duration),
     /// Drawn when the session opens: where each mailbox's copy slots fall ([`Outbox::copy_slot`]).
     copy_salt: [u8; 32],
+    /// The conversations through private boxes (`super::channels`, experimental): consulted only while their setting
+    /// is on. None: mail goes as always.
+    channels: Option<Arc<Channels>>,
 }
 
 /// The wait of the first recipient's envelope after the user presses send: a random moment in this
@@ -410,7 +415,14 @@ impl Outbox {
             stamps: None,
             first_delay: (std::time::Duration::ZERO, std::time::Duration::ZERO),
             copy_salt: random_bytes(),
+            channels: None,
         }
+    }
+
+    /// With the profile's conversations through private boxes.
+    pub fn with_channels(mut self, channels: Arc<Channels>) -> Self {
+        self.channels = Some(channels);
+        self
     }
 
     /// With a wait before the first recipient's envelope goes: a random moment in `window` (the session gives
@@ -577,7 +589,7 @@ impl Outbox {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
-        let delivered = self.deliver(id, 0, first, signed).await;
+        let delivered = self.deliver(id, 0, first, signed, (from, &auth_seed)).await;
         if recipients.len() > 1 {
             // The others' moments count from when the first one went, however long that took (Tor): drawn again
             // here, still under the lock that kept them from going meanwhile, so they never leave together.
@@ -683,7 +695,7 @@ impl Outbox {
             Err(reason) => return self.set_recipient(id, position, SentState::Failed(reason)).await,
         };
         self.set_recipient(id, position, SentState::Queued).await?;
-        self.deliver(id, position, &recipient, signed).await
+        self.deliver(id, position, &recipient, signed, (&sent.summary.addr_key, auth_seed)).await
     }
 
     /// The message and its recipients, under the caller's lock. `NotFound` if it is gone or hidden.
@@ -766,9 +778,23 @@ impl Outbox {
 
     /// Seals the signed mail to recipient `position`, hands the envelope to the server and stores what it answered.
     /// Once the first recipient has it, the message's copy is queued in the same store transaction.
-    async fn deliver(&self, id: i64, position: u8, to: &Recipient, signed: Zeroizing<Vec<u8>>) -> Result<()> {
+    ///
+    /// With the experimental private boxes on (`super::channels`), the mail goes inside a wrapper that carries our
+    /// channel offer for that recipient, and to our channel's boxes instead of its mailbox once it may.
+    async fn deliver(
+        &self,
+        id: i64,
+        position: u8,
+        to: &Recipient,
+        signed: Zeroizing<Vec<u8>>,
+        (from, auth_seed): (&[u8; 32], &[u8; 32]),
+    ) -> Result<()> {
         let recipient = &to.addr_key;
-        let (state, retry_after) = match self.deliver_stamped(recipient, &to.enc_pk, &signed).await {
+        let answer = match self.channels.as_ref().filter(|channels| channels.enabled()) {
+            Some(channels) => self.deliver_wrapped(channels, to, &signed, (from, auth_seed), Some((id, position))).await,
+            None => self.deliver_stamped(recipient, &to.enc_pk, &signed).await,
+        };
+        let (state, retry_after) = match answer {
             Ok(answer) => outcome(answer),
             Err(Unsealable) => (SentState::Failed(SendFailure::RecipientKey), None),
         };
@@ -800,6 +826,162 @@ impl Outbox {
 
 /// The envelope cannot be sealed to the recipient's key.
 struct Unsealable;
+
+/// Where something goes through the server's anonymous way in.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// An envelope to a mailbox (its `addrKey`).
+    Mailbox(&'a [u8; 32]),
+    /// The record of a private box (its id).
+    Box(&'a [u8; 32]),
+}
+
+/// The server's answer to a box written before (by an earlier try of ours whose answer was lost).
+const BOX_EXISTS: &str = "box_exists";
+
+impl Outbox {
+    async fn post(
+        &self,
+        target: Target<'_>,
+        body: bytes::Bytes,
+        stamp: Option<&Stamp>,
+    ) -> std::result::Result<HttpResponse, TransportError> {
+        match target {
+            Target::Mailbox(recipient) => self.client.deliver_stamped(recipient, body, stamp).await,
+            Target::Box(id) => self.client.box_write(id, body, stamp).await,
+        }
+    }
+
+    /// With the private boxes on: the signed mail goes inside a wrapper with our note for that recipient
+    /// (`channels::Channels::prepare`), to the boxes of our channel if it may (`written`: the message and recipient
+    /// position it is, for the receipt) and otherwise to the recipient's mailbox, sealed like any mail.
+    async fn deliver_wrapped(
+        &self,
+        channels: &Channels,
+        to: &Recipient,
+        signed: &[u8],
+        (from, auth_seed): (&[u8; 32], &[u8; 32]),
+        written: Option<(i64, u8)>,
+    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
+        let prepared = match channels.prepare(*from, auth_seed, to.addr_key, signed).await {
+            Ok(Some(prepared)) => prepared,
+            // To itself, or the store did not answer: as without the setting.
+            Ok(None) | Err(_) => return self.deliver_stamped(&to.addr_key, &to.enc_pk, signed).await,
+        };
+        if let (Some(written), true) = (written, prepared.channel.is_some())
+            && let Some(answer) = self.write_boxes(channels, (from, &to.addr_key), written, &prepared.wrapped).await
+        {
+            return Ok(answer);
+        }
+        self.deliver_stamped(&to.addr_key, &to.enc_pk, &prepared.wrapped).await
+    }
+
+    /// Writes `wrapped` to the boxes of the channel `from` writes to `peer`, one box after the other, each through
+    /// the server's way in like an envelope (a send stamp, bound to the box, or the proof of work). The channel moves
+    /// on with each box the server takes; the last one leaves a receipt. `None`: the channel cannot take it now (no
+    /// longer acked, or a server without boxes), and nothing was written: the mail goes to the mailbox. Otherwise the
+    /// answer that decides the recipient's state: the last box's `200`, or the first refusal (a retry starts the mail
+    /// again in the boxes that follow; the reader drops what was begun).
+    async fn write_boxes(
+        &self,
+        channels: &Channels,
+        (from, peer): (&[u8; 32], &[u8; 32]),
+        (sent_id, position): (i64, u8),
+        wrapped: &[u8],
+    ) -> Option<std::result::Result<HttpResponse, TransportError>> {
+        let _writing = channels.write_guard().await;
+        let (from, peer) = (*from, *peer);
+        // Read again under the guard: another mail may have moved the channel, or a note un-acked it.
+        let out = self.store.with(move |s| s.channel_out(&from, &peer)).await.ok()??;
+        let mut cap = out.acked.then(|| WriteCap::from_bytes(&out.write_cap).ok())??;
+        let pieces = boxes::split(wrapped);
+        let mut last = None;
+        for (i, piece) in pieces.iter().enumerate() {
+            // The box's id and the signature that deletes it early are the same whatever goes in the box.
+            let SealedBox { id, tombstone, .. } = cap.seal(&[0; 32], piece).ok()?;
+            let seal = |stamp: Option<&Stamp>| {
+                // What the stamp was proved for: its key. Without one, bytes that say nothing.
+                let bind = match stamp {
+                    Some(stamp) => boxes::stamp_for(stamp.ephemeral(), &id).0,
+                    None => random_bytes(),
+                };
+                cap.seal(&bind, piece).map(|sealed| bytes::Bytes::from(sealed.record)).map_err(|_| Unsealable)
+            };
+            let answer = match self.deliver_with(Target::Box(&id), seal).await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(error)) => return Some(Err(error)),
+                Err(Unsealable) => return None,
+            };
+            let exists = answer.status == 409
+                && serde_json::from_slice::<serde_json::Value>(&answer.body).is_ok_and(|v| v["error"] == BOX_EXISTS);
+            match answer.status {
+                200 => {}
+                _ if exists => {}
+                // A server without private boxes: nothing of this mail is there.
+                404 | 405 if i == 0 => return None,
+                _ => return Some(Ok(answer)),
+            }
+            cap.advance();
+            let receipt = (i + 1 == pieces.len()).then(|| BoxReceipt {
+                box_id: id,
+                addr_key: from,
+                peer_key: peer,
+                sent_id,
+                position,
+                written_at: local_now(),
+                tombstone,
+            });
+            let moved = cap.to_bytes();
+            let stored = self.store.with(move |s| s.channel_out_wrote(&from, &peer, moved.as_ref(), receipt.as_ref()));
+            if stored.await.is_err() {
+                // The box is on the server but the channel did not move here: the next mail finds it written.
+                log::warn!("mail: a conversation's position could not be kept");
+                return Some(Err(TransportError::Interrupted));
+            }
+            last = Some(HttpResponse { status: 200, date: answer.date, retry_after: None, body: Vec::new() });
+        }
+        last.map(Ok)
+    }
+
+    /// A mail written to a channel was not collected in time (`channels::Channels::poll`): the same mail, signed
+    /// again, goes to the recipient's public mailbox, with the offer of a new channel; then the box is deleted with
+    /// its tombstone and the receipt closed. The stored message and its states are not touched (it was sent). `false`:
+    /// not now (the recipient cannot be looked up, the server did not take it); the receipt stays and it is tried
+    /// again.
+    pub async fn deliver_publicly(&self, ctx: &impl SendContext, receipt: BoxReceipt) -> Result<bool> {
+        let Some(channels) = self.channels.as_ref() else { return Ok(false) };
+        let done = move |s: &LocalStore| s.box_receipt_done(&receipt.box_id);
+        let message_id = match self.message_id(receipt.sent_id).await {
+            Ok(message_id) => message_id,
+            // Deleted here since: nothing to deliver.
+            Err(OutboxError::NotFound) => return Ok(self.store.with(done).await.map(|()| true)?),
+            Err(error) => return Err(error),
+        };
+        let _delivering = self.in_flight.lock(message_id).await;
+        let (sent, list) = self.with_recipients(receipt.sent_id).await?;
+        let Some(stored) = list.iter().find(|r| r.position == receipt.position) else {
+            return Ok(self.store.with(done).await.map(|()| true)?);
+        };
+        let (_, auth_seed) = self.sender(ctx, &sent.summary.addr_key).await?;
+        let Ok(recipient) = ctx.resolve_recipient(&stored.address).await else { return Ok(false) };
+        if recipient.addr_key != receipt.peer_key {
+            return Ok(self.store.with(done).await.map(|()| true)?);
+        }
+        let Ok(signed) = sign_again(&sent, &list, &auth_seed, &recipient) else { return Ok(false) };
+        // The channel it was written to is forgotten first: the wrapper then offers a new one.
+        channels.give_up(receipt).await?;
+        let from = (&sent.summary.addr_key, &*auth_seed);
+        let answer = self.deliver_wrapped(channels, &recipient, &signed, from, None).await;
+        if !matches!(answer, Ok(Ok(HttpResponse { status: 200, .. }))) {
+            return Ok(false);
+        }
+        log::info!("mail: a mail not collected from its conversation's boxes went to the mailbox instead");
+        // Best effort: the box would expire by itself, and a mail that arrives twice shows once.
+        let _ = channels.client().box_tombstone(&receipt.box_id, &receipt.tombstone).await;
+        self.store.with(done).await?;
+        Ok(true)
+    }
+}
 
 impl Outbox {
     /// A stamp for one envelope: one ready, or the one being made if it comes within [`STAMP_WAIT`]; with `needed`
@@ -849,12 +1031,22 @@ impl Outbox {
             };
             sealed.map(bytes::Bytes::from).map_err(|_| Unsealable)
         };
+        self.deliver_with(Target::Mailbox(recipient), seal).await
+    }
+
+    /// [`Self::deliver_stamped`] for anything that goes through the server's anonymous way in: `seal` makes the body
+    /// for the stamp it goes with (or for none), and `target` says where it is posted.
+    async fn deliver_with(
+        &self,
+        target: Target<'_>,
+        seal: impl Fn(Option<&Stamp>) -> std::result::Result<bytes::Bytes, Unsealable>,
+    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
         // Stamps tried, whether the server refused one outright, and whether one was waited for on its request.
         let (mut tries, mut refused, mut waited) = (0u8, false, false);
         let mut stamp = self.stamp(false).await;
         loop {
             let Some(with) = stamp.take() else {
-                let answer = match self.client.deliver_stamped(recipient, seal(None)?, None).await {
+                let answer = match self.post(target, seal(None)?, None).await {
                     Ok(answer) => answer,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -874,7 +1066,7 @@ impl Outbox {
             let envelope = seal(Some(&with))?;
             let mut unknown = 0;
             let answer = loop {
-                let answer = match self.client.deliver_stamped(recipient, envelope.clone(), Some(&with)).await {
+                let answer = match self.post(target, envelope.clone(), Some(&with)).await {
                     Ok(answer) => answer,
                     Err(error) => return Ok(Err(error)),
                 };

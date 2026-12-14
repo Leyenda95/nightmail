@@ -63,6 +63,14 @@ pub struct AppConfig {
     /// How long the first recipient's envelope of a mail waits before it goes ([`crate::mail::send::FIRST_DELAY`];
     /// tests shorten it).
     pub first_send_delay: (std::time::Duration, std::time::Duration),
+    /// When the conversations through private boxes are read and watched ([`crate::mail::channels`], experimental;
+    /// used only while the profile has them on).
+    pub channels: crate::mail::channels::ChannelConfig,
+    /// When the profile's own channel is read ([`crate::mail::devices`], experimental; same setting as `channels`).
+    pub devices: crate::mail::devices::DevicesConfig,
+    /// The cover traffic and the shape of the box reads ([`crate::mail::cover`], experimental;
+    /// same setting as `channels`).
+    pub cover: crate::mail::cover::CoverConfig,
     /// When each mailbox goes at a «Subir todo ahora» ([`super::backup`]): 10 seconds to 1 minute after the press.
     pub upload_all: super::backup::UploadWindow,
     /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
@@ -195,6 +203,9 @@ impl AppConfig {
             // network.
             privacy: PrivacyPresets::DEFAULT,
             first_send_delay: crate::mail::send::FIRST_DELAY,
+            channels: crate::mail::channels::ChannelConfig::default(),
+            devices: crate::mail::devices::DevicesConfig::default(),
+            cover: crate::mail::cover::CoverConfig::default(),
             upload_all: super::backup::UploadWindow::DEFAULT,
             test_token,
         })

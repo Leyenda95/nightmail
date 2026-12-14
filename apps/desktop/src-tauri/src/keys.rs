@@ -118,6 +118,7 @@ enum Label {
     Wallet,
     WalletState,
     Db,
+    Devices,
 }
 
 fn kind_text(kind: AddressKind) -> &'static str {
@@ -137,6 +138,7 @@ impl Label {
             Self::Wallet => "wallet".into(),
             Self::WalletState => "wallet-state".into(),
             Self::Db => "db".into(),
+            Self::Devices => "devices".into(),
         }
     }
 }
@@ -219,6 +221,12 @@ impl KeyManager {
     /// SQLCipher key.
     pub fn db_key(&self) -> Zeroizing<[u8; 32]> {
         self.derive(&Label::Db)
+    }
+
+    /// Seed of the profile's own channel, `H(seed, "devices")` (`mail::devices`): only the
+    /// devices of this profile can work out its boxes.
+    pub fn devices_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.derive(&Label::Devices)
     }
 }
 

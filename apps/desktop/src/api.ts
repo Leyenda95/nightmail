@@ -102,6 +102,9 @@ export const api = {
   // to go up again under the new numbers; nothing is sent because of the switch.
   getPrivacyMode: () => invoke<PrivacyMode>('get_privacy_mode'),
   setPrivacyMode: (mode: PrivacyMode) => invoke<void>('set_privacy_mode', { mode }),
+  // Experimental «Casilleros privados» of the open profile: off unless turned on.
+  getPrivateBoxes: () => invoke<boolean>('get_private_boxes'),
+  setPrivateBoxes: (on: boolean) => invoke<void>('set_private_boxes', { on }),
   // «Subir todo ahora»: each address uploads what it has waiting at its own moment of the next minute (refused while
   // locked, nothing new while one runs). Both answer what is still waiting and the run under way.
   uploadAll: () => invoke<UploadStatus>('upload_all'),

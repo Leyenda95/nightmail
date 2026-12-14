@@ -11,6 +11,7 @@ import { parseChoice, parseInteger } from './env.ts';
 import { loadPowLevels, type PowLevels } from './pow.ts';
 import { DEFAULT_STAMP_MODE, STAMP_MODES, type StampMode } from './stamp/stamps.ts';
 import { loadSmtpTls, type SmtpTls } from './smtp/ingress.ts';
+import { DEFAULT_ROUND_S, MAX_ROUND_S, MIN_ROUND_S } from './mailbox/rounds.ts';
 
 export const NETWORKS = ['undeployed', 'preprod'] as const;
 export type NetworkName = (typeof NETWORKS)[number];
@@ -164,6 +165,15 @@ export type MailServerConfig = {
   powLevels: PowLevels;
   /** Send stamps on deliveries (stamp/stamps.ts). */
   stamp: StampConfig;
+  /** Private boxes (NIGHTMAIL_BOXES=on). Off by default: their routes do not exist. */
+  boxes: boolean;
+  /**
+   * Rounds and the sink of cover traffic (NIGHTMAIL_ROUNDS=on, mailbox/rounds.ts and
+   * api/sink.ts). Off by default: what is received is published at once and the sink does not exist.
+   */
+  rounds: boolean;
+  /** Length of a round in seconds (NIGHTMAIL_ROUND_S, 10 to 3600; default 300). Only used with `rounds`. */
+  roundS: number;
   /** STARTTLS for SMTP (NIGHTMAIL_SMTP_TLS_CERT_FILE, NIGHTMAIL_SMTP_TLS_KEY_FILE); absent: not offered. */
   smtpTls?: SmtpTls;
 };
@@ -312,6 +322,9 @@ export function loadMailServerConfig(
     debug: env['NIGHTMAIL_DEBUG'] === '1',
     powLevels: loadPowLevels(env),
     stamp: loadStampConfig(env),
+    boxes: parseChoice('NIGHTMAIL_BOXES', env['NIGHTMAIL_BOXES'], ['off', 'on'] as const, 'off') === 'on',
+    rounds: parseChoice('NIGHTMAIL_ROUNDS', env['NIGHTMAIL_ROUNDS'], ['off', 'on'] as const, 'off') === 'on',
+    roundS: parseInteger('NIGHTMAIL_ROUND_S', env['NIGHTMAIL_ROUND_S'], DEFAULT_ROUND_S, MIN_ROUND_S, MAX_ROUND_S),
     ...given(loadSmtpTls(env)),
   };
 }

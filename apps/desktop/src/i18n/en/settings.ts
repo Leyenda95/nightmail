@@ -57,6 +57,26 @@ export default {
     failed: "Couldn't save the profile name. Try again.",
     loadFailed: "Couldn't read the profile name. Open Settings again.",
   },
+  // The "Private boxes" card: experimental, off by default.
+  privateBoxes: {
+    legend: 'Private boxes (experimental)',
+    text:
+      'After the first mail with another NightMail address, the next ones travel through boxes the server cannot ' +
+      'link to any address or to each other: it no longer sees that the conversation goes on.',
+    off: {
+      title: 'Off',
+      text: "All mail goes to each address's mailbox, as always.",
+    },
+    on: {
+      title: 'On',
+      text: 'Used only with those who have them on too. With everyone else, mail goes as always.',
+    },
+    note:
+      'A feature under test. It only affects this profile on this computer: if you restore the profile on another ' +
+      'one, conversations start again through the mailbox.',
+    failed: "Couldn't change this setting. Try again.",
+    loadFailed: "Couldn't read this setting. Open Settings again.",
+  },
   privacy: {
     legend: 'Privacy',
     text:

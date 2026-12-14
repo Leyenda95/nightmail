@@ -46,6 +46,9 @@ aes = { version = "0.8.4", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.10.1", default-features = false }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast", "zeroize"] }
+# The curve under ed25519-dalek and x25519-dalek, already in the tree at this version: named here for the private
+# boxes (`boxes`), which blind an Ed25519 key with a scalar. No new crate is pulled in.
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["zeroize"] }
 url = "2.5.9"
 getrandom = "0.3.4"
 hex = "0.4.3"

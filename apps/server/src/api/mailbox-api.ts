@@ -90,6 +90,9 @@ import { errorKind, type Logger } from '../log.ts';
 import type { Bulletin } from '../mailbox/bulletin.ts';
 import { MAX_DELETES, MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
+import type { Boxes } from './boxes.ts';
+import { parseBoxRoute } from './boxes.ts';
+import { SINK_HEX, type Sink } from './sink.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
 import type { PowService } from '../pow.ts';
 import type { StampService } from '../stamp/stamps.ts';
@@ -187,6 +190,14 @@ export type ApiDeps = {
   stamps?: StampService;
   /** The bulletin of news (default: none; its routes then answer 404, like a server older than it). */
   bulletin?: Pick<Bulletin, 'serve' | 'keyOf' | 'id'>;
+  /** The private boxes (NIGHTMAIL_BOXES=on; default: none, and their paths answer 404 like any unknown one). */
+  boxes?: Pick<Boxes, 'handle'>;
+  /**
+   * The sink of the apps' cover traffic (NIGHTMAIL_ROUNDS=on; api/sink.ts): deliveries to the
+   * reserved mailbox `SINK_HEX` and, with the boxes on, writes of the box `SINK_HEX` are dropped. Default: none, and
+   * those are an unknown mailbox (404) and a box write with a bad signature (400), as before.
+   */
+  sink?: Pick<Sink, 'deliver' | 'box'>;
 };
 
 export type Route =
@@ -424,7 +435,13 @@ class MailboxApi {
   private route(req: IncomingMessage): Reply | Promise<Reply | null> {
     const time = this.now();
     const route = parseRoute(req.url);
-    if (!route) return NOT_FOUND;
+    const { sink } = this.deps;
+    if (!route) {
+      const box = this.deps.boxes && parseBoxRoute(req.url);
+      if (box && sink && box.kind === 'box' && box.id === SINK_HEX && req.method === 'POST') return sink.box(req, time);
+      return box ? this.deps.boxes!.handle(req, box, time) : NOT_FOUND;
+    }
+    if (route.kind === 'deliver' && sink && route.addrKey === SINK_HEX && req.method === 'POST') return sink.deliver(req, time);
     if (route.kind === 'deliver') return req.method === 'POST' ? this.deliveries.deliver(req, route.addrKey, time) : POST_ONLY;
     if (route.kind === 'flags' || route.kind === 'delete') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
     if (req.method !== 'GET') return GET_ONLY;

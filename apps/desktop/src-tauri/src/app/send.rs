@@ -356,7 +356,13 @@ impl Session {
     /// Deletes a sent message from this device for good.
     pub async fn delete_sent(&self, id: i64) -> Result<()> {
         let _op = self.enter("delete_sent")?;
-        Ok(self.outbox.delete(id).await?)
+        // Told to the profile's other installations (experimental, `crate::mail::devices`; nothing with it off).
+        let named = self.store.with(move |s| s.get_sent(id)).await?.map(|m| (m.summary.message_id, m.summary.addr_key));
+        self.outbox.delete(id).await?;
+        if let Some((message_id, addr_key)) = named {
+            self.devices.record_sent_deleted(message_id, addr_key).await;
+        }
+        Ok(())
     }
 
     async fn sent_view(&self, id: i64) -> Result<SentView> {

@@ -92,7 +92,11 @@ pub struct FakeMailbox {
     skew: i64,
     host: OnceLock<String>,
     state: Mutex<State>,
+    /// Asked first about every request ([`FakeMailbox::serve_behind`]): what it answers is the reply.
+    front: Option<Front>,
 }
+
+type Front = Box<dyn Fn(&FakeMailbox, &Request) -> Option<Reply> + Send + Sync>;
 
 fn take(counter: &mut u32) -> bool {
     let active = *counter > 0;
@@ -159,6 +163,19 @@ fn bucket_of(envelope: &[u8]) -> u32 {
 
 impl FakeMailbox {
     pub async fn serve(skew: i64) -> (Arc<Self>, TestServer) {
+        Self::serve_with(skew, None).await
+    }
+
+    /// [`Self::serve`] with `front` asked first about every request: the routes a test adds to the mailbox's (the
+    /// anonymous deliveries, the private boxes).
+    pub async fn serve_behind(
+        skew: i64,
+        front: impl Fn(&FakeMailbox, &Request) -> Option<Reply> + Send + Sync + 'static,
+    ) -> (Arc<Self>, TestServer) {
+        Self::serve_with(skew, Some(Box::new(front))).await
+    }
+
+    async fn serve_with(skew: i64, front: Option<Front>) -> (Arc<Self>, TestServer) {
         let state = State {
             time_lie: 0,
             reject_next: 0,
@@ -182,7 +199,7 @@ impl FakeMailbox {
             nonces: HashSet::new(),
             windows: HashMap::new(),
         };
-        let fake = Arc::new(Self { skew, host: OnceLock::new(), state: Mutex::new(state) });
+        let fake = Arc::new(Self { skew, host: OnceLock::new(), state: Mutex::new(state), front });
         let handler = fake.clone();
         let server = TestServer::start(move |request| handler.handle(request)).await;
         fake.host.set(server.base.host().to_owned()).unwrap();
@@ -214,12 +231,22 @@ impl FakeMailbox {
 
     /// Delivers an envelope as is (including a corrupt one).
     pub fn deliver_envelope(&self, tb: &TestBox, envelope: Vec<u8>) -> String {
+        self.deliver_to(&hex::encode(tb.addr_key), envelope).unwrap()
+    }
+
+    /// Delivers an envelope to the mailbox with that `addrKey` (hex); `None` if there is none.
+    pub fn deliver_to(&self, addr_key: &str, envelope: Vec<u8>) -> Option<String> {
         let id = hex::encode(random_bytes::<16>());
         let mut state = self.state.lock().unwrap();
-        state.envelopes.insert(id.clone(), envelope);
-        let messages = &mut state.boxes.get_mut(&hex::encode(tb.addr_key)).unwrap().1;
+        let messages = &mut state.boxes.get_mut(addr_key)?.1;
         messages.push((id.clone(), 7200 * messages.len() as i64));
-        id
+        state.envelopes.insert(id.clone(), envelope);
+        Some(id)
+    }
+
+    /// How many messages the mailbox of `tb` has been delivered.
+    pub fn delivered_to(&self, tb: &TestBox) -> usize {
+        self.state.lock().unwrap().boxes.get(&hex::encode(tb.addr_key)).map_or(0, |(_, messages)| messages.len())
     }
 
     /// The read-marks requests received so far (paths with their query).
@@ -251,6 +278,9 @@ impl FakeMailbox {
     }
 
     fn handle(&self, request: &Request) -> Reply {
+        if let Some(reply) = self.front.as_ref().and_then(|front| front(self, request)) {
+            return reply;
+        }
         let now = self.now();
         let mut state = self.state.lock().unwrap();
         if request.target == "/v1/time" {

@@ -39,7 +39,7 @@ use crate::mail::read_marks::{ReadMarksTimer, mark_now};
 use crate::mail::schedule;
 use crate::mail::send::{BatchDelivery, Outbox, OutboxError};
 use crate::mail::sent_copies::{self, CopyClock};
-use crate::mail::sync::{MailSync, SyncTarget};
+use crate::mail::sync::{MailSync, SyncReport, SyncTarget};
 use crate::orchestrator::http::{HttpIssuer, HttpRelayer};
 use crate::orchestrator::ports::SystemEnv;
 use crate::orchestrator::sidecar::SidecarChain;
@@ -233,6 +233,12 @@ pub struct Session {
     sync: Arc<MailSync>,
     /// Sending mail and the sent messages' delivery states ([`send`]).
     outbox: Outbox,
+    /// The conversations through private boxes ([`crate::mail::channels`], experimental).
+    channels: Arc<crate::mail::channels::Channels>,
+    /// The profile's own channel between its installations ([`crate::mail::devices`], experimental).
+    devices: Arc<crate::mail::devices::ProfileSync>,
+    /// The cover traffic of the private boxes (same setting).
+    cover: Arc<crate::mail::cover::Cover>,
     /// The send stamps kept ready for deliveries (`crate::stamp`), made by [`stamps::stamps_loop`] against what
     /// [`stamps::registry_loop`] reads.
     stamps: Arc<crate::stamp::StampReserve>,
@@ -865,20 +871,54 @@ impl App {
             }
         });
         let stamps = Arc::new(crate::stamp::StampReserve::default());
+        // The conversations through private boxes (experimental, off unless the profile turned them on): with them
+        // off nothing here is ever asked of the server, and mail goes and comes as always.
+        let boxes_on = store.with(|s| s.boxes_enabled()).await?;
+        // Their cover traffic (same setting): box writes at a steady pace, padded with fake ones,
+        // and box reads in rounds of a fixed number, padded with decoys.
+        let cover = Arc::new(crate::mail::cover::Cover::new(
+            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client),
+            self.config.cover,
+            boxes_on,
+        ));
+        let channels = Arc::new(crate::mail::channels::Channels::new(
+            Arc::clone(&store),
+            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
+                .with_clock(Arc::clone(&server_clock))
+                .with_cover(Arc::clone(&cover)),
+            self.config.channels,
+            boxes_on,
+        ));
+        // The profile's own channel (same setting): what this installation does, told to the
+        // profile's others through boxes only they can find.
+        let devices = Arc::new(crate::mail::devices::ProfileSync::new(
+            Arc::clone(&store),
+            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
+                .with_cover(Arc::clone(&cover)),
+            keys.devices_seed(),
+            self.config.devices,
+            boxes_on,
+        ));
         let session = Arc::new(Session {
             keys: Arc::new(keys),
             sync: Arc::new(
                 MailSync::new(client, Arc::clone(&store), self.config.sync, &self.config.mail_domain)
-                    .with_privacy(Arc::clone(&privacy)),
+                    .with_privacy(Arc::clone(&privacy))
+                    .with_channels(Arc::clone(&channels)),
             ),
             outbox: Outbox::new(
                 MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
-                    .with_clock(Arc::clone(&server_clock)),
+                    .with_clock(Arc::clone(&server_clock))
+                    .with_cover(Arc::clone(&cover)),
                 Arc::clone(&store),
             )
             .with_first_delay(self.config.first_send_delay)
             .with_privacy(Arc::clone(&privacy))
-            .with_stamps(Arc::clone(&stamps)),
+            .with_stamps(Arc::clone(&stamps))
+            .with_channels(Arc::clone(&channels)),
+            channels,
+            devices,
+            cover,
             stamps,
             privacy,
             mail_first: watch::channel(None).0,
@@ -1472,6 +1512,101 @@ async fn deliveries_loop(session: Arc<Session>) {
     }
 }
 
+/// The conversations through private boxes ([`crate::mail::channels`], experimental): while the profile has them on,
+/// reads the boxes of every conversation at a random moment of the configured window, tells the UI when mail came
+/// that way, and sends to the public mailbox what a correspondent did not collect in time. With the setting off it
+/// only waits: nothing is asked of the server.
+async fn boxes_loop(session: Arc<Session>) {
+    let mut stop = session.stop.subscribe();
+    let window = session.config.channels.poll;
+    loop {
+        tokio::select! {
+            () = next_box_turn(&session, window) => {}
+            _ = stop.wait_for(|stopped| *stopped) => return,
+        }
+        if !session.channels.enabled() {
+            continue;
+        }
+        let polled = session.channels.poll(&SessionSenders(&session)).await;
+        if polled.stored > 0 {
+            let report = SyncReport { stored: polled.stored, fresh: polled.stored, ..SyncReport::default() };
+            (session.sink)(AppEvent::Synced { report: report.into() });
+        }
+        for receipt in polled.fallbacks {
+            if *stop.borrow() {
+                return;
+            }
+            if !matches!(session.outbox.deliver_publicly(session.as_ref(), receipt).await, Ok(true)) {
+                log::warn!("mail: a mail not collected from its boxes could not go to the mailbox yet");
+            }
+        }
+    }
+}
+
+/// The profile's own channel ([`crate::mail::devices`], experimental): while the profile has the private boxes on,
+/// a round at a random moment of the configured window, and the UI told when something another installation did was
+/// applied here. With the setting off it only waits: nothing is asked of the server.
+async fn devices_loop(session: Arc<Session>) {
+    let mut stop = session.stop.subscribe();
+    let window = session.config.devices.poll;
+    loop {
+        tokio::select! {
+            () = next_box_turn(&session, window) => {}
+            _ = stop.wait_for(|stopped| *stopped) => return,
+        }
+        if !session.devices.enabled() {
+            continue;
+        }
+        let round = session.devices.round().await;
+        if round.applied > 0 {
+            // Nothing new arrived: the lists only need drawing again.
+            let report = SyncReport { stored: round.applied, ..SyncReport::default() };
+            (session.sink)(AppEvent::Synced { report: report.into() });
+        }
+    }
+}
+
+/// When the boxes' loops ask again: at the start of the cover traffic's next round while it runs
+/// (every box asked once a round, at moments of the round drawn for it), otherwise at a random moment of `window`.
+async fn next_box_turn(session: &Session, (min, max): (std::time::Duration, std::time::Duration)) {
+    if session.cover.active() {
+        let mut rounds = session.cover.rounds();
+        rounds.borrow_and_update();
+        // Bounded: a cover that stops meanwhile sends no more rounds.
+        let _ = tokio::time::timeout(session.cover.config().round * 2, rounds.changed()).await;
+    } else {
+        tokio::time::sleep(crate::mail::random_between(min, max)).await;
+    }
+}
+
+/// The cover traffic of the private boxes ([`crate::mail::cover`], experimental): runs its rounds and its pace while
+/// the profile has the boxes on, and waits while they are off.
+async fn cover_loop(session: Arc<Session>) {
+    let mut stop = session.stop.subscribe();
+    loop {
+        if session.cover.enabled() {
+            let (running, stopped) = watch::channel(false);
+            let cover = Arc::clone(&session.cover);
+            let mut run = std::pin::pin!(cover.run(stopped));
+            loop {
+                tokio::select! {
+                    () = &mut run => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        if !session.cover.enabled() {
+                            let _ = running.send(true);
+                        }
+                    }
+                    _ = stop.wait_for(|stopped| *stopped) => return,
+                }
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            _ = stop.wait_for(|stopped| *stopped) => return,
+        }
+    }
+}
+
 /// Logs what came of a batch's delivery, without saying which.
 fn log_copy(done: std::result::Result<BatchDelivery, OutboxError>) {
     match done {
@@ -1846,6 +1981,9 @@ impl Session {
         self.spawn_kept(sync_loop(Arc::clone(self)));
         self.spawn(sent_copies_loop(Arc::clone(self)));
         self.spawn(deliveries_loop(Arc::clone(self)));
+        self.spawn(boxes_loop(Arc::clone(self)));
+        self.spawn(devices_loop(Arc::clone(self)));
+        self.spawn(cover_loop(Arc::clone(self)));
         self.spawn(stamps::registry_loop(Arc::clone(self)));
         self.spawn(stamps::stamps_loop(Arc::clone(self)));
         if resume {
@@ -1949,6 +2087,24 @@ impl Session {
         };
         self.store.with(switch).await?;
         self.privacy.set(mode);
+        Ok(())
+    }
+
+    /// Whether the experimental «Casilleros privados» are on for this profile ([`crate::mail::channels`]).
+    pub fn private_boxes(&self) -> Result<bool> {
+        let _op = self.enter("private_boxes")?;
+        Ok(self.channels.enabled())
+    }
+
+    /// Turns the experimental «Casilleros privados» on or off for this profile. Off: mail goes and comes as always
+    /// from the next one on (what conversations had agreed stays in the store, unused, and mail already written to
+    /// boxes that nobody collected is not sent again until they are back on).
+    pub async fn set_private_boxes(&self, on: bool) -> Result<()> {
+        let _op = self.enter("set_private_boxes")?;
+        self.store.with(move |s| s.set_boxes_enabled(on)).await?;
+        self.channels.set_enabled(on);
+        self.devices.set_enabled(on);
+        self.cover.set_enabled(on);
         Ok(())
     }
 
@@ -2412,7 +2568,9 @@ impl Session {
         if !exists {
             return Err(AppError::Core(CoreError::NotFound));
         }
-        Ok(self.store.with(move |s| s.set_flags(id, &flags.into())).await?)
+        self.store.with(move |s| s.set_flags(id, &flags.into())).await?;
+        self.devices.record_flags(vec![id], flags.is_read, flags.deleted).await;
+        Ok(())
     }
 
     /// Applies the same flags to several messages (Inbox or Archive selection), all or none. More than
@@ -2422,9 +2580,14 @@ impl Session {
         if ids.len() > MAX_BULK_IDS {
             return Err(AppError::Core(CoreError::InvalidInput));
         }
+        let marked = ids.clone();
         match self.store.with(move |s| s.set_flags_many(&ids, &flags.into())).await {
             Err(crate::store::StoreError::NotFound) => Err(AppError::Core(CoreError::NotFound)),
-            other => Ok(other?),
+            other => {
+                other?;
+                self.devices.record_flags(marked, flags.is_read, flags.deleted).await;
+                Ok(())
+            }
         }
     }
 }

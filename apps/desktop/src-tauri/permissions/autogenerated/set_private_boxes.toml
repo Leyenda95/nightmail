@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-private-boxes"
+description = "Enables the set_private_boxes command without any pre-configured scope."
+commands.allow = ["set_private_boxes"]
+
+[[permission]]
+identifier = "deny-set-private-boxes"
+description = "Denies the set_private_boxes command without any pre-configured scope."
+commands.deny = ["set_private_boxes"]

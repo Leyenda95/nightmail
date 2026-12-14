@@ -8,6 +8,7 @@ import { AddressDirectory } from '../src/registry/directory.ts';
 import { createSmtpServer, type IngressDeps, type IngressLimits } from '../src/smtp/ingress.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
 import type { TestAddress } from './mail-fixtures.ts';
+import { intakeOf } from './rounds-helpers.ts';
 
 export const DOMAIN = 'nightmail.local';
 
@@ -44,8 +45,9 @@ export async function startIngress(options: TestIngressOptions = {}): Promise<Te
   const directory = new AddressDirectory(index);
   const logs: string[] = [];
   const clock = { now: 1_794_873_600_000 };
+  const { intake, view } = intakeOf(db, store, () => clock.now);
   const deps: IngressDeps = {
-    domain: DOMAIN, directory, store, log: capturingLogger(logs), now: () => clock.now,
+    domain: DOMAIN, directory, store: intake, log: capturingLogger(logs), now: () => clock.now,
     ...(options.limits && { limits: options.limits }),
   };
   const server = createSmtpServer(options.override ? options.override(deps) : deps);
@@ -57,7 +59,7 @@ export async function startIngress(options: TestIngressOptions = {}): Promise<Te
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.server.address() as AddressInfo).port;
   return {
-    port, store, index, directory, db, logs, clock,
+    port, store: view, index, directory, db, logs, clock,
     // Cut any remaining connections (a test that fails halfway leaves them open).
     close: () => new Promise<void>((resolve) => {
       server.close(() => resolve());

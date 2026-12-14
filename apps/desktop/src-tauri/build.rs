@@ -102,6 +102,8 @@ fn main() {
         "count_sent",
         "get_privacy_mode",
         "set_privacy_mode",
+        "get_private_boxes",
+        "set_private_boxes",
         "upload_all",
         "upload_status",
         "profile_restored",

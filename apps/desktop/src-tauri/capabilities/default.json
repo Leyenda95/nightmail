@@ -45,6 +45,8 @@
     "allow-count-sent",
     "allow-get-privacy-mode",
     "allow-set-privacy-mode",
+    "allow-get-private-boxes",
+    "allow-set-private-boxes",
     "allow-upload-all",
     "allow-upload-status",
     "allow-profile-restored",

@@ -65,6 +65,27 @@ export default {
     failed: 'No se ha podido guardar el nombre del perfil. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer el nombre del perfil. Vuelve a abrir Ajustes.',
   },
+  // The "Casilleros privados" card (Settings.tsx, `get_private_boxes` and `set_private_boxes`): experimental, off by
+  // default.
+  privateBoxes: {
+    legend: 'Casilleros privados (experimental)',
+    text:
+      'Después del primer correo con otra dirección de NightMail, los siguientes viajan por casilleros que el ' +
+      'servidor no puede relacionar con ninguna dirección ni entre sí: deja de ver que la conversación continúa.',
+    off: {
+      title: 'Desactivados',
+      text: 'Todo el correo va al buzón de cada dirección, como siempre.',
+    },
+    on: {
+      title: 'Activados',
+      text: 'Solo se usan con quien también los tenga activados. Con los demás, el correo va como siempre.',
+    },
+    note:
+      'Función en pruebas. Solo afecta a este perfil y a este equipo: si restauras el perfil en otro, las ' +
+      'conversaciones vuelven a empezar por el buzón.',
+    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
+    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
+  },
   // The "Privacidad" card (Settings.tsx, `get_privacy_mode` and `set_privacy_mode`): the open profile's mode, kept in
   // its encrypted store. «Privado» waits a few minutes, «Máxima privacidad» up to 6 hours.
   privacy: {

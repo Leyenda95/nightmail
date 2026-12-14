@@ -57,13 +57,14 @@ use tokio::sync::Notify;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::bulletin::TagKey;
+use super::channels;
 use super::client::{
     ListedMessage, MAX_CURSOR, MAX_DELETES, MAX_READ_MARKS, MailError, MailboxClient, MessagePage, Session,
     is_message_id, local_now,
 };
 use super::directory::DirectoryError;
 use super::e2e::{
-    Address, Party, SenderProblem, SentCopyError, declared_message, is_e2e_mail, is_sent_batch, is_sent_copy,
+    Address, Party, SenderProblem, SenderRecord, SentCopyError, declared_message, is_e2e_mail, is_sent_batch, is_sent_copy,
     open_sent_batch, open_sent_copy,
 };
 use super::inbox::{self, Arrival, SenderAnswer, SenderDirectory, Settled};
@@ -343,6 +344,9 @@ pub struct MailSync {
     mail_domain: Arc<str>,
     /// The profile's privacy mode: how far ahead a downloaded copy's read mark is set, and a repack's moment.
     privacy: Arc<Privacy>,
+    /// The conversations through private boxes ([`channels`], experimental): given the notes that come with mail
+    /// while their setting is on. None: notes are dropped.
+    channels: Option<Arc<channels::Channels>>,
 }
 
 /// Rounds in a row a mailbox's signature must be refused, and for how long, before the user is told
@@ -378,8 +382,9 @@ enum Kept {
     Unparseable,
     /// Not end-to-end mail, yet it claims to come from our mail domain ([`claims_our_domain`]): dropped unseen.
     Forged,
-    /// An end-to-end mail: its sender must be looked up before it is stored.
-    E2e { plaintext: Zeroizing<Vec<u8>>, declared: Address },
+    /// An end-to-end mail: its sender must be looked up before it is stored. `note`: what its sender says about the
+    /// private boxes of the conversation, if the mail came inside a wrapper ([`channels`]).
+    E2e { plaintext: Zeroizing<Vec<u8>>, declared: Address, note: Option<Box<channels::Note>> },
     /// An end-to-end mail kept aside until its sender can be looked up.
     Pending,
     /// Downloaded again by the one-time relink and settled ([`relink_envelope`]): never new mail, never skipped.
@@ -414,8 +419,19 @@ fn keep_envelope(
     if is_sent_copy(&raw) || is_sent_batch(&raw) {
         return keep_sent_copy(store, (addr_key, auth_public), listed, &raw, (now, copies), false);
     }
+    // A wrapper (the sender has the private boxes on): the mail inside goes on as any other, and its note with it.
+    // Read whatever our own setting says, so that mail from someone who has it on is never unreadable here.
+    let unwrapped = channels::unwrap(&raw).map(|(note, mail)| (Zeroizing::new(mail.to_vec()), Box::new(note)));
+    let (raw, note) = match unwrapped {
+        Some((mail, note)) => (mail, Some(note)),
+        None => (raw, None),
+    };
     if let Some(declared) = inbox::declared_sender(&raw) {
-        return Ok(Kept::E2e { plaintext: raw, declared });
+        return Ok(Kept::E2e { plaintext: raw, declared, note });
+    }
+    // A wrapper only ever carries an end-to-end mail.
+    if note.is_some() {
+        return Ok(Kept::Unparseable);
     }
     if inbox::is_unreadable_e2e(&raw) {
         return Ok(Kept::Unparseable);
@@ -663,7 +679,14 @@ impl MailSync {
             now: Arc::new(local_now),
             mail_domain: Arc::from(mail_domain),
             privacy: Arc::new(Privacy::default()),
+            channels: None,
         }
+    }
+
+    /// With the profile's conversations through private boxes.
+    pub fn with_channels(mut self, channels: Arc<channels::Channels>) -> Self {
+        self.channels = Some(channels);
+        self
     }
 
     /// With the session's privacy mode.
@@ -1278,8 +1301,17 @@ impl MailSync {
             keep_envelope(store, (&secret, &auth_public), (addr_key, &domain), (&entry, now, copies), envelope, relink)
         };
         let mut kept = self.store.with(keeping).await?;
-        if let Kept::E2e { plaintext, declared } = kept {
+        if let Kept::E2e { plaintext, declared, note } = kept {
             let answer = self.lookup(pass.round, &declared).await?;
+            // The note of a wrapper is taken only from the sender the registry vouches for, and only with the
+            // private boxes on. A failure here never holds the mail back: every later mail brings the note again.
+            if let (Some(note), Some(channels), Ok(SenderRecord::Key(key))) = (&note, &self.channels, &answer)
+                && channels.enabled()
+                && note.verified(key, &declared.addr_key, &pass.addr_key())
+                && channels.apply_note(pass.addr_key(), declared.addr_key, note).await.is_err()
+            {
+                log::warn!("mail: a conversation's note could not be kept");
+            }
             let arrival = arrival(pass.target, &listed.id, listed.received_at, listed.size);
             let (entry, due, domain) = (listed.clone(), self.due_after(1), Arc::clone(&self.mail_domain));
             let keeping = move |store: &LocalStore| {

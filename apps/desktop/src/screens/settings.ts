@@ -130,6 +130,21 @@ export function privacyChoices(): readonly Choice<PrivacyMode>[] {
   ];
 }
 
+/** The experimental «Casilleros privados» of the open profile (`get_private_boxes`): off first (the default), no
+ *  drawing (like the sound). */
+export function privateBoxesChoices(): readonly Choice<'on' | 'off'>[] {
+  const s = t().settings.privateBoxes;
+  return [
+    { value: 'off', ...s.off, boxes: 0 },
+    { value: 'on', ...s.on, boxes: 0 },
+  ];
+}
+
+/** The radio value of a setting that is on or off. */
+export function switchValue(on: boolean): 'on' | 'off' {
+  return on ? 'on' : 'off';
+}
+
 /** How the last «Subir todo ahora» seen by the card ended: `null` while none ended under its eyes. */
 export type UploadEnd = 'done' | 'partial' | 'wait' | null;
 

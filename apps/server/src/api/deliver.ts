@@ -222,7 +222,7 @@ function declaredLength(req: IncomingMessage): number | undefined {
   return length !== undefined && CONTENT_LENGTH.test(length) ? Number(length) : undefined;
 }
 
-function isEnvelopeLength(length: number): boolean {
+export function isEnvelopeLength(length: number): boolean {
   try {
     bucketOfEnvelope(length);
     return true;
@@ -235,10 +235,10 @@ function isEnvelopeLength(length: number): boolean {
  * How reading a body ends: whole (`end`), refused early so it can be answered while the rest is dropped unread
  * (`answer`), or with the connection cut (`cut`). After each chunk the reader says `more`, `answer` or `cut`.
  */
-type BodyEnd = 'end' | 'answer' | 'cut';
+export type BodyEnd = 'end' | 'answer' | 'cut';
 
 /** Waits for a body until `timeoutMs`; on time-out (or `cut`) the connection is cut. */
-function untilDone(req: IncomingMessage, timeoutMs: number, onData: (chunk: Buffer) => 'more' | Exclude<BodyEnd, 'end'>): Promise<BodyEnd> {
+export function untilDone(req: IncomingMessage, timeoutMs: number, onData: (chunk: Buffer) => 'more' | Exclude<BodyEnd, 'end'>): Promise<BodyEnd> {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (how: BodyEnd) => {

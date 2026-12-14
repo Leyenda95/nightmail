@@ -1,0 +1,404 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use super::*;
+use crate::boxes::{RECORD_LENGTH, WriteCap};
+use crate::mail::client::ClientConfig;
+use crate::mail::test_server::{Reply, Request, TestServer};
+use crate::transport::{BaseUrl, Transport, TransportConfig};
+
+const NO_PACE: ClientConfig =
+    ClientConfig { busy_retries: 0, busy_max_wait: Duration::ZERO, pace: Duration::ZERO, pace_jitter: Duration::ZERO };
+
+const SINK: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// A round of 600 ms with 4 moments; writes every 60 ms or so.
+const QUICK: CoverConfig = CoverConfig {
+    round: Duration::from_millis(600),
+    reads_per_round: 4,
+    write_mean: Duration::from_millis(60),
+    decoy_life: 1000,
+};
+
+/// What the server saw, with when.
+#[derive(Default)]
+struct Seen(Mutex<Vec<(Instant, Request)>>);
+
+impl Seen {
+    fn all(&self) -> Vec<(Instant, Request)> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn reads(&self) -> Vec<(Instant, String)> {
+        self.all()
+            .into_iter()
+            .filter(|(_, r)| r.method == "GET" && r.target.starts_with("/v1/boxes/"))
+            .map(|(at, r)| (at, r.target["/v1/boxes/".len()..].to_owned()))
+            .collect()
+    }
+
+    fn sink_writes(&self) -> Vec<Request> {
+        self.all()
+            .into_iter()
+            .map(|(_, r)| r)
+            .filter(|r| r.method == "POST" && (r.target == format!("/v1/boxes/{SINK}") || r.target == format!("/v1/box/{SINK}/deliver")))
+            .collect()
+    }
+}
+
+/// A server with private boxes, the sink (unless `sink` is false) and no proof of work.
+async fn server(sink: bool) -> (TestServer, Arc<Seen>, Arc<Mutex<HashMap<String, Vec<u8>>>>) {
+    let seen = Arc::new(Seen::default());
+    let boxes: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+    let (log, stored) = (Arc::clone(&seen), Arc::clone(&boxes));
+    let server = TestServer::start(move |request: &Request| {
+        log.0.lock().unwrap().push((Instant::now(), request.clone()));
+        let target = request.target.as_str();
+        if target == "/v1/pow" {
+            return Reply::new(200).body(r#"{"pow":null}"#);
+        }
+        if target == format!("/v1/box/{SINK}/deliver") && sink {
+            return Reply::new(200).body(r#"{"status":"delivered"}"#);
+        }
+        if target == format!("/v1/boxes/{SINK}") && request.method == "POST" {
+            // Without the sink: a write whose signature does not verify against the id, as the real server says.
+            return if sink { Reply::new(200).body(r#"{"status":"stored"}"#) } else { Reply::new(400).body(r#"{"error":"bad_request"}"#) };
+        }
+        if let Some(rest) = target.strip_prefix("/v1/boxes/") {
+            if let Some(id) = rest.strip_suffix("/collect") {
+                let gone = stored.lock().unwrap().remove(id).is_some();
+                return if gone { Reply::new(200).body(r#"{"status":"gone"}"#) } else { Reply::new(404) };
+            }
+            if request.method == "POST" {
+                stored.lock().unwrap().insert(rest.to_owned(), request.body.clone());
+                return Reply::new(200).body(r#"{"status":"stored"}"#);
+            }
+            return match stored.lock().unwrap().get(rest) {
+                Some(record) => Reply::new(200).body(record.clone()),
+                None => Reply::new(404).body(r#"{"error":"not_found"}"#),
+            };
+        }
+        Reply::new(404).body(r#"{"error":"not_found"}"#)
+    })
+    .await;
+    (server, seen, boxes)
+}
+
+fn client(base: &BaseUrl) -> MailboxClient {
+    MailboxClient::new(Arc::new(Transport::direct(&TransportConfig::default()).unwrap()), base.clone(), NO_PACE)
+}
+
+/// A cover running against `base`, and the shaped client the loops would use.
+fn running(base: &BaseUrl, config: CoverConfig) -> (Arc<Cover>, MailboxClient, watch::Sender<bool>) {
+    let cover = Arc::new(Cover::new(client(base), config, true));
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(Arc::clone(&cover).run(stopped));
+    (cover.clone(), client(base).with_cover(cover), stop)
+}
+
+async fn next_round(cover: &Cover) {
+    let mut rounds = cover.rounds();
+    rounds.borrow_and_update();
+    rounds.changed().await.unwrap();
+}
+
+/// The reads the server saw in each whole round after the first `from` (by the round's start as the cover tells it).
+fn per_round(reads: &[(Instant, String)], starts: &[Instant]) -> Vec<Vec<String>> {
+    starts
+        .windows(2)
+        .map(|w| reads.iter().filter(|(at, _)| *at >= w[0] && *at < w[1]).map(|(_, id)| id.clone()).collect())
+        .collect()
+}
+
+#[tokio::test]
+async fn every_round_has_the_same_number_of_reads_real_ones_hidden_among_decoys() {
+    let (server, seen, boxes) = server(true).await;
+    let config = CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK };
+    let (cover, shaped, stop) = running(&server.base, config);
+    let written = [7u8; 32];
+    boxes.lock().unwrap().insert(hex::encode(written), vec![1; RECORD_LENGTH]);
+
+    let mut starts = Vec::new();
+    next_round(&cover).await;
+    starts.push(Instant::now());
+    // Two real boxes asked at the start of each of three rounds, as the loops do: one written, one not yet.
+    let absent = [8u8; 32];
+    for _ in 0..3 {
+        let (a, b) = tokio::join!(shaped.box_read(&written), shaped.box_read(&absent));
+        assert_eq!(a.unwrap(), BoxAnswer::Record(vec![1; RECORD_LENGTH]));
+        assert_eq!(b.unwrap(), BoxAnswer::Absent);
+        next_round(&cover).await;
+        starts.push(Instant::now());
+    }
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let rounds = per_round(&seen.reads(), &starts);
+    assert_eq!(rounds.len(), 3);
+    let (real_a, real_b) = (hex::encode(written), hex::encode(absent));
+    let mut decoys_by_round = Vec::new();
+    for round in &rounds {
+        assert_eq!(round.len(), config.reads_per_round, "always the same number of reads: {round:?}");
+        let distinct: HashSet<&String> = round.iter().collect();
+        assert_eq!(distinct.len(), round.len(), "no id asked twice in a round");
+        assert!(round.contains(&real_a) && round.contains(&real_b));
+        decoys_by_round.push(round.iter().filter(|id| **id != real_a && **id != real_b).cloned().collect::<HashSet<_>>());
+    }
+    // The decoys are asked round after round, as a real box is until it is written.
+    assert_eq!(decoys_by_round[0], decoys_by_round[1]);
+    assert_eq!(decoys_by_round[1], decoys_by_round[2]);
+    let counts = cover.counts();
+    assert_eq!(counts.real_reads, 6);
+    assert!(counts.decoy_reads >= 6);
+}
+
+#[tokio::test]
+async fn an_id_asked_twice_in_a_round_waits_for_the_next_one_and_requests_past_the_round_wait_their_turn() {
+    let (server, seen, _) = server(true).await;
+    let config = CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK };
+    let (cover, shaped, stop) = running(&server.base, config);
+    next_round(&cover).await;
+    let started = Instant::now();
+    let id = [9u8; 32];
+    shaped.box_read(&id).await.unwrap();
+    let first = Instant::now();
+    shaped.box_read(&id).await.unwrap();
+    assert!(first < started + config.round, "the first within its round");
+    assert!(Instant::now() >= started + config.round, "the second in the next one");
+
+    // More than a round holds: they all get through, a round's worth at a time.
+    let many: Vec<[u8; 32]> = (0..6u8).map(|i| [0x40 + i; 32]).collect();
+    next_round(&cover).await;
+    let started = Instant::now();
+    let answers = futures::future::join_all(many.iter().map(|id| shaped.box_read(id))).await;
+    assert!(answers.iter().all(|a| a == &Ok(BoxAnswer::Absent)));
+    assert!(Instant::now() >= started + config.round, "6 requests do not fit in 4 moments");
+    stop.send(true).unwrap();
+    assert!(seen.reads().len() >= 8);
+}
+
+#[tokio::test]
+async fn collects_take_a_moment_of_the_round_too() {
+    let (server, seen, boxes) = server(true).await;
+    let (cover, shaped, stop) = running(&server.base, CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK });
+    boxes.lock().unwrap().insert(hex::encode([5u8; 32]), vec![1; RECORD_LENGTH]);
+    next_round(&cover).await;
+    assert!(shaped.box_collect(&[5; 32], &[6; 32]).await.unwrap());
+    assert!(boxes.lock().unwrap().is_empty());
+    assert_eq!(cover.counts().real_reads, 1);
+    stop.send(true).unwrap();
+    assert!(seen.all().iter().any(|(_, r)| r.target.ends_with("/collect")));
+}
+
+#[tokio::test]
+async fn writes_keep_a_steady_pace_real_ones_take_a_moment_and_fakes_look_like_them() {
+    let (server, seen, boxes) = server(true).await;
+    let config = CoverConfig { reads_per_round: 0, ..QUICK };
+    let (cover, shaped, stop) = running(&server.base, config);
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // A real write, with a stamp: it waits for a moment of the pace, and the fakes take its stamp's look.
+    let cap = WriteCap::generate();
+    let sealed = cap.seal(&[3; 32], &crate::boxes::split(b"hola")[0]).unwrap();
+    let ephemeral = zeroize::Zeroizing::new([4u8; 32]);
+    let stamp = Stamp::new(0, 1, 0, ("aa".repeat(32), 1), &[0x5a; 6000], ephemeral);
+    let answer = shaped.box_write(&sealed.id, bytes::Bytes::from(sealed.record.clone()), Some(&stamp)).await.unwrap();
+    assert_eq!(answer.status, 200);
+    assert_eq!(boxes.lock().unwrap().get(&hex::encode(sealed.id)), Some(&sealed.record));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    stop.send(true).unwrap();
+    let elapsed = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(150)).await; // the fakes on their way arrive
+
+    let counts = cover.counts();
+    assert_eq!(counts.real_writes, 1);
+    let moments = counts.real_writes + counts.fake_writes;
+    #[allow(clippy::cast_precision_loss)]
+    let expected = elapsed.as_secs_f64() / config.write_mean.as_secs_f64();
+    assert!((moments as f64) > expected * 0.4 && (moments as f64) < expected * 2.0, "{moments} moments in {elapsed:?}");
+
+    let fakes = seen.sink_writes();
+    assert!(!fakes.is_empty());
+    let real = seen.all().into_iter().map(|(_, r)| r).find(|r| r.target == format!("/v1/boxes/{}", hex::encode(sealed.id))).unwrap();
+    let real_stamp = real.header("nightmail-stamp").unwrap().len();
+    for fake in &fakes {
+        assert_eq!(fake.body.len(), RECORD_LENGTH, "the same size as a real box");
+        assert_eq!(fake.header("content-type"), Some("application/octet-stream"));
+        if fake.target.ends_with("/deliver") {
+            assert_eq!(&fake.body[..2], &[0x01, 0x01], "an envelope's version and suite");
+            assert!(fake.header("nightmail-stamp-for").is_none());
+        }
+        if let Some(header) = fake.header("nightmail-stamp") {
+            assert!(header.len() == real_stamp || header.len() == DEFAULT_STAMP_HEADER);
+        }
+    }
+    let after: Vec<&Request> = fakes.iter().filter(|r| r.header("nightmail-stamp").is_some_and(|h| h.len() == real_stamp)).collect();
+    assert!(!after.is_empty() || fakes.len() < 4, "after a stamped real write, fakes carry a stamp as long as its");
+    // A fake without a stamp asks for the proof of work first, as a real one without a stamp does.
+    let pow_asks = seen.all().iter().filter(|(_, r)| r.target == "/v1/pow").count();
+    assert_eq!(pow_asks, fakes.iter().filter(|r| r.header("nightmail-stamp").is_none()).count());
+}
+
+#[tokio::test]
+async fn without_a_sink_the_fake_writes_stop_but_the_pace_goes_on() {
+    let (server, seen, boxes) = server(false).await;
+    let (cover, shaped, stop) = running(&server.base, CoverConfig { reads_per_round: 0, ..QUICK });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(cover.sink_missing());
+    let fakes = seen.sink_writes().len();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(seen.sink_writes().len() <= fakes + 1, "at most one already on its way");
+    let sealed = WriteCap::generate().seal(&[3; 32], &crate::boxes::split(b"x")[0]).unwrap();
+    assert_eq!(shaped.box_write(&sealed.id, bytes::Bytes::from(sealed.record), None).await.unwrap().status, 200);
+    assert_eq!(boxes.lock().unwrap().len(), 1);
+    stop.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn with_the_setting_off_or_the_cover_stopped_every_request_goes_at_once() {
+    let (server, seen, _) = server(true).await;
+    let cover = Arc::new(Cover::new(client(&server.base), QUICK, false));
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(Arc::clone(&cover).run(stopped));
+    let shaped = client(&server.base).with_cover(Arc::clone(&cover));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    assert_eq!(shaped.box_read(&[1; 32]).await.unwrap(), BoxAnswer::Absent);
+    assert!(started.elapsed() < Duration::from_millis(300));
+    // Off: the pace and the rounds run but send nothing of their own.
+    cover.set_enabled(false);
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // On, but stopped (the session locked) while a request waited: it goes at once.
+    let cover = Arc::new(Cover::new(client(&server.base), CoverConfig { round: Duration::from_secs(60), ..QUICK }, true));
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(Arc::clone(&cover).run(stopped));
+    let shaped = client(&server.base).with_cover(Arc::clone(&cover));
+    next_round(&cover).await;
+    let held = tokio::spawn(async move { shaped.box_read(&[2; 32]).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.send(true).unwrap();
+    assert_eq!(held.await.unwrap().unwrap(), BoxAnswer::Absent);
+    assert!(!cover.active());
+    assert!(seen.reads().iter().any(|(_, id)| id == &hex::encode([2u8; 32])));
+}
+
+/// Bytes of a request as HTTP/1.1 sends it (request line, headers, body); `reqwest` adds a few more of its own.
+fn request_bytes(r: &Request) -> usize {
+    let line = r.method.len() + r.target.len() + "  HTTP/1.1\r\n".len();
+    let headers: usize = r.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
+    line + headers + 2 + r.body.len()
+}
+
+/// Tor carries 498 bytes of a stream in each 514-byte cell.
+fn cells(bytes: usize) -> usize {
+    bytes.div_ceil(498) * 514
+}
+
+/// The data it costs: measured on the requests the server saw, with the defaults'
+/// rates. Run with `--nocapture` to read the numbers.
+#[tokio::test]
+async fn what_the_cover_costs_in_data() {
+    let (server, seen, _) = server(true).await;
+    let config = CoverConfig { round: Duration::from_millis(300), reads_per_round: 6, write_mean: Duration::from_millis(30), decoy_life: 1000 };
+    let (cover, _, stop) = running(&server.base, config);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let all: Vec<Request> = seen.all().into_iter().map(|(_, r)| r).collect();
+    let fakes = seen.sink_writes();
+    let reads: Vec<&Request> = all.iter().filter(|r| r.method == "GET" && r.target.starts_with("/v1/boxes/")).collect();
+    let pows: Vec<&Request> = all.iter().filter(|r| r.target == "/v1/pow").collect();
+    assert!(!fakes.is_empty() && !reads.is_empty());
+    let per_fake = (fakes.iter().map(request_bytes).sum::<usize>() + pows.iter().map(|r| request_bytes(r)).sum::<usize>()) / fakes.len();
+    let per_fake_tor = (fakes.iter().map(|r| cells(request_bytes(r))).sum::<usize>()
+        + pows.iter().map(|r| cells(request_bytes(r))).sum::<usize>())
+        / fakes.len();
+    let per_read = reads.iter().map(|r| request_bytes(r)).sum::<usize>() / reads.len();
+    // Answers: about 150 bytes of head and a short JSON body (a 404 read or a write's answer), 1 cell each way.
+    let answer = 200;
+    let defaults = CoverConfig::default();
+    let writes_a_day = 86_400 / defaults.write_mean.as_secs() as usize;
+    let reads_a_day = 86_400 / defaults.round.as_secs() as usize * defaults.reads_per_round;
+    let up = writes_a_day * per_fake + reads_a_day * per_read;
+    let down = (writes_a_day + reads_a_day) * answer;
+    let tor = writes_a_day * (per_fake_tor + 514) + reads_a_day * (cells(per_read) + 514);
+    eprintln!(
+        "cover: a fake write {per_fake} B ({per_fake_tor} B in Tor cells), a read {per_read} B; \
+         a day with the defaults: {writes_a_day} writes, {reads_a_day} reads, {} KB up and {} KB down over HTTP, \
+         {} KB in Tor cells (without circuit building)",
+        up / 1000,
+        down / 1000,
+        tor / 1000
+    );
+    // A fake write is the box (4158 bytes) and its headers, plus a stamp header now and then.
+    assert!(per_fake > RECORD_LENGTH && per_fake < RECORD_LENGTH + DEFAULT_STAMP_HEADER + 1000);
+    assert!(per_read < 300);
+    assert!(cover.counts().decoy_reads > 0);
+}
+
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The real mail server's API (`apps/server/test/serve-mailbox-api.ts`) with boxes, rounds of 10 seconds and the
+/// sink: a box written through the cover waits for the round, and the fakes are taken and dropped.
+#[tokio::test]
+#[ignore = "needs node: the real mail server's rounds and sink"]
+async fn against_the_real_server_a_box_waits_for_the_round_and_the_sink_takes_the_fakes() {
+    use std::io::BufRead;
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/test/serve-mailbox-api.ts");
+    let mut child = std::process::Command::new("node")
+        .arg(script)
+        .arg("[]")
+        .env("NIGHTMAIL_BOXES", "on")
+        .env("NIGHTMAIL_ROUNDS", "on")
+        .env("NIGHTMAIL_ROUND_S", "10")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("node");
+    let stdout = child.stdout.take().unwrap();
+    let _child = Child(child);
+    let line = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        std::io::BufReader::new(stdout).read_line(&mut line).map(|_| line)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let base = BaseUrl::parse(line.trim()).expect("the server's base URL");
+
+    let config = CoverConfig { round: Duration::from_secs(2), reads_per_round: 3, write_mean: Duration::from_millis(300), decoy_life: 1000 };
+    let (cover, shaped, stop) = running(&base, config);
+    let raw = client(&base);
+    let sealed = WriteCap::generate().seal(&[3; 32], &crate::boxes::split(b"hola")[0]).unwrap();
+    let answer = shaped.box_write(&sealed.id, bytes::Bytes::from(sealed.record.clone()), None).await.unwrap();
+    assert_eq!(answer.status, 200);
+    assert_eq!(raw.box_read_now(&sealed.id).await.unwrap(), BoxAnswer::Absent, "held until the round");
+    let mut published = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if raw.box_read_now(&sealed.id).await.unwrap() == BoxAnswer::Record(sealed.record.clone()) {
+            published = true;
+            break;
+        }
+    }
+    assert!(published, "published at the round");
+    // Through the cover the read takes a moment of a round, and finds it.
+    next_round(&cover).await;
+    assert_eq!(shaped.box_read(&sealed.id).await.unwrap(), BoxAnswer::Record(sealed.record.clone()));
+    stop.send(true).unwrap();
+    let counts = cover.counts();
+    assert!(counts.fake_writes > 3, "{counts:?}");
+    assert!(!cover.sink_missing(), "the real sink answers the fakes like stored writes");
+}

@@ -17,6 +17,7 @@ import { AddressDirectory } from '../src/registry/directory.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
 import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
+import { intakeOf } from './rounds-helpers.ts';
 import { cheapPow, powHeader } from './pow-helpers.ts';
 
 const HOST = 'mail.nightmail.test';
@@ -43,8 +44,9 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   index.addBlock(1, addresses.map((a) => a.entry));
   const logs: string[] = [];
   const clock = { ms: (T0 + 1234) * 1000 };
+  const { intake, view } = intakeOf(db, store, () => clock.ms);
   const deps: ApiDeps = {
-    hosts: () => [HOST], directory: new AddressDirectory(index), store, nonceStore: new MemoryNonceStore(T0 - 10_000), log: capturingLogger(logs),
+    hosts: () => [HOST], directory: new AddressDirectory(index), store: intake, nonceStore: new MemoryNonceStore(T0 - 10_000), log: capturingLogger(logs),
     now: () => clock.ms,
     ...(options.limits && { deliverLimits: options.limits }),
     ...(options.healthy && { directoryHealthy: options.healthy }),
@@ -52,7 +54,7 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   const server = createApiServer(options.override ? options.override(deps) : deps);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const api: Api = {
-    port: (server.address() as AddressInfo).port, db, store, logs, clock,
+    port: (server.address() as AddressInfo).port, db, store: view, logs, clock,
     close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
   };
   open.push(api);

@@ -21,8 +21,10 @@ mod macros;
 mod addresses;
 mod bonos;
 mod bulletin;
+mod channels;
 mod cursors;
 mod deletions;
+mod devices;
 mod inbox;
 mod messages;
 mod pins;
@@ -51,6 +53,7 @@ pub use addresses::*;
 pub use bonos::*;
 #[allow(unused_imports)]
 pub use bulletin::*;
+pub use channels::*;
 #[allow(unused_imports)]
 pub use cursors::*;
 #[allow(unused_imports)]

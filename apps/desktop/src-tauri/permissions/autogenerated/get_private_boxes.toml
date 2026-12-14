@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-private-boxes"
+description = "Enables the get_private_boxes command without any pre-configured scope."
+commands.allow = ["get_private_boxes"]
+
+[[permission]]
+identifier = "deny-get-private-boxes"
+description = "Denies the get_private_boxes command without any pre-configured scope."
+commands.deny = ["get_private_boxes"]

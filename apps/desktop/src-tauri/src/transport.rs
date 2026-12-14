@@ -35,7 +35,7 @@ use url::{Host, Position, Url};
 
 use crate::crypto::canonical_host;
 use crate::pow::{POW_HEADER, PowHeader};
-use crate::stamp::{STAMP_HEADER, Stamp};
+use crate::stamp::{STAMP_FOR_HEADER, STAMP_HEADER, Stamp};
 use crate::tor::{IsolationKey, Route, SocksEndpoint, Tor};
 
 /// Fixed, generic value: it carries neither the app version nor the OS.
@@ -618,6 +618,20 @@ impl Transport {
         send(request, p.left, max_body).await
     }
 
+    /// `POST base ‖ path` with a short binary body (`application/octet-stream`) and nothing else, on `isolation`'s
+    /// circuit: what tells the server a private box was collected, or deletes it (`mail::channels`).
+    pub async fn post_octets(
+        &self,
+        base: &BaseUrl,
+        path: &str,
+        body: Vec<u8>,
+        max_body: usize,
+        isolation: Isolation<'_>,
+    ) -> Result<HttpResponse, TransportError> {
+        let p = self.prepare(base, path, isolation).await?;
+        send(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), p.left, max_body).await
+    }
+
     /// [`Self::post_delivery`] without a stamp.
     #[cfg(test)]
     pub async fn post_bytes(
@@ -633,7 +647,8 @@ impl Transport {
     }
 
     /// `POST base ‖ path` with a binary body (`application/octet-stream`) and no header from the caller but the proof
-    /// of work and the send stamp ([`STAMP_HEADER`]), each if there is one: the request carries only what every
+    /// of work and the send stamp ([`STAMP_HEADER`], and with it for a private box the stamp key's signature for that
+    /// box, [`STAMP_FOR_HEADER`]), each if there is one: the request carries only what every
     /// request of every install carries (the fixed `User-Agent`, `Accept`, `Host` and the length). For an anonymous
     /// delivery, so always on a circuit of its own (`path`, the delivery's). The body is shared, not copied, if it has
     /// to go again. The response may not exceed `max_body`.
@@ -646,12 +661,37 @@ impl Transport {
         max_body: usize,
         own: &OwnPath,
         pow: Option<&PowHeader>,
-        stamp: Option<&Stamp>,
+        stamp: Option<(&Stamp, Option<&str>)>,
     ) -> Result<HttpResponse, TransportError> {
         let p = self.prepare(base, path, Isolation::Own(own)).await?;
         let request = with_pow(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), pow);
         let request = match stamp {
-            Some(stamp) => request.header(STAMP_HEADER, stamp.header()),
+            Some((stamp, None)) => request.header(STAMP_HEADER, stamp.header()),
+            Some((stamp, Some(stamp_for))) => {
+                request.header(STAMP_HEADER, stamp.header()).header(STAMP_FOR_HEADER, stamp_for)
+            }
+            None => request,
+        };
+        send(request, p.left, max_body).await
+    }
+
+    /// A fake write of the cover traffic (`crate::mail::cover`): sent exactly as
+    /// [`Self::post_delivery`] sends a real one, on the operation's own path, with header values given as text (a fake
+    /// stamp and, for a box, its fake signature) instead of a stamp.
+    pub async fn post_cover(
+        &self,
+        base: &BaseUrl,
+        path: &str,
+        body: bytes::Bytes,
+        max_body: usize,
+        own: &OwnPath,
+        stamp: Option<(&str, Option<&str>)>,
+    ) -> Result<HttpResponse, TransportError> {
+        let p = self.prepare(base, path, Isolation::Own(own)).await?;
+        let request = p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body);
+        let request = match stamp {
+            Some((stamp, None)) => request.header(STAMP_HEADER, stamp),
+            Some((stamp, Some(stamp_for))) => request.header(STAMP_HEADER, stamp).header(STAMP_FOR_HEADER, stamp_for),
             None => request,
         };
         send(request, p.left, max_body).await

@@ -1,0 +1,492 @@
+//! Scalable Data Sync: knowing which messages of a group are missing, in the style of Logos'
+//! SDS (its specification, not its code nor its network). Transport-agnostic: `mail::devices` carries the messages in
+//! the profile's private boxes.
+//!
+//! Every participant (here: an installation of the profile) keeps a **log** of the messages it has delivered. Each
+//! message it sends carries:
+//!
+//! - its **Lamport clock** (`lamport`): one more than the highest it has seen, so messages sort causally;
+//! - a **causal history**: the ids of the last [`HISTORY`] messages of its log, each with a *retrieval hint* ([`Hint`],
+//!   where the message can be read again). A receiver that lacks one of them holds the message back (the **pending**
+//!   buffer) until the missing one arrives, is fetched by its hint, or [`SdsConfig::pending_max`] passes (then it is
+//!   delivered anyway: that dependency is taken as lost, as the specification says);
+//! - a **Bloom filter** of the ids in its log (the last [`SdsConfig::bloom_window`]): what it has, in [`BLOOM_BYTES`].
+//!
+//! The sender keeps what it sent in an **outgoing** buffer until every active participant has acknowledged it: an id in
+//! a received message's causal history is a sure acknowledgement; an id in its Bloom filter, a probable one (taken
+//! after [`SdsConfig::bloom_acks`] messages of that participant say so, against the filter's false positives). What is
+//! not acknowledged is published again every [`SdsConfig::resend_after`], so a participant away for longer than the
+//! boxes are kept still gets it. A participant not heard from for [`SdsConfig::peer_active`] is no longer waited for.
+//!
+//! Messages without content (**sync messages**) carry only the history and the filter: they acknowledge, are never
+//! acknowledged, logged or sent again, and are sent only when something received has not been acknowledged yet
+//! ([`State::owes_ack`]), so two participants never answer each other for ever.
+//!
+//! Wire format ([`Message::encode`]): `version (1) ‖ sender (16) ‖ id (16) ‖ lamport (8, BE) ‖ n (1) ‖ n × (id (16) ‖
+//! day (4, BE) ‖ index (4, BE)) ‖ bloom (512) ‖ length (2, BE) ‖ content`. At most [`OVERHEAD`] bytes around the
+//! content.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+pub type MessageId = [u8; 16];
+/// Who sends: a random id per participant (an installation).
+pub type SenderId = [u8; 16];
+
+/// Ids of the causal history in each message.
+pub const HISTORY: usize = 8;
+/// Bytes of the Bloom filter in each message: 4096 bits.
+pub const BLOOM_BYTES: usize = 512;
+const BLOOM_BITS: usize = BLOOM_BYTES * 8;
+const BLOOM_HASHES: usize = 5;
+const VERSION: u8 = 1;
+const HINT_ENTRY: usize = 16 + 4 + 4;
+const HEAD: usize = 1 + 16 + 16 + 8 + 1;
+/// Most bytes a message adds to its content.
+pub const OVERHEAD: usize = HEAD + HISTORY * HINT_ENTRY + BLOOM_BYTES + 2;
+const ID_DOMAIN: &[u8] = b"nightmail/sds/id/v1";
+const BLOOM_DOMAIN: &[u8] = b"nightmail/sds/bloom/v1";
+
+/// A message that is not well formed. It never says what is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdsError;
+
+/// Where a message can be read again: the day of the profile's channel and the box's position in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct Hint {
+    pub day: u32,
+    pub index: u32,
+}
+
+/// A Bloom filter of message ids.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Bloom(Box<[u8; BLOOM_BYTES]>);
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self(Box::new([0; BLOOM_BYTES]))
+    }
+}
+
+impl std::fmt::Debug for Bloom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Bloom({} bits set)", self.0.iter().map(|b| b.count_ones()).sum::<u32>())
+    }
+}
+
+fn bloom_bits(id: &MessageId) -> [usize; BLOOM_HASHES] {
+    let hash = Sha256::new().chain_update(BLOOM_DOMAIN).chain_update(id).finalize();
+    // 4096 bits: 12 bits of each pair of bytes, uniform.
+    std::array::from_fn(|i| usize::from(u16::from_be_bytes([hash[2 * i], hash[2 * i + 1]])) % BLOOM_BITS)
+}
+
+impl Bloom {
+    pub fn insert(&mut self, id: &MessageId) {
+        for bit in bloom_bits(id) {
+            self.0[bit / 8] |= 1 << (bit % 8);
+        }
+    }
+
+    pub fn contains(&self, id: &MessageId) -> bool {
+        bloom_bits(id).iter().all(|&bit| self.0[bit / 8] & (1 << (bit % 8)) != 0)
+    }
+}
+
+/// One message of the group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub sender: SenderId,
+    pub id: MessageId,
+    pub lamport: u64,
+    pub history: Vec<(MessageId, Hint)>,
+    pub bloom: Bloom,
+    pub content: Zeroizing<Vec<u8>>,
+}
+
+impl Message {
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(OVERHEAD + self.content.len()));
+        out.push(VERSION);
+        out.extend_from_slice(&self.sender);
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.lamport.to_be_bytes());
+        let history = &self.history[..self.history.len().min(HISTORY)];
+        out.push(u8::try_from(history.len()).expect("at most HISTORY"));
+        for (id, hint) in history {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&hint.day.to_be_bytes());
+            out.extend_from_slice(&hint.index.to_be_bytes());
+        }
+        out.extend_from_slice(self.bloom.0.as_ref());
+        let length = u16::try_from(self.content.len()).expect("content checked by its builder");
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(&self.content);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SdsError> {
+        let mut rest = bytes;
+        let mut take = |n: usize| -> Result<&[u8], SdsError> {
+            let (head, tail) = rest.split_at_checked(n).ok_or(SdsError)?;
+            rest = tail;
+            Ok(head)
+        };
+        if take(1)? != [VERSION] {
+            return Err(SdsError);
+        }
+        let sender: SenderId = take(16)?.try_into().map_err(|_| SdsError)?;
+        let id: MessageId = take(16)?.try_into().map_err(|_| SdsError)?;
+        let lamport = u64::from_be_bytes(take(8)?.try_into().map_err(|_| SdsError)?);
+        let n = usize::from(take(1)?[0]);
+        if n > HISTORY {
+            return Err(SdsError);
+        }
+        let mut history = Vec::with_capacity(n);
+        for _ in 0..n {
+            let entry = take(HINT_ENTRY)?;
+            let id: MessageId = entry[..16].try_into().map_err(|_| SdsError)?;
+            let day = u32::from_be_bytes(entry[16..20].try_into().map_err(|_| SdsError)?);
+            let index = u32::from_be_bytes(entry[20..24].try_into().map_err(|_| SdsError)?);
+            history.push((id, Hint { day, index }));
+        }
+        let bloom = Bloom(Box::new(take(BLOOM_BYTES)?.try_into().map_err(|_| SdsError)?));
+        let length = usize::from(u16::from_be_bytes(take(2)?.try_into().map_err(|_| SdsError)?));
+        let content = Zeroizing::new(take(length)?.to_vec());
+        if !rest.is_empty() {
+            return Err(SdsError);
+        }
+        Ok(Self { sender, id, lamport, history, bloom, content })
+    }
+}
+
+/// How long things are kept and waited for, in seconds. Provisional defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdsConfig {
+    /// A message whose history is not all here is delivered anyway after this long.
+    pub pending_max: i64,
+    /// What is not acknowledged by every active participant is published again after this long (less than the
+    /// seven days a box is kept).
+    pub resend_after: i64,
+    /// What we sent is given up after this long, acknowledged or not.
+    pub keep_outgoing: i64,
+    /// Ids delivered are remembered this long (duplicates of something sent again are recognised).
+    pub keep_log: i64,
+    /// The ids of the last this long go in the Bloom filter.
+    pub bloom_window: i64,
+    /// A participant not heard from for this long is no longer waited for.
+    pub peer_active: i64,
+    /// Messages of a participant whose filter holds an id before it counts as acknowledged by it.
+    pub bloom_acks: u8,
+}
+
+const DAY: i64 = 24 * 3600;
+
+impl Default for SdsConfig {
+    fn default() -> Self {
+        Self {
+            pending_max: 3600,
+            resend_after: 3 * DAY,
+            keep_outgoing: 30 * DAY,
+            keep_log: 45 * DAY,
+            bloom_window: 10 * DAY,
+            peer_active: 30 * DAY,
+            bloom_acks: 2,
+        }
+    }
+}
+
+/// Bytes kept in the store as hex.
+mod hex_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<zeroize::Zeroizing<Vec<u8>>, D::Error> {
+        let text = String::deserialize(d)?;
+        hex::decode(text).map(zeroize::Zeroizing::new).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LogEntry {
+    id: MessageId,
+    sender: SenderId,
+    lamport: u64,
+    hint: Option<Hint>,
+    at: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    #[serde(with = "hex_bytes")]
+    bytes: Zeroizing<Vec<u8>>,
+    first_seen: i64,
+    hint: Option<Hint>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Outgoing {
+    id: MessageId,
+    #[serde(with = "hex_bytes")]
+    bytes: Zeroizing<Vec<u8>>,
+    created_at: i64,
+    /// `None` until a box holds it.
+    published_at: Option<i64>,
+    /// Participants that surely have it.
+    acked_by: Vec<SenderId>,
+    /// Messages of each participant whose filter held it.
+    bloom_hits: Vec<(SenderId, u8)>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Peer {
+    id: SenderId,
+    last_seen: i64,
+}
+
+/// A message ready for the application.
+#[derive(Debug)]
+pub struct Delivered {
+    pub sender: SenderId,
+    pub id: MessageId,
+    pub lamport: u64,
+    pub content: Zeroizing<Vec<u8>>,
+}
+
+/// One participant's SDS state, kept between runs (`serde`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct State {
+    me: SenderId,
+    lamport: u64,
+    sequence: u64,
+    log: Vec<LogEntry>,
+    pending: Vec<Pending>,
+    outgoing: Vec<Outgoing>,
+    peers: Vec<Peer>,
+    owes_ack: bool,
+}
+
+impl State {
+    pub fn new(me: SenderId) -> Self {
+        Self {
+            me,
+            lamport: 0,
+            sequence: 0,
+            log: Vec::new(),
+            pending: Vec::new(),
+            outgoing: Vec::new(),
+            peers: Vec::new(),
+            owes_ack: false,
+        }
+    }
+
+    pub fn me(&self) -> SenderId {
+        self.me
+    }
+
+    /// The Lamport clock the next message created will carry.
+    pub fn next_lamport(&self) -> u64 {
+        self.lamport + 1
+    }
+
+    fn known(&self, id: &MessageId) -> bool {
+        self.log.iter().any(|e| &e.id == id)
+    }
+
+    fn history(&self) -> Vec<(MessageId, Hint)> {
+        let mut entries: Vec<&LogEntry> = self.log.iter().filter(|e| e.hint.is_some()).collect();
+        entries.sort_by(|a, b| (b.lamport, b.id).cmp(&(a.lamport, a.id)));
+        entries.iter().take(HISTORY).map(|e| (e.id, e.hint.unwrap_or_default())).collect()
+    }
+
+    fn bloom(&self, now: i64, config: &SdsConfig) -> Bloom {
+        let mut bloom = Bloom::default();
+        for entry in self.log.iter().filter(|e| now.saturating_sub(e.at) < config.bloom_window) {
+            bloom.insert(&entry.id);
+        }
+        bloom
+    }
+
+    /// A new message with `content` (empty: a sync message). One with content waits in the outgoing buffer until it is
+    /// acknowledged; [`Self::published`] once a box holds it.
+    pub fn create(&mut self, content: &[u8], now: i64, config: &SdsConfig) -> Message {
+        self.lamport += 1;
+        self.sequence += 1;
+        let digest = Sha256::new()
+            .chain_update(ID_DOMAIN)
+            .chain_update(self.me)
+            .chain_update(self.sequence.to_be_bytes())
+            .finalize();
+        let id: MessageId = digest[..16].try_into().expect("16 of 32 bytes");
+        let message = Message {
+            sender: self.me,
+            id,
+            lamport: self.lamport,
+            history: self.history(),
+            bloom: self.bloom(now, config),
+            content: Zeroizing::new(content.to_vec()),
+        };
+        if !content.is_empty() {
+            self.outgoing.push(Outgoing {
+                id,
+                bytes: message.encode(),
+                created_at: now,
+                published_at: None,
+                acked_by: Vec::new(),
+                bloom_hits: Vec::new(),
+            });
+            self.log.push(LogEntry { id, sender: self.me, lamport: self.lamport, hint: None, at: now });
+        }
+        self.owes_ack = false;
+        message
+    }
+
+    /// A box at `hint` now holds our message `id` (new, or sent again).
+    pub fn published(&mut self, id: &MessageId, hint: Hint, now: i64) {
+        if let Some(out) = self.outgoing.iter_mut().find(|o| &o.id == id) {
+            out.published_at = Some(now);
+        }
+        if let Some(entry) = self.log.iter_mut().find(|e| &e.id == id) {
+            entry.hint = Some(hint);
+        }
+    }
+
+    /// A message read from the group at `hint` (`None`: not from a box). What it acknowledges is taken; what is now
+    /// deliverable (it, or pending ones it completed) comes back in causal order.
+    pub fn receive(&mut self, bytes: &[u8], hint: Option<Hint>, now: i64, config: &SdsConfig) -> Result<Vec<Delivered>, SdsError> {
+        let message = Message::decode(bytes)?;
+        if message.sender == self.me {
+            // Ours, read back: where it is.
+            if let (Some(hint), Some(entry)) = (hint, self.log.iter_mut().find(|e| e.id == message.id)) {
+                entry.hint.get_or_insert(hint);
+            }
+            return Ok(Vec::new());
+        }
+        match self.peers.iter_mut().find(|p| p.id == message.sender) {
+            Some(peer) => peer.last_seen = peer.last_seen.max(now),
+            None => self.peers.push(Peer { id: message.sender, last_seen: now }),
+        }
+        self.take_acks(&message, now, config);
+        self.lamport = self.lamport.max(message.lamport);
+        let pending = |p: &Pending| Message::decode(&p.bytes).is_ok_and(|m| m.id == message.id);
+        if message.content.is_empty() || self.known(&message.id) || self.pending.iter().any(pending) {
+            return Ok(Vec::new());
+        }
+        self.pending.push(Pending { bytes: Zeroizing::new(bytes.to_vec()), first_seen: now, hint });
+        Ok(self.release(now, config))
+    }
+
+    /// Acknowledgements in a message of another participant.
+    fn take_acks(&mut self, message: &Message, now: i64, config: &SdsConfig) {
+        let from = message.sender;
+        for out in &mut self.outgoing {
+            if out.acked_by.contains(&from) {
+                continue;
+            }
+            if message.history.iter().any(|(id, _)| id == &out.id) {
+                out.acked_by.push(from);
+            } else if message.bloom.contains(&out.id) {
+                let hits = match out.bloom_hits.iter_mut().find(|(peer, _)| peer == &from) {
+                    Some((_, hits)) => hits,
+                    None => {
+                        out.bloom_hits.push((from, 0));
+                        &mut out.bloom_hits.last_mut().expect("just pushed").1
+                    }
+                };
+                *hits = hits.saturating_add(1);
+                if *hits >= config.bloom_acks {
+                    out.acked_by.push(from);
+                }
+            }
+        }
+        let active = self.active_peers(now, config);
+        self.outgoing.retain(|out| active.is_empty() || !active.iter().all(|peer| out.acked_by.contains(peer)));
+    }
+
+    /// Moves to the log what has its history (or waited long enough), in causal order.
+    fn release(&mut self, now: i64, config: &SdsConfig) -> Vec<Delivered> {
+        let mut delivered = Vec::new();
+        loop {
+            let ready = self.pending.iter().position(|p| {
+                let Ok(m) = Message::decode(&p.bytes) else { return true };
+                now.saturating_sub(p.first_seen) >= config.pending_max
+                    || m.history.iter().all(|(id, _)| self.known(id) || id == &m.id)
+            });
+            let Some(at) = ready else { break };
+            let pending = self.pending.swap_remove(at);
+            let Ok(m) = Message::decode(&pending.bytes) else { continue };
+            if self.known(&m.id) {
+                continue;
+            }
+            self.log.push(LogEntry { id: m.id, sender: m.sender, lamport: m.lamport, hint: pending.hint, at: now });
+            self.owes_ack = true;
+            delivered.push(Delivered { sender: m.sender, id: m.id, lamport: m.lamport, content: m.content });
+        }
+        delivered.sort_by_key(|d| (d.lamport, d.id));
+        delivered
+    }
+
+    /// What pending messages wait for and where it can be read: worth fetching.
+    pub fn missing(&self) -> Vec<(MessageId, Hint)> {
+        let mut missing = Vec::new();
+        for pending in &self.pending {
+            let Ok(m) = Message::decode(&pending.bytes) else { continue };
+            for (id, hint) in m.history {
+                if !self.known(&id) && !missing.iter().any(|(known, _)| known == &id) {
+                    missing.push((id, hint));
+                }
+            }
+        }
+        missing
+    }
+
+    /// Delivers what waited long enough for its history ([`SdsConfig::pending_max`]).
+    pub fn release_due(&mut self, now: i64, config: &SdsConfig) -> Vec<Delivered> {
+        self.release(now, config)
+    }
+
+    /// The participants heard from lately, other than us.
+    pub fn active_peers(&self, now: i64, config: &SdsConfig) -> Vec<SenderId> {
+        self.peers.iter().filter(|p| now.saturating_sub(p.last_seen) < config.peer_active).map(|p| p.id).collect()
+    }
+
+    /// Our messages to publish (again): never published yet, or not acknowledged by an active participant
+    /// [`SdsConfig::resend_after`] after the last time. Their id and bytes.
+    pub fn due(&self, now: i64, config: &SdsConfig) -> Vec<(MessageId, Zeroizing<Vec<u8>>)> {
+        let active = self.active_peers(now, config);
+        self.outgoing
+            .iter()
+            .filter(|out| match out.published_at {
+                None => true,
+                Some(at) => {
+                    now.saturating_sub(at) >= config.resend_after && active.iter().any(|p| !out.acked_by.contains(p))
+                }
+            })
+            .map(|out| (out.id, out.bytes.clone()))
+            .collect()
+    }
+
+    /// Something received has not been acknowledged by a message of ours yet.
+    pub fn owes_ack(&self) -> bool {
+        self.owes_ack
+    }
+
+    /// Our messages not yet acknowledged by every active participant.
+    #[cfg(test)]
+    pub fn unacknowledged(&self) -> usize {
+        self.outgoing.len()
+    }
+
+    /// Forgets what is too old to matter.
+    pub fn prune(&mut self, now: i64, config: &SdsConfig) {
+        self.log.retain(|e| now.saturating_sub(e.at) < config.keep_log);
+        self.outgoing.retain(|o| now.saturating_sub(o.created_at) < config.keep_outgoing);
+        self.peers.retain(|p| now.saturating_sub(p.last_seen) < config.keep_log);
+    }
+}
+
+#[cfg(test)]
+mod tests;

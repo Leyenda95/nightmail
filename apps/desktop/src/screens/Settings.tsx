@@ -31,8 +31,10 @@ import {
   layoutChoices,
   offersTaskbarBadge,
   privacyChoices,
+  privateBoxesChoices,
   sizeChoices,
   soundChoices,
+  switchValue,
   themeChoices,
   uploadEnd,
   uploadLine,
@@ -141,6 +143,56 @@ function PrivacyCard() {
     <Group legend={s.legend} intro={s.text} name="privacidad" choices={privacyChoices()} value={mode} onChange={choose} note={s.note} disabled={busy}>
       <ErrorAviso message={failed ? s.failed : null} />
       <UploadAll />
+    </Group>
+  );
+}
+
+/** "Casilleros privados" card (experimental): whether the open profile's conversations with other
+ *  NightMail addresses go through private boxes (`get_private_boxes`, `set_private_boxes`), kept in its encrypted
+ *  store. Off unless turned on here. Applied on choosing it; if the core refuses, the previous choice comes back with
+ *  a notice. */
+function PrivateBoxesCard() {
+  const [on, setOn] = useState<boolean | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    api.getPrivateBoxes().then(
+      (current) => !cancelled && setOn(current),
+      () => !cancelled && setLoadFailed(true),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const s = t().settings.privateBoxes;
+  if (on === null) {
+    return (
+      <section className="nm-tarjeta">
+        <h2 className="nm-tarjeta__titulo">{s.legend}</h2>
+        <p className="nm-suave">{s.text}</p>
+        <ErrorAviso message={loadFailed ? s.loadFailed : null} />
+      </section>
+    );
+  }
+  const before = on;
+  function choose(next: 'on' | 'off') {
+    if (busy) return;
+    setOn(next === 'on');
+    setFailed(false);
+    setBusy(true);
+    api
+      .setPrivateBoxes(next === 'on')
+      .catch(() => {
+        setOn(before);
+        setFailed(true);
+      })
+      .finally(() => setBusy(false));
+  }
+  return (
+    <Group legend={s.legend} intro={s.text} name="casilleros" choices={privateBoxesChoices()} value={switchValue(on)} onChange={choose} note={s.note} disabled={busy}>
+      <ErrorAviso message={failed ? s.failed : null} />
     </Group>
   );
 }
@@ -366,6 +418,7 @@ export function Settings() {
       />
       <ProfileNameCard />
       <PrivacyCard />
+      <PrivateBoxesCard />
       <PasswordCard />
       <SeedCard />
       <DeleteProfileCard />

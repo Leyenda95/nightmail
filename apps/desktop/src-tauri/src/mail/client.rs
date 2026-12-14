@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 
 use super::bulletin::{self, Bulletin, TagKey};
+use super::cover::Cover;
 use super::random_between;
 use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
 use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
@@ -237,6 +238,24 @@ fn delete_path(addr_key: &[u8; 32], ids: &[String]) -> String {
     path
 }
 
+/// A private box's path, with `suffix` for what is asked of it (`""`, `"/collect"`, `"/tombstone"`).
+fn box_path(id: &[u8; 32], suffix: &str) -> String {
+    format!("/v1/boxes/{}{suffix}", hex::encode(id))
+}
+
+/// Room for a box's record in an answer.
+const BOX_BODY_LIMIT: usize = crate::boxes::RECORD_LENGTH;
+
+/// What the server says of a private box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxAnswer {
+    Record(Vec<u8>),
+    /// Never written, or expired.
+    Absent,
+    /// Collected by a reader or deleted by its writer.
+    Gone,
+}
+
 pub(crate) fn deliver_path(addr_key: &[u8; 32]) -> String {
     format!("/v1/box/{}/deliver", hex::encode(addr_key))
 }
@@ -334,11 +353,25 @@ pub struct MailboxClient {
     base: BaseUrl,
     config: ClientConfig,
     pub(crate) clock: Arc<ServerClock>,
+    /// The session's cover traffic: while it runs, private box reads, collects and writes go
+    /// through it ([`super::cover`]).
+    cover: Option<Arc<Cover>>,
 }
 
 impl MailboxClient {
     pub fn new(transport: Arc<Transport>, base: BaseUrl, config: ClientConfig) -> Self {
-        Self { transport, base, config, clock: Arc::default() }
+        Self { transport, base, config, clock: Arc::default(), cover: None }
+    }
+
+    /// Private box reads, collects and writes go through the session's cover traffic while it runs.
+    pub fn with_cover(mut self, cover: Arc<Cover>) -> Self {
+        self.cover = Some(cover);
+        self
+    }
+
+    /// The cover traffic, if it shapes this client's private box requests now.
+    fn shaped(&self) -> Option<&Arc<Cover>> {
+        self.cover.as_ref().filter(|cover| cover.active())
     }
 
     /// Shares the session's [`ServerClock`] with its other clients.
@@ -408,8 +441,19 @@ impl MailboxClient {
         envelope: bytes::Bytes,
         stamp: Option<&Stamp>,
     ) -> Result<HttpResponse, TransportError> {
+        self.post_stamped(&deliver_path(recipient), envelope, stamp.map(|stamp| (stamp, None))).await
+    }
+
+    /// An anonymous `POST` of `body` to `path` on a Tor circuit of its own, with the send stamp if there is one and
+    /// the proof of work if the server asks for it: a delivery to a mailbox ([`Self::deliver_stamped`]) or the write
+    /// of a private box ([`Self::box_write`]).
+    async fn post_stamped(
+        &self,
+        path: &str,
+        envelope: bytes::Bytes,
+        stamp: Option<(&Stamp, Option<&str>)>,
+    ) -> Result<HttpResponse, TransportError> {
         let own = self.transport.own_path();
-        let path = deliver_path(recipient);
         let mut budget = PowBudget::default();
         let busy = || HttpResponse { status: 429, date: None, retry_after: Some(BUSY_RETRY_S), body: Vec::new() };
         let mut pow = match stamp {
@@ -429,7 +473,7 @@ impl MailboxClient {
         loop {
             let response = self
                 .transport
-                .post_delivery(&self.base, &path, envelope.clone(), DELIVER_BODY_LIMIT, &own, pow.as_ref(), stamp)
+                .post_delivery(&self.base, path, envelope.clone(), DELIVER_BODY_LIMIT, &own, pow.as_ref(), stamp)
                 .await?;
             if response.status != 428 {
                 return Ok(response);
@@ -439,6 +483,114 @@ impl MailboxClient {
                 Some(header) => pow = Some(header),
                 None => return Ok(busy()),
             }
+        }
+    }
+
+    /// `POST /v1/boxes/<id>`: writes a private box (`crate::boxes`), anonymous like a delivery
+    /// and through the same way in: the send stamp if there is one, the proof of work if asked. A stamp comes with
+    /// its key's signature for this box (`crate::boxes::stamp_for`; the record must name that key).
+    pub async fn box_write(
+        &self,
+        id: &[u8; 32],
+        record: bytes::Bytes,
+        stamp: Option<&Stamp>,
+    ) -> Result<HttpResponse, TransportError> {
+        if let Some(cover) = self.shaped() {
+            return cover.write(id, record, stamp).await;
+        }
+        self.box_write_now(id, record, stamp).await
+    }
+
+    /// [`Self::box_write`] at once, whatever the cover traffic.
+    pub(crate) async fn box_write_now(
+        &self,
+        id: &[u8; 32],
+        record: bytes::Bytes,
+        stamp: Option<&Stamp>,
+    ) -> Result<HttpResponse, TransportError> {
+        let stamp_for = stamp.map(|stamp| hex::encode(crate::boxes::stamp_for(stamp.ephemeral(), id).1));
+        let stamp = stamp.map(|stamp| (stamp, stamp_for.as_deref()));
+        self.post_stamped(&box_path(id, ""), record, stamp).await
+    }
+
+    /// `GET /v1/boxes/<id>`: the box's record, or that it is not there (yet, or any more) or gone (collected or
+    /// deleted by its writer). On a circuit only the requests about this one box share: two boxes of a channel are
+    /// never asked on the same one.
+    pub async fn box_read(&self, id: &[u8; 32]) -> Result<BoxAnswer, MailError> {
+        if let Some(cover) = self.shaped() {
+            return cover.read(id).await;
+        }
+        self.box_read_now(id).await
+    }
+
+    /// [`Self::box_read`] at once, whatever the cover traffic.
+    pub(crate) async fn box_read_now(&self, id: &[u8; 32]) -> Result<BoxAnswer, MailError> {
+        let hex = hex::encode(id);
+        let isolation = Isolation::Path("box", &hex);
+        let response = self.transport.get(&self.base, &box_path(id, ""), &[], BOX_BODY_LIMIT, isolation).await?;
+        match response.status {
+            200 if response.body.len() == crate::boxes::RECORD_LENGTH => Ok(BoxAnswer::Record(response.body)),
+            404 => Ok(BoxAnswer::Absent),
+            410 => Ok(BoxAnswer::Gone),
+            _ => into_body(response).and(Err(MailError::Protocol)),
+        }
+    }
+
+    /// `POST /v1/boxes/<id>/collect`: tells the server this reader has the box, with the box's collect secret.
+    /// `true` once there is nothing more to tell (deleted now, or already gone or expired).
+    pub async fn box_collect(&self, id: &[u8; 32], secret: &[u8; 32]) -> Result<bool, MailError> {
+        if let Some(cover) = self.shaped() {
+            return cover.collect(id, secret).await;
+        }
+        self.box_collect_now(id, secret).await
+    }
+
+    /// [`Self::box_collect`] at once, whatever the cover traffic.
+    pub(crate) async fn box_collect_now(&self, id: &[u8; 32], secret: &[u8; 32]) -> Result<bool, MailError> {
+        self.box_remove(id, "/collect", secret.to_vec()).await
+    }
+
+    /// A fake write of the cover traffic ([`super::cover`]): the smallest envelope's length of random bytes to the
+    /// sink (`apps/server/src/api/sink.ts`), as a delivery (`envelope`) or as a box write, on a Tor path of its own and
+    /// asked just like a real one: the proof of work first unless it carries a (fake) stamp.
+    pub(crate) async fn cover_write(
+        &self,
+        envelope: bool,
+        stamp: Option<(&str, Option<&str>)>,
+    ) -> Result<HttpResponse, TransportError> {
+        let own = self.transport.own_path();
+        if stamp.is_none() {
+            // What a real write without a stamp asks first; the answer does not matter (the sink asks no work).
+            let _ = self.transport.get(&self.base, POW_PATH, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await;
+        }
+        let mut body = vec![0u8; crate::boxes::RECORD_LENGTH];
+        crate::crypto::fill_random(&mut body);
+        let sink = hex::encode([0u8; 32]);
+        let path = if envelope {
+            body[0] = 0x01;
+            body[1] = 0x01;
+            format!("/v1/box/{sink}/deliver")
+        } else {
+            format!("/v1/boxes/{sink}")
+        };
+        self.transport.post_cover(&self.base, &path, bytes::Bytes::from(body), DELIVER_BODY_LIMIT, &own, stamp).await
+    }
+
+    /// `POST /v1/boxes/<id>/tombstone`: the writer deletes its box early, with its tombstone signature.
+    pub async fn box_tombstone(&self, id: &[u8; 32], tombstone: &[u8; 64]) -> Result<bool, MailError> {
+        self.box_remove(id, "/tombstone", tombstone.to_vec()).await
+    }
+
+    async fn box_remove(&self, id: &[u8; 32], what: &str, body: Vec<u8>) -> Result<bool, MailError> {
+        let hex = hex::encode(id);
+        let isolation = Isolation::Path("box", &hex);
+        let response =
+            self.transport.post_octets(&self.base, &box_path(id, what), body, DELIVER_BODY_LIMIT, isolation).await?;
+        match response.status {
+            200 | 404 | 410 => Ok(true),
+            // Not this box's secret or signature: asking again would change nothing.
+            403 => Ok(true),
+            _ => into_body(response).map(|_| false),
         }
     }
 

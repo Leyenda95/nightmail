@@ -20,6 +20,7 @@ import { mailbox, type TestAddress } from './mail-fixtures.ts';
 import type { DeliverLimits } from '../src/api/deliver.ts';
 import { cheapPow, powHeader } from './pow-helpers.ts';
 import { capturingLogger } from './smtp-helpers.ts';
+import { intakeOf } from './rounds-helpers.ts';
 
 const HOST = 'mail.nightmail.test';
 const DAY = 20_774;
@@ -109,6 +110,7 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   const log = capturingLogger(logs);
   // Two hours into the day by default: yesterday's stamps are no longer accepted.
   const clock = { ms: options.at ?? DAY * DAY_MS + 2 * HOUR_MS };
+  const { intake, view } = intakeOf(db, store, () => clock.ms);
   const verifier = new FakeVerifier(options.stamps ?? []);
   const rootChecks: string[] = [];
   const roots = {
@@ -120,14 +122,14 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   };
   const stamps = new StampService({ mode: options.mode ?? 'optional', verifier, roots, nullifiers, ctx: CTX, server: SERVER, log });
   const deps: ApiDeps = {
-    hosts: () => [HOST], directory: new AddressDirectory(index), store, nonceStore: new MemoryNonceStore(0), log, now: () => clock.ms,
+    hosts: () => [HOST], directory: new AddressDirectory(index), store: intake, nonceStore: new MemoryNonceStore(0), log, now: () => clock.ms,
     pow: cheapPow('mail', { minLevel: options.powMinLevel ?? 1, maxLevel: 4 }, log), stamps,
     ...(options.deliverLimits && { deliverLimits: options.deliverLimits }),
   };
   const server = createApiServer(deps);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const api: Api = {
-    port: (server.address() as AddressInfo).port, store, nullifiers, verifier, rootChecks, clock, logs,
+    port: (server.address() as AddressInfo).port, store: view, nullifiers, verifier, rootChecks, clock, logs,
     close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
   };
   open.push(api);

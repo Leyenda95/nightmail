@@ -30,6 +30,9 @@ use zeroize::Zeroizing;
 
 /// The delivery header with the stamp: the proved SendStamp transaction, base64url without padding.
 pub const STAMP_HEADER: &str = "NightMail-Stamp";
+/// With a stamp on the write of a private box: the stamp key's signature over the box's id
+/// (`crate::boxes::stamp_for`), in hex. The stamp is good for that box only.
+pub const STAMP_FOR_HEADER: &str = "NightMail-Stamp-For";
 /// Stamps of the day kept ready per profile: a mail to a few recipients, and its copy, find theirs made.
 pub const RESERVE: usize = 4;
 /// How long a delivery waits for the stamp being made when none is ready. Longer than a proof takes (about 2 s), short

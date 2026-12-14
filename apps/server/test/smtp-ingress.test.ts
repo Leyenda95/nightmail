@@ -9,6 +9,7 @@ import { silentLogger } from '../src/log.ts';
 import { createSmtpServer, DEFAULT_INGRESS_LIMITS, loadSmtpTls, localPartOf } from '../src/smtp/ingress.ts';
 import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, type TestAddress } from './mail-fixtures.ts';
 import { deliverRaw, DOMAIN, SmtpDialog, startIngress, type TestIngress, type TestIngressOptions } from './smtp-helpers.ts';
+import { ROUNDS } from './rounds-helpers.ts';
 
 const open: TestIngress[] = [];
 afterEach(async () => {
@@ -179,7 +180,9 @@ test('simultaneous large messages: with no free slot it answers 451 and small on
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.match((await deliverRaw(ingress.port, [at(juan)], big)).final, /^250 /);
   assert.match((await deliverRaw(ingress.port, [at(juan)], big)).final, /^250 /, 'and after a normal delivery it is free too');
-  assert.deepEqual(inbox(ingress, juan).map((m) => m.length), [7, 1000, 5002, 5002], 'nothing of the half-sent message was stored');
+  // With rounds one round's mail is published in a random order: only the lengths are compared.
+  const lengths = inbox(ingress, juan).map((m) => m.length);
+  assert.deepEqual(ROUNDS ? lengths.sort((a, b) => a - b) : lengths, [7, 1000, 5002, 5002], 'nothing of the half-sent message was stored');
 });
 
 test('a message that is too large releases its slot as soon as it exceeds the maximum', async () => {

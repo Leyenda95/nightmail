@@ -11,7 +11,10 @@ use std::time::Duration;
 use crate::crypto::random_bytes;
 
 pub mod bulletin;
+pub mod channels;
 pub mod client;
+pub mod cover;
+pub mod devices;
 pub mod directory;
 pub mod e2e;
 pub mod inbox;

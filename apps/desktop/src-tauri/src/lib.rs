@@ -6,6 +6,7 @@ mod app;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod badge;
 mod blockfrost;
+mod boxes;
 // Outside Windows only the WAV tests use it.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod chime;
@@ -38,6 +39,7 @@ mod protocol;
 mod recovery;
 mod redact;
 mod rpc;
+mod sds;
 mod stamp;
 // Part of the store API is only used by tests.
 #[allow(dead_code)]
@@ -490,6 +492,8 @@ pub fn run() {
             commands::count_sent,
             commands::get_privacy_mode,
             commands::set_privacy_mode,
+            commands::get_private_boxes,
+            commands::set_private_boxes,
             commands::upload_all,
             commands::upload_status,
             commands::profile_restored,

@@ -535,6 +535,71 @@ const MIGRATION_V18: &str = "
 ALTER TABLE messages ADD COLUMN via_smtp INTEGER CHECK(via_smtp IS NULL OR via_smtp IN (0, 1));
 ";
 
+/// v19: private boxes (behind the experimental setting «Casilleros privados»; `crate::boxes`,
+/// `mail::channels`). Nothing here is used while the setting is off.
+/// - `channels_out`: the channel this address writes to one correspondent (`peer_key`, its `addrKey`): the write
+///   capability at its current position, the read capability as offered (position 0) and whether the correspondent
+///   has said it holds it (`acked`: only then is the channel written).
+/// - `channels_in`: the channels correspondents offered this address: the read capability at its current position,
+///   the name of the capability as offered (`cap_id`), the message being put together (`partial`, with the id of its
+///   first box) and, once a newer offer replaced it, when (`retired_at`: read a while longer, then forgotten).
+/// - `box_collects`: boxes read and stored here whose "I have it" has not reached the server yet.
+/// - `box_receipts`: the last box of each mail written to a channel, until the server says it was collected (or it
+///   is not in time, and the mail goes again to the public mailbox), with the signature that deletes it early.
+const MIGRATION_V19: &str = "
+CREATE TABLE channels_out (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32) REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  write_cap BLOB NOT NULL CHECK(length(write_cap) = 96),
+  offer BLOB NOT NULL CHECK(length(offer) = 64),
+  acked INTEGER NOT NULL DEFAULT 0 CHECK(acked IN (0, 1)),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(addr_key, peer_key)
+) STRICT;
+CREATE TABLE channels_in (
+  id INTEGER PRIMARY KEY,
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32) REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  read_cap BLOB NOT NULL CHECK(length(read_cap) = 64),
+  cap_id BLOB NOT NULL CHECK(length(cap_id) = 32),
+  partial BLOB NOT NULL DEFAULT x'',
+  first_box BLOB CHECK(first_box IS NULL OR length(first_box) = 32),
+  created_at INTEGER NOT NULL,
+  retired_at INTEGER,
+  UNIQUE(addr_key, peer_key, cap_id)
+) STRICT;
+CREATE TABLE box_collects (
+  box_id BLOB PRIMARY KEY CHECK(length(box_id) = 32),
+  secret BLOB NOT NULL CHECK(length(secret) = 32),
+  queued_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE box_receipts (
+  box_id BLOB PRIMARY KEY CHECK(length(box_id) = 32),
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  sent_id INTEGER NOT NULL REFERENCES sent_messages(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  written_at INTEGER NOT NULL,
+  tombstone BLOB NOT NULL CHECK(length(tombstone) = 64)
+) STRICT;
+";
+
+/// v20: the profile's own channel (`mail::devices`, behind the same experimental setting as v19).
+/// Nothing here is used while the setting is off.
+/// - `device_sync`: one row, this installation's state of the channel (its SDS state, where it reads each day, the
+///   other installations it knows), kept as one JSON document.
+/// - `device_queue`: what the user did here (read marks, deletions) waiting to be told to the other installations.
+const MIGRATION_V20: &str = "
+CREATE TABLE device_sync (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  state BLOB NOT NULL
+) STRICT;
+CREATE TABLE device_queue (
+  seq INTEGER PRIMARY KEY,
+  event BLOB NOT NULL
+) STRICT;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -554,6 +619,8 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V16,
     MIGRATION_V17,
     MIGRATION_V18,
+    MIGRATION_V19,
+    MIGRATION_V20,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

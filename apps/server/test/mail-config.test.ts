@@ -37,8 +37,25 @@ test('defaults: nightmail.local, SMTP 2525 and API 8787 on 127.0.0.1, one databa
     debug: false,
     powLevels: { minLevel: 0, maxLevel: 4 },
     stamp: { mode: 'optional', verifierBinary: DEFAULT_STAMP_VERIFIER, groupCloseMs: 3_600_000, deployFile: STAMP_DEPLOY_FILE },
+    boxes: false,
+    rounds: false,
+    roundS: 300,
   });
   assert.ok(mail.databaseFile.endsWith(path.join('.data', 'server', 'undeployed', `${REGISTRY}.sqlite`)));
+});
+
+test('rounds and sink: off unless NIGHTMAIL_ROUNDS=on; NIGHTMAIL_ROUND_S within 10 s to an hour', () => {
+  assert.equal(loadMailServerConfig(deployed(), {}).rounds, false);
+  const on = loadMailServerConfig(deployed(), { NIGHTMAIL_ROUNDS: 'on', NIGHTMAIL_ROUND_S: '60' });
+  assert.deepEqual([on.rounds, on.roundS], [true, 60]);
+  for (const bad of ['', '1', 'On']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_ROUNDS: bad }), /NIGHTMAIL_ROUNDS: expected off, on/);
+  for (const bad of ['9', '3601', 'x', '']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_ROUND_S: bad }), /NIGHTMAIL_ROUND_S/);
+});
+
+test('private boxes: off unless NIGHTMAIL_BOXES=on', () => {
+  assert.equal(loadMailServerConfig(deployed(), { NIGHTMAIL_BOXES: 'off' }).boxes, false);
+  assert.equal(loadMailServerConfig(deployed(), { NIGHTMAIL_BOXES: 'on' }).boxes, true);
+  for (const bad of ['', '1', 'true', 'On']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_BOXES: bad }), /NIGHTMAIL_BOXES: expected off, on/);
 });
 
 test('send stamps: optional by default, NIGHTMAIL_STAMP and NIGHTMAIL_STAMP_VERIFIER checked', () => {
