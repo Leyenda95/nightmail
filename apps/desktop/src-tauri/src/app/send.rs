@@ -14,7 +14,7 @@ use crate::mail::directory::{DirectoryError, Recipient};
 use crate::mail::e2e::{MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH};
 use crate::mail::send::{OutboxError, SendContext, SendError};
 use crate::orchestrator::{sync_target, tracked};
-use crate::store::{Address, SendFailure, SentFilter, SentRecipient, SentState, SentSummary};
+use crate::store::{Address, Delivery, SendFailure, SentFilter, SentRecipient, SentState, SentSummary};
 
 /// Longest recipient text accepted from the UI, for each one: an address takes at most 255 bytes, plus spaces around
 /// it.
@@ -27,10 +27,18 @@ const MAX_RECIPIENT_TEXT: usize = 512;
 pub enum SentStatusView {
     /// Saved, not yet confirmed by the server (in flight, or left so by an app that closed: retry it).
     Queued,
-    /// The server took it.
+    /// The server took it. Nothing more is known: it went to a public mailbox.
     Sent,
     /// Not delivered: see `failure`. It can be retried.
     Failed,
+    /// It is in the private boxes the recipient reads.
+    Boxed,
+    /// The recipient's app confirmed that it has it. Not that anybody read it.
+    Received,
+    /// Its time in the boxes is over without the confirmation the recipient's app sends.
+    Undelivered,
+    /// Its time in the boxes is over and whether it was received cannot be known.
+    Unconfirmed,
 }
 
 /// Why a delivery failed.
@@ -121,6 +129,21 @@ impl std::fmt::Debug for SentRecipientView {
     }
 }
 
+impl SentStatusView {
+    /// A mail to several shows the state of the recipient that is furthest from having it.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Queued => 0,
+            Self::Failed => 1,
+            Self::Undelivered => 2,
+            Self::Unconfirmed => 3,
+            Self::Sent => 4,
+            Self::Boxed => 5,
+            Self::Received => 6,
+        }
+    }
+}
+
 fn state_view(state: SentState) -> (SentStatusView, Option<SentFailureView>) {
     match state {
         SentState::Queued => (SentStatusView::Queued, None),
@@ -131,7 +154,14 @@ fn state_view(state: SentState) -> (SentStatusView, Option<SentFailureView>) {
 
 impl From<&SentRecipient> for SentRecipientView {
     fn from(r: &SentRecipient) -> Self {
-        let (status, failure) = state_view(r.state);
+        let (status, failure) = match (state_view(r.state), r.delivery) {
+            // Whatever the server answered (its answer may have been lost).
+            (_, Delivery::Received) => (SentStatusView::Received, None),
+            ((SentStatusView::Sent, _), Delivery::Boxed) => (SentStatusView::Boxed, None),
+            ((SentStatusView::Sent, _), Delivery::Undelivered) => (SentStatusView::Undelivered, None),
+            ((SentStatusView::Sent, _), Delivery::Unconfirmed) => (SentStatusView::Unconfirmed, None),
+            (view, _) => view,
+        };
         Self { address: r.address.clone(), status, failure, due_at: r.due_at }
     }
 }
@@ -155,18 +185,17 @@ impl std::fmt::Debug for ThreadView {
 impl SentView {
     /// `recipients` as the store keeps them (`LocalStore::sent_recipients`); none stands for its first one alone.
     fn new(summary: &SentSummary, recipients: &[SentRecipient], retry_at: Option<i64>) -> Self {
-        let (status, mut failure) = state_view(summary.state);
-        // The message's own column cannot say `daily-limit` (`store::sent::settle`): the first failed recipient's does.
-        if let Some(SentState::Failed(reason)) =
-            recipients.iter().map(|r| r.state).find(|state| matches!(state, SentState::Failed(_)))
-            && status == SentStatusView::Failed
-        {
-            failure = Some(reason.into());
-        }
-        let to = match recipients {
-            [] => vec![SentRecipientView { address: summary.to_addr.clone(), status, failure, due_at: None }],
+        let to: Vec<SentRecipientView> = match recipients {
+            [] => {
+                let (status, failure) = state_view(summary.state);
+                vec![SentRecipientView { address: summary.to_addr.clone(), status, failure, due_at: None }]
+            }
             list => list.iter().map(SentRecipientView::from).collect(),
         };
+        // As `store::sent::settle` adds them up, with what is known since the server took it. The message's own column
+        // cannot say `daily-limit`: the first failed recipient's does.
+        let worst = to.iter().min_by_key(|r| r.status.rank());
+        let (status, failure) = worst.map_or_else(|| state_view(summary.state), |r| (r.status, r.failure));
         Self {
             id: summary.id,
             addr_key: hex::encode(summary.addr_key),
@@ -425,6 +454,7 @@ mod tests {
                 state,
                 due_at,
                 reply_hidden: false,
+                delivery: Delivery::Unknown,
             }
         });
         let several = serde_json::to_value(SentView::new(&summary(SentState::Queued), &to, None)).unwrap();
@@ -455,6 +485,7 @@ mod tests {
             state,
             due_at: None,
             reply_hidden: false,
+            delivery: Delivery::Unknown,
         };
         // The store keeps «rate-limited» for the message: its column does not know the daily limit.
         let stored = summary(SentState::Failed(SendFailure::RateLimited));
@@ -466,6 +497,33 @@ mod tests {
         assert_eq!(other.failure, Some(SentFailureView::RateLimited));
         let sent = SentView::new(&summary(SentState::Sent), &[recipient(SentState::Sent)], None);
         assert_eq!(sent.failure, None);
+    }
+
+    #[test]
+    fn a_mail_to_several_shows_the_one_furthest_from_having_it() {
+        let recipient = |state, delivery| SentRecipient {
+            position: 0,
+            address: "bob@nightmail.local".into(),
+            addr_key: None,
+            state,
+            due_at: None,
+            reply_hidden: false,
+            delivery,
+        };
+        let shown = |message: SentState, list: &[(SentState, Delivery)]| {
+            let list: Vec<_> = list.iter().map(|&(state, delivery)| recipient(state, delivery)).collect();
+            SentView::new(&summary(message), &list, None).status
+        };
+        use {Delivery as D, SentState as S, SentStatusView as V};
+        let failed = S::Failed(SendFailure::Network);
+        assert_eq!(shown(S::Sent, &[(S::Sent, D::Received), (S::Sent, D::Received)]), V::Received);
+        assert_eq!(shown(S::Sent, &[(S::Sent, D::Received), (S::Sent, D::Boxed)]), V::Boxed);
+        assert_eq!(shown(S::Sent, &[(S::Sent, D::Boxed), (S::Sent, D::Unknown)]), V::Sent);
+        assert_eq!(shown(S::Sent, &[(S::Sent, D::Unconfirmed), (S::Sent, D::Undelivered)]), V::Undelivered);
+        assert_eq!(shown(S::Queued, &[(S::Sent, D::Received), (S::Queued, D::Unknown)]), V::Queued);
+        assert_eq!(shown(failed, &[(S::Sent, D::Undelivered), (failed, D::Unknown)]), V::Failed);
+        // Its answer was lost, but it got there.
+        assert_eq!(shown(failed, &[(failed, D::Received)]), V::Received);
     }
 
     #[test]

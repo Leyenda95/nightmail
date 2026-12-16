@@ -70,21 +70,182 @@ export default {
   privateBoxes: {
     legend: 'Casilleros privados (experimental)',
     text:
-      'Después del primer correo con otra dirección de NightMail, los siguientes viajan por casilleros que el ' +
-      'servidor no puede relacionar con ninguna dirección ni entre sí: deja de ver que la conversación continúa.',
+      'Después del primer correo con otra dirección de NightMail, los siguientes, empezando por la respuesta, ' +
+      'viajan por casilleros que el servidor no puede relacionar con ninguna dirección ni entre sí: deja de ver que la conversación continúa.',
     off: {
       title: 'Desactivados',
-      text: 'Todo el correo va al buzón de cada dirección, como siempre.',
+      text:
+        'Tu correo va al buzón de cada dirección, como siempre. Se siguen leyendo las conversaciones que ya usaban casilleros.',
     },
     on: {
       title: 'Activados',
       text: 'Solo se usan con quien también los tenga activados. Con los demás, el correo va como siempre.',
     },
     note:
-      'Función en pruebas. Solo afecta a este perfil y a este equipo: si restauras el perfil en otro, las ' +
-      'conversaciones vuelven a empezar por el buzón.',
+      'Función en pruebas. Solo cambia este perfil en este equipo. El servidor guarda una lista cifrada de tus ' +
+      'conversaciones, sin mensajes. Con tus 24 palabras recuperas tus direcciones, esas conversaciones y el correo que siga en el servidor, no el historial. Quien te escribe por casilleros ' +
+      'recibe una confirmación cuando su correo llega a uno de tus equipos, pero no sabe si lo has leído.',
     failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
+  },
+  // «Marcas solo entre tus equipos» and «Borrar del servidor lo que ya tienen tus equipos» (Settings.tsx): experimental, off by default.
+  localMarks: {
+    legend: 'Marcas solo entre tus equipos (experimental)',
+    text:
+      'Lo que marcas como leído deja de subir al servidor. Tus equipos se lo cuentan entre sí, junto con lo que borras, ' +
+      'destacas o archivas, por los casilleros privados.',
+    off: {
+      title: 'Desactivado',
+      text: 'Las marcas de leído suben al servidor, como siempre.',
+    },
+    on: {
+      title: 'Activado',
+      text: 'El servidor deja de saber qué has leído. Necesita «Casilleros privados (experimental)» activados en todos tus equipos.',
+    },
+    note:
+      'Función en pruebas. Solo cambia este perfil en este equipo. Si restauras el perfil con tus 24 palabras, el correo ' +
+      'que siga en el servidor aparecerá como no leído. Un equipo sin «Casilleros privados (experimental)» no se entera de las marcas de los demás.',
+    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
+    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
+  },
+  deleteWhenHeld: {
+    legend: 'Borrar del servidor lo que ya tienen tus equipos (experimental)',
+    text:
+      'Cada equipo guarda el correo, comprueba que está bien guardado y avisa a los demás. Cuando lo tienen todos, se ' +
+      'borra del servidor. Si falta alguno, se borra a los 7 días de la primera descarga. Con un solo equipo, se borra ' +
+      'en cuanto lo ha guardado bien.',
+    off: {
+      title: 'Desactivado',
+      text: 'El correo se queda en el servidor hasta que lo borras o se cumple su plazo.',
+    },
+    on: {
+      title: 'Activado',
+      text: 'El correo se borra del servidor según esa regla. Solo funciona con «Casilleros privados (experimental)» activados.',
+    },
+    note:
+      'Función en pruebas: no la actives sin una copia del historial. Un equipo que pase más de 7 días sin abrirse, o sin ' +
+      '«Casilleros privados (experimental)», puede quedarse sin el correo que los demás ya han descargado. Las 24 ' +
+      'palabras no recuperan el correo que ya se ha borrado del servidor ni el historial: ese viene de otro equipo, de una ' +
+      'copia reciente o de un archivo. Si solo usas un equipo y acabas de restaurar el perfil, el correo espera esos 7 días.',
+    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
+    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
+  },
+  // «Tus equipos» and «Copia del historial» (screens/DevicesCard.tsx). The lines that depend on how
+  // a copy goes come from screens/devices.ts.
+  devices: {
+    title: 'Tus equipos',
+    text:
+      'Los equipos en los que has abierto este perfil con sus 24 palabras. Se avisan entre sí de lo que lees, borras, ' +
+      'destacas, archivas y envías, y de qué correo ha guardado cada uno. No se pasan por sí solos el historial que ya ' +
+      'tenían: para eso sirve Pasar el historial a un equipo nuevo o una copia.',
+    name: 'Nombre de este equipo',
+    nameHelp: 'Así lo ven tus otros equipos. Si lo dejas vacío, se usa el de su sistema.',
+    save: 'Guardar el nombre del equipo',
+    saved: 'Nombre del equipo guardado.',
+    nameFailed: 'No se ha podido guardar el nombre. Prueba con uno más corto.',
+    needsBoxes:
+      'Para ver tus otros equipos, pasarles el historial o dejar una copia en el servidor, activa antes ' +
+      '«Casilleros privados (experimental)» en todos ellos.',
+    none: 'Todavía no se ha visto ningún otro equipo.',
+    unnamed: 'Equipo sin nombre',
+    seen: (when: string): string => `Visto por última vez: ${when}`,
+    forget: 'Olvidar',
+    forgetLabel: (name: string): string => `Olvidar ${name}`,
+    forgetTitle: '¿Olvidar este equipo?',
+    forgetText:
+      'Desaparece de la lista en todos tus equipos. Si alguien vuelve a usarlo, aparecerá otra vez.',
+    forgetWarning: 'Esto no echa a un ladrón. Para eso hay que cambiar las claves, que es otra cosa y todavía no se puede hacer desde aquí.',
+    cancel: 'Cancelar',
+    loadFailed: 'No se ha podido leer el estado de tus equipos. Vuelve a abrir Ajustes.',
+    pair: {
+      title: 'Pasar el historial a un equipo nuevo',
+      text:
+        'El equipo nuevo ya debe tener este perfil, restaurado con sus 24 palabras, que no traen el historial. Deja los dos desbloqueados y ' +
+        'elige en cada uno cuál es. El historial viaja cifrado por el servidor y se borra de allí al llegar. Si ' +
+        'tenías otra copia en el servidor, esta la sustituye.',
+      isNew: 'Este es el equipo nuevo',
+      isOld: 'Este tiene el correo',
+      waitingNew: 'Esperando al otro equipo. Abre allí Ajustes y pulsa Este tiene el correo. Puede tardar un minuto.',
+      waitingOld: 'Esperando al otro equipo. Abre allí Ajustes y pulsa Este es el equipo nuevo. Puede tardar un minuto.',
+      compare: 'Comprueba que los dos equipos muestran el mismo código.',
+      codeLabel: 'Código para comparar',
+      same: 'Coinciden',
+      different: 'No coinciden',
+      differentNote: 'Si no coinciden, alguien más podría tener tus 24 palabras.',
+      copyingNew: 'Esperando el historial. Puede tardar mucho si es grande. No bloquees ninguno de los dos equipos.',
+      copyingOld: 'Enviando el historial. Puede tardar mucho si es grande. No bloquees ninguno de los dos equipos.',
+      waitingArrival: 'El historial ya está en el servidor. Falta que el otro equipo lo reciba.',
+      doneNew: 'Este equipo ya tiene el historial.',
+      doneOld: 'El otro equipo ya tiene el historial.',
+      cancelled: 'El otro equipo ha cancelado. Puedes empezar otra vez en los dos.',
+      failed: 'No se ha podido terminar. Empieza otra vez en los dos equipos.',
+      cancel: 'Cancelar',
+      close: 'Cerrar',
+    },
+  },
+  copies: {
+    title: 'Copia del historial',
+    text:
+      'Las 24 palabras recuperan tus direcciones y el correo que siga en el servidor, no tu historial. Guarda una copia para no perderlo si ' +
+      'este equipo se rompe o lo pierdes. Va siempre cifrada y solo se abre con este perfil.',
+    never: 'Todavía no has hecho ninguna copia.',
+    today: 'Última copia: hoy.',
+    daysAgo: (days: number): string => `Última copia: hace ${days === 1 ? '1 día' : `${days} días`}.`,
+    remindNever: 'Tienes correo en este equipo y ninguna copia del historial.',
+    remindOld: 'Hace más de 30 días que no haces una copia del historial.',
+    remindOpen: 'Hacer una copia',
+    remindDismiss: 'Cerrar este aviso',
+    fileTitle: 'En un archivo',
+    fileText: 'Guárdalo fuera de este equipo, por ejemplo en un USB. No caduca.',
+    export: 'Guardar en un archivo',
+    import: 'Traer de un archivo',
+    serverTitle: 'En el servidor',
+    serverText:
+      'Se borra sola a los 7 días. Sirve para cambiar de equipo, no para guardarla. El servidor no puede leerla, ' +
+      'pero ve que la subes o la bajas y su tamaño aproximado.',
+    upload: 'Subir una copia',
+    check: 'Ver si hay una copia',
+    checking: 'Preguntando al servidor…',
+    noneThere: 'No hay ninguna copia tuya en el servidor.',
+    there: (size: string, until: string): string => `Hay una copia de ${size}. Se borrará el ${until}.`,
+    download: 'Traer la copia',
+    delete: 'Borrar la copia',
+    deleteTitle: '¿Borrar la copia del servidor?',
+    deleteText: 'El correo de este equipo se queda como está.',
+    unfinished: 'Hay una subida sin terminar.',
+    goOn: 'Seguir con la subida',
+    discard: 'Descartarla',
+    makeFile: 'Guardar una copia en un archivo',
+    makeServer: 'Subir una copia al servidor',
+    measuring: 'Calculando el tamaño…',
+    whole: (size: string): string => `Con archivos adjuntos (${size})`,
+    short: (size: string): string => `Sin archivos adjuntos (${size})`,
+    shortNote: 'Sin adjuntos ocupa menos, pero de cada archivo solo se guarda el nombre.',
+    choose: 'Qué incluir',
+    replaces: 'Sustituirá a la copia que ya tienes en el servidor.',
+    tooLarge: (max: string): string => `Con los archivos adjuntos supera el máximo del servidor (${max}). Súbela sin ellos o guárdala en un archivo.`,
+    tooLargeBoth: (max: string): string => `Supera el máximo del servidor (${max}) incluso sin archivos adjuntos. Guárdala en un archivo.`,
+    cancel: 'Cancelar',
+    stop: 'Parar',
+    running: {
+      export: 'Guardando la copia…',
+      import: 'Añadiendo la copia a este equipo…',
+      upload: 'Preparando la copia…',
+      download: 'Trayendo la copia…',
+      pairSend: 'Preparando el historial…',
+      pairFetch: 'Trayendo el historial…',
+    },
+    uploading: (percent: string): string => `Subiendo: ${percent}`,
+    downloading: (percent: string): string => `Bajando: ${percent}`,
+    joining: 'Añadiendo el correo a este equipo…',
+    exported: 'Copia guardada. Ponla a salvo fuera de este equipo.',
+    uploaded: 'La copia está en el servidor. Se borrará en 7 días.',
+    joined: (added: number): string =>
+      added === 0 ? 'Este equipo ya tenía todo el correo de la copia.' : added === 1 ? 'Se ha añadido 1 mensaje.' : `Se han añadido ${added} mensajes.`,
+    noAddress: (count: number): string =>
+      `${count === 1 ? 'Ha quedado fuera 1 mensaje' : `Han quedado fuera ${count} mensajes`} de direcciones que este equipo todavía no tiene. ` +
+      'Cuando aparezcan en «Direcciones», vuelve a traer el historial.',
+    loadFailed: 'No se ha podido leer el estado de las copias. Vuelve a abrir Ajustes.',
   },
   // The "Privacidad" card (Settings.tsx, `get_privacy_mode` and `set_privacy_mode`): the open profile's mode, kept in
   // its encrypted store. «Privado» waits a few minutes, «Máxima privacidad» up to 6 hours.
@@ -127,7 +288,7 @@ export default {
       /** While the first address's moment has not come yet. */
       preparing: 'Preparando la subida…',
       progress: (current: number, total: number): string => `Subiendo. Dirección ${current} de ${total}.`,
-      done: 'Copia completa. Ya puedes restaurar este perfil en otro equipo con tus 24 palabras.',
+      done: 'Copia completa. Lo que estaba pendiente ya está en el servidor. Las 24 palabras no traen el historial: para eso, usa una copia o Pasar el historial.',
       /** After an upload that could not take everything up. */
       partial: (addresses: number): string =>
         `No se ha podido subir todo. ${addresses === 1 ? 'Queda pendiente 1 dirección' : `Quedan pendientes ${addresses} direcciones`}. ` +

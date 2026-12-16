@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-download-copy"
+description = "Enables the download_copy command without any pre-configured scope."
+commands.allow = ["download_copy"]
+
+[[permission]]
+identifier = "deny-download-copy"
+description = "Denies the download_copy command without any pre-configured scope."
+commands.deny = ["download_copy"]

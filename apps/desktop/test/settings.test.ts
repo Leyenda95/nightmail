@@ -83,7 +83,7 @@ test('the «Subir todo ahora» line of the privacy card: what waits, the address
   assert.equal(uploadLine(preparing, null), 'Preparando la subida…', 'before the first moment');
   assert.equal(canUploadAll(preparing), false);
   assert.equal(uploadEnd(idle), 'done');
-  const done = 'Copia completa. Ya puedes restaurar este perfil en otro equipo con tus 24 palabras.';
+  const done = 'Copia completa. Lo que estaba pendiente ya está en el servidor. Las 24 palabras no traen el historial: para eso, usa una copia o Pasar el historial.';
   assert.equal(uploadLine(idle, uploadEnd(idle)), done);
   // The end is judged by the run's own turns, not by what waits now (something new may have come since).
   assert.equal(uploadEnd({ ...waiting, done: 8, total: 8 }), 'done', 'every turn took everything');

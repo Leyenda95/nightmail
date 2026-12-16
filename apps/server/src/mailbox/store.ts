@@ -14,9 +14,12 @@
 // `origin` is 'smtp' for mail the server took in by SMTP and NULL for envelopes posted to /deliver. Anyone can seal
 // an envelope for a box and post it, so only the server can say a MIME mail came through its SMTP intake; the app
 // treats MIME without this mark as from an unchecked sender. The cost: at rest the database tells SMTP mail apart.
+// With `drawer` (drawer.ts) each message stored also gets a row in `undownloaded` until it is served once, and what is
+// in the mailbox's drawer counts toward its quota; every message, downloaded or not, goes 60 days after it arrived.
 import { randomBytes } from 'node:crypto';
 import { bucketOfEnvelope } from '@nightmail/core-ts';
 import { type Database, inTransaction } from '../storage/db.ts';
+import { DRAWER_SCHEMA, TRANCHE_BYTES } from './drawer.ts';
 
 /** Per-mailbox quota, in envelope bytes. Provisional default. */
 export const DEFAULT_MAILBOX_QUOTA_BYTES = 300 * 1024 * 1024;
@@ -77,6 +80,8 @@ export type MessagePage = { messages: MessageSummary[]; /** Cursor for the next 
 export type MailboxStoreOptions = {
   quotaBytes?: number;
   randomId?: () => Uint8Array;
+  /** Keeps track of the mail nobody has downloaded, for its `Drawer` (NIGHTMAIL_DRAWER=on). */
+  drawer?: boolean;
   /** Told of each envelope once it is stored for good, with its `received_at` (the bulletin of news: bulletin.ts). */
   onDelivered?: (addrKey: Uint8Array, receivedAt: number) => void;
 };
@@ -95,13 +100,19 @@ export class MailboxStore {
   private readonly quotaBytes: number;
   private readonly randomId: () => Uint8Array;
   private readonly onDelivered: MailboxStoreOptions['onDelivered'];
+  private readonly drawer: boolean;
+  /** The drawer's tables are there: now in use, or left from when it was. */
+  private readonly drawerTables: boolean;
 
   constructor(db: Database, options: MailboxStoreOptions = {}) {
     this.db = db;
     this.quotaBytes = options.quotaBytes ?? DEFAULT_MAILBOX_QUOTA_BYTES;
     this.randomId = options.randomId ?? (() => randomBytes(ID_BYTES));
     this.onDelivered = options.onDelivered;
+    this.drawer = options.drawer ?? false;
     db.exec(SCHEMA);
+    if (this.drawer) db.exec(DRAWER_SCHEMA);
+    this.drawerTables = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'undownloaded'").get() !== undefined;
     const columns = db.prepare("SELECT name FROM pragma_table_info('message')").all() as { name: string }[];
     if (!columns.some((column) => column.name === 'is_read')) db.exec(ADD_IS_READ);
     if (!columns.some((column) => column.name === 'origin')) db.exec(ADD_ORIGIN);
@@ -115,7 +126,14 @@ export class MailboxStore {
     const row = this.db
       .prepare('SELECT coalesce(sum(size), 0) AS used FROM message WHERE addr_key = ?')
       .get(requireAddrKey(addrKey)) as { used: number };
-    return row.used;
+    if (!this.drawerTables) return row.used;
+    const { n } = this.db.prepare('SELECT count(*) AS n FROM drawer_tranche WHERE addr_key = ?').get(addrKey) as { n: number };
+    return row.used + n * TRANCHE_BYTES;
+  }
+
+  /** Whether there is mail in any drawer. */
+  drawersLeft(): boolean {
+    return this.drawerTables && this.db.prepare('SELECT 1 FROM drawer_tranche LIMIT 1').get() !== undefined;
   }
 
   /** Whether an envelope of that length fits in the mailbox. */
@@ -152,9 +170,16 @@ export class MailboxStore {
       .prepare(`INSERT INTO mailbox_seq (addr_key, last) VALUES (?, 1)
         ON CONFLICT (addr_key) DO UPDATE SET last = last + 1 RETURNING last`)
       .get(addrKey) as { last: number };
+    const id = this.randomId();
     this.db
       .prepare('INSERT INTO message (addr_key, seq, id, received_at, size, envelope, origin) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(addrKey, last, this.randomId(), receivedAt, envelope.length, envelope, origin === 'smtp' ? 'smtp' : null);
+      .run(addrKey, last, id, receivedAt, envelope.length, envelope, origin === 'smtp' ? 'smtp' : null);
+    if (this.drawer) this.db.prepare('INSERT INTO undownloaded (addr_key, id, received_at) VALUES (?, ?, ?)').run(addrKey, id, receivedAt);
+  }
+
+  /** The message is served (or deleted): it will never go to the drawer. */
+  private downloaded(addrKey: Uint8Array, id: Uint8Array): void {
+    if (this.drawerTables) this.db.prepare('DELETE FROM undownloaded WHERE addr_key = ? AND id = ?').run(addrKey, id);
   }
 
   /** Mailbox messages after cursor `since` (0: all), in arrival order, up to `limit`. */
@@ -204,7 +229,10 @@ export class MailboxStore {
     const remove = this.db.prepare('DELETE FROM message WHERE id = ? AND addr_key = ?');
     return inTransaction(this.db, () => {
       let found = 0;
-      for (const id of ids) found += Number(remove.run(Buffer.from(id, 'hex'), addrKey).changes);
+      for (const id of ids) {
+        found += Number(remove.run(Buffer.from(id, 'hex'), addrKey).changes);
+        this.downloaded(addrKey, Buffer.from(id, 'hex'));
+      }
       return found;
     });
   }
@@ -224,6 +252,7 @@ export class MailboxStore {
     const row = this.db
       .prepare('SELECT envelope FROM message WHERE id = ? AND addr_key = ?')
       .get(Buffer.from(id, 'hex'), requireAddrKey(addrKey)) as { envelope: Uint8Array } | undefined;
+    if (row) this.downloaded(addrKey, Buffer.from(id, 'hex'));
     return row?.envelope;
   }
 }

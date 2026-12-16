@@ -133,10 +133,10 @@ fn drop_duplicate(tx: &Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> 
 }
 
 /// (our address, sender `addrKey`, sender messageId): what deduplication goes by.
-type DedupKey = (Bytes32, Bytes32, [u8; MESSAGE_ID_LENGTH]);
+pub(super) type DedupKey = (Bytes32, Bytes32, [u8; MESSAGE_ID_LENGTH]);
 
 /// Whether a verified mail with that key is stored.
-fn verified_exists(tx: &Transaction<'_>, key: &DedupKey) -> Result<bool> {
+pub(super) fn verified_exists(tx: &Transaction<'_>, key: &DedupKey) -> Result<bool> {
     let sql = "SELECT 1 FROM messages WHERE addr_key = ?1 AND sender_addr_key = ?2 AND sender_message_id = ?3
                AND sender_verified = 1";
     exists(tx, sql, params![key.0, key.1, key.2])
@@ -144,7 +144,7 @@ fn verified_exists(tx: &Transaction<'_>, key: &DedupKey) -> Result<bool> {
 
 /// Removes the unverified copies with that key (other than message `keep`), remembering their envelopes as dropped
 /// (their sender checks go with them). Returns how many.
-fn remove_unverified_copies(tx: &Transaction<'_>, key: &DedupKey, keep: Option<i64>) -> Result<usize> {
+pub(super) fn remove_unverified_copies(tx: &Transaction<'_>, key: &DedupKey, keep: Option<i64>) -> Result<usize> {
     let copies: Vec<(i64, String)> = {
         let mut select = tx.prepare(
             "SELECT id, server_id FROM messages WHERE addr_key = ?1 AND sender_addr_key = ?2
@@ -242,8 +242,10 @@ impl LocalStore {
                 ],
             )?;
             let message_id = tx.last_insert_rowid();
+            super::held::note_digest(tx, message_id, &m.raw)?;
             if e2e.sender_verified() {
                 super::threads::link(tx, super::threads::Mail::Received(message_id))?;
+                super::receipts::owe(tx, &key.0, &key.1, &key.2, mark_set_now())?;
             }
             if let Some(check) = check {
                 tx.execute(
@@ -318,6 +320,7 @@ impl LocalStore {
             let replaced = remove_unverified_copies(tx, &key, Some(message_id))?;
             tx.execute("UPDATE messages SET sender_verified = 1, sender_problem = NULL WHERE id = ?1", [message_id])?;
             super::threads::link(tx, super::threads::Mail::Received(message_id))?;
+            super::receipts::owe(tx, &key.0, &key.1, &key.2, mark_set_now())?;
             Ok(SenderCheckSettled::Verified { replaced })
         })
     }

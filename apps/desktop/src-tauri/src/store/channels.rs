@@ -1,68 +1,67 @@
-//! Private boxes (migration v19, `crate::boxes`, `mail::channels`): the experimental setting, the
-//! channels of each conversation and what is still owed to the server (collects) or expected from it (receipts).
-//!
-//! The capabilities are stored as bytes; `mail::channels` reads and moves them. Every change of a channel's position
-//! is one transaction together with what that step produced (the piece of mail read, the collect to send).
+//! Conversations through private boxes (migration v21, `crate::boxes`, `mail::channels`): the
+//! experimental setting, the conversations of the profile's addresses and how far each is read and written.
 
 use rusqlite::params;
+use zeroize::Zeroizing;
 
 use super::{Bytes32, LocalStore, Result, StoreError};
 
 /// `meta` key of the experimental setting «Casilleros privados»: present (`1`) when on.
 pub const BOXES_SETTING_KEY: &str = "experimental.boxes";
+/// `meta` key: when (Unix seconds, text) this installation last had its list of conversations as the server does.
+const LIST_SYNCED_KEY: &str = "conversations.synced";
 
-/// The channel one of our addresses writes to a correspondent.
-#[derive(Clone)]
-pub struct OutChannel {
-    /// The write capability at its current position (`boxes::WriteCap::to_bytes`).
-    pub write_cap: zeroize::Zeroizing<Vec<u8>>,
-    /// The read capability as offered: position 0.
-    pub offer: zeroize::Zeroizing<Vec<u8>>,
-    /// The correspondent said it holds the offer.
-    pub acked: bool,
+/// A conversation of one of our addresses.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Conversation {
+    pub addr_key: [u8; 32],
+    pub peer_key: [u8; 32],
+    /// The channel the correspondent gave us to write to it (`boxes::WriteCap::offer`); none until its first mail.
+    pub peer_offer: Option<Zeroizing<Vec<u8>>>,
 }
 
-impl OutChannel {
-    /// A box of it has been written: the offer no longer leads to its current position without reading them.
-    pub fn written(&self) -> bool {
-        self.write_cap[32..] != self.offer[..]
+/// Leaves who talks to whom out of logs.
+impl std::fmt::Debug for Conversation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Conversation(…)")
     }
 }
 
-/// A channel a correspondent offered one of our addresses.
+/// Where a conversation learned from somewhere else comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LearnedFrom {
+    /// The profile's sealed list on the server.
+    List,
+    /// Another installation of the profile.
+    Device,
+}
+
+/// How far one period of a channel has been read.
 #[derive(Clone)]
-pub struct InChannel {
-    pub id: i64,
-    pub addr_key: [u8; 32],
-    pub peer_key: [u8; 32],
-    /// The read capability at its current position.
-    pub read_cap: zeroize::Zeroizing<Vec<u8>>,
+pub struct Reading {
+    /// The read capability at its current position (`boxes::ReadCap::to_bytes`).
+    pub read_cap: Zeroizing<Vec<u8>>,
     /// The message being put together (`boxes::Partial`).
-    pub partial: zeroize::Zeroizing<Vec<u8>>,
+    pub partial: Zeroizing<Vec<u8>>,
     /// The id of the first box of that message.
     pub first_box: Option<[u8; 32]>,
+    /// The boxes of that message read so far: the id and the collect secret of each, one after the other.
+    pub run: Zeroizing<Vec<u8>>,
 }
 
-/// One step of reading a channel.
-pub struct InStep<'a> {
-    pub read_cap: &'a [u8],
-    pub partial: &'a [u8],
-    pub first_box: Option<[u8; 32]>,
-    /// The box just read, to tell the server we have it: its id and collect secret.
-    pub collect: Option<([u8; 32], [u8; 32])>,
+/// Where we write to a correspondent.
+#[derive(Clone)]
+pub struct Writing {
+    pub peer_offer: Zeroizing<Vec<u8>>,
+    /// The period last written and the write capability at its next free box.
+    pub place: Option<(u32, Zeroizing<Vec<u8>>)>,
 }
 
-/// The last box of a mail written to a channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoxReceipt {
-    pub box_id: [u8; 32],
-    pub addr_key: [u8; 32],
-    pub peer_key: [u8; 32],
-    pub sent_id: i64,
-    pub position: u8,
-    pub written_at: i64,
-    /// The writer's signature that deletes the box early.
-    pub tombstone: [u8; 64],
+type Row<'a> = &'a rusqlite::Row<'a>;
+
+fn conversation(r: Row<'_>) -> rusqlite::Result<Conversation> {
+    let offer: Option<Vec<u8>> = r.get(2)?;
+    Ok(Conversation { addr_key: r.get(0)?, peer_key: r.get(1)?, peer_offer: offer.map(Zeroizing::new) })
 }
 
 impl LocalStore {
@@ -79,170 +78,174 @@ impl LocalStore {
         }
     }
 
-    pub fn channel_out(&self, addr_key: &Bytes32, peer_key: &Bytes32) -> Result<Option<OutChannel>> {
-        let sql = "SELECT write_cap, offer, acked FROM channels_out WHERE addr_key = ?1 AND peer_key = ?2";
-        self.query_opt(sql, params![addr_key, peer_key], |r| {
-            Ok(OutChannel {
-                write_cap: zeroize::Zeroizing::new(r.get(0)?),
-                offer: zeroize::Zeroizing::new(r.get(1)?),
-                acked: r.get(2)?,
+    /// We are about to write to `peer_key` from `addr_key`: the conversation is there from now on. What the
+    /// correspondent gave us to write to it, if it did. `NotFound` if the address is not ours (any more).
+    pub fn conversation_open(&self, addr_key: &Bytes32, peer_key: &Bytes32, now: i64) -> Result<Conversation> {
+        self.write(|tx| {
+            if super::first(tx, "SELECT 1 FROM addresses WHERE addr_key = ?1", [addr_key], |r| r.get::<_, i64>(0))?.is_none() {
+                return Err(StoreError::NotFound);
+            }
+            let sql = "INSERT INTO conversations (addr_key, peer_key, last_used, wrote) VALUES (?1, ?2, ?3, 1)
+                       ON CONFLICT DO UPDATE SET last_used = excluded.last_used, wrote = 1";
+            tx.execute(sql, params![addr_key, peer_key, now])?;
+            let sql = "SELECT addr_key, peer_key, peer_offer FROM conversations WHERE addr_key = ?1 AND peer_key = ?2";
+            super::first(tx, sql, params![addr_key, peer_key], conversation)?.ok_or(StoreError::Db)
+        })
+    }
+
+    /// `peer_key` gave `addr_key` a channel to write to it. The one we had already: nothing changes.
+    pub fn conversation_offered(&self, addr_key: &Bytes32, peer_key: &Bytes32, offer: &[u8], now: i64) -> Result<()> {
+        let sql = "INSERT INTO conversations (addr_key, peer_key, peer_offer, last_used) VALUES (?1, ?2, ?3, ?4)
+                   ON CONFLICT DO UPDATE SET peer_offer = excluded.peer_offer, write_period = NULL, write_cap = NULL,
+                     told = 0, listed = 0, last_used = excluded.last_used
+                   WHERE peer_offer IS NOT excluded.peer_offer";
+        self.exec(sql, params![addr_key, peer_key, offer, now])
+    }
+
+    /// Conversations learned from elsewhere: the ones missing here are added and the missing offers filled in; what
+    /// is here is never replaced. Returns how many changed something.
+    pub fn conversations_learned(&self, learned: &[Conversation], from: LearnedFrom) -> Result<usize> {
+        self.write(|tx| {
+            let mut changed = 0;
+            for c in learned {
+                let offer = c.peer_offer.as_ref().map(|o| o.as_slice());
+                // Known to the others already, however it came (they read the list too); in the list only if it came
+                // from there.
+                let add = "INSERT INTO conversations (addr_key, peer_key, peer_offer, told) VALUES (?1, ?2, ?3, 1)
+                           ON CONFLICT DO UPDATE SET peer_offer = excluded.peer_offer, told = 1, listed = 0
+                           WHERE peer_offer IS NULL AND excluded.peer_offer IS NOT NULL";
+                changed += tx.execute(add, params![c.addr_key, c.peer_key, offer])?;
+                if from == LearnedFrom::List {
+                    let same = "UPDATE conversations SET listed = 1
+                                WHERE addr_key = ?1 AND peer_key = ?2 AND peer_offer IS ?3";
+                    tx.execute(same, params![c.addr_key, c.peer_key, offer])?;
+                }
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Every conversation, the last used first.
+    pub fn conversations(&self) -> Result<Vec<Conversation>> {
+        let sql = "SELECT addr_key, peer_key, peer_offer FROM conversations ORDER BY last_used DESC, addr_key, peer_key";
+        self.query_all(sql, [], conversation)
+    }
+
+    /// The conversations to read (those of the addresses this installation has), each with its `read_since`.
+    pub fn conversations_to_read(&self) -> Result<Vec<(Conversation, i64)>> {
+        let sql = "SELECT c.addr_key, c.peer_key, c.peer_offer, c.read_since FROM conversations c
+                   JOIN addresses a ON a.addr_key = c.addr_key ORDER BY c.last_used DESC, c.addr_key, c.peer_key";
+        self.query_all(sql, [], |r| Ok((conversation(r)?, r.get(3)?)))
+    }
+
+    /// Conversations the profile's other installations have not been told of.
+    pub fn conversations_untold(&self, limit: u32) -> Result<Vec<Conversation>> {
+        let sql = "SELECT addr_key, peer_key, peer_offer FROM conversations WHERE told = 0
+                   ORDER BY last_used DESC, addr_key, peer_key LIMIT ?1";
+        self.query_all(sql, [limit], conversation)
+    }
+
+    /// Those conversations have been told, as they were then (one that changed since is still to be told).
+    pub fn conversations_told(&self, told: &[Conversation]) -> Result<()> {
+        self.mark_as_they_were("told", told)
+    }
+
+    /// Whether a conversation is missing from the profile's list on the server, as last known.
+    pub fn conversations_unlisted(&self) -> Result<bool> {
+        let sql = "SELECT 1 FROM conversations WHERE listed = 0 LIMIT 1";
+        Ok(self.query_opt(sql, [], |r| r.get::<_, i64>(0))?.is_some())
+    }
+
+    /// The list on the server has those conversations, as they were then.
+    pub fn conversations_listed(&self, listed: &[Conversation]) -> Result<()> {
+        self.mark_as_they_were("listed", listed)
+    }
+
+    fn mark_as_they_were(&self, column: &'static str, conversations: &[Conversation]) -> Result<()> {
+        self.write(|tx| {
+            let sql = format!("UPDATE conversations SET {column} = 1 WHERE addr_key = ?1 AND peer_key = ?2 AND peer_offer IS ?3");
+            for c in conversations {
+                tx.execute(&sql, params![c.addr_key, c.peer_key, c.peer_offer.as_ref().map(|o| o.as_slice())])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// When this installation and the server last had the same list of conversations; `None`: never asked.
+    pub fn conversations_synced_at(&self) -> Result<Option<i64>> {
+        let kept = self.get_meta(LIST_SYNCED_KEY)?;
+        Ok(kept.and_then(|b| std::str::from_utf8(&b).ok()?.parse().ok()))
+    }
+
+    pub fn set_conversations_synced_at(&self, at: i64) -> Result<()> {
+        self.set_meta(LIST_SYNCED_KEY, at.to_string().as_bytes())
+    }
+
+    /// How far `period` of that conversation has been read; `None`: not begun.
+    pub fn conversation_reading(&self, addr_key: &Bytes32, peer_key: &Bytes32, period: u32) -> Result<Option<Reading>> {
+        let sql = "SELECT read_cap, partial, first_box, run FROM conversation_reads
+                   WHERE addr_key = ?1 AND peer_key = ?2 AND period = ?3";
+        self.query_opt(sql, params![addr_key, peer_key, period], |r| {
+            Ok(Reading {
+                read_cap: Zeroizing::new(r.get(0)?),
+                partial: Zeroizing::new(r.get(1)?),
+                first_box: r.get(2)?,
+                run: Zeroizing::new(r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default()),
             })
         })
     }
 
-    /// The channel `addr_key` writes to `peer_key`: the stored one, or `write_cap` (a new one, at position 0, whose
-    /// read capability is `offer`) stored now. `NotFound` if the address is not ours any more.
-    pub fn channel_out_or(
+    /// One step of reading: the new position and what is put together so far.
+    pub fn conversation_read_step(
         &self,
         addr_key: &Bytes32,
         peer_key: &Bytes32,
-        (write_cap, offer): (&[u8], &[u8]),
-        now: i64,
-    ) -> Result<OutChannel> {
-        self.write(|tx| {
-            let sql = "INSERT INTO channels_out (addr_key, peer_key, write_cap, offer, created_at)
-                       VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(addr_key, peer_key) DO NOTHING";
-            tx.execute(sql, params![addr_key, peer_key, write_cap, offer, now]).map_err(|e| match e {
-                rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
-                    StoreError::NotFound
-                }
-                e => e.into(),
-            })?;
-            Ok(())
-        })?;
-        self.channel_out(addr_key, peer_key)?.ok_or(StoreError::NotFound)
+        period: u32,
+        step: &Reading,
+    ) -> Result<()> {
+        let sql = "INSERT INTO conversation_reads (addr_key, peer_key, period, read_cap, partial, first_box, run)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                   ON CONFLICT DO UPDATE SET read_cap = excluded.read_cap, partial = excluded.partial,
+                     first_box = excluded.first_box, run = excluded.run";
+        let run = step.run.as_slice();
+        let values = params![addr_key, peer_key, period, step.read_cap.as_slice(), step.partial.as_slice(), step.first_box, run];
+        self.exec(sql, values)
     }
 
-    /// The channel moved on to `write_cap` after a box was written. With `receipt`, that box was the last of a mail.
-    pub fn channel_out_wrote(
+    /// Everything written to that conversation before `since` has been read: the places of the periods before
+    /// `oldest_period` are not needed any more. `since` is taken as given, also when it is earlier than the one kept:
+    /// a clock that was ahead and is put right must not leave a moment still to come here, which would stop the
+    /// conversation from being read until then.
+    pub fn conversation_read_until(
         &self,
         addr_key: &Bytes32,
         peer_key: &Bytes32,
-        write_cap: &[u8],
-        receipt: Option<&BoxReceipt>,
+        since: i64,
+        oldest_period: u32,
     ) -> Result<()> {
         self.write(|tx| {
-            let sql = "UPDATE channels_out SET write_cap = ?3 WHERE addr_key = ?1 AND peer_key = ?2";
-            if tx.execute(sql, params![addr_key, peer_key, write_cap])? == 0 {
-                return Err(StoreError::NotFound);
-            }
-            if let Some(r) = receipt {
-                let sql = "INSERT INTO box_receipts
-                             (box_id, addr_key, peer_key, sent_id, position, written_at, tombstone)
-                           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(box_id) DO NOTHING";
-                let values =
-                    params![r.box_id, r.addr_key, r.peer_key, r.sent_id, r.position, r.written_at, r.tombstone];
-                tx.execute(sql, values)?;
-            }
+            let sql = "UPDATE conversations SET read_since = ?3 WHERE addr_key = ?1 AND peer_key = ?2";
+            tx.execute(sql, params![addr_key, peer_key, since])?;
+            let sql = "DELETE FROM conversation_reads WHERE addr_key = ?1 AND peer_key = ?2 AND period < ?3";
+            tx.execute(sql, params![addr_key, peer_key, oldest_period])?;
             Ok(())
         })
     }
 
-    /// Whether the correspondent holds the offer of that channel, as it last said.
-    pub fn set_channel_out_acked(&self, addr_key: &Bytes32, peer_key: &Bytes32, acked: bool) -> Result<()> {
-        let sql = "UPDATE channels_out SET acked = ?3 WHERE addr_key = ?1 AND peer_key = ?2";
-        self.exec(sql, params![addr_key, peer_key, acked])
-    }
-
-    /// Forgets the channel written to that correspondent: the next mail offers a new one. The receipts of what was
-    /// written to it stay open (an uncollected mail still goes to the public mailbox in time).
-    pub fn drop_channel_out(&self, addr_key: &Bytes32, peer_key: &Bytes32) -> Result<()> {
-        self.exec("DELETE FROM channels_out WHERE addr_key = ?1 AND peer_key = ?2", params![addr_key, peer_key])
-    }
-
-    /// The name (`cap_id`) of the capability `peer_key` last offered `addr_key`, if any: what we tell it we hold.
-    pub fn channel_in_cap_id(&self, addr_key: &Bytes32, peer_key: &Bytes32) -> Result<Option<[u8; 32]>> {
-        let sql = "SELECT cap_id FROM channels_in WHERE addr_key = ?1 AND peer_key = ?2 AND retired_at IS NULL";
-        self.query_opt(sql, params![addr_key, peer_key], |r| r.get(0))
-    }
-
-    /// `peer_key` offered `addr_key` the channel named `cap_id`. Already known (current or retired): nothing changes.
-    /// Otherwise it becomes the current one and the one before it is retired at `now`. `true` if it is new.
-    pub fn channel_in_offered(
-        &self,
-        addr_key: &Bytes32,
-        peer_key: &Bytes32,
-        (read_cap, cap_id): (&[u8], &Bytes32),
-        now: i64,
-    ) -> Result<bool> {
-        self.write(|tx| {
-            let known = "SELECT 1 FROM channels_in WHERE addr_key = ?1 AND peer_key = ?2 AND cap_id = ?3";
-            if super::first(tx, known, params![addr_key, peer_key, cap_id], |r| r.get::<_, i64>(0))?.is_some() {
-                return Ok(false);
-            }
-            let retire = "UPDATE channels_in SET retired_at = ?3
-                          WHERE addr_key = ?1 AND peer_key = ?2 AND retired_at IS NULL";
-            tx.execute(retire, params![addr_key, peer_key, now])?;
-            let sql = "INSERT INTO channels_in (addr_key, peer_key, read_cap, cap_id, created_at)
-                       VALUES (?1, ?2, ?3, ?4, ?5)";
-            tx.execute(sql, params![addr_key, peer_key, read_cap, cap_id, now])?;
-            Ok(true)
+    /// Where we write to that correspondent; `None` while it has given us no channel.
+    pub fn conversation_writing(&self, addr_key: &Bytes32, peer_key: &Bytes32) -> Result<Option<Writing>> {
+        let sql = "SELECT peer_offer, write_period, write_cap FROM conversations
+                   WHERE addr_key = ?1 AND peer_key = ?2 AND peer_offer IS NOT NULL";
+        self.query_opt(sql, params![addr_key, peer_key], |r| {
+            let (period, cap): (Option<u32>, Option<Vec<u8>>) = (r.get(1)?, r.get(2)?);
+            Ok(Writing { peer_offer: Zeroizing::new(r.get(0)?), place: period.zip(cap.map(Zeroizing::new)) })
         })
     }
 
-    /// The channels to read: the current ones and those retired after `retired_since`. Older retired ones are
-    /// forgotten here.
-    pub fn channels_in(&self, retired_since: i64) -> Result<Vec<InChannel>> {
-        self.exec("DELETE FROM channels_in WHERE retired_at IS NOT NULL AND retired_at < ?1", [retired_since])?;
-        let sql = "SELECT id, addr_key, peer_key, read_cap, partial, first_box FROM channels_in ORDER BY id";
-        self.query_all(sql, [], |r| {
-            Ok(InChannel {
-                id: r.get(0)?,
-                addr_key: r.get(1)?,
-                peer_key: r.get(2)?,
-                read_cap: zeroize::Zeroizing::new(r.get(3)?),
-                partial: zeroize::Zeroizing::new(r.get(4)?),
-                first_box: r.get(5)?,
-            })
-        })
-    }
-
-    /// One step of reading channel `id`, all or nothing: its new position, what is put together so far and the
-    /// collect owed for the box just read.
-    pub fn channel_in_step(&self, id: i64, step: &InStep<'_>, now: i64) -> Result<()> {
-        self.write(|tx| {
-            let sql = "UPDATE channels_in SET read_cap = ?2, partial = ?3, first_box = ?4 WHERE id = ?1";
-            if tx.execute(sql, params![id, step.read_cap, step.partial, step.first_box])? == 0 {
-                return Err(StoreError::NotFound);
-            }
-            if let Some((box_id, secret)) = step.collect {
-                let sql = "INSERT INTO box_collects (box_id, secret, queued_at) VALUES (?1, ?2, ?3)
-                           ON CONFLICT(box_id) DO NOTHING";
-                tx.execute(sql, params![box_id, secret, now])?;
-            }
-            Ok(())
-        })
-    }
-
-    /// The collects still owed to the server, oldest first: box id and secret.
-    pub fn box_collects(&self) -> Result<Vec<([u8; 32], [u8; 32])>> {
-        let sql = "SELECT box_id, secret FROM box_collects ORDER BY queued_at, box_id";
-        self.query_all(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
-    }
-
-    pub fn box_collected(&self, box_id: &Bytes32) -> Result<()> {
-        self.exec("DELETE FROM box_collects WHERE box_id = ?1", [box_id])
-    }
-
-    /// The receipts still open, oldest first.
-    pub fn box_receipts(&self) -> Result<Vec<BoxReceipt>> {
-        let sql = "SELECT box_id, addr_key, peer_key, sent_id, position, written_at, tombstone FROM box_receipts
-                   ORDER BY written_at, box_id";
-        self.query_all(sql, [], |r| {
-            Ok(BoxReceipt {
-                box_id: r.get(0)?,
-                addr_key: r.get(1)?,
-                peer_key: r.get(2)?,
-                sent_id: r.get(3)?,
-                position: r.get(4)?,
-                written_at: r.get(5)?,
-                tombstone: r.get(6)?,
-            })
-        })
-    }
-
-    pub fn box_receipt_done(&self, box_id: &Bytes32) -> Result<()> {
-        self.exec("DELETE FROM box_receipts WHERE box_id = ?1", [box_id])
+    /// The next free box of that conversation is at `write_cap`, in `period`.
+    pub fn conversation_wrote(&self, addr_key: &Bytes32, peer_key: &Bytes32, period: u32, write_cap: &[u8]) -> Result<()> {
+        let sql = "UPDATE conversations SET write_period = ?3, write_cap = ?4 WHERE addr_key = ?1 AND peer_key = ?2";
+        self.run_found(sql, params![addr_key, peer_key, period, write_cap])
     }
 }
 
@@ -273,6 +276,10 @@ mod tests {
         (dir, store)
     }
 
+    fn known(addr_key: [u8; 32], peer_key: [u8; 32], offer: Option<u8>) -> Conversation {
+        Conversation { addr_key, peer_key, peer_offer: offer.map(|b| Zeroizing::new(vec![b; 64])) }
+    }
+
     #[test]
     fn the_setting_is_off_until_turned_on_and_survives_reopening() {
         let (dir, s) = store();
@@ -288,75 +295,75 @@ mod tests {
     }
 
     #[test]
-    fn the_written_channel_is_one_per_correspondent_until_dropped() {
+    fn a_conversation_is_one_per_correspondent_and_a_new_offer_is_told_and_listed_again() {
         let (_d, s) = store();
-        assert!(s.channel_out(&ME, &PEER).unwrap().is_none());
-        // A write capability ends with its read capability (the offer) until a box is written.
-        let first = s.channel_out_or(&ME, &PEER, (&[3; 96], &[3; 64]), 10).unwrap();
-        assert!(!first.acked && !first.written());
-        // Asked again with another new one: the stored one stays.
-        let again = s.channel_out_or(&ME, &PEER, (&[5; 96], &[5; 64]), 11).unwrap();
-        assert_eq!((&again.write_cap[..], &again.offer[..]), (&[3u8; 96][..], &[3u8; 64][..]));
-        s.set_channel_out_acked(&ME, &PEER, true).unwrap();
-        assert!(s.channel_out(&ME, &PEER).unwrap().unwrap().acked);
-        s.channel_out_wrote(&ME, &PEER, &[8; 96], None).unwrap();
-        let moved = s.channel_out(&ME, &PEER).unwrap().unwrap();
-        assert!(moved.written() && moved.acked && moved.offer[..] == [3u8; 64][..]);
-        s.drop_channel_out(&ME, &PEER).unwrap();
-        assert!(s.channel_out(&ME, &PEER).unwrap().is_none());
-        // Not for an address that is not ours.
-        assert!(s.channel_out_or(&[9; 32], &PEER, (&[3; 96], &[4; 64]), 10).is_err());
-        assert!(s.channel_out_wrote(&ME, &PEER, &[3; 96], None).is_err());
+        assert!(s.conversation_open(&[9; 32], &PEER, 10).is_err(), "not our address");
+        assert_eq!(s.conversation_open(&ME, &PEER, 10).unwrap(), known(ME, PEER, None));
+        assert!(s.conversation_writing(&ME, &PEER).unwrap().is_none());
+        let first = s.conversations_untold(10).unwrap();
+        // The offer comes while the conversation without it was being told: still to be told.
+        s.conversation_offered(&ME, &PEER, &[3; 64], 11).unwrap();
+        s.conversations_told(&first).unwrap();
+        s.conversations_listed(&first).unwrap();
+        assert_eq!(s.conversations_untold(10).unwrap(), [known(ME, PEER, Some(3))]);
+        assert!(s.conversations_unlisted().unwrap());
+        s.conversations_told(&s.conversations().unwrap()).unwrap();
+        s.conversations_listed(&s.conversations().unwrap()).unwrap();
+        assert!(s.conversations_untold(10).unwrap().is_empty() && !s.conversations_unlisted().unwrap());
+        // Where we write is kept, and the same offer again changes nothing.
+        s.conversation_wrote(&ME, &PEER, 5, &[8; 96]).unwrap();
+        s.conversation_offered(&ME, &PEER, &[3; 64], 12).unwrap();
+        let (period, cap) = s.conversation_writing(&ME, &PEER).unwrap().unwrap().place.unwrap();
+        assert_eq!((period, &cap[..]), (5, &[8u8; 96][..]));
+        assert!(!s.conversations_unlisted().unwrap());
+        // Another one starts again.
+        s.conversation_offered(&ME, &PEER, &[4; 64], 13).unwrap();
+        assert!(s.conversation_writing(&ME, &PEER).unwrap().unwrap().place.is_none());
+        assert!(s.conversations_unlisted().unwrap());
     }
 
     #[test]
-    fn a_new_offer_retires_the_one_before_and_a_known_one_changes_nothing() {
+    fn what_is_learned_adds_and_fills_in_but_never_replaces() {
         let (_d, s) = store();
-        assert!(s.channel_in_offered(&ME, &PEER, (&[1; 64], &[0xa; 32]), 100).unwrap());
-        assert!(!s.channel_in_offered(&ME, &PEER, (&[1; 64], &[0xa; 32]), 101).unwrap());
-        assert_eq!(s.channel_in_cap_id(&ME, &PEER).unwrap(), Some([0xa; 32]));
-        assert!(s.channel_in_offered(&ME, &PEER, (&[2; 64], &[0xb; 32]), 200).unwrap());
-        assert_eq!(s.channel_in_cap_id(&ME, &PEER).unwrap(), Some([0xb; 32]));
-        // The retired one is still read for a while; an old offer seen again does not come back as the current one.
-        assert_eq!(s.channels_in(150).unwrap().len(), 2);
-        assert!(!s.channel_in_offered(&ME, &PEER, (&[1; 64], &[0xa; 32]), 201).unwrap());
-        assert_eq!(s.channel_in_cap_id(&ME, &PEER).unwrap(), Some([0xb; 32]));
-        // Past its time it is forgotten.
-        let left = s.channels_in(201).unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(&left[0].read_cap[..], &[2u8; 64][..]);
+        s.conversation_open(&ME, &PEER, 10).unwrap();
+        // Before its address is recovered, a conversation waits without being read.
+        let learned = [known(ME, PEER, Some(3)), known([5; 32], PEER, Some(4))];
+        assert_eq!(s.conversations_learned(&learned, LearnedFrom::List).unwrap(), 2);
+        assert_eq!(s.conversations_learned(&learned, LearnedFrom::List).unwrap(), 0);
+        assert!(!s.conversations_unlisted().unwrap());
+        assert_eq!(s.conversations().unwrap().len(), 2);
+        assert_eq!(s.conversations_to_read().unwrap(), [(known(ME, PEER, Some(3)), 0)]);
+        assert_eq!(s.conversations_learned(&[known(ME, PEER, Some(7)), known(ME, PEER, None)], LearnedFrom::Device).unwrap(), 0);
+        assert_eq!(s.conversations_to_read().unwrap()[0].0, known(ME, PEER, Some(3)));
+        // One told by another installation is not told again, but may not be in the list yet.
+        s.conversations_learned(&[known(ME, [6; 32], None)], LearnedFrom::Device).unwrap();
+        assert!(s.conversations_untold(10).unwrap().is_empty() && s.conversations_unlisted().unwrap());
     }
 
     #[test]
-    fn a_reading_step_moves_the_channel_and_owes_the_collect_together() {
+    fn reading_is_kept_by_period_until_everything_before_is_read() {
         let (_d, s) = store();
-        s.channel_in_offered(&ME, &PEER, (&[1; 64], &[0xa; 32]), 100).unwrap();
-        let id = s.channels_in(0).unwrap()[0].id;
-        let step = InStep {
-            read_cap: &[8; 64],
-            partial: b"half",
+        s.conversation_open(&ME, &PEER, 10).unwrap();
+        assert!(s.conversation_reading(&ME, &PEER, 4).unwrap().is_none());
+        let step = |byte: u8| Reading {
+            read_cap: Zeroizing::new(vec![byte; 64]),
+            partial: Zeroizing::new(b"half".to_vec()),
             first_box: Some([7; 32]),
-            collect: Some(([7; 32], [9; 32])),
+            run: Zeroizing::new(vec![byte; 64]),
         };
-        s.channel_in_step(id, &step, 5).unwrap();
-        let channel = &s.channels_in(0).unwrap()[0];
-        assert_eq!((&channel.read_cap[..], &channel.partial[..]), (&[8u8; 64][..], &b"half"[..]));
-        assert_eq!(channel.first_box, Some([7; 32]));
-        assert_eq!(s.box_collects().unwrap(), [([7; 32], [9; 32])]);
-        s.box_collected(&[7; 32]).unwrap();
-        assert!(s.box_collects().unwrap().is_empty());
-        // A channel that is gone moves nowhere, and owes nothing.
-        assert!(s.channel_in_step(id + 1, &step, 6).is_err());
-        assert!(s.box_collects().unwrap().is_empty());
-    }
-
-    #[test]
-    fn an_abandoned_address_takes_its_channels_with_it() {
-        let (_d, s) = store();
-        s.channel_out_or(&ME, &PEER, (&[3; 96], &[4; 64]), 10).unwrap();
-        s.channel_in_offered(&ME, &PEER, (&[1; 64], &[0xa; 32]), 100).unwrap();
-        s.conn().execute("DELETE FROM addresses WHERE addr_key = ?1", [ME]).unwrap();
-        assert!(s.channel_out(&ME, &PEER).unwrap().is_none());
-        assert!(s.channels_in(0).unwrap().is_empty());
+        s.conversation_read_step(&ME, &PEER, 4, &step(1)).unwrap();
+        s.conversation_read_step(&ME, &PEER, 5, &step(2)).unwrap();
+        s.conversation_read_step(&ME, &PEER, 5, &step(3)).unwrap();
+        let five = s.conversation_reading(&ME, &PEER, 5).unwrap().unwrap();
+        assert_eq!((&five.read_cap[..], &five.partial[..], five.first_box), (&[3u8; 64][..], &b"half"[..], Some([7; 32])));
+        s.conversation_read_until(&ME, &PEER, 900, 5).unwrap();
+        assert!(s.conversation_reading(&ME, &PEER, 4).unwrap().is_none());
+        assert!(s.conversation_reading(&ME, &PEER, 5).unwrap().is_some());
+        assert_eq!(s.conversations_to_read().unwrap()[0].1, 900);
+        s.conversation_read_until(&ME, &PEER, 800, 5).unwrap();
+        assert_eq!(s.conversations_to_read().unwrap()[0].1, 800, "a clock put right takes it back");
+        // No place for a conversation that is not there.
+        assert!(s.conversation_read_step(&ME, &[9; 32], 4, &step(1)).is_err());
+        assert!(s.conversation_wrote(&ME, &[9; 32], 4, &[1; 96]).is_err());
     }
 }

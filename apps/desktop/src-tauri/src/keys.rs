@@ -119,6 +119,9 @@ enum Label {
     WalletState,
     Db,
     Devices,
+    Channels,
+    Conversations,
+    Packs,
 }
 
 fn kind_text(kind: AddressKind) -> &'static str {
@@ -139,6 +142,9 @@ impl Label {
             Self::WalletState => "wallet-state".into(),
             Self::Db => "db".into(),
             Self::Devices => "devices".into(),
+            Self::Channels => "channels".into(),
+            Self::Conversations => "conversations".into(),
+            Self::Packs => "packs".into(),
         }
     }
 }
@@ -227,6 +233,22 @@ impl KeyManager {
     /// devices of this profile can work out its boxes.
     pub fn devices_seed(&self) -> Zeroizing<[u8; 32]> {
         self.derive(&Label::Devices)
+    }
+
+    /// Seed of the channels the profile's addresses read, `H(seed, "channels")` (`mail::channels`).
+    pub fn channels_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.derive(&Label::Channels)
+    }
+
+    /// Seed of the profile's sealed list of conversations, `H(seed, "conversations")` (`mail::conversations`).
+    pub fn conversations_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.derive(&Label::Conversations)
+    }
+
+    /// Seed of the profile's backpacks, `H(seed, "packs")` (`crate::pack`, `mail::packs`): their name on the server and
+    /// what opens them, there or in a file.
+    pub fn packs_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.derive(&Label::Packs)
     }
 }
 

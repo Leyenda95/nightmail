@@ -33,7 +33,7 @@ fn a_message_goes_through_its_bytes_untouched() {
     assert_eq!(back, message);
     assert_eq!(back.history, vec![(first.id, hint(0))], "the first one, with where it is");
     assert!(back.bloom.contains(&first.id));
-    assert_eq!(back.lamport, 2);
+    assert_eq!(back.lamport, 10_000, "the time in milliseconds");
     // Cut short, one byte more, another version: refused.
     assert!(Message::decode(&bytes[..bytes.len() - 1]).is_err());
     assert!(Message::decode(&[&bytes[..], &[0]].concat()).is_err());
@@ -75,6 +75,24 @@ fn messages_are_delivered_once_and_in_causal_order() {
     // Again (a box read twice, a message sent again): nothing.
     assert!(b.receive(&first.encode(), Some(hint(0)), 4, &CONFIG).unwrap().is_empty());
     assert!(b.receive(&second.encode(), None, 4, &CONFIG).unwrap().is_empty());
+}
+
+#[test]
+fn the_clock_follows_the_time_and_never_goes_back() {
+    let now = 1_800_000_000;
+    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let old: Vec<u64> = (0..50).map(|_| a.create(b"x", now, &CONFIG).lamport).collect();
+    assert_eq!(old[0], 1_800_000_000_000);
+    assert!(old.windows(2).all(|w| w[0] < w[1]), "several in one second still sort");
+    // B never read any of them: what it says later sorts later all the same.
+    assert!(b.create(b"y", now + 1, &CONFIG).lamport > old[49]);
+    // Someone's clock runs ahead: whoever reads them goes on from there, with their own clock behind.
+    let ahead = a.create(b"ahead", now + DAY, &CONFIG);
+    b.receive(&ahead.encode(), None, now + 2, &CONFIG).unwrap();
+    assert_eq!(b.next_lamport(now + 2), ahead.lamport + 1);
+    assert_eq!(b.create(b"z", now + 2, &CONFIG).lamport, ahead.lamport + 1);
+    // A clock before 1970 does not break it.
+    assert_eq!(State::new([3; 16]).create(b"", -5, &CONFIG).lamport, 1);
 }
 
 #[test]

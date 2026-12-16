@@ -98,7 +98,7 @@ const tagged = (path: string, tag: string) => [...source(path).matchAll(new RegE
 const union = (name: string) =>
   [...source(`../../midnight-sidecar/src/protocol/${name}.ts`).split('export type')[1].matchAll(/"([\w-]+)"/g)].map((m) => m[1]);
 
-const CORE_CODES = ['CoreError', 'OrchError', 'CommandError', 'LinkError', 'SendError'].flatMap((n) => tagged(`../src/bindings/${n}.ts`, 'code'));
+const CORE_CODES = ['CopyError', 'CoreError', 'OrchError', 'CommandError', 'LinkError', 'SendError'].flatMap((n) => tagged(`../src/bindings/${n}.ts`, 'code'));
 const REASONS: Record<string, string[]> = {
   nameRejected: union('NameProblem'),
   callRejected: union('CallProblem'),

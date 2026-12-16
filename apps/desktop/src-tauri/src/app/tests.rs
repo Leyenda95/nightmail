@@ -57,7 +57,7 @@ fn build_app_on(dir: &std::path::Path, sink: EventSink, server: &str) -> App {
 }
 
 /// App with these settings, on their network, with the sidecar unavailable.
-fn app_with(config: AppConfig, sink: EventSink) -> App {
+pub(crate) fn app_with(config: AppConfig, sink: EventSink) -> App {
     let init = InitializeParams::new(config.network, false);
     let sidecar = Arc::new(SidecarSupervisor::new(Err("no sidecar in tests".into()), init));
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
@@ -1916,7 +1916,7 @@ async fn polling_app_with(
 }
 
 /// The configuration of [`polling_app`]: short polling timings, on `server`.
-fn polling_config(dir: &std::path::Path, server: &crate::mail::test_server::TestServer) -> AppConfig {
+pub(crate) fn polling_config(dir: &std::path::Path, server: &crate::mail::test_server::TestServer) -> AppConfig {
     use crate::mail::schedule::ScheduleConfig;
     let up = format!("http://{}", server.base.host());
     let env = |name: &str| match name {
@@ -1997,10 +1997,12 @@ async fn bulletin_mail_server(
     use crate::mail::bulletin::{Bulletin, tag};
     use crate::mail::test_server::{Reply, TestServer};
     TestServer::start(move |r| {
-        let now = minute.load(std::sync::atomic::Ordering::SeqCst) * 60;
         if r.target.starts_with("/v1/bulletin") {
             let span = if r.target.ends_with("/full") { 7 * 24 * 3600 } else { 7200 };
-            let tags: Vec<_> = tagged.lock().unwrap().iter().map(|(of, minute)| tag(&[*of; 32], *minute)).collect();
+            // The minute and its tags are read together: a test changes both holding `tagged`.
+            let tagged = tagged.lock().unwrap();
+            let now = minute.load(std::sync::atomic::Ordering::SeqCst) * 60;
+            let tags: Vec<_> = tagged.iter().map(|(of, minute)| tag(&[*of; 32], *minute)).collect();
             return Reply::new(200).body(Bulletin::of([9; 8], now, now - span, &tags).encode());
         }
         if r.target == "/v1/time" {
@@ -2064,8 +2066,14 @@ async fn with_the_bulletin_a_mailbox_is_asked_only_when_its_tag_is_there() {
     assert!(bulletins() >= before + 4, "the bulletin is downloaded again and again");
 
     // Mail for 7 in the minute that just ended: only 7 is asked, and once that fetch is done, not again.
-    let at = minute.fetch_add(1, Ordering::SeqCst);
-    tagged.lock().unwrap().push((7, at));
+    // (The minute ends and its tag is there in one step: a bulletin between the two would be of a server that tags a
+    // minute after closing it.)
+    let at = {
+        let mut tagged = tagged.lock().unwrap();
+        let at = minute.fetch_add(1, Ordering::SeqCst);
+        tagged.push((7, at));
+        at
+    };
     assert!(eventually(|| lists(&server, 7) > seven).await, "the mailbox with news is fetched");
     tokio::time::sleep(ms(600)).await;
     let after = lists(&server, 7);

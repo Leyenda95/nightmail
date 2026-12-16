@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-server-copy"
+description = "Enables the delete_server_copy command without any pre-configured scope."
+commands.allow = ["delete_server_copy"]
+
+[[permission]]
+identifier = "deny-delete-server-copy"
+description = "Denies the delete_server_copy command without any pre-configured scope."
+commands.deny = ["delete_server_copy"]

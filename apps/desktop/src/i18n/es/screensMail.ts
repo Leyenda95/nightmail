@@ -224,9 +224,9 @@ export default {
     // When the profile was restored with its 24 words: this heading and then `emptyRestored`, instead of `empty`.
     emptyRestoredTitle: 'Todavía no hay mensajes enviados.',
     emptyRestored:
-      'Los mensajes enviados se recuperan poco a poco al recibir el correo. ' +
+      'Los mensajes enviados que sigan en el servidor se recuperan poco a poco al recibir el correo. ' +
       'Los más recientes pueden tardar un poco más. ' +
-      'Si no aparecen, abre NightMail en el otro equipo y usa «Subir todo ahora», en Ajustes.',
+      'Si no aparecen, trae el historial desde otro equipo o desde un archivo, en Ajustes.',
     refresh: 'Actualizar la lista',
     toSr: 'Para ',
     noSubject: '(sin asunto)',
@@ -235,6 +235,24 @@ export default {
       queued: 'En cola',
       sent: 'Enviado',
       failed: 'No enviado',
+      // Mail through private boxes: only what the app knows.
+      boxed: 'Entregado en el casillero',
+      received: 'Recibido',
+      undelivered: 'No se ha entregado',
+      unconfirmed: 'Sin confirmación',
+    },
+    /** What those states mean, shown with the message open. With several recipients, it is about the one furthest from
+     *  having it. */
+    statusNote: {
+      boxed:
+        'El mensaje está cifrado en el servidor, en un casillero que solo puede abrir su destinatario. ' +
+        'Todavía no hay confirmación de que lo haya recibido. Puede tardar varios días en llegar.',
+      received: 'El mensaje está guardado en un equipo de su destinatario. Esto no indica si lo ha leído.',
+      undelivered:
+        'El plazo para recogerlo ha terminado y no ha llegado la confirmación de su destinatario, así que puede que no ' +
+        'lo haya recibido. Si la confirmación llega más tarde, este estado cambia. NightMail no lo vuelve a enviar por su ' +
+        'cuenta. Si es importante, escríbele de nuevo.',
+      unconfirmed: 'El plazo para recogerlo ha terminado y no se puede saber si su destinatario lo recibió.',
     },
     // Why a delivery failed, as the core stores it (`SentFailureView`).
     failure: {

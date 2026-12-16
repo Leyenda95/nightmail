@@ -36,6 +36,7 @@ import { Compose, DiscardDialog, type ComposeState } from './Compose.tsx';
 import { ExitNotice } from './common.tsx';
 import { ExitDialog } from './ExitDialog.tsx';
 import { Inbox, InboxEmpty } from './Inbox.tsx';
+import { CopyNotice } from './CopyNotice.tsx';
 import { KeyAlarmNotice } from './KeyAlarmNotice.tsx';
 import { PlanExpiredNotice } from './PlanExpiredNotice.tsx';
 import { LostAddressNotice } from './LostAddressNotice.tsx';
@@ -504,6 +505,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             <KeyAlarmNotice reloadKey={events.syncTick} />
             <PlanExpiredNotice reloadKey={planTick + events.syncTick} hidden={view === 'plan'} onPlan={() => onNav({ type: 'go', view: 'plan' })} />
             <LostAddressNotice reloadKey={events.syncTick} />
+            <CopyNotice reloadKey={events.syncTick} hidden={view === 'ajustes'} onOpen={() => onNav({ type: 'go', view: 'ajustes' })} />
             {events.recoverFailed && !late && <RecoveryRetry strip message={errorParts(events.recoverFailed).what} onReport={setLate} />}
           </div>
           <InboxView

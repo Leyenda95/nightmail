@@ -47,10 +47,15 @@ impl TestBox {
     }
 }
 
+/// A tranche of a drawer: its id and its sealed bytes.
+type Tranche = (String, Vec<u8>);
+
 /// Behaviour tests can tweak; the `*_next` counters are consumed one at a time.
 pub struct State {
     /// Offset `/v1/time` lies by, relative to the time used for verification.
     pub time_lie: i64,
+    /// `/v1/time` answers 500.
+    pub time_down: bool,
     /// Reject (401) the next signed requests even if valid.
     pub reject_next: u32,
     /// 401 without a `Date` header.
@@ -81,6 +86,14 @@ pub struct State {
     pub tag_key: Option<(String, String)>,
     /// Messages the owner deleted: no longer listed nor served, and their position (`seq`) never used again.
     deleted: HashSet<String>,
+    /// The drawers, by address: their tranches (id, sealed), in order. `None`: a server without them.
+    pub drawers: Option<HashMap<String, Vec<Tranche>>>,
+    /// Tranches in one answer, like the server's `DRAWER_READ`.
+    pub drawer_read: usize,
+    /// Confirmations left to fail (500) without deleting anything.
+    pub fail_taken: u32,
+    /// Put at the end of the drawer right after its next tranches are read.
+    pub drawer_arrival: Option<(String, Vec<u8>)>,
     boxes: HashMap<String, (VerifyingKey, Vec<(String, i64)>)>,
     envelopes: HashMap<String, Vec<u8>>,
     nonces: HashSet<String>,
@@ -111,7 +124,7 @@ fn http_date(seconds: i64) -> String {
 /// `/v1/box/<addrKey>/…` → (hex addrKey, the rest after it).
 fn split_box(target: &str) -> Option<(&str, &str)> {
     let (addr, rest) = target.strip_prefix("/v1/box/")?.split_at_checked(64)?;
-    let known = ["/messages", "/flags?", "/delete?"].iter().any(|route| rest.starts_with(route));
+    let known = ["/messages", "/flags?", "/delete?", "/drawer"].iter().any(|route| rest.starts_with(route));
     known.then_some((addr, rest))
 }
 
@@ -178,6 +191,7 @@ impl FakeMailbox {
     async fn serve_with(skew: i64, front: Option<Front>) -> (Arc<Self>, TestServer) {
         let state = State {
             time_lie: 0,
+            time_down: false,
             reject_next: 0,
             omit_date: false,
             busy_next: 0,
@@ -194,6 +208,10 @@ impl FakeMailbox {
             delete_requests: Vec::new(),
             tag_key: None,
             deleted: HashSet::new(),
+            drawers: None,
+            drawer_read: 15,
+            fail_taken: 0,
+            drawer_arrival: None,
             boxes: HashMap::new(),
             envelopes: HashMap::new(),
             nonces: HashSet::new(),
@@ -227,6 +245,62 @@ impl FakeMailbox {
     pub fn deliver(&self, tb: &TestBox, message: &[u8]) -> String {
         let sealed = seal(tb.enc_public(), message, random_bytes(), &random_bytes::<12>()).unwrap();
         self.deliver_envelope(tb, sealed.envelope)
+    }
+
+    /// Moves these messages from the list to the drawer, in tranches of their own, as the server's daily sweep does.
+    /// Returns the tranches' ids.
+    pub fn to_drawer(&self, tb: &TestBox, ids: &[String]) -> Vec<String> {
+        let addr = hex::encode(tb.addr_key);
+        let mut state = self.state.lock().unwrap();
+        let mut frames = Vec::new();
+        for id in ids {
+            let received_at = state.boxes[&addr].1.iter().find(|(m, _)| m == id).unwrap().1;
+            let envelope = state.envelopes[id].clone();
+            let listed = super::client::ListedMessage {
+                id: id.clone(),
+                size: bucket_of(&envelope),
+                received_at,
+                read: state.read.get(id).copied(),
+                origin: state.smtp.contains(id).then(|| "smtp".to_owned()),
+            };
+            frames.push(super::drawer::tests::frame(&listed, &envelope));
+            state.deleted.insert(id.clone());
+        }
+        let sealed = super::drawer::tests::pack(&frames).into_iter().map(|plain| {
+            let sealed = seal(tb.enc_public(), &plain, random_bytes(), &random_bytes::<12>()).unwrap();
+            (hex::encode(random_bytes::<16>()), sealed.envelope)
+        });
+        let sealed: Vec<_> = sealed.collect();
+        let names = sealed.iter().map(|(id, _)| id.clone()).collect();
+        state.drawers.get_or_insert_default().entry(addr).or_default().extend(sealed);
+        names
+    }
+
+    /// These messages leave the list because their time on the server is over: the owner asked for nothing.
+    pub fn expire(&self, ids: &[String]) {
+        self.state.lock().unwrap().deleted.extend(ids.iter().cloned());
+    }
+
+    /// Takes a tranche out of the drawer.
+    pub fn take_tranche(&self, tb: &TestBox, id: &str) -> (String, Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        let drawer = state.drawers.as_mut().unwrap().get_mut(&hex::encode(tb.addr_key)).unwrap();
+        let at = drawer.iter().position(|(tranche, _)| tranche == id).unwrap();
+        drawer.remove(at)
+    }
+
+    /// Changes a byte of a tranche.
+    pub fn damage_tranche(&self, tb: &TestBox, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let drawer = state.drawers.as_mut().unwrap().get_mut(&hex::encode(tb.addr_key)).unwrap();
+        drawer.iter_mut().find(|(tranche, _)| tranche == id).unwrap().1[1000] ^= 1;
+    }
+
+    /// The tranches in the drawer of `tb`.
+    pub fn drawer(&self, tb: &TestBox) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let drawer = state.drawers.as_ref().and_then(|drawers| drawers.get(&hex::encode(tb.addr_key)));
+        drawer.into_iter().flatten().map(|(id, _)| id.clone()).collect()
     }
 
     /// Delivers an envelope as is (including a corrupt one).
@@ -284,6 +358,9 @@ impl FakeMailbox {
         let now = self.now();
         let mut state = self.state.lock().unwrap();
         if request.target == "/v1/time" {
+            if state.time_down {
+                return Reply::new(500);
+            }
             return json_reply(json!({ "time": now + state.time_lie }));
         }
         let Some((addr, rest)) = split_box(&request.target) else { return Reply::new(404) };
@@ -296,6 +373,9 @@ impl FakeMailbox {
         }
         if take(&mut state.fail_next) {
             return Reply::new(500);
+        }
+        if let Some(rest) = rest.strip_prefix("/drawer") {
+            return drawer(&mut state, addr, &request.method, rest).unwrap_or_else(|| Reply::new(404));
         }
         let reply = match (request.method.as_str(), rest.strip_prefix("/flags?"), rest.strip_prefix("/messages")) {
             ("POST", Some(query), _) => mark_read(&mut state, addr, &request.target, query),
@@ -403,8 +483,37 @@ fn serve_box(state: &State, addr: &str, rest: &str) -> Option<Reply> {
             entry
         })
         .collect();
-    Some(json_reply(match &state.tag_key {
-        Some((id, key)) => json!({ "messages": listed, "next": next, "bulletin": { "id": id, "key": key } }),
-        None => json!({ "messages": listed, "next": next }),
-    }))
+    let mut reply = json!({ "messages": listed, "next": next });
+    if let Some((id, key)) = &state.tag_key {
+        reply["bulletin"] = json!({ "id": id, "key": key });
+    }
+    if let Some((newest, _)) = state.drawers.as_ref().and_then(|drawers| drawers.get(addr)?.last()) {
+        reply["drawer"] = json!(newest);
+    }
+    Some(json_reply(reply))
+}
+
+/// The drawer's routes (`rest`: what follows `/drawer`): the list, a run of tranches, and the confirmation.
+fn drawer(state: &mut State, addr: &str, method: &str, rest: &str) -> Option<Reply> {
+    let tranches = state.drawers.as_mut()?.entry(addr.to_owned()).or_default();
+    if let ("POST", Some(ids)) = (method, rest.strip_prefix("/taken?ids=")) {
+        if take(&mut state.fail_taken) {
+            return Some(Reply::new(500));
+        }
+        let ids = ids_in(ids).filter(|ids| ids.len() <= 60)?;
+        tranches.retain(|(id, _)| !ids.contains(id));
+        return Some(json_reply(json!({ "status": "deleted" })));
+    }
+    if rest.is_empty() {
+        return Some(json_reply(json!({ "tranches": tranches.iter().map(|(id, _)| id).collect::<Vec<_>>() })));
+    }
+    let id = rest.strip_prefix('/')?;
+    let from = tranches.iter().position(|(tranche, _)| tranche == id)?;
+    if let Some(&status) = state.broken.get(id) {
+        return Some(Reply::new(status));
+    }
+    let run = tranches[from..].iter().take(state.drawer_read);
+    let body = run.flat_map(|(id, sealed)| [hex::decode(id).unwrap(), sealed.clone()].concat()).collect::<Vec<u8>>();
+    tranches.extend(state.drawer_arrival.take());
+    Some(Reply::new(200).body(body))
 }

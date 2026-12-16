@@ -5,7 +5,9 @@
 // together; there is no mailbox, no sequence and no counter per anything.
 //
 // - Written once: a second write to the same id is refused (`exists`), also after the box is gone.
-// - Kept `retentionS` (7 days, the same for every box) from its stored hour, then deleted.
+// - Kept `retentionS` (67 days, the same for every box) from its stored hour, then deleted: a reader may be away 60
+//   days, and reads a channel a week at a time from the week's first box, which may be 7 days older. A read deletes
+//   nothing: every device of the reader finds it.
 // - Deleted earlier by the writer's tombstone or by a reader's collect secret ("downloaded": format.ts). The row stays
 //   without its record until the box would have expired, so a read says `gone` instead of `absent` (the writer can
 //   see its box was collected) and the id cannot be written again. `secure_delete` (set by MailboxStore) overwrites
@@ -18,9 +20,15 @@ import { timingSafeEqual } from 'node:crypto';
 import { type Database, inTransaction } from '../storage/db.ts';
 import { BOX_ID_BYTES, BOX_RECORD_BYTES, collectTagFor, collectTagOf } from './format.ts';
 
-export const DEFAULT_BOX_RETENTION_S = 7 * 24 * 3600;
-/** About 1 GiB of records. Provisional. */
-export const DEFAULT_MAX_BOXES = 250_000;
+export const DEFAULT_BOX_RETENTION_S = 67 * 24 * 3600;
+/**
+ * Worked out on 2026-12-16 for 67 days, measured with a file of 1,000,000 boxes: 4,650 bytes each on disk (4,735 before
+ * the daily compaction), so 4.65 GB full, and three times that for a moment at each compaction (the file, its rewrite
+ * and the snapshot). Room: 1,000,000 / 68 days = 14,700 boxes a day. A person who writes 10 mails a day of 1.5 boxes,
+ * with 5 more for the other devices of the profile, takes 20: some 700 such people. Both figures of use are assumed,
+ * not measured. What keeps it from being higher is the compaction, which nobody is served during: 1 min 40 s when full.
+ */
+export const DEFAULT_MAX_BOXES = 1_000_000;
 const HOUR_S = 3600;
 
 const SCHEMA = `
@@ -56,6 +64,8 @@ export class BoxStore {
   readonly retentionS: number;
   private readonly maxBoxes: number;
   private readonly held: boolean;
+  /** Rows held, kept here because counting a full table takes 8 ms; put right at each `prune`. */
+  private rows: number;
 
   constructor(db: Database, options: BoxStoreOptions = {}) {
     this.db = db;
@@ -67,6 +77,7 @@ export class BoxStore {
     db.exec(SCHEMA);
     if (this.held) db.exec(HELD_SCHEMA);
     db.exec('PRAGMA secure_delete = ON');
+    this.rows = this.count();
   }
 
   /** Rows held, gone boxes and boxes waiting for the round included. */
@@ -91,14 +102,16 @@ export class BoxStore {
    */
   write(id: Uint8Array, record: Uint8Array, nowSeconds: number, alsoInTransaction?: () => void): BoxWrite {
     if (id.length !== BOX_ID_BYTES || record.length !== BOX_RECORD_BYTES) throw new RangeError('boxes: bad id or record length');
-    return inTransaction(this.db, () => {
+    const written = inTransaction(this.db, () => {
       if (this.db.prepare('SELECT 1 FROM private_box WHERE id = ?').get(id) !== undefined || this.isWaiting(id)) return 'exists';
-      if (this.count() >= this.maxBoxes) return 'full';
+      if (this.rows >= this.maxBoxes) return 'full';
       if (this.held) this.db.prepare('INSERT INTO held_box (id, record) VALUES (?, ?)').run(id, record);
       else this.db.prepare('INSERT INTO private_box (id, stored_hour, record) VALUES (?, ?, ?)').run(id, Math.floor(nowSeconds / HOUR_S), record);
       alsoInTransaction?.();
       return 'stored';
     });
+    if (written === 'stored') this.rows += 1;
+    return written;
   }
 
   read(id: Uint8Array): BoxRead {
@@ -152,9 +165,15 @@ export class BoxStore {
     });
   }
 
-  /** Deletes every box (record or tombstone) whose retention is over at `nowSeconds`. Returns how many. */
-  prune(nowSeconds: number): number {
+  /**
+   * Deletes boxes (records or tombstones) whose retention is over at `nowSeconds`, up to `most` (each takes about half a
+   * millisecond in a full table). Returns how many: fewer than `most`, none is left.
+   */
+  prune(nowSeconds: number, most = Number.MAX_SAFE_INTEGER): number {
     const oldestKept = Math.floor((nowSeconds - this.retentionS) / HOUR_S);
-    return Number(this.db.prepare('DELETE FROM private_box WHERE stored_hour < ?').run(oldestKept).changes);
+    const sql = 'DELETE FROM private_box WHERE id IN (SELECT id FROM private_box WHERE stored_hour < ? LIMIT ?)';
+    const removed = Number(this.db.prepare(sql).run(oldestKept, most).changes);
+    if (removed < most) this.rows = this.count();
+    return removed;
   }
 }

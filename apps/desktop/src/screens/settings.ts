@@ -130,10 +130,12 @@ export function privacyChoices(): readonly Choice<PrivacyMode>[] {
   ];
 }
 
-/** The experimental «Casilleros privados» of the open profile (`get_private_boxes`): off first (the default), no
- *  drawing (like the sound). */
-export function privateBoxesChoices(): readonly Choice<'on' | 'off'>[] {
-  const s = t().settings.privateBoxes;
+/** The two choices of a setting that is on or off (the experimental ones): off first (the
+ *  default), no drawing (like the sound). */
+export function switchChoices(s: {
+  off: { title: string; text: string };
+  on: { title: string; text: string };
+}): readonly Choice<'on' | 'off'>[] {
   return [
     { value: 'off', ...s.off, boxes: 0 },
     { value: 'on', ...s.on, boxes: 0 },

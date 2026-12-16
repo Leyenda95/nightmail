@@ -43,11 +43,24 @@
 //! - the stored (monotonic) cursor and the relist progress only advance up to the last gap-free point;
 //! - a byte budget per address and round, and a round deadline.
 //!
+//! **The drawer** ([`super::drawer`]): mail nobody downloaded in a week, which the server took out of the list. A listing
+//! that tells of tranches not seen here has them downloaded at the end of the round, and each message kept as above. The
+//! tranches whose mail is all stored here are confirmed, and the server deletes them, only when the rule below lets
+//! them go: otherwise they wait there until their time is over. Cut at any moment, what was not gone through whole is
+//! downloaded again, and a message already here is not stored twice.
+//!
+//! **Mail that leaves the server** (behind its own setting, off unless set: `crate::store::held`). A message
+//! stored here is read back and noted as held; the profile's other installations are told (`super::devices`). At the
+//! end of a round, the messages of the list that [`Holding`] lets go (every installation holds them, or a week has
+//! passed since the first download) get a delete mark, which leaves with the mailbox's next batch of marks; the
+//! tranches of the drawer are confirmed the same way. Without a clear yes nothing is deleted: its time on the server
+//! ends it.
+//!
 //! [`MailSync::stop`] is immediate and awaitable: it interrupts pauses, waits and in-flight requests, and returns once
 //! the round has released the store. Dropping the [`MailSync::sync_one`] future is also safe: every store write is
 //! atomic and one already running finishes on its own blocking thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -59,10 +72,11 @@ use zeroize::{Zeroize, Zeroizing};
 use super::bulletin::TagKey;
 use super::channels;
 use super::client::{
-    ListedMessage, MAX_CURSOR, MAX_DELETES, MAX_READ_MARKS, MailError, MailboxClient, MessagePage, Session,
-    is_message_id, local_now,
+    ListedMessage, MAX_CURSOR, MAX_DELETES, MAX_READ_MARKS, MAX_TAKEN, MailError, MailboxClient, MessagePage, Session,
+    TRANCHE_LENGTH, TRANCHES_PER_READ, is_message_id, local_now,
 };
 use super::directory::DirectoryError;
+use super::drawer::{DrawerMail, Fed, Unpacker};
 use super::e2e::{
     Address, Party, SenderProblem, SenderRecord, SentCopyError, declared_message, is_e2e_mail, is_sent_batch, is_sent_copy,
     open_sent_batch, open_sent_copy,
@@ -75,8 +89,8 @@ use super::sent_copies::copy_mark_delay;
 use crate::crypto::open_envelope;
 use crate::keys::AddressKeys;
 use crate::store::{
-    CopyEntry, E2eInsert, EnvelopeInsert, LocalStore, NewMessage, NewSentMessage, PendingE2e, ReadMark, SeenEnvelope,
-    SkipReason, StoreError,
+    CopyEntry, DeleteRule, E2eInsert, EnvelopeInsert, LocalStore, NewMessage, NewSentMessage, PendingE2e, ReadMark,
+    SeenEnvelope, SkipReason, StoreError, TRANCHE, Unit,
 };
 use crate::transport::TransportError;
 
@@ -183,7 +197,8 @@ pub struct Fetched {
     /// for good): whatever the server held when the round started is here. What the bulletin of news counts as
     /// collected ([`super::bulletin::Watch::settled`]).
     pub settled: bool,
-    /// The round left work that only another round does: it was not `settled`, or the session's relist is not done.
+    /// The round left work that only another round does: it was not `settled`, or the session's relist or the
+    /// confirmation of the drawer is not done.
     pub unfinished: bool,
 }
 
@@ -261,8 +276,8 @@ struct Round<'a> {
 struct Reached {
     /// The pass from the stored cursor reached the end of the list with no gaps.
     settled: bool,
-    /// The session's relist is done.
-    relisted: bool,
+    /// The session's relist is done, and the drawer too.
+    complete: bool,
 }
 
 /// How a walk over the list ended.
@@ -286,6 +301,10 @@ struct Pass<'a> {
     /// Messages already downloaded this round and whether they finished, so the second pass does not request them
     /// again.
     tried: HashMap<String, bool>,
+    /// The last tranche of the mailbox's drawer, as the last listing said.
+    drawer: Option<String>,
+    /// What is being kept came in the drawer: it is not a message of the list.
+    from_drawer: bool,
 }
 
 impl Pass<'_> {
@@ -303,6 +322,10 @@ impl Pass<'_> {
 
 /// Local Unix seconds (see [`MailSync::with_clock`]).
 pub(crate) type LocalClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// When mail may be deleted from the server now (`ProfileSync::delete_rule`); `None`: not now. What is deleted there
+/// is gone for every other device, so anything but a clear yes is `None`.
+pub type Holding = Arc<dyn Fn() -> inbox::BoxFuture<'static, Option<DeleteRule>> + Send + Sync>;
 
 pub struct MailSync {
     client: MailboxClient,
@@ -347,6 +370,10 @@ pub struct MailSync {
     /// The conversations through private boxes ([`channels`], experimental): given the notes that come with mail
     /// while their setting is on. None: notes are dropped.
     channels: Option<Arc<channels::Channels>>,
+    /// None: nothing is ever deleted from the server because it is held here, and the drawer is never confirmed.
+    holding: Option<Holding>,
+    /// Addresses whose damaged tranches were given another try in this session.
+    drawers_retried: Mutex<HashSet<[u8; 32]>>,
 }
 
 /// Rounds in a row a mailbox's signature must be refused, and for how long, before the user is told
@@ -680,7 +707,45 @@ impl MailSync {
             mail_domain: Arc::from(mail_domain),
             privacy: Arc::new(Privacy::default()),
             channels: None,
+            holding: None,
+            drawers_retried: Mutex::default(),
         }
+    }
+
+    /// With a way to know when mail may leave the server.
+    pub fn with_holding(mut self, holding: Holding) -> Self {
+        self.holding = Some(holding);
+        self
+    }
+
+    /// Whether what is stored here is noted as held (the setting, read each time: it may change in a session).
+    async fn holds(&self) -> bool {
+        self.store.with(|s| s.holding_enabled()).await.unwrap_or(false)
+    }
+
+    async fn rule(&self) -> Option<DeleteRule> {
+        match &self.holding {
+            Some(holding) => holding().await,
+            None => None,
+        }
+    }
+
+    /// Notes as held the messages `ids` of the list that are stored here and read back as stored.
+    async fn hold_listed(&self, pass: &Pass<'_>, ids: Vec<String>) -> Result<(), Halt> {
+        let (addr_key, at, now) = (pass.addr_key(), i64::try_from(pass.session.now()).ok(), self.now());
+        self.store.with(move |store| store.hold_messages(&addr_key, &ids, at, now)).await?;
+        Ok(())
+    }
+
+    /// Asks for the messages of the list that may leave the server to be deleted there, with the next batch of marks.
+    async fn release(&self, addr_key: [u8; 32]) -> Result<(), Halt> {
+        if !self.holds().await {
+            return Ok(());
+        }
+        let Some(rule) = self.rule().await else { return Ok(()) };
+        let at = super::read_marks::mark_set_now();
+        self.store.with(move |store| store.release_mail(&addr_key, &rule, at)).await?;
+        Ok(())
     }
 
     /// With the profile's conversations through private boxes.
@@ -1010,7 +1075,7 @@ impl MailSync {
                 lock(&self.backoff).remove(&target.addr_key);
                 lock(&self.refusals).remove(&target.addr_key);
                 round.settled.fetch_add(usize::from(reached.settled), Ordering::SeqCst);
-                round.finished.fetch_add(usize::from(reached.settled && reached.relisted), Ordering::SeqCst);
+                round.finished.fetch_add(usize::from(reached.settled && reached.complete), Ordering::SeqCst);
             }
             Err(Halt::Pause) => {}
             Err(Halt::Error(error)) => {
@@ -1074,7 +1139,7 @@ impl MailSync {
         let session = self.interruptible(round, opening).await?;
         let fresh = lock(&self.caught_up).contains(&target.addr_key);
         let mut pass =
-            Pass { target, session, budget: self.config.round_budget, round, report, fresh, tried: HashMap::new() };
+            Pass { target, session, budget: self.config.round_budget, round, report, fresh, tried: HashMap::new(), drawer: None, from_drawer: false };
         let stored = self.load_cursor(target.addr_key).await?;
         let walked = self.walk(&mut pass, stored, false).await?;
         pass.fresh = false;
@@ -1086,7 +1151,169 @@ impl MailSync {
             lock(&self.caught_up).insert(target.addr_key);
         }
         let relisted = lock(&self.relists).get(&target.addr_key) == Some(&Relist::Done);
-        Ok(Reached { settled: walked.end && walked.clean, relisted })
+        let emptied = self.empty_drawer(&mut pass).await?;
+        self.release(target.addr_key).await?;
+        Ok(Reached { settled: walked.end && walked.clean, complete: relisted && emptied })
+    }
+
+    /// Goes through the tranches of the drawer not seen here yet and confirms the ones stored whole ([`super::drawer`]).
+    /// `false`: something is left for another round.
+    async fn empty_drawer(&self, pass: &mut Pass<'_>) -> Result<bool, Halt> {
+        let addr_key = pass.addr_key();
+        if lock(&self.drawers_retried).insert(addr_key) {
+            self.store.with(move |store| store.retry_drawer_tranches(&addr_key)).await?;
+        }
+        let mut seen = self.store.with(move |store| store.drawer_tranches(&addr_key)).await?;
+        let Some(newest) = pass.drawer.take() else {
+            if !seen.is_empty() {
+                self.forget_tranches(addr_key, seen.into_keys().collect()).await?;
+            }
+            return Ok(true);
+        };
+        if !seen.contains_key(&newest) {
+            if !self.download_drawer(pass, &seen).await? {
+                return Ok(false);
+            }
+            seen = self.store.with(move |store| store.drawer_tranches(&addr_key)).await?;
+        }
+        let whole: HashSet<String> = seen.into_iter().filter_map(|(id, whole)| whole.then_some(id)).collect();
+        if whole.is_empty() || !self.holds().await {
+            return Ok(true);
+        }
+        let Some(rule) = self.rule().await else { return Ok(true) };
+        let due = self.store.with(move |store| store.held_due(TRANCHE, Some(&addr_key), &rule, u32::MAX)).await?;
+        let due: Vec<Unit> = due.into_iter().map(|(unit, _)| unit).filter(|unit| whole.contains(&unit.name())).collect();
+        for units in due.chunks(MAX_TAKEN) {
+            let ids: Vec<String> = units.iter().map(Unit::name).collect();
+            self.interruptible(pass.round, self.client.drawer_taken(&mut pass.session, &ids)).await?;
+            self.forget_tranches(addr_key, ids).await?;
+            let gone = units.to_vec();
+            self.store.with(move |store| store.held_gone(&gone)).await?;
+        }
+        Ok(true)
+    }
+
+    async fn forget_tranches(&self, addr_key: [u8; 32], ids: Vec<String>) -> Result<(), Halt> {
+        Ok(self.store.with(move |store| store.forget_drawer_tranches(&addr_key, &ids)).await?)
+    }
+
+    /// Downloads the tranches not `seen` and keeps their messages. What each answer brought is settled before the next
+    /// one is asked for. `false`: a tranche went meanwhile, and the drawer is to be looked at again.
+    async fn download_drawer(&self, pass: &mut Pass<'_>, seen: &HashMap<String, bool>) -> Result<bool, Halt> {
+        let addr_key = pass.addr_key();
+        let there = match self.interruptible(pass.round, self.client.drawer_list(&mut pass.session)).await {
+            Err(Halt::Error(MailError::NotFound)) => return Ok(true),
+            listed => listed?,
+        };
+        let listed: HashSet<&String> = there.iter().collect();
+        let gone: Vec<String> = seen.keys().filter(|id| !listed.contains(id)).cloned().collect();
+        drop(listed);
+        self.forget_tranches(addr_key, gone).await?;
+        // Each one to download, and whether the one before it was gone through whole another time.
+        let mut left = VecDeque::new();
+        let mut after_whole = false;
+        for id in there {
+            let before = seen.get(&id);
+            if before.is_none() {
+                left.push_back((id, after_whole));
+            }
+            after_whole = before == Some(&true);
+        }
+        let mut unpacker = Unpacker::default();
+        let mut damaged = HashSet::new();
+        while let Some((next, _)) = left.front().cloned() {
+            if self.halted(pass.round) || !pass.spend((TRANCHES_PER_READ * TRANCHE_LENGTH) as u64) {
+                return Err(Halt::Pause);
+            }
+            let pieces = match self.interruptible(pass.round, self.client.drawer_read(&mut pass.session, &next)).await {
+                Err(Halt::Error(MailError::NotFound)) => return Ok(false),
+                pieces => pieces?,
+            };
+            self.progressed(addr_key);
+            for (id, sealed) in pieces {
+                // One already gone through, between others that are not.
+                if left.front().is_none_or(|(expected, _)| *expected != id) {
+                    continue;
+                }
+                let after_whole = left.pop_front().is_some_and(|(_, after_whole)| after_whole);
+                let secret = Zeroizing::new(*pass.target.keys.enc_secret);
+                let opened = tokio::task::spawn_blocking(move || open_envelope(&secret, &sealed).ok());
+                let plain = opened.await.map_err(|_| Halt::Error(MailError::Store))?;
+                if plain.is_none() {
+                    log::warn!("mail: a piece of the drawer does not open; it stays on the server");
+                }
+                let fed = unpacker.feed(&id, after_whole, plain.as_ref().map(|plain| plain.as_slice()));
+                self.keep_fed(pass, fed, &mut damaged).await?;
+            }
+        }
+        self.keep_fed(pass, unpacker.finish(), &mut damaged).await?;
+        Ok(true)
+    }
+
+    /// Keeps the messages a tranche completed, and then that the tranches with nothing left to come are done. The order
+    /// matters: a tranche is only ever noted as whole after its mail is stored.
+    async fn keep_fed(&self, pass: &mut Pass<'_>, fed: Fed, damaged: &mut HashSet<String>) -> Result<(), Halt> {
+        damaged.extend(fed.lost);
+        for mail in fed.mails {
+            if self.halted(pass.round) {
+                return Err(Halt::Pause);
+            }
+            let tranches = mail.tranches.clone();
+            if !self.keep_from_drawer(pass, mail).await? {
+                damaged.extend(tranches);
+            }
+        }
+        if fed.closed.is_empty() {
+            return Ok(());
+        }
+        let addr_key = pass.addr_key();
+        let done: Vec<(String, bool)> = fed.closed.into_iter().map(|id| (id.clone(), !damaged.contains(&id))).collect();
+        // Held from now on: every message of a whole tranche was read back when it was kept.
+        let held = self.holds().await;
+        let (at, now) = (i64::try_from(pass.session.now()).ok(), self.now());
+        let keeping = move |store: &LocalStore| {
+            store.keep_drawer_tranches(&addr_key, &done)?;
+            for (id, _) in done.iter().filter(|(_, whole)| held && *whole) {
+                if let Some(unit) = Unit::named(TRANCHE, addr_key, id) {
+                    store.hold(&unit, None, at, now)?;
+                }
+            }
+            Ok(())
+        };
+        Ok(self.store.with(keeping).await?)
+    }
+
+    /// Keeps a message of the drawer like one of the list. `false`: this app could not read it, so the server's copy is
+    /// the only one. One found missing from the list before (it was on its way to the drawer) is kept now.
+    async fn keep_from_drawer(&self, pass: &mut Pass<'_>, mail: DrawerMail) -> Result<bool, Halt> {
+        let (addr_key, id) = (pass.addr_key(), mail.listed.id.clone());
+        // With mail leaving the server once held, the tranche is only whole if each message reads back as stored.
+        let held = self.holds().await;
+        let read_back = move |store: &LocalStore, id: &String| Ok(!held || store.verify_message(&addr_key, id)?);
+        let known = self.store.with(move |store| {
+            let known = store.known_server_ids(&addr_key, std::slice::from_ref(&id))?.contains(&id);
+            Ok(known.then_some(read_back(store, &id)?))
+        });
+        if let Some(whole) = known.await? {
+            return Ok(whole);
+        }
+        let skipped = pass.report.skipped;
+        pass.from_drawer = true;
+        let kept = self.keep(pass, &mail.listed, mail.envelope, false).await;
+        pass.from_drawer = false;
+        kept?;
+        if pass.report.skipped == skipped {
+            let id = mail.listed.id;
+            let stored = self.store.with(move |store| read_back(store, &id)).await?;
+            if !stored {
+                log::warn!("mail: a message of the drawer does not read back as stored; its tranche stays on the server");
+            }
+            return Ok(stored);
+        }
+        let id = mail.listed.id;
+        let reason = self.store.with(move |store| store.skip_reason(&addr_key, &id)).await?;
+        // A forged one is dropped on purpose: there is nothing to keep it for.
+        Ok(reason == Some(SkipReason::ForgedSender))
     }
 
     /// Keeps the tag key a listing of `addr_key` carried, if it is not the one already kept. One that is not a key
@@ -1111,6 +1338,7 @@ impl MailSync {
             if let Some(carried) = &page.bulletin {
                 self.keep_tag_key(pass.addr_key(), carried).await?;
             }
+            pass.drawer.clone_from(&page.drawer);
             if page.messages.is_empty() {
                 self.finish_listing(pass.addr_key(), since, relisting && clean).await?;
                 return Ok(Walked { end: true, clean });
@@ -1172,6 +1400,14 @@ impl MailSync {
             Ok(found) => found,
             Err(error) => return (0, Err(error.into())),
         };
+        // What is on the list and stored here from before (the setting was off, or the app was cut between storing
+        // and noting) is noted as held now.
+        if self.holds().await {
+            let stored: Vec<String> = page.messages.iter().map(|m| m.id.clone()).filter(|id| done.contains(id)).collect();
+            if let Err(halt) = self.hold_listed(pass, stored).await {
+                return (0, Err(halt));
+            }
+        }
         let (mut prefix, mut gap, mut in_a_row) = (0, false, 0);
         for listed in &page.messages {
             let finished = if done.contains(&listed.id) { Some(true) } else { pass.tried.get(&listed.id).copied() };
@@ -1330,6 +1566,9 @@ impl MailSync {
                 }
                 pass.report.stored += usize::from(new);
                 pass.report.fresh += usize::from(new && pass.fresh);
+                if !pass.from_drawer && self.holds().await {
+                    self.hold_listed(pass, vec![listed.id.clone()]).await?;
+                }
                 Ok(Outcome::Done)
             }
             Kept::SentCopy { restored } => {
@@ -1497,3 +1736,5 @@ fn arrival(target: &SyncTarget, server_id: &str, received_at: i64, size_bucket: 
 mod tests;
 #[cfg(test)]
 mod e2e_tests;
+#[cfg(test)]
+mod drawer_tests;

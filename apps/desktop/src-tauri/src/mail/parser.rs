@@ -272,6 +272,38 @@ fn full(raw: &[u8], with_inline: bool) -> Result<ParsedMessage, ParseError> {
     })
 }
 
+/// `raw` without the content of its attachments and inline images: each keeps its headers, so the mail still says what
+/// it had. `None` if it has none, or cannot be read (it is kept whole then).
+pub fn without_attachments(raw: &[u8]) -> Option<Vec<u8>> {
+    let cut = || {
+        if !within_limits(raw) {
+            return None;
+        }
+        let message = MessageParser::default().parse(raw)?;
+        let mut ranges: Vec<(usize, usize)> = message
+            .attachments()
+            .map(|part| (part.raw_body_offset() as usize, part.raw_end_offset() as usize))
+            .filter(|&(from, to)| from < to && to <= raw.len())
+            .collect();
+        ranges.sort_unstable();
+        let mut out = Vec::with_capacity(raw.len());
+        let mut at = 0;
+        for (from, to) in ranges {
+            // One inside another is already gone.
+            if from >= at {
+                out.extend_from_slice(&raw[at..from]);
+                out.extend_from_slice(b"\r\n");
+                at = to;
+            }
+        }
+        (at > 0).then(|| {
+            out.extend_from_slice(&raw[at..]);
+            out
+        })
+    };
+    catch_unwind(AssertUnwindSafe(cut)).ok().flatten()
+}
+
 /// Top-level headers only, from at most the first [`MAX_HEADER_BYTES`] bytes.
 fn headers_only(raw: &[u8]) -> Result<ParsedMessage, ParseError> {
     let head = &raw[..raw.len().min(MAX_HEADER_BYTES)];

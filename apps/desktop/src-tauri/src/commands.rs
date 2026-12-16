@@ -665,6 +665,148 @@ pub async fn set_private_boxes(state: State<'_>, on: bool) -> Reply<()> {
     state.profile().await.app()?.session().await?.set_private_boxes(on).await
 }
 
+/// Whether read marks stay between the open profile's devices (off by default).
+#[tauri::command]
+pub async fn get_local_marks(state: State<'_>) -> Reply<bool> {
+    state.profile().await.app()?.session().await?.local_marks().await
+}
+
+/// Turns that on or off for the open profile.
+#[tauri::command]
+pub async fn set_local_marks(state: State<'_>, on: bool) -> Reply<()> {
+    state.profile().await.app()?.session().await?.set_local_marks(on).await
+}
+
+/// Whether mail leaves the server once every device of the open profile holds it, or a week after its first download
+/// (off by default).
+#[tauri::command]
+pub async fn get_delete_when_held(state: State<'_>) -> Reply<bool> {
+    state.profile().await.app()?.session().await?.delete_when_held().await
+}
+
+/// Turns that on or off for the open profile.
+#[tauri::command]
+pub async fn set_delete_when_held(state: State<'_>, on: bool) -> Reply<()> {
+    state.profile().await.app()?.session().await?.set_delete_when_held(on).await
+}
+
+// ---------- «Tus equipos»: copies of the history and pairing ----------
+
+async fn session_of(state: &State<'_>) -> Reply<Arc<crate::app::Session>> {
+    state.profile().await.app()?.session().await
+}
+
+/// The copy job under way, how the last one ended and when the last copy was made.
+#[tauri::command]
+pub async fn get_copies(state: State<'_>) -> Reply<crate::app::packs::CopiesView> {
+    session_of(&state).await?.copies().await
+}
+
+#[tauri::command]
+pub async fn dismiss_copy_reminder(state: State<'_>) -> Reply<()> {
+    session_of(&state).await?.dismiss_copy_reminder().await
+}
+
+/// What a copy of the history would take, with and without attachments.
+#[tauri::command]
+pub async fn copy_size(state: State<'_>) -> Reply<crate::app::packs::CopySize> {
+    session_of(&state).await?.copy_size().await
+}
+
+/// The file the user chose in the system's own dialog (`crate::native_file`); `None` if they closed it.
+async fn choose_file(window: &tauri::WebviewWindow, request: crate::native_file::Request) -> Reply<Option<PathBuf>> {
+    match crate::native_file::ask(window, request).await {
+        crate::native_file::Choice::File(path) => Ok(Some(path)),
+        crate::native_file::Choice::None => Ok(None),
+        crate::native_file::Choice::Unavailable => Err(AppError::Core(CoreError::Internal)),
+    }
+}
+
+/// Asks where with the system's own dialog and writes a copy there in the background. `false`: the user closed the
+/// dialog. The path never reaches the webview.
+#[tauri::command]
+pub async fn export_copy(window: tauri::WebviewWindow, state: State<'_>, attachments: bool, lang: String) -> Reply<bool> {
+    let session = session_of(&state).await?;
+    let now = crate::mail::client::local_now();
+    let request = crate::native_file::Request::save(Lang::from_code(&lang), now);
+    let Some(path) = choose_file(&window, request).await? else { return Ok(false) };
+    session.export_copy(path, attachments).map(|()| true)
+}
+
+/// Asks which copy with the system's own dialog and joins it with what is here in the background. `false`: the user
+/// closed the dialog.
+#[tauri::command]
+pub async fn import_copy(window: tauri::WebviewWindow, state: State<'_>, lang: String) -> Reply<bool> {
+    let session = session_of(&state).await?;
+    session.may_join().await?;
+    let request = crate::native_file::Request::open(Lang::from_code(&lang));
+    let Some(path) = choose_file(&window, request).await? else { return Ok(false) };
+    session.import_copy(path).await.map(|()| true)
+}
+
+/// The copy on the server, if there is one, and the largest it takes. Asks the server.
+#[tauri::command]
+pub async fn get_server_copy(state: State<'_>) -> Reply<crate::app::packs::ServerCopyView> {
+    session_of(&state).await?.server_copy().await
+}
+
+/// Puts a copy on the server in the background, or goes on with one left half way.
+#[tauri::command]
+pub async fn upload_copy(state: State<'_>, attachments: bool) -> Reply<()> {
+    session_of(&state).await?.upload_copy(attachments)
+}
+
+#[tauri::command]
+pub async fn forget_copy_upload(state: State<'_>) -> Reply<()> {
+    session_of(&state).await?.forget_copy_upload().await
+}
+
+#[tauri::command]
+pub async fn download_copy(state: State<'_>) -> Reply<()> {
+    session_of(&state).await?.download_copy().await
+}
+
+#[tauri::command]
+pub async fn delete_server_copy(state: State<'_>, upload: String) -> Reply<()> {
+    session_of(&state).await?.delete_server_copy(upload).await
+}
+
+#[tauri::command]
+pub async fn cancel_copy(state: State<'_>) -> Reply<()> {
+    session_of(&state).await?.cancel_copy()
+}
+
+/// This device, the others of the profile and the pairing under way.
+#[tauri::command]
+pub async fn get_devices(state: State<'_>) -> Reply<crate::app::packs::DevicesView> {
+    session_of(&state).await?.devices().await
+}
+
+#[tauri::command]
+pub async fn set_device_name(state: State<'_>, name: String) -> Reply<()> {
+    session_of(&state).await?.set_device_name(name).await
+}
+
+#[tauri::command]
+pub async fn forget_device(state: State<'_>, id: String) -> Reply<()> {
+    session_of(&state).await?.forget_device(id).await
+}
+
+#[tauri::command]
+pub async fn start_pairing(state: State<'_>, role: crate::mail::devices::pairing::PairRole) -> Reply<()> {
+    session_of(&state).await?.start_pairing(role).await
+}
+
+#[tauri::command]
+pub async fn confirm_pairing(state: State<'_>) -> Reply<()> {
+    session_of(&state).await?.confirm_pairing()
+}
+
+#[tauri::command]
+pub async fn cancel_pairing(state: State<'_>) -> Reply<()> {
+    session_of(&state).await?.cancel_pairing()
+}
+
 /// «Subir todo ahora»: each address with anything waiting to go up uploads it at its own moment of the next minute.
 /// Refused while the profile is locked; already running, nothing new starts. The card's state.
 #[tauri::command]
@@ -1335,6 +1477,27 @@ pub const COMMANDS: &[&str] = &[
     "set_privacy_mode",
     "get_private_boxes",
     "set_private_boxes",
+    "get_local_marks",
+    "set_local_marks",
+    "get_delete_when_held",
+    "set_delete_when_held",
+    "get_copies",
+    "dismiss_copy_reminder",
+    "copy_size",
+    "export_copy",
+    "import_copy",
+    "get_server_copy",
+    "upload_copy",
+    "forget_copy_upload",
+    "download_copy",
+    "delete_server_copy",
+    "cancel_copy",
+    "get_devices",
+    "set_device_name",
+    "forget_device",
+    "start_pairing",
+    "confirm_pairing",
+    "cancel_pairing",
     "upload_all",
     "upload_status",
     "profile_restored",

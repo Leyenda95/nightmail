@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::crypto::open_envelope;
 use crate::mail::client::ClientConfig;
+use crate::mail::conversations::{ConversationList, ListConfig};
 use crate::mail::directory::{DirectoryError, Recipient};
 use crate::mail::e2e::{Address as Declared, SenderRecord};
 use crate::mail::fake_mailbox::{FakeMailbox, TestBox};
@@ -18,10 +19,11 @@ use crate::mail::inbox::{BoxFuture, SenderAnswer};
 use crate::mail::send::{Outbox, SendContext};
 use crate::mail::sync::{MailSync, SyncConfig, SyncTarget};
 use crate::mail::test_server::{Reply, Request, TestServer};
-use crate::store::{Address, MessageFilter, SentState, SlotKind, StoreScope};
+use crate::store::{Address, LearnedFrom, MessageFilter, SentState, SlotKind, StoreScope};
 use crate::transport::{BaseUrl, Transport, TransportConfig};
 
 const DOMAIN: &str = "nightmail.local";
+const DAY: i64 = 24 * 3600;
 const ALICE: &str = "alice@nightmail.local";
 const BOB: &str = "bob@nightmail.local";
 
@@ -32,17 +34,19 @@ const NO_PACE: ClientConfig = ClientConfig {
     pace_jitter: Duration::ZERO,
 };
 
-/// Receipts looked at on every poll, and a mail sent to the public mailbox as soon as its box is seen uncollected.
-const IMPATIENT: ChannelConfig = ChannelConfig {
+const CONFIG: ChannelConfig = ChannelConfig {
     poll: (Duration::ZERO, Duration::ZERO),
     max_reads: 2 * MAX_BOXES,
-    retired_keep: Duration::from_secs(7 * 24 * 3600),
-    receipt_check: Duration::ZERO,
-    fallback_after: Duration::ZERO,
+    look_back: Duration::from_secs(67 * 24 * 3600),
+    max_conflicts: 16,
+    receipt_alone: (Duration::from_secs(2 * DAY as u64), Duration::from_secs(5 * DAY as u64)),
+    receipt_late: (Duration::ZERO, Duration::ZERO),
+    receipt_margin: Duration::from_secs(7 * DAY as u64),
 };
 
-/// Receipts looked at on every poll, but a box may wait two days for its reader.
-const PATIENT: ChannelConfig = ChannelConfig { fallback_after: Duration::from_secs(48 * 3600), ..IMPATIENT };
+/// The seeds of both profiles' channels (`KeyManager::channels_seed`).
+const ALICE_SEED: [u8; 32] = [0xa5; 32];
+const BOB_SEED: [u8; 32] = [0xb5; 32];
 
 // ---------- The wrapper ----------
 
@@ -51,17 +55,15 @@ fn a_wrapper_carries_the_mail_untouched_and_a_note_only_its_sender_could_write()
     let seed = [7u8; 32];
     let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
     let (from, to) = ([1u8; 32], [2u8; 32]);
-    let offer = WriteCap::from_seed(&[9; 32]).read_cap().to_bytes();
-    let ack = [5u8; 32];
+    let offer = WriteCap::from_seed(&[9; 32]).offer();
     let mail = [&e2e::MAGIC[..], &[0x05], b"the signed mail"].concat();
 
-    let wrapped = wrap(&seed, (&from, &to), Some(&offer), Some(&ack), &mail);
+    let wrapped = wrap(&seed, (&from, &to), Some(&offer), &mail);
     assert_eq!(wrapped.len(), WRAPPER_OVERHEAD + mail.len());
     assert!(is_wrapped(&wrapped) && !is_wrapped(&mail));
     let (note, inner) = unwrap(&wrapped).unwrap();
     assert_eq!(inner, mail);
     assert_eq!(note.offer.as_ref().map(|o| o.to_vec()), Some(offer.to_vec()));
-    assert_eq!(note.ack, Some(ack));
     assert!(note.verified(&public, &from, &to));
     // Not another sender's, not for another recipient, not with another key.
     assert!(!note.verified(&public, &to, &from));
@@ -69,29 +71,28 @@ fn a_wrapper_carries_the_mail_untouched_and_a_note_only_its_sender_could_write()
     assert!(!note.verified(&SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes(), &from, &to));
     assert!(!note.verified(&[0; 32], &from, &to));
 
-    // A note changed on the way no longer verifies (here: the offer swapped for another channel's).
+    // A note changed on the way no longer verifies (here: the offer swapped for another channel).
     let mut swapped = wrapped.to_vec();
-    let other = WriteCap::from_seed(&[10; 32]).read_cap().to_bytes();
     let at = e2e::MAGIC.len() + 2;
-    swapped[at..at + READ_CAP_LENGTH].copy_from_slice(other.as_ref());
+    swapped[at..at + OFFER_LENGTH].copy_from_slice(WriteCap::from_seed(&[10; 32]).offer().as_ref());
     assert!(!unwrap(&swapped).unwrap().0.verified(&public, &from, &to));
 
-    // Without offer or ack the wrapper is as long, and says so.
-    let bare = wrap(&seed, (&from, &to), None, None, &mail);
+    // Without an offer the wrapper is as long, and says so.
+    let bare = wrap(&seed, (&from, &to), None, &mail);
     assert_eq!(bare.len(), wrapped.len());
     let (note, _) = unwrap(&bare).unwrap();
-    assert!(note.offer.is_none() && note.ack.is_none() && note.verified(&public, &from, &to));
+    assert!(note.offer.is_none() && note.verified(&public, &from, &to));
 }
 
 #[test]
 fn a_malformed_wrapper_is_refused() {
     let mail = [&e2e::MAGIC[..], &[0x05], b"mail"].concat();
-    let wrapped = wrap(&[7; 32], (&[1; 32], &[2; 32]), None, None, &mail).to_vec();
+    let wrapped = wrap(&[7; 32], (&[1; 32], &[2; 32]), None, &mail).to_vec();
     assert!(unwrap(&mail).is_none(), "a plain mail is not a wrapper");
     assert!(unwrap(&wrapped[..WRAPPER_OVERHEAD - 1]).is_none(), "cut short");
     let flags = e2e::MAGIC.len() + 1;
     let mut unknown = wrapped.clone();
-    unknown[flags] = 0x04;
+    unknown[flags] = 0x02;
     assert!(unwrap(&unknown).is_none(), "a flag nobody knows");
     let mut stray = wrapped.clone();
     stray[flags + 1] = 1;
@@ -108,8 +109,8 @@ struct BoxServer {
     boxes: Mutex<HashMap<[u8; 32], Option<Vec<u8>>>>,
     /// A server without `NIGHTMAIL_BOXES=on`: every box route is `404`.
     off: AtomicBool,
-    /// The collects are refused with `500` (a reader that cannot reach the server).
-    no_collects: AtomicBool,
+    /// The conversation lists, by id (`apps/server/src/boxes/lists.ts`).
+    lists: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 fn signed_by(id: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
@@ -129,6 +130,9 @@ impl BoxServer {
                 Some(_) => Reply::new(200).body(r#"{"status":"delivered"}"#),
                 None => Reply::new(404),
             });
+        }
+        if let Some(id) = request.target.strip_prefix("/v1/lists/") {
+            return Some(self.list(id, request));
         }
         let rest = request.target.strip_prefix("/v1/boxes/")?;
         if self.off.load(Ordering::SeqCst) {
@@ -153,7 +157,6 @@ impl BoxServer {
                 }
                 if signed { 200 } else { 403 }
             }
-            ("POST", "/collect") if self.no_collects.load(Ordering::SeqCst) => 500,
             ("POST", "/collect") => match boxes.get(&id) {
                 Some(Some(record)) => {
                     let tag = Sha256::new().chain_update(b"nightmail/box-collect/v1").chain_update(id).chain_update(body);
@@ -174,6 +177,26 @@ impl BoxServer {
             _ => 405,
         };
         Some(Reply::new(status))
+    }
+
+    fn list(&self, id: &str, request: &Request) -> Reply {
+        let mut lists = self.lists.lock().unwrap();
+        if self.off.load(Ordering::SeqCst) {
+            return Reply::new(404);
+        }
+        let revision = |record: &[u8]| u64::from_be_bytes(record[..8].try_into().unwrap());
+        if request.method == "GET" {
+            return lists.get(id).map_or(Reply::new(404), |record| Reply::new(200).body(record.clone()));
+        }
+        let body = &request.body;
+        let key: [u8; 32] = hex::decode(id).unwrap().try_into().unwrap();
+        assert_eq!(body.len(), 65_536);
+        assert!(signed_by(&key, &[b"nightmail/list/v1", &key[..], &body[..8], &body[72..]].concat(), &body[8..72]));
+        if revision(body) != lists.get(id).map_or(0, |record| revision(record)) + 1 {
+            return Reply::new(409).body(r#"{"error":"list_changed"}"#);
+        }
+        lists.insert(id.into(), body.clone());
+        Reply::new(200).body(r#"{"status":"stored"}"#)
     }
 
     /// Boxes ever written, and those still held.
@@ -219,6 +242,7 @@ struct Peer {
     outbox: Outbox,
     sync: MailSync,
     channels: Arc<Channels>,
+    list: ConversationList,
 }
 
 struct World {
@@ -266,10 +290,13 @@ fn peer_with(
             None => client,
         }
     };
-    let channels = Arc::new(Channels::new(store.clone(), client(), config, store.boxes_enabled().unwrap()));
+    let seed = if address == ALICE { ALICE_SEED } else { BOB_SEED };
+    let on = store.boxes_enabled().unwrap();
+    let channels = Arc::new(Channels::new(store.clone(), client(), Zeroizing::new(seed), config, on));
+    let list = ConversationList::new(store.clone(), client(), &seed, ListConfig::default());
     let outbox = Outbox::new(client(), store.clone()).with_channels(channels.clone());
     let sync = MailSync::new(client(), store.clone(), SyncConfig::default(), DOMAIN).with_channels(channels.clone());
-    Peer { _dir: dir, me, address, store, outbox, sync, channels }
+    Peer { _dir: dir, me, address, store, outbox, sync, channels, list }
 }
 
 fn entry(tb: &TestBox, address: &str) -> (Recipient, [u8; 32]) {
@@ -315,20 +342,21 @@ impl Peer {
         list.into_iter().map(|m| m.parsed.subject.unwrap_or_default()).collect()
     }
 
-    fn out_to(&self, peer: &Peer) -> Option<OutChannel> {
-        self.store.channel_out(&self.me.addr_key, &peer.me.addr_key).unwrap()
+    /// The conversation with `peer`, if there is one.
+    fn with(&self, peer: &Peer) -> Option<Conversation> {
+        self.store.conversations().unwrap().into_iter().find(|c| c.peer_key == peer.me.addr_key)
     }
 }
 
 impl World {
-    /// The first mails each way, through the public mailboxes: after them both channels are open, and Alice's is
-    /// acked (Bob's is once Alice writes again).
+    /// The first mail, through the public mailbox, and its answer, through boxes: after them both hold a channel of
+    /// the other's, one box has been written and nothing more goes to the mailboxes.
     async fn introduce(&self) {
         let World { book, alice, bob, .. } = self;
         alice.send(book, bob, "hola", "primera").await;
         assert_eq!(bob.fetch(book).await, 1);
         bob.send(book, alice, "re: hola", "respuesta").await;
-        assert_eq!(alice.fetch(book).await, 1);
+        assert_eq!(alice.channels.poll(book).await, 1);
     }
 
     /// What the last envelope delivered to `to`'s public mailbox holds.
@@ -348,56 +376,311 @@ impl World {
 // ---------- The conversation ----------
 
 #[tokio::test]
-async fn a_conversation_moves_to_private_boxes_after_the_first_mail_each_way() {
-    let w = world(PATIENT, (true, true)).await;
+async fn a_conversation_moves_to_private_boxes_from_the_first_answer_on() {
+    let w = world(CONFIG, (true, true)).await;
     let World { fake, boxes, book, alice, bob, .. } = &w;
 
     // First contact: the public mailbox, as always, with the offer inside the sealed envelope.
     alice.send(book, bob, "hola", "primera").await;
     assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (1, (0, 0)));
     assert!(is_wrapped(&w.last_envelope(bob).await));
-    assert!(!alice.out_to(bob).unwrap().acked);
+    assert!(alice.with(bob).unwrap().peer_offer.is_none());
     assert_eq!(bob.fetch(book).await, 1);
-    assert!(bob.store.channel_in_cap_id(&bob.me.addr_key, &alice.me.addr_key).unwrap().is_some());
+    assert!(bob.with(alice).unwrap().peer_offer.is_some());
 
-    // The answer cannot go by a channel yet (Alice does not know Bob's): public too, with offer and ack.
+    // The answer already goes by the channel Alice offered, with Bob's offer.
     bob.send(book, alice, "re: hola", "respuesta").await;
-    assert_eq!((fake.delivered_to(&alice.me), boxes.counts()), (1, (0, 0)));
-    assert_eq!(alice.fetch(book).await, 1);
-    assert!(alice.out_to(bob).unwrap().acked);
+    assert_eq!((fake.delivered_to(&alice.me), boxes.counts()), (0, (1, 1)));
+    assert_eq!(alice.channels.poll(book).await, 1);
+    assert_eq!(alice.subjects(), ["re: hola"]);
 
-    // From here on the server sees no more deliveries to either mailbox: only boxes.
+    // The server sees no more deliveries to either mailbox: only boxes. Reading deletes nothing.
     alice.send(book, bob, "sigue", "por el canal").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (1, (1, 1)));
-    let polled = bob.channels.poll(book).await;
-    assert_eq!((polled.stored, polled.fallbacks.len()), (1, 0));
+    assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (1, (2, 2)));
+    assert_eq!(bob.channels.poll(book).await, 1);
     assert_eq!(bob.subjects(), ["hola", "sigue"]);
-    // Bob told the server he has it, and the server deleted it; Alice sees her mail collected.
-    assert_eq!(boxes.counts(), (1, 0));
-    assert_eq!(alice.store.box_receipts().unwrap().len(), 1);
-    assert_eq!(alice.channels.poll(book).await, Polled::default());
-    assert!(alice.store.box_receipts().unwrap().is_empty());
-
-    // That mail carried Alice's ack: Bob's answers go by his channel.
-    assert!(bob.out_to(alice).unwrap().acked);
-    bob.send(book, alice, "re: sigue", "también por el canal").await;
-    assert_eq!((fake.delivered_to(&alice.me), boxes.counts()), (1, (2, 1)));
-    assert_eq!(alice.channels.poll(book).await.stored, 1);
-    assert_eq!(alice.subjects(), ["re: hola", "re: sigue"]);
+    assert_eq!(boxes.counts(), (2, 2));
 
     // A mail of several boxes, and then another: the channel goes on where it was.
     let long = "párrafo largo. ".repeat(600);
     alice.send(book, bob, "largo", &long).await;
     alice.send(book, bob, "corto", "y otro").await;
     assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (1, 2 + 3 + 1));
-    assert_eq!(bob.channels.poll(book).await.stored, 2);
+    assert_eq!(bob.channels.poll(book).await, 2);
     assert_eq!(bob.subjects(), ["hola", "sigue", "largo", "corto"]);
-    assert_eq!(boxes.counts().1, 0, "every box read was collected");
 
     // Polling again stores nothing twice.
-    assert_eq!(bob.channels.poll(book).await.stored, 0);
+    assert_eq!(bob.channels.poll(book).await, 0);
     assert_eq!(bob.fetch(book).await, 0);
     assert_eq!(bob.subjects().len(), 4);
+}
+
+#[tokio::test]
+async fn the_conversation_goes_on_from_one_week_to_the_next() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { boxes, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    alice.send(book, bob, "esta semana", "uno").await;
+    // Bob is away five weeks; Alice writes in two of them.
+    for (subject, weeks) in [("dos semanas después", 2), ("y tres más", 3)] {
+        alice.channels.skew(weeks * PERIOD);
+        alice.send(book, bob, subject, "sigue").await;
+    }
+    bob.channels.skew(5 * PERIOD);
+    assert_eq!(bob.channels.poll(book).await, 3);
+    let mut subjects = bob.subjects();
+    subjects.sort();
+    assert_eq!(subjects, ["dos semanas después", "esta semana", "hola", "y tres más"]);
+    // Up to date, only this week is asked for, and last week's while it may still get something.
+    let asked = |server: &TestServer| server.requests().iter().filter(|r| r.target.starts_with("/v1/boxes/")).count();
+    let before = asked(&w.server);
+    assert_eq!(bob.channels.poll(book).await, 0);
+    assert!(asked(&w.server) - before <= 2);
+    // And his answer is found by an Alice whose clock is at the same week.
+    bob.send(book, alice, "de vuelta", "hola").await;
+    assert_eq!(alice.channels.poll(book).await, 1);
+    assert_eq!(boxes.counts().0, 1 + 3 + 1);
+}
+
+#[tokio::test]
+async fn a_clock_set_months_ahead_and_then_corrected_loses_no_mail() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { book, alice, bob, .. } = &w;
+    w.introduce().await;
+    // Bob's computer believes it is four months later, reads its conversations, and the clock is put right.
+    // (And the server's time was not heard lately: with it, nothing is believed read past it.)
+    bob.channels.misset(17 * PERIOD);
+    bob.channels.forget_server();
+    assert_eq!(bob.channels.poll(book).await, 0);
+    bob.channels.misset(-17 * PERIOD);
+    alice.send(book, bob, "con el reloj ya bien", "uno").await;
+    assert_eq!(bob.channels.poll(book).await, 1, "what is written after the clock was wrong is read");
+    // And a profile that already kept a moment still to come (a version before this one) reads again too.
+    let (me, peer) = (bob.me.addr_key, alice.me.addr_key);
+    let ahead = super::local_now() + 17 * PERIOD;
+    bob.store.conversation_read_until(&me, &peer, ahead, 0).unwrap();
+    alice.send(book, bob, "con un valor futuro guardado", "dos").await;
+    assert_eq!(bob.channels.poll(book).await, 1);
+    assert!(bob.store.conversations_to_read().unwrap()[0].1 <= super::local_now() + 5, "the kept moment came back");
+}
+
+#[tokio::test]
+async fn a_clock_months_behind_reads_again_once_it_is_right() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { book, alice, bob, .. } = &w;
+    w.introduce().await;
+    bob.channels.misset(-17 * PERIOD);
+    bob.channels.forget_server();
+    alice.send(book, bob, "mientras iba atrasado", "uno").await;
+    bob.channels.poll(book).await;
+    bob.channels.misset(17 * PERIOD);
+    bob.channels.poll(book).await;
+    assert!(bob.subjects().contains(&"mientras iba atrasado".to_owned()));
+}
+
+/// The other half: the one who WRITES with a clock months off. The week it writes in is the mail server's, never its
+/// own clock's, so the reader (whose clock is right) finds the mail; and so does the receipt on its way back.
+#[tokio::test]
+async fn a_writer_whose_clock_is_months_ahead_or_behind_writes_where_the_reader_looks() {
+    for wrong in [17 * PERIOD, -17 * PERIOD] {
+        let w = world(CONFIG, (true, true)).await;
+        let World { boxes, book, alice, bob, .. } = &w;
+        w.introduce().await;
+        alice.channels.misset(wrong);
+        let sent = alice.send(book, bob, "con mi reloj mal", "uno").await;
+        assert_eq!(boxes.counts().0, 2, "it went by a box, not by the mailbox ({wrong})");
+        assert_eq!(bob.channels.poll(book).await, 1, "the reader finds it ({wrong})");
+        // The receipt comes back behind Bob's answer, and Alice, clock still wrong, finds both.
+        bob.send(book, alice, "re", "dos").await;
+        assert_eq!(alice.channels.poll(book).await, 1, "and the writer reads the answer ({wrong})");
+        assert_eq!(alice.store.sent_recipients(sent).unwrap()[0].delivery, crate::store::Delivery::Received);
+        // Put right, nothing comes twice and the conversation goes on.
+        alice.channels.misset(-wrong);
+        alice.send(book, bob, "con el reloj ya bien", "tres").await;
+        assert_eq!(bob.channels.poll(book).await, 1);
+        assert_eq!(alice.channels.poll(book).await, 0);
+    }
+}
+
+/// The server's time as last heard can be old without looking it: it is counted on a clock that stops while the
+/// computer sleeps. Far from this computer's clock, it is asked again before a week is chosen.
+#[tokio::test]
+async fn a_servers_time_heard_before_a_long_sleep_is_asked_again_before_writing() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { boxes, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    // Bob is up to date: he looks at this week and the end of the last one, no further back.
+    assert_eq!(bob.channels.poll(book).await, 0);
+    alice.channels.server_at(super::local_now() - 3 * PERIOD);
+    alice.send(book, bob, "recién despierto", "uno").await;
+    assert_eq!(boxes.counts().0, 2);
+    assert_eq!(bob.channels.poll(book).await, 1);
+}
+
+/// A reader whose clock is months behind still looks at the week the server is in.
+#[tokio::test]
+async fn a_reader_whose_clock_is_months_behind_reads_the_week_the_server_is_in() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { book, alice, bob, .. } = &w;
+    w.introduce().await;
+    bob.channels.misset(-17 * PERIOD);
+    alice.send(book, bob, "hoy", "uno").await;
+    bob.channels.hear_server().await;
+    assert_eq!(bob.channels.poll(book).await, 1);
+}
+
+/// Without the server's time there is no week to write in: nothing is written anywhere, the mail waits for its
+/// retry, and then goes once.
+#[tokio::test]
+async fn without_the_servers_time_a_mail_for_a_channel_waits_and_is_not_written_twice() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { fake, boxes, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    alice.channels.forget_server();
+    fake.set(|state| state.time_down = true);
+    let before = (boxes.counts().0, fake.delivered_to(&bob.me));
+    let body = Zeroizing::new("uno".to_owned());
+    let to = [bob.address.into()];
+    let id = alice.outbox.send(book, &alice.me.addr_key, &to, "esperando la hora", body, None).await.unwrap();
+    let state = |id| alice.store.get_sent(id).unwrap().unwrap().summary.state;
+    assert_eq!(state(id), SentState::Failed(crate::store::SendFailure::Network), "to be tried again");
+    assert_eq!((boxes.counts().0, fake.delivered_to(&bob.me)), before, "neither a box nor the mailbox");
+    fake.set(|state| state.time_down = false);
+    alice.outbox.retry(book, id).await.unwrap();
+    assert_eq!(state(id), SentState::Sent);
+    assert_eq!((boxes.counts().0, fake.delivered_to(&bob.me)), (before.0 + 1, before.1));
+    assert_eq!(bob.channels.poll(book).await, 1);
+    assert_eq!(bob.subjects().iter().filter(|s| *s == "esperando la hora").count(), 1);
+}
+
+// ---------- Several installations, and restoring from the 24 words ----------
+
+#[tokio::test]
+async fn every_installation_of_the_reader_finds_the_mail() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { server, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    alice.send(book, bob, "para los dos", "equipos").await;
+    assert_eq!(bob.channels.poll(book).await, 1);
+    // Another device of Bob's, which another installation told of the conversation.
+    let other = peer(&server.base, clone_box(&bob.me), BOB, CONFIG, true);
+    other.store.conversations_learned(&bob.store.conversations().unwrap(), LearnedFrom::Device).unwrap();
+    assert_eq!(other.channels.poll(book).await, 1);
+    assert_eq!(other.subjects(), ["para los dos"]);
+    // Both name the mail alike: a read mark of one finds it on the other.
+    let names = |p: &Peer| {
+        let list = p.store.list_messages(&MessageFilter::default()).unwrap();
+        let id = list.iter().find(|m| m.parsed.subject.as_deref() == Some("para los dos")).unwrap().id;
+        p.store.message_keys(&[id]).unwrap()
+    };
+    assert_eq!(names(bob), names(&other));
+}
+
+#[tokio::test]
+async fn a_profile_restored_from_its_words_finds_what_was_waiting_in_boxes() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { fake, server, boxes, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    alice.send(book, bob, "leído", "antes de perderlo").await;
+    assert_eq!(bob.channels.poll(book).await, 1);
+    assert_eq!(bob.list.sync().await, Ok(0));
+    // Bob loses his only computer; Alice goes on writing.
+    alice.send(book, bob, "pendiente", "¿llega?").await;
+
+    // Nothing but the words: no conversations, and with the setting off as any new installation.
+    let restored = peer(&server.base, clone_box(&bob.me), BOB, CONFIG, false);
+    assert_eq!(restored.channels.poll(book).await, 0);
+    assert!(!restored.list.known().await && restored.list.wanted().await);
+    assert_eq!(restored.list.sync().await, Ok(1));
+    assert_eq!(restored.channels.poll(book).await, 2);
+    assert_eq!(restored.subjects(), ["leído", "pendiente"]);
+    assert_eq!(fake.delivered_to(&bob.me), 1, "only the first mail ever went to the mailbox");
+
+    // The conversation goes on from there by boxes: Bob had already written this week, and goes on after it.
+    restored.channels.set_enabled(true);
+    restored.send(book, alice, "he vuelto", "sin empezar de cero").await;
+    assert_eq!(fake.delivered_to(&alice.me), 0);
+    assert_eq!(alice.channels.poll(book).await, 1);
+    assert_eq!(alice.subjects(), ["re: hola", "he vuelto"]);
+
+    // What the server holds of the list is one block that names nobody.
+    let lists = boxes.lists.lock().unwrap();
+    assert_eq!(lists.len(), 1);
+    for (id, record) in lists.iter() {
+        for key in [alice.me.addr_key, bob.me.addr_key] {
+            assert_ne!(*id, hex::encode(key));
+            assert!(!record.windows(32).any(|window| window == key));
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_the_list_the_first_mail_to_the_same_person_finds_the_rest() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { server, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    alice.send(book, bob, "pendiente", "¿llega?").await;
+    let restored = peer(&server.base, clone_box(&bob.me), BOB, CONFIG, true);
+    assert_eq!(restored.channels.poll(book).await, 0);
+    // The channel Bob reads from Alice is always the same: once he writes to her, he reads it.
+    restored.send(book, alice, "¿sigues ahí?", "he perdido el portátil").await;
+    assert_eq!(restored.channels.poll(book).await, 1);
+    assert_eq!(restored.subjects(), ["pendiente"]);
+}
+
+#[tokio::test]
+async fn two_installations_write_to_the_same_channel_and_every_mail_arrives_whole() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { fake, server, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    let other = peer(&server.base, clone_box(&bob.me), BOB, CONFIG, true);
+    other.store.conversations_learned(&bob.store.conversations().unwrap(), LearnedFrom::Device).unwrap();
+    // Both at once, each a mail of several boxes, and one of them far behind the other.
+    for i in 0..6 {
+        bob.send(book, alice, &format!("solo {i}"), "corto").await;
+    }
+    let long = "párrafo largo. ".repeat(600);
+    tokio::join!(
+        bob.send(book, alice, "del portátil", &long),
+        other.send(book, alice, "del sobremesa", &long),
+    );
+    other.send(book, alice, "otro", "corto").await;
+    bob.send(book, alice, "y otro", "corto").await;
+    let mut stored = 0;
+    for _ in 0..6 {
+        stored += alice.channels.poll(book).await;
+    }
+    assert_eq!((stored, fake.delivered_to(&alice.me)), (10, 0));
+    let mut subjects = alice.subjects();
+    subjects.sort();
+    subjects.dedup();
+    assert_eq!(subjects.len(), 11, "with the first answer, each of them once");
+}
+
+#[tokio::test]
+async fn the_next_free_box_is_found_without_trying_them_one_by_one() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { server, boxes, alice, bob, .. } = &w;
+    w.introduce().await;
+    let (me, peer_key) = (alice.me.addr_key, bob.me.addr_key);
+    for taken in [1, 2, 7, 128, 129, 300] {
+        let period = 1000 + taken;
+        let mut cap = bob.channels.inbound(&peer_key, &me).for_period(period);
+        let mut place = Place { period, cap: bob.channels.inbound(&peer_key, &me).for_period(period) };
+        for _ in 0..taken {
+            boxes.boxes.lock().unwrap().insert(cap.box_id(), Some(vec![0; boxes::RECORD_LENGTH]));
+            cap.advance();
+        }
+        let before = server.requests().len();
+        // Past the last one looked at, a try that finds it taken searches again.
+        let mut searches = 0;
+        while boxes.boxes.lock().unwrap().contains_key(&place.cap.box_id()) {
+            alice.channels.next_free(&mut place).await.unwrap();
+            searches += 1;
+        }
+        assert_eq!(place.cap.box_id(), cap.box_id(), "after {taken}");
+        assert!(searches <= 3 && server.requests().len() - before <= 60, "{taken}: {searches} searches");
+    }
 }
 
 #[tokio::test]
@@ -422,25 +705,24 @@ async fn with_the_cover_traffic_the_conversation_goes_on_its_writes_paced_and_it
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(alice_cover.clone().run(stopped.clone()));
     tokio::spawn(bob_cover.clone().run(stopped));
-    let alice = peer_with(&server.base, a, ALICE, PATIENT, true, Some(alice_cover.clone()));
-    let bob = peer_with(&server.base, b, BOB, PATIENT, true, Some(bob_cover.clone()));
+    let alice = peer_with(&server.base, a, ALICE, CONFIG, true, Some(alice_cover.clone()));
+    let bob = peer_with(&server.base, b, BOB, CONFIG, true, Some(bob_cover.clone()));
     let w = World { fake, server, boxes, book, alice, bob };
     let World { fake, boxes, book, alice, bob, .. } = &w;
     w.introduce().await;
 
     // By the channel: Alice's box waits for a moment of her pace.
     alice.send(book, bob, "sigue", "por el canal").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (1, (1, 1)));
+    assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (1, (2, 2)));
     assert_eq!(alice_cover.counts().real_writes, 1);
-    // Bob asks at the start of a round, as his loop does: the read and the collect take moments of rounds.
+    // Bob asks at the start of a round, as his loop does: the reads take moments of rounds.
     let mut rounds = bob_cover.rounds();
     rounds.borrow_and_update();
     rounds.changed().await.unwrap();
-    assert_eq!(bob.channels.poll(book).await.stored, 1);
+    assert_eq!(bob.channels.poll(book).await, 1);
     assert_eq!(bob.subjects(), ["hola", "sigue"]);
-    assert_eq!(boxes.counts(), (1, 0), "collected");
     let counts = bob_cover.counts();
-    assert!(counts.real_reads >= 3, "the box, the next one and the collect: {counts:?}");
+    assert!(counts.real_reads >= 2, "the box and the next one: {counts:?}");
     assert!(counts.decoy_reads > 0, "among decoys");
     // The fake writes found no sink on this server (the boxes counted only the real one) and stopped.
     assert!(alice_cover.sink_missing());
@@ -449,31 +731,30 @@ async fn with_the_cover_traffic_the_conversation_goes_on_its_writes_paced_and_it
 
 #[tokio::test]
 async fn a_mail_too_long_for_its_boxes_goes_to_the_public_mailbox() {
-    let w = world(PATIENT, (true, true)).await;
+    let w = world(CONFIG, (true, true)).await;
     let World { fake, boxes, book, alice, bob, .. } = &w;
     w.introduce().await;
     let long = "x".repeat(boxes::room_in(MAX_BOXES));
     alice.send(book, bob, "muy largo", &long).await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 0));
+    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 1));
     assert_eq!(bob.fetch(book).await, 1);
     // The channel is still good for what fits.
     alice.send(book, bob, "corto", "cabe").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 1));
-    assert_eq!(bob.channels.poll(book).await.stored, 1);
+    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 2));
+    assert_eq!(bob.channels.poll(book).await, 1);
     assert_eq!(bob.subjects(), ["hola", "muy largo", "corto"]);
 }
 
 #[tokio::test]
 async fn the_server_cannot_tell_whose_boxes_they_are_nor_relate_them() {
-    let w = world(PATIENT, (true, true)).await;
+    let w = world(CONFIG, (true, true)).await;
     let World { boxes, book, alice, bob, .. } = &w;
     w.introduce().await;
-    w.boxes.no_collects.store(true, Ordering::SeqCst);
     for i in 0..4 {
         alice.send(book, bob, &format!("n{i}"), "mismo texto").await;
     }
     let records = boxes.records();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 5);
     let ids: Vec<[u8; 32]> = boxes.boxes.lock().unwrap().keys().copied().collect();
     // All the same size, and nothing either address is known by is in what the server holds.
     let known: Vec<[u8; 32]> = [&alice.me, &bob.me]
@@ -494,89 +775,7 @@ async fn the_server_cannot_tell_whose_boxes_they_are_nor_relate_them() {
             }
         }
     }
-    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 4);
-}
-
-#[tokio::test]
-async fn a_mail_nobody_collects_goes_to_the_public_mailbox_and_the_channel_is_replaced() {
-    let w = world(IMPATIENT, (true, true)).await;
-    let World { fake, boxes, book, alice, bob, .. } = &w;
-    w.introduce().await;
-    let first_offer = alice.out_to(bob).unwrap().offer;
-    alice.send(book, bob, "perdido", "¿llega?").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (1, (1, 1)));
-
-    // Bob never reads the channel (he lost it: a restore). Alice sees the box still there.
-    let polled = alice.channels.poll(book).await;
-    assert_eq!(polled.fallbacks.len(), 1);
-    for receipt in polled.fallbacks {
-        assert!(alice.outbox.deliver_publicly(book, receipt).await.unwrap());
-    }
-    // The same mail is in Bob's public mailbox, the box is gone, and Alice offers a new channel.
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (2, (1, 0)));
-    assert!(alice.store.box_receipts().unwrap().is_empty());
-    let replaced = alice.out_to(bob).unwrap();
-    assert!(!replaced.acked && replaced.offer != first_offer);
-    assert_eq!(alice.channels.poll(book).await, Polled::default());
-
-    // A Bob who did read the box before shows the mail once; this one had not, and gets it from the mailbox.
-    assert_eq!(bob.fetch(book).await, 1);
-    assert_eq!(bob.subjects(), ["hola", "perdido"]);
-    // Until Bob acks the new channel, Alice's mail goes to the mailbox.
-    alice.send(book, bob, "otra", "pública").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (3, 1));
-}
-
-#[tokio::test]
-async fn a_mail_that_arrives_both_ways_shows_once() {
-    let w = world(IMPATIENT, (true, true)).await;
-    let World { boxes, book, alice, bob, .. } = &w;
-    w.introduce().await;
-    alice.send(book, bob, "dos caminos", "una vez").await;
-    // Bob reads the box but cannot tell the server; Alice, impatient, sends it publicly too.
-    boxes.no_collects.store(true, Ordering::SeqCst);
-    assert_eq!(bob.channels.poll(book).await.stored, 1);
-    let polled = alice.channels.poll(book).await;
-    assert_eq!(polled.fallbacks.len(), 1);
-    for receipt in polled.fallbacks {
-        assert!(alice.outbox.deliver_publicly(book, receipt).await.unwrap());
-    }
-    bob.fetch(book).await;
-    assert_eq!(bob.subjects(), ["hola", "dos caminos"]);
-}
-
-#[tokio::test]
-async fn a_correspondent_who_lost_the_channel_gets_a_new_one() {
-    let w = world(PATIENT, (true, true)).await;
-    let World { fake, boxes, book, alice, bob, .. } = &w;
-    w.introduce().await;
-    alice.send(book, bob, "uno", "por el canal").await;
-    assert_eq!(bob.channels.poll(book).await.stored, 1);
-    let written = alice.out_to(bob).unwrap();
-    assert!(written.acked && written.written());
-
-    // Bob restores his profile on a new device: nothing of the channels is there.
-    let restored = peer(&w.server.base, clone_box(&bob.me), BOB, PATIENT, true);
-    restored.send(book, alice, "he vuelto", "sin canales").await;
-    assert_eq!(fake.delivered_to(&alice.me), 2, "it went to the public mailbox");
-    assert_eq!(alice.fetch(book).await, 1);
-    // His mail acks nothing: Alice forgets the channel she was writing and offers another.
-    assert!(alice.out_to(bob).is_none());
-    let before = (fake.delivered_to(&bob.me), boxes.counts().0);
-    alice.send(book, bob, "dos", "al buzón").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (before.0 + 1, before.1));
-    let fresh = alice.out_to(bob).unwrap();
-    assert!(!fresh.acked && !fresh.written() && fresh.offer != written.offer);
-    // The restored Bob takes it (and the old mail still on the server), acks, and the conversation is private again.
-    assert!(restored.fetch(book).await >= 1);
-    // Alice's mail acked his new channel, so his answer already goes by it, and acks hers.
-    restored.send(book, alice, "re: dos", "ack").await;
-    assert_eq!(fake.delivered_to(&alice.me), 2);
-    assert_eq!(alice.channels.poll(book).await.stored, 1);
-    alice.send(book, bob, "tres", "por el canal nuevo").await;
-    assert_eq!(boxes.counts().0, before.1 + 2);
-    assert_eq!(restored.channels.poll(book).await.stored, 1);
-    assert_eq!(restored.subjects().last().map(String::as_str), Some("tres"));
+    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 5);
 }
 
 fn clone_box(tb: &TestBox) -> TestBox {
@@ -585,24 +784,30 @@ fn clone_box(tb: &TestBox) -> TestBox {
 
 #[tokio::test]
 async fn a_server_without_boxes_gets_everything_in_the_public_mailbox() {
-    let w = world(PATIENT, (true, true)).await;
+    let w = world(CONFIG, (true, true)).await;
     let World { fake, boxes, book, alice, bob, .. } = &w;
     boxes.off.store(true, Ordering::SeqCst);
-    w.introduce().await;
-    alice.send(book, bob, "sin casilleros", "al buzón").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 0));
+    alice.send(book, bob, "hola", "primera").await;
     assert_eq!(bob.fetch(book).await, 1);
-    assert_eq!(bob.channels.poll(book).await, Polled::default());
-    assert_eq!(bob.subjects(), ["hola", "sin casilleros"]);
+    bob.send(book, alice, "re: hola", "al buzón").await;
+    assert_eq!((fake.delivered_to(&alice.me), boxes.counts().0), (1, 0));
+    assert_eq!(alice.fetch(book).await, 1);
+    assert_eq!(alice.channels.poll(book).await, 0);
+    // Nor does it keep lists: it is not taken for up to date.
+    assert!(bob.list.sync().await.is_err());
+    assert!(bob.list.behind().await);
 }
 
 // ---------- The setting off ----------
 
 #[tokio::test]
 async fn with_the_setting_off_mail_goes_exactly_as_before_and_nothing_is_asked_about_boxes() {
-    let w = world(PATIENT, (false, false)).await;
+    let w = world(CONFIG, (false, false)).await;
     let World { fake, server, boxes, book, alice, bob, .. } = &w;
-    w.introduce().await;
+    alice.send(book, bob, "hola", "primera").await;
+    assert_eq!(bob.fetch(book).await, 1);
+    bob.send(book, alice, "re: hola", "respuesta").await;
+    assert_eq!(alice.fetch(book).await, 1);
     alice.send(book, bob, "otra", "más").await;
     assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 0));
     // The envelope holds the signed mail and nothing else: no wrapper, no note.
@@ -610,37 +815,48 @@ async fn with_the_setting_off_mail_goes_exactly_as_before_and_nothing_is_asked_a
     assert!(!is_wrapped(&plaintext));
     assert!(inbox::declared_sender(&plaintext).is_some_and(|d: Declared| d.addr_key == alice.me.addr_key));
     assert_eq!(bob.fetch(book).await, 1);
-    assert_eq!(alice.channels.poll(book).await, Polled::default());
-    assert_eq!(bob.channels.poll(book).await, Polled::default());
-    // Nothing was kept about channels, and no request named a box.
-    assert!(alice.out_to(bob).is_none() && bob.out_to(alice).is_none());
-    assert!(alice.store.channels_in(0).unwrap().is_empty() && bob.store.channels_in(0).unwrap().is_empty());
+    assert_eq!((alice.channels.poll(book).await, bob.channels.poll(book).await), (0, 0));
+    // Nothing was kept about conversations, and no request named a box.
+    assert!(alice.with(bob).is_none() && bob.with(alice).is_none());
     assert!(!server.requests().iter().any(|r| r.target.starts_with("/v1/boxes")));
+    // The list is asked for once, and never written.
+    assert_eq!(bob.list.sync().await, Ok(0));
+    assert!(!bob.list.wanted().await && !bob.list.behind().await);
+    assert!(boxes.lists.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn one_side_with_the_setting_off_still_reads_the_other_and_no_channel_is_used() {
-    let w = world(PATIENT, (true, false)).await;
+async fn with_one_side_off_no_conversation_moves_to_boxes() {
+    let w = world(CONFIG, (true, false)).await;
     let World { fake, boxes, book, alice, bob, .. } = &w;
-    w.introduce().await;
-    // Bob (off) read Alice's wrapped mail, kept nothing of her offer and sent no note: Alice's channel is never
-    // acked, and her mail keeps going to his mailbox.
-    assert_eq!(bob.subjects(), ["hola"]);
-    assert!(bob.store.channels_in(0).unwrap().is_empty());
-    assert!(!alice.out_to(bob).unwrap().acked);
+    alice.send(book, bob, "hola", "primera").await;
+    assert_eq!(bob.fetch(book).await, 1);
+    // Bob (off) read Alice's wrapped mail, kept nothing of her offer and answers without one of his.
+    assert!(bob.with(alice).is_none());
+    bob.send(book, alice, "re: hola", "respuesta").await;
+    assert!(!is_wrapped(&w.last_envelope(alice).await));
+    assert_eq!(alice.fetch(book).await, 1);
     alice.send(book, bob, "sigue", "al buzón").await;
     assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 0));
     assert_eq!(bob.fetch(book).await, 1);
     assert_eq!(bob.subjects(), ["hola", "sigue"]);
+}
 
-    // Turned off in the middle of a conversation, the next mail goes to the mailbox, unwrapped.
-    let w = world(PATIENT, (true, true)).await;
+#[tokio::test]
+async fn turned_off_in_the_middle_of_a_conversation_it_is_still_read() {
+    let w = world(CONFIG, (true, true)).await;
     let World { fake, boxes, book, alice, bob, .. } = &w;
     w.introduce().await;
-    alice.channels.set_enabled(false);
-    alice.send(book, bob, "apagado", "al buzón").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 0));
-    assert!(!is_wrapped(&w.last_envelope(bob).await));
+    bob.channels.set_enabled(false);
+    // Alice cannot know, and goes on by boxes: Bob reads them.
+    alice.send(book, bob, "sigue", "por el canal").await;
+    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (1, 2));
+    assert_eq!(bob.channels.poll(book).await, 1);
+    assert_eq!(bob.subjects(), ["hola", "sigue"]);
+    // His own mail goes to her mailbox, unwrapped.
+    bob.send(book, alice, "apagado", "al buzón").await;
+    assert_eq!((fake.delivered_to(&alice.me), boxes.counts().0), (1, 2));
+    assert!(!is_wrapped(&w.last_envelope(alice).await));
 }
 
 // ---------- The real server ----------
@@ -656,8 +872,8 @@ impl Drop for Child {
 }
 
 /// The same conversation against the real Mailbox API with `NIGHTMAIL_BOXES=on`
-/// (`apps/server/test/serve-mailbox-api.ts`: the real routes, store and checks of the private boxes): first mails by
-/// the public mailboxes, then boxes the server takes, serves, and deletes once collected or tombstoned. Needs `node`
+/// (`apps/server/test/serve-mailbox-api.ts`: the real routes, store and checks of the private boxes and of the list of
+/// conversations): the first mail by the public mailbox, then boxes, and a profile restored from its words. Needs `node`
 /// 24 on the PATH (nvm) and the repo's `node_modules`. Run: `cargo test mail::channels -- --ignored`.
 #[tokio::test]
 #[ignore = "needs node and the repo's node_modules (see the comment)"]
@@ -693,45 +909,38 @@ async fn a_conversation_goes_through_the_real_server_boxes() {
     let base = BaseUrl::parse(line.trim()).expect("the server's base URL");
 
     let book = Book(vec![entry(&alice, ALICE), entry(&bob, BOB)]);
-    let alice = peer(&base, alice, ALICE, IMPATIENT, true);
-    let bob = peer(&base, bob, BOB, IMPATIENT, true);
-    let raw = MailboxClient::new(Arc::new(Transport::direct(&TransportConfig::default()).unwrap()), base, NO_PACE);
+    let (alice_box, bob_box) = (clone_box(&alice), clone_box(&bob));
+    let alice = peer(&base, alice_box, ALICE, CONFIG, true);
+    let bob = peer(&base, bob_box, BOB, CONFIG, true);
 
     alice.send(&book, &bob, "hola", "primera").await;
     assert_eq!(bob.fetch(&book).await, 1);
+    // The answer and two mails by boxes, one of several: nothing new in the public mailboxes.
     bob.send(&book, &alice, "re: hola", "respuesta").await;
-    assert_eq!(alice.fetch(&book).await, 1);
-
-    // Two mails by the channel, one of several boxes: nothing new in Bob's public mailbox.
+    assert_eq!(alice.channels.poll(&book).await, 1);
     alice.send(&book, &bob, "sigue", "por el canal").await;
     alice.send(&book, &bob, "largo", &"párrafo largo. ".repeat(600)).await;
-    assert_eq!(bob.fetch(&book).await, 0);
-    let receipts = alice.store.box_receipts().unwrap();
-    assert_eq!(receipts.len(), 2);
-    assert!(matches!(raw.box_read(&receipts[0].box_id).await.unwrap(), BoxAnswer::Record(_)));
-    assert_eq!(bob.channels.poll(&book).await.stored, 2);
+    assert_eq!((alice.fetch(&book).await, bob.fetch(&book).await), (0, 0));
+    assert_eq!(bob.channels.poll(&book).await, 2);
     assert_eq!(bob.subjects(), ["hola", "sigue", "largo"]);
-    // Collected: the server deleted them, and says so to whoever knows their ids.
-    for receipt in &receipts {
-        assert_eq!(raw.box_read(&receipt.box_id).await.unwrap(), BoxAnswer::Gone);
-    }
-    assert_eq!(alice.channels.poll(&book).await, Polled::default());
-    assert!(alice.store.box_receipts().unwrap().is_empty());
-    assert_eq!(raw.box_read(&[0x42; 32]).await.unwrap(), BoxAnswer::Absent);
 
-    // Bob answers by his channel; then a mail of his that Alice never collects goes to her mailbox instead, and the
-    // server takes the tombstone of its box.
-    bob.send(&book, &alice, "re: sigue", "por el canal").await;
-    assert_eq!(alice.channels.poll(&book).await.stored, 1);
-    bob.send(&book, &alice, "sin recoger", "¿llega?").await;
-    let polled = bob.channels.poll(&book).await;
-    assert_eq!(polled.fallbacks.len(), 1);
-    let lost = polled.fallbacks[0].box_id;
-    for receipt in polled.fallbacks {
-        assert!(bob.outbox.deliver_publicly(&book, receipt).await.unwrap());
+    // The server takes the list, and gives it back to Bob restored from his words, who reads the same boxes again.
+    assert_eq!(bob.list.sync().await, Ok(0));
+    assert!(bob.list.known().await && !bob.list.behind().await);
+    let restored = peer(&base, clone_box(&bob.me), BOB, CONFIG, true);
+    assert_eq!(restored.list.sync().await, Ok(1));
+    assert_eq!(restored.channels.poll(&book).await, 2);
+    assert_eq!(restored.subjects(), ["sigue", "largo"]);
+    // Where Bob had already written this week, the server says so and the next mail goes after it.
+    restored.send(&book, &alice, "he vuelto", "por el canal").await;
+    assert_eq!(alice.channels.poll(&book).await, 1);
+    assert_eq!(alice.subjects(), ["re: hola", "he vuelto"]);
+    // And both answers told Alice that her mails got there.
+    for sent in alice.store.list_sent(&Default::default()).unwrap() {
+        assert_eq!(alice.store.sent_recipients(sent.id).unwrap()[0].delivery, crate::store::Delivery::Received);
     }
-    assert_eq!(raw.box_read(&lost).await.unwrap(), BoxAnswer::Gone);
-    assert_eq!(alice.fetch(&book).await, 1);
-    assert_eq!(alice.subjects(), ["re: hola", "re: sigue", "sin recoger"]);
     drop(child);
 }
+
+mod held;
+mod receipts;

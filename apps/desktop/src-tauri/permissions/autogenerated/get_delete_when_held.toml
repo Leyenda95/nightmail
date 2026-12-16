@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-delete-when-held"
+description = "Enables the get_delete_when_held command without any pre-configured scope."
+commands.allow = ["get_delete_when_held"]
+
+[[permission]]
+identifier = "deny-get-delete-when-held"
+description = "Denies the get_delete_when_held command without any pre-configured scope."
+commands.deny = ["get_delete_when_held"]

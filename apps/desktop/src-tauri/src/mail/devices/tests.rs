@@ -35,6 +35,8 @@ const CONFIG: DevicesConfig = DevicesConfig {
     max_conflicts: 16,
     hello_every: DAY,
     mark_wait: 7 * DAY,
+    pair_poll: Duration::ZERO,
+    copy_poll: Duration::ZERO,
     sds: SdsConfig {
         pending_max: 3600,
         resend_after: 3 * DAY,
@@ -49,9 +51,11 @@ const CONFIG: DevicesConfig = DevicesConfig {
 /// The private boxes of the fake server, as the real one keeps them (`apps/server/src/api/boxes.ts`): written once,
 /// read by id. No collects here: nobody collects the profile's boxes.
 #[derive(Default)]
-struct BoxServer {
+pub(crate) struct BoxServer {
     boxes: Mutex<HashMap<[u8; 32], Vec<u8>>>,
     requests: AtomicUsize,
+    /// Answers every box request with an error.
+    down: std::sync::atomic::AtomicBool,
 }
 
 impl BoxServer {
@@ -65,8 +69,15 @@ impl BoxServer {
                 None => Reply::new(404),
             });
         }
+        self.answer_box(request)
+    }
+
+    pub(crate) fn answer_box(&self, request: &Request) -> Option<Reply> {
         let rest = request.target.strip_prefix("/v1/boxes/")?;
         self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Some(Reply::new(500));
+        }
         let id: [u8; 32] = hex::decode(rest).ok()?.try_into().ok()?;
         let mut boxes = self.boxes.lock().unwrap();
         Some(match request.method.as_str() {
@@ -122,7 +133,8 @@ struct Device {
     store: Arc<LocalStore>,
     outbox: Outbox,
     sync: MailSync,
-    devices: ProfileSync,
+    devices: Arc<ProfileSync>,
+    base: BaseUrl,
 }
 
 /// The profile's seed for its channel (`KeyManager::devices_seed`): the same on every installation.
@@ -146,10 +158,23 @@ fn device(base: &BaseUrl, keys: &TestBox, address: &'static str, seed: [u8; 32],
     store.insert_address(&own).unwrap();
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
     let client = || MailboxClient::new(transport.clone(), base.clone(), NO_PACE);
-    let devices = ProfileSync::new(store.clone(), client(), Zeroizing::new(seed), CONFIG, on);
+    let devices = Arc::new(ProfileSync::new(store.clone(), client(), Zeroizing::new(seed), CONFIG, on));
     let outbox = Outbox::new(client(), store.clone());
-    let sync = MailSync::new(client(), store.clone(), SyncConfig::default(), DOMAIN);
-    Device { _dir: dir, me, address, store, outbox, sync, devices }
+    let sync = session(base, &store, &devices);
+    Device { _dir: dir, me, address, store, outbox, sync, devices, base: base.clone() }
+}
+
+/// What a session of the app runs over a store to fetch its mail: told by the profile's own channel when mail may
+/// leave the server.
+fn session(base: &BaseUrl, store: &Arc<LocalStore>, devices: &Arc<ProfileSync>) -> MailSync {
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let devices = devices.clone();
+    let holding: crate::mail::sync::Holding = Arc::new(move || {
+        let devices = devices.clone();
+        Box::pin(async move { devices.delete_rule().await })
+    });
+    MailSync::new(MailboxClient::new(transport, base.clone(), NO_PACE), store.clone(), SyncConfig::default(), DOMAIN)
+        .with_holding(holding)
 }
 
 struct World {
@@ -214,7 +239,7 @@ impl Device {
     /// What the user does to received mail `ids` here, as the session does it.
     async fn flags(&self, ids: Vec<i64>, update: MessageFlags) {
         self.store.set_flags_many(&ids, &update).unwrap();
-        self.devices.record_flags(ids, update.is_read, update.deleted).await;
+        self.devices.record_flags(ids, update.is_read, update.deleted, (update.starred, update.archived)).await;
     }
 
     fn message_ids(&self) -> Vec<i64> {
@@ -228,6 +253,60 @@ const READ: MessageFlags = MessageFlags { is_read: Some(true), starred: None, ar
 const DELETE: MessageFlags = MessageFlags { is_read: None, starred: None, archived: None, deleted: Some(true) };
 
 // ---------- The events ----------
+
+/// A channel as a correspondent gives it.
+fn offer(seed: u8) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(WriteCap::from_seed(&[seed; 32]).offer().to_vec())
+}
+
+#[tokio::test]
+async fn a_conversation_begun_on_one_installation_is_known_on_the_other() {
+    let w = world(true).await;
+    let World { laptop, desktop, bob, .. } = &w;
+    let (me, peer) = (laptop.me.addr_key, bob.me.addr_key);
+    let known = |d: &Device| d.store.conversations().unwrap().into_iter().map(|c| c.peer_offer).collect::<Vec<_>>();
+    laptop.store.conversation_open(&me, &peer, 1).unwrap();
+    laptop.devices.round().await;
+    assert!(laptop.store.conversations_untold(10).unwrap().is_empty());
+    desktop.devices.round().await;
+    assert_eq!(known(desktop), [None]);
+    // The correspondent's channel came to the laptop: told too, and not told back.
+    laptop.store.conversation_offered(&me, &peer, &offer(9), 2).unwrap();
+    laptop.devices.round().await;
+    desktop.devices.round().await;
+    assert_eq!(known(desktop), [Some(offer(9))]);
+    assert!(desktop.store.conversations_untold(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn where_a_mail_was_left_is_told_apart_and_only_if_there_is_another_installation() {
+    let w = world(true).await;
+    let World { laptop, desktop, book, boxes, bob, .. } = &w;
+    let (me, peer) = (laptop.me.addr_key, bob.me.addr_key);
+    let left = |s: &LocalStore, id: u8| {
+        let boxed = s.sent_boxed(&me, &peer, &[id; 16], 100, 100).unwrap();
+        s.queue_device_events(&[DeviceEvent::Boxed(boxed).encode().unwrap()]).unwrap();
+    };
+    laptop.devices.round().await;
+    let held = boxes.held().len();
+    left(&laptop.store, 1);
+    laptop.devices.round().await;
+    assert_eq!(boxes.held().len(), held, "nobody to tell");
+    assert!(laptop.store.device_queue(10).unwrap().is_empty());
+    desktop.devices.round().await;
+    laptop.devices.round().await;
+    let id = laptop.send(book, BOB, "a un casillero").await;
+    let message_id = laptop.store.get_sent(id).unwrap().unwrap().summary.message_id;
+    let boxed = laptop.store.sent_boxed(&me, &peer, &message_id, 100, 100).unwrap();
+    laptop.store.queue_device_events(&[DeviceEvent::Boxed(boxed).encode().unwrap()]).unwrap();
+    // In a message of its own: an installation that does not know the kind still takes the mail.
+    let held = boxes.held().len();
+    laptop.devices.round().await;
+    assert_eq!(boxes.held().len(), held + 2);
+    desktop.devices.round().await;
+    let there = desktop.store.find_sent(&message_id).unwrap().unwrap();
+    assert_eq!(desktop.store.sent_recipients(there).unwrap()[0].delivery, crate::store::Delivery::Boxed);
+}
 
 #[test]
 fn every_event_goes_through_its_bytes_untouched() {
@@ -252,12 +331,34 @@ fn every_event_goes_through_its_bytes_untouched() {
             others: vec![("carol@nightmail.local".into(), None), ("dan@nightmail.local".into(), Some([9; 32]))],
         })),
         DeviceEvent::SentDeleted { message_id: [3; 16], addr_key: [1; 32] },
+        DeviceEvent::Conversation(Conversation { addr_key: [1; 32], peer_key: [2; 32], peer_offer: None }),
+        DeviceEvent::Conversation(Conversation { addr_key: [1; 32], peer_key: [2; 32], peer_offer: Some(offer(9)) }),
+        DeviceEvent::Name("Portátil de casa".into()),
+        DeviceEvent::Forgotten { id: [7; 16] },
+        DeviceEvent::Pair(PairMessage { id: [8; 16], at: 1_800_000_000, step: Step::Ready { upload: [6; 16] } }),
+        DeviceEvent::Given { addr_key: [1; 32], peer_key: [2; 32], ids: vec![[3; 16]; 200] },
+        DeviceEvent::Boxed(Boxed {
+            addr_key: [1; 32],
+            peer_key: [2; 32],
+            message_id: [3; 16],
+            boxed_at: 1_800_000_000,
+            expected: true,
+        }),
+        DeviceEvent::Have { kind: 3, addr_key: [1; 32], ids: vec![[5; 16]; 64] },
+        DeviceEvent::Flags { addr_key: [1; 32], server_id: "abc".into(), starred: Some(true), archived: None },
+        DeviceEvent::Flags { addr_key: [1; 32], server_id: "abc".into(), starred: None, archived: Some(false) },
     ];
     let content: Vec<u8> = events.iter().flat_map(|e| e.encode().unwrap().to_vec()).collect();
     assert!(DeviceEvent::decode_all(&content).unwrap() == events);
     assert!(DeviceEvent::decode_all(&content[..content.len() - 1]).is_none(), "cut short");
-    assert!(DeviceEvent::decode_all(&[0x09]).is_none(), "an event nobody knows");
+    assert!(DeviceEvent::decode_all(&[0xee]).is_none(), "an event nobody knows");
+    let named = |length| DeviceEvent::Name("x".repeat(length)).encode().unwrap();
+    assert!(DeviceEvent::decode_all(&named(MAX_NAME)).is_some());
+    assert!(DeviceEvent::decode_all(&named(MAX_NAME + 1)).is_none(), "a name longer than any app writes");
     assert!(DeviceEvent::decode_all(&[]).unwrap().is_empty());
+    let most = crate::mail::channels::receipts::IDS_PER_EVENT;
+    let longest = DeviceEvent::Given { addr_key: [1; 32], peer_key: [2; 32], ids: vec![[3; 16]; most] };
+    assert!(longest.encode().unwrap().len() <= content_room());
     let long = DeviceEvent::Read { addr_key: [1; 32], server_id: "x".repeat(256), is_read: true };
     assert!(long.encode().is_none(), "a field too long for the format");
 }
@@ -330,7 +431,7 @@ async fn a_mark_for_a_mail_not_downloaded_yet_waits_for_it() {
     w.laptop.flags(ids, READ).await;
     w.laptop.devices.round().await;
     // The desktop reads the channel before it downloads the mail.
-    assert_eq!(w.desktop.devices.round().await.applied, 1, "only the hello");
+    assert_eq!(w.desktop.devices.round().await.applied, 2, "only the hello and the name");
     assert_eq!(w.desktop.fetch(&w.book).await, 1);
     assert_eq!(w.desktop.inbox(), vec![("tarde".to_string(), false, false)]);
     w.desktop.devices.round().await;
@@ -407,6 +508,28 @@ async fn an_older_mark_from_another_installation_does_not_undo_a_newer_one() {
     assert_eq!(w.desktop.inbox(), vec![("vaivén".to_string(), false, false)]);
 }
 
+/// The new installation never saw how far the other's clock had gone: its marks still count as the later ones.
+#[tokio::test]
+async fn a_new_installation_marks_count_even_if_it_missed_everything_before() {
+    let w = world(true).await;
+    w.bob.send(&w.book, ALICE, "vuelta").await;
+    w.laptop.fetch(&w.book).await;
+    let unread = MessageFlags { is_read: Some(false), ..READ };
+    for flags in [READ, unread, READ] {
+        w.laptop.flags(w.laptop.message_ids(), flags).await;
+        w.laptop.devices.round().await;
+    }
+    // Eight days later those boxes are gone, and a second installation starts and marks the mail unread.
+    w.boxes.expire_all();
+    w.laptop.devices.skew(8 * DAY);
+    w.desktop.devices.skew(8 * DAY);
+    w.desktop.fetch(&w.book).await;
+    w.desktop.flags(w.desktop.message_ids(), unread).await;
+    w.desktop.devices.round().await;
+    w.laptop.devices.round().await;
+    assert_eq!(w.laptop.inbox(), vec![("vuelta".to_string(), false, false)]);
+}
+
 #[tokio::test]
 async fn with_the_setting_off_nothing_is_asked_of_the_server_nor_kept() {
     let w = world(false).await;
@@ -437,3 +560,140 @@ async fn another_profile_cannot_find_the_channel() {
     assert_eq!((round.read, round.applied), (0, 0));
     assert!(stranger.devices.peers().await.unwrap().1.is_empty());
 }
+
+/// Rounds of both, in turn, until neither has anything to tell the other.
+async fn talk(w: &World) {
+    for _ in 0..4 {
+        w.laptop.devices.round().await;
+        w.desktop.devices.round().await;
+    }
+}
+
+fn shown_code(device: &Device) -> String {
+    let Some((_, Phase::Compare(code))) = device.devices.pairing() else { panic!("{:?}", device.devices.pairing()) };
+    code
+}
+
+#[tokio::test]
+async fn a_new_device_is_paired_through_the_board_and_gets_the_secret_of_the_history() {
+    let w = world(true).await;
+    let (old, new) = (&w.laptop.devices, &w.desktop.devices);
+    // The new one first: the old one finds its question when it starts.
+    new.pair(PairRole::New).await.unwrap();
+    assert!(new.pairing_active() && new.pair_poll().is_some() && !old.pairing_active());
+    talk(&w).await;
+    assert!(old.pairing().is_none(), "nothing happens without the user");
+    old.pair(PairRole::Old).await.unwrap();
+    talk(&w).await;
+    assert_eq!(shown_code(&w.laptop), shown_code(&w.desktop));
+
+    assert!(new.pair_confirm() && new.pair_work().is_none(), "nothing to bring yet");
+    assert!(old.pair_confirm());
+    let Some(PairWork::Send { secret }) = old.pair_work() else { panic!() };
+    talk(&w).await;
+    assert!(new.pair_work().is_none());
+    old.pair_sent([6; 16]);
+    talk(&w).await;
+    let Some(PairWork::Fetch { secret: theirs, upload }) = new.pair_work() else { panic!() };
+    assert_eq!((theirs, upload), (secret, hex::encode([6; 16])));
+    assert_eq!(old.pairing().unwrap().1, Phase::Copying);
+    new.pair_finished(true);
+    talk(&w).await;
+    assert_eq!((old.pairing().unwrap().1, new.pairing().unwrap().1), (Phase::Done, Phase::Done));
+    assert!(!old.pairing_active() && !new.pairing_active() && old.pair_poll().is_none());
+}
+
+#[tokio::test]
+async fn a_pairing_given_up_on_one_screen_ends_on_the_other_and_can_begin_again() {
+    let w = world(true).await;
+    let (old, new) = (&w.laptop.devices, &w.desktop.devices);
+    old.pair(PairRole::Old).await.unwrap();
+    new.pair(PairRole::New).await.unwrap();
+    talk(&w).await;
+    let first = shown_code(&w.laptop);
+    new.pair_cancel();
+    assert!(new.pairing().is_none() && new.pairing_active(), "the other one has to be told");
+    talk(&w).await;
+    assert_eq!(old.pairing().unwrap().1, Phase::Cancelled);
+    assert!(!new.pairing_active());
+    // Again, the old one first: it does not answer the question of before.
+    old.pair(PairRole::Old).await.unwrap();
+    talk(&w).await;
+    assert_eq!(old.pairing().unwrap().1, Phase::Waiting);
+    // The new one starts, changes its mind before anyone answers, and starts once more.
+    new.pair(PairRole::New).await.unwrap();
+    new.round().await;
+    new.pair(PairRole::New).await.unwrap();
+    talk(&w).await;
+    assert_eq!(shown_code(&w.laptop), shown_code(&w.desktop));
+    assert_ne!(shown_code(&w.laptop), first);
+    // With the setting off there is nothing left of it.
+    old.set_enabled(false);
+    assert!(old.pairing().is_none() && !old.pairing_active());
+}
+
+#[tokio::test]
+async fn names_are_seen_on_the_other_and_one_forgotten_comes_back_only_if_it_is_used() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    let of = async |d: &Device| d.devices.peers().await.unwrap().1.into_iter().next();
+    assert_eq!(of(desktop).await.unwrap().1.name, default_name());
+    laptop.store.set_device_name("Portátil").unwrap();
+    laptop.devices.renamed();
+    talk(&w).await;
+    let (id, peer) = of(desktop).await.unwrap();
+    assert_eq!(peer.name, "Portátil");
+    let id: SenderId = hex::decode(id).unwrap().try_into().unwrap();
+    assert!(desktop.devices.forget(&id).await.unwrap());
+    assert!(!desktop.devices.forget(&id).await.unwrap(), "already");
+    // While the laptop is not used it stays away, whatever the desktop does.
+    desktop.devices.round().await;
+    desktop.devices.round().await;
+    assert!(of(desktop).await.is_none());
+    laptop.devices.round().await;
+    desktop.devices.round().await;
+    assert_eq!(of(desktop).await.unwrap().1.name, "Portátil");
+}
+
+#[tokio::test]
+async fn it_is_the_only_one_once_the_channel_says_so_and_never_while_anything_is_in_doubt() {
+    let w = world(true).await;
+    let restored = |device: &Device, days: i64| device.store.mark_restored(local_now() - days * DAY).unwrap();
+    assert_eq!(w.laptop.devices.alone().await, None, "not read yet");
+    w.laptop.devices.round().await;
+    assert_eq!(w.laptop.devices.alone().await, Some(true));
+    // Restored a while ago, or not so long: one switched off since before has not been heard.
+    restored(&w.laptop, 60);
+    assert_eq!(w.laptop.devices.alone().await, Some(true));
+    restored(&w.laptop, 40);
+    assert_eq!(w.laptop.devices.alone().await, Some(false));
+    restored(&w.laptop, 60);
+    // Another one speaks, and goes quiet.
+    w.desktop.devices.round().await;
+    w.laptop.devices.round().await;
+    assert_eq!(w.laptop.devices.alone().await, Some(false));
+    let (_, peers) = w.laptop.devices.peers().await.unwrap();
+    let id = hex::decode(peers.keys().next().unwrap()).unwrap().try_into().unwrap();
+    assert!(w.laptop.devices.forget(&id).await.unwrap());
+    assert_eq!(w.laptop.devices.alone().await, Some(true));
+    // Nothing written for days (the server does not take it), or the setting off.
+    w.laptop.devices.skew(3 * DAY);
+    assert_eq!(w.laptop.devices.alone().await, Some(false));
+    w.laptop.devices.set_enabled(false);
+    assert_eq!(w.laptop.devices.alone().await, Some(false));
+}
+
+#[tokio::test]
+async fn a_channel_that_cannot_be_read_never_says_it_is_the_only_one() {
+    let w = world(true).await;
+    w.boxes.down.store(true, Ordering::SeqCst);
+    w.laptop.devices.round().await;
+    assert_eq!(w.laptop.devices.alone().await, None);
+    w.boxes.down.store(false, Ordering::SeqCst);
+    w.desktop.devices.round().await;
+    w.laptop.devices.round().await;
+    assert_eq!(w.laptop.devices.alone().await, Some(false), "the first whole reading goes back all the days");
+}
+
+mod held;

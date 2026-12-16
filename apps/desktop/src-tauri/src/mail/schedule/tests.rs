@@ -1266,3 +1266,44 @@ async fn a_stop_cuts_the_download_of_the_bulletin_short() {
     tokio::join!(looping, ending);
     assert_eq!(Instant::now(), begun + Duration::from_secs(600));
 }
+
+/// A bulletin downloaded while a mailbox is being fetched was looked at before that fetch settled its news: what it
+/// says of that mailbox is old. Told after the fetch ended, it must not have the mailbox fetched again (the server
+/// would be asked twice for one piece of news); the next bulletin, read after the fetch, decides.
+#[test]
+fn a_bulletin_read_while_a_mailbox_was_fetched_does_not_have_it_fetched_again() {
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let mut schedule = Schedule::new(ScheduleConfig::DEFAULT, start).with_draw(lowest).with_spread(mean);
+    schedule.track(&[key(1)], start);
+    schedule.asking(true);
+    schedule.told(read(&[(key(1), Notice::Quiet)]), at(1));
+    assert_eq!(schedule.next(), None, "it follows the bulletin: nothing to fetch");
+    schedule.asking(false);
+    schedule.told(read(&[(key(1), NEWS)]), at(60));
+    let (first, due) = schedule.next().unwrap();
+    assert_eq!(first, key(1));
+    schedule.started(key(1), due);
+    // The next download starts, and looks at the news before the fetch has settled them...
+    schedule.asking(false);
+    schedule.fetched(key(1), due + Duration::from_secs(1));
+    // ...and its answer comes after the fetch ended.
+    schedule.told(read(&[(key(1), NEWS)]), due + Duration::from_secs(2));
+    assert_eq!(schedule.next(), None, "not fetched again for the same news");
+    // News a bulletin read after the fetch still has are news.
+    schedule.asking(false);
+    schedule.told(read(&[(key(1), NEWS)]), at(180));
+    assert_eq!(schedule.next().map(|(key, _)| key), Some(key(1)));
+    // And one read while the mailbox was busy (nothing was fetched) is not old.
+    let (_, due) = schedule.next().unwrap();
+    schedule.started(key(1), due);
+    schedule.fetched(key(1), due);
+    schedule.asking(false);
+    schedule.told(read(&[(key(1), NEWS)]), at(240));
+    let (_, due) = schedule.next().unwrap();
+    schedule.started(key(1), due);
+    schedule.asking(false);
+    schedule.busy(key(1), due);
+    schedule.told(read(&[(key(1), NEWS)]), at(300));
+    assert_eq!(schedule.next().map(|(key, _)| key), Some(key(1)), "its news are still to be fetched");
+}

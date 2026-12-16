@@ -2,7 +2,8 @@
 // mailbox. They apply instantly and are stored on this device (`localStorage`); there is no save button nor anything that can fail. At the end, the
 // password: changing it goes in a dialog (`PasswordChange`). Then seeing the recovery phrase (`SeedReveal`, with the
 // password) and deleting the open profile from this computer, also in dialogs (`DeleteProfile.tsx`). Those three, the
-// profile name card and the privacy card (the profile's mode, kept in its encrypted store, and «Subir todo ahora») are
+// profile name card, the privacy card (the profile's mode, kept in its encrypted store, and «Subir todo ahora») and
+// the devices and copies cards (`DevicesCard.tsx`) are
 // the only things on the page that talk to the core. Below everything, the NightMail version.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 // The app version is that of its Tauri package: a single place.
@@ -18,6 +19,7 @@ import { classes } from '../pieces.ts';
 import { prefs, useAppliedSize, useEffectiveLayout, usePrefs } from '../prefs.ts';
 import { ErrorAviso } from './common.tsx';
 import { DeleteProfileDialog } from './DeleteProfile.tsx';
+import { DevicesCards } from './DevicesCard.tsx';
 import { PasswordChange } from './PasswordChange.tsx';
 // The profile name card talks to the core too (`set_account_name`): it lives in its own file.
 import { ProfileNameCard } from './ProfileNameCard.tsx';
@@ -31,7 +33,7 @@ import {
   layoutChoices,
   offersTaskbarBadge,
   privacyChoices,
-  privateBoxesChoices,
+  switchChoices,
   sizeChoices,
   soundChoices,
   switchValue,
@@ -147,26 +149,35 @@ function PrivacyCard() {
   );
 }
 
-/** "Casilleros privados" card (experimental): whether the open profile's conversations with other
- *  NightMail addresses go through private boxes (`get_private_boxes`, `set_private_boxes`), kept in its encrypted
- *  store. Off unless turned on here. Applied on choosing it; if the core refuses, the previous choice comes back with
- *  a notice. */
-function PrivateBoxesCard() {
+/** The words of a card with a setting that is on or off. */
+type SwitchWords = {
+  legend: string;
+  text: string;
+  off: { title: string; text: string };
+  on: { title: string; text: string };
+  note: string;
+  failed: string;
+  loadFailed: string;
+};
+
+/** A card for an experimental setting of the open profile that is on or off, kept in its encrypted store. Off unless
+ *  turned on here. Applied on choosing it; if the core refuses, the previous choice comes back with a notice. */
+function SwitchCard(props: { name: string; words: SwitchWords; read: () => Promise<boolean>; write: (on: boolean) => Promise<void> }) {
+  const { name, words: s, read, write } = props;
   const [on, setOn] = useState<boolean | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    api.getPrivateBoxes().then(
+    read().then(
       (current) => !cancelled && setOn(current),
       () => !cancelled && setLoadFailed(true),
     );
     return () => {
       cancelled = true;
     };
-  }, []);
-  const s = t().settings.privateBoxes;
+  }, [read]);
   if (on === null) {
     return (
       <section className="nm-tarjeta">
@@ -182,8 +193,7 @@ function PrivateBoxesCard() {
     setOn(next === 'on');
     setFailed(false);
     setBusy(true);
-    api
-      .setPrivateBoxes(next === 'on')
+    write(next === 'on')
       .catch(() => {
         setOn(before);
         setFailed(true);
@@ -191,9 +201,29 @@ function PrivateBoxesCard() {
       .finally(() => setBusy(false));
   }
   return (
-    <Group legend={s.legend} intro={s.text} name="casilleros" choices={privateBoxesChoices()} value={switchValue(on)} onChange={choose} note={s.note} disabled={busy}>
+    <Group legend={s.legend} intro={s.text} name={name} choices={switchChoices(s)} value={switchValue(on)} onChange={choose} note={s.note} disabled={busy}>
       <ErrorAviso message={failed ? s.failed : null} />
     </Group>
+  );
+}
+
+/** "Casilleros privados" card (experimental): whether the open profile's conversations with other
+ *  NightMail addresses go through private boxes (`get_private_boxes`, `set_private_boxes`). */
+function PrivateBoxesCard() {
+  return <SwitchCard name="casilleros" words={t().settings.privateBoxes} read={api.getPrivateBoxes} write={api.setPrivateBoxes} />;
+}
+
+/** "Marcas solo entre tus equipos" (experimental): read marks stop going to the server
+ *  (`get_local_marks`, `set_local_marks`). */
+function LocalMarksCard() {
+  return <SwitchCard name="marcas-locales" words={t().settings.localMarks} read={api.getLocalMarks} write={api.setLocalMarks} />;
+}
+
+/** "Borrar del servidor lo que ya tienen tus equipos" (experimental; `get_delete_when_held`,
+ *  `set_delete_when_held`). */
+function DeleteWhenHeldCard() {
+  return (
+    <SwitchCard name="borrar-al-tenerlo" words={t().settings.deleteWhenHeld} read={api.getDeleteWhenHeld} write={api.setDeleteWhenHeld} />
   );
 }
 
@@ -419,6 +449,9 @@ export function Settings() {
       <ProfileNameCard />
       <PrivacyCard />
       <PrivateBoxesCard />
+      <LocalMarksCard />
+      <DeleteWhenHeldCard />
+      <DevicesCards />
       <PasswordCard />
       <SeedCard />
       <DeleteProfileCard />

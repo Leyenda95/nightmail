@@ -37,7 +37,7 @@
 //!
 //! A server without the sink (an older one, or `NIGHTMAIL_ROUNDS=off`) answers the fake writes 404: they stop for the
 //! session, while the pace and the shape of the reads go on. With the setting off nothing of this runs and every box
-//! request goes at once, as before. Tombstones go at once in any case (rare: a mail sent again after 48 hours).
+//! request goes at once, as before. Tombstones would go at once in any case (nothing sends any now).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

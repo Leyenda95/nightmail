@@ -11,7 +11,7 @@ import type { SentDetail } from '../bindings/SentDetail.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
-import { canRetry, recipientsText, sentActionText, sentFailureText, sentSubject, statusIcon, statusText } from '../compose.ts';
+import { canRetry, isOut, recipientsText, sentActionText, sentFailureText, sentSubject, statusIcon, statusNote, statusText } from '../compose.ts';
 import { describeError } from '../errors.ts';
 import { formatReceived, formatShortDate } from '../format.ts';
 import { t } from '../i18n/index.ts';
@@ -168,8 +168,9 @@ function List({ list, openId, hidden, resizable, onOpen, onRefresh }: ListProps)
   );
 }
 
-/** Loads message `id`; a read already superseded counts for nothing. */
-function useSent(id: number) {
+/** Loads message `id`, again when `reloadKey` changes (its delivery may have moved on); a read already superseded
+ *  counts for nothing. */
+function useSent(id: number, reloadKey: number) {
   const [detail, setDetail] = useState<SentDetail | null>(null);
   const [failure, setFailure] = useState<{ error: unknown } | null>(null);
   useEffect(() => {
@@ -187,7 +188,7 @@ function useSent(id: number) {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, reloadKey]);
   return { detail, setDetail, loadError: failure === null ? null : describeError(failure.error) };
 }
 
@@ -207,6 +208,7 @@ function useNowUntil(until: number | null): number {
 
 interface ReaderProps {
   id: number;
+  reloadKey: number;
   /** With two panels it closes with "<- Enviados" (back to the list) instead of the cross. */
   backToList: boolean;
   onClose: () => void;
@@ -215,17 +217,26 @@ interface ReaderProps {
   onDeleted: () => void;
 }
 
-/** What did not go out: why, what can be done and "Reintentar". After a retry that went out, "Mensaje enviado.". */
+/** What did not go out: why, what can be done and "Reintentar". After a retry that went out, "Mensaje enviado.". Once
+ *  out, what its state means, if there is more to it than «Enviado». */
 function Delivery({ view, retried, busy, onRetry }: { view: SentView; retried: boolean; busy: boolean; onRetry: () => void }) {
   const words = t().screensMail.sent;
   const now = useNowUntil(view.retryAt);
   const [hideRetried, setHideRetried] = useState(false);
-  if (view.status === 'sent') {
-    return retried && !hideRetried ? (
-      <Aviso tone="exito" autoHide={() => setHideRetried(true)}>
-        <p>{words.retried}</p>
+  if (isOut(view.status)) {
+    if (retried && !hideRetried) {
+      return (
+        <Aviso tone="exito" autoHide={() => setHideRetried(true)}>
+          <p>{words.retried}</p>
+        </Aviso>
+      );
+    }
+    const note = statusNote(view.status);
+    return note === null ? null : (
+      <Aviso tone={view.status === 'undelivered' ? 'atencion' : 'info'}>
+        <p>{note}</p>
       </Aviso>
-    ) : null;
+    );
   }
   const action = sentActionText(view, new Date(now * 1000));
   const ready = canRetry(view, now);
@@ -249,9 +260,9 @@ function Delivery({ view, retried, busy, onRetry }: { view: SentView; retried: b
   );
 }
 
-function SentReader({ id, backToList, onClose, onChanged, onDeleted }: ReaderProps) {
+function SentReader({ id, reloadKey, backToList, onClose, onChanged, onDeleted }: ReaderProps) {
   const words = t().screensMail.sent;
-  const { detail, setDetail, loadError } = useSent(id);
+  const { detail, setDetail, loadError } = useSent(id, reloadKey);
   const { busy, error, run } = useAction();
   const working = useRef(false);
   const [retried, setRetried] = useState(false);
@@ -277,7 +288,7 @@ function SentReader({ id, backToList, onClose, onChanged, onDeleted }: ReaderPro
     const view = await act(() => api.retrySent(id));
     if (!view) return;
     setDetail((d) => (d ? { ...d, summary: view } : d));
-    setRetried(view.status === 'sent');
+    setRetried(isOut(view.status));
     onChanged();
   }
 
@@ -434,7 +445,7 @@ export function SentFolder({ layout, hidden, reloadKey, openId, onOpen }: Props)
       <List list={list} openId={openId} hidden={!show.list} resizable={layout === 'tres'} onOpen={onOpen} onRefresh={reload} />
       {show.reader === 'hueco' && <div className="nm-lector">{some && <p className="nm-lector__hueco">{t().screensMail.screens.pickMessage}</p>}</div>}
       {show.reader === 'mensaje' && openId !== null && (
-        <SentReader key={openId} id={openId} backToList={layout === 'dos'} onClose={close} onChanged={reload} onDeleted={deleted} />
+        <SentReader key={openId} id={openId} reloadKey={reloadKey} backToList={layout === 'dos'} onClose={close} onChanged={reload} onDeleted={deleted} />
       )}
     </div>
   );

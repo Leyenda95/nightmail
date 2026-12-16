@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-copies"
+description = "Enables the get_copies command without any pre-configured scope."
+commands.allow = ["get_copies"]
+
+[[permission]]
+identifier = "deny-get-copies"
+description = "Denies the get_copies command without any pre-configured scope."
+commands.deny = ["get_copies"]

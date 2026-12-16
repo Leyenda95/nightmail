@@ -33,7 +33,14 @@ impl LocalStore {
     /// Up to `limit` read marks of `addr_key` waiting for the server and set at `queued_by` (Unix seconds) or before,
     /// those of the messages and those of the sent copies (always read) together, in server-id order: the ids are
     /// random, so the order of a batch says nothing about which marks are of copies.
+    ///
+    /// None while the marks stay between the profile's installations ([`LocalStore::marks_local`]): whatever was
+    /// queued meanwhile is forgotten, so it does not go if the setting is turned off later.
     pub fn pending_read_marks(&self, addr_key: &Bytes32, queued_by: i64, limit: u32) -> Result<Vec<ReadMark>> {
+        if self.marks_local()? {
+            self.forget_read_marks()?;
+            return Ok(Vec::new());
+        }
         let sql = "SELECT server_id, is_read FROM (
                      SELECT m.server_id, r.is_read FROM read_marks r JOIN messages m ON m.id = r.message_id
                       WHERE m.addr_key = ?1 AND r.queued_at <= ?2
@@ -46,6 +53,9 @@ impl LocalStore {
 
     /// Whether `addr_key` has read marks waiting for the server, set at `queued_by` or before.
     pub fn has_read_marks(&self, addr_key: &Bytes32, queued_by: i64) -> Result<bool> {
+        if self.marks_local()? {
+            return Ok(false);
+        }
         let sql = "SELECT EXISTS(SELECT 1 FROM read_marks r JOIN messages m ON m.id = r.message_id
                    WHERE m.addr_key = ?1 AND r.queued_at <= ?2)
                    OR EXISTS(SELECT 1 FROM copy_read_marks WHERE addr_key = ?1 AND queued_at <= ?2)";

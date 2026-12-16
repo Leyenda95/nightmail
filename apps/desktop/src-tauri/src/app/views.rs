@@ -82,6 +82,7 @@ pub enum AppError {
     Link(crate::link::LinkError),
     Send(crate::mail::send::SendError),
     Recipient(RecipientError),
+    Copy(super::packs::CopyError),
 }
 
 /// Sending stopped at one recipient (`send_mail`): which (`position`, 0 is the first written) and why. Nothing was

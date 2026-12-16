@@ -84,12 +84,12 @@ test('store: written once, read back, gone by tombstone or collect, pruned after
   assert.equal(store.tombstone(b.id), 'gone');
   assert.equal(store.tombstone(c.id), 'absent');
 
-  // Kept 7 days from its stored hour (rounded down), then deleted, tombstones too.
-  assert.equal(store.prune(T0 + 7 * DAY + 3599), 0);
-  assert.equal(store.prune(T0 + 7 * DAY + 3600), 1);
+  // Kept 67 days from its stored hour (rounded down), then deleted, tombstones too.
+  assert.equal(store.prune(T0 + 67 * DAY + 3599), 0);
+  assert.equal(store.prune(T0 + 67 * DAY + 3600), 1);
   assert.deepEqual(store.read(a.id), { kind: 'absent' });
   assert.deepEqual(store.read(b.id), { kind: 'gone' });
-  assert.equal(store.prune(T0 + 11 * DAY), 1);
+  assert.equal(store.prune(T0 + 71 * DAY), 1);
   assert.equal(store.count(), 0);
   db.close();
 });
@@ -246,11 +246,11 @@ test('a write is refused unless it is a whole record signed by its id', async ()
   assert.equal(api.boxes!.count(), 0);
 });
 
-test('boxes expire 7 days after they were stored', async () => {
+test('boxes expire 67 days after they were stored', async () => {
   const api = await apiWith();
   const box = newBox();
   await request(api, 'POST', pathOf(box), recordOf(box));
-  api.clock.ms += 6 * DAY * 1000;
+  api.clock.ms += 66 * DAY * 1000;
   assert.equal((await request(api, 'GET', pathOf(box))).status, 200);
   api.clock.ms += (DAY + 3600) * 1000;
   assert.equal((await request(api, 'GET', pathOf(box))).status, 404);
@@ -392,4 +392,16 @@ test('the vectors the app writes (packages/test-vectors/crypto/box.json) pass th
   }
   assert.equal(new Set(vectors.boxes.map((box) => box.id)).size, vectors.boxes.length);
   db.close();
+});
+
+test('store: the cap counts what is there, also after a prune by turns, a refused admission and a new start', () => {
+  const db = openDatabase(MEMORY);
+  const store = new BoxStore(db, { maxBoxes: 3 });
+  const put = (s: BoxStore, at: number, also?: () => void) => s.write(randomBytes(32), randomBytes(BOX_RECORD_BYTES), at, also);
+  assert.throws(() => put(store, T0, () => { throw new Error('refused'); }));
+  assert.deepEqual([put(store, T0), put(store, T0), put(store, T0 + DAY), put(store, T0 + DAY)], ['stored', 'stored', 'stored', 'full']);
+  assert.equal(put(new BoxStore(db, { maxBoxes: 3 }), T0 + DAY), 'full');
+  const over = T0 + 67 * DAY + 3600;
+  assert.deepEqual([store.prune(over, 1), store.prune(over, 1), store.prune(over, 1)], [1, 1, 0]);
+  assert.deepEqual([put(store, over), put(store, over), put(store, over)], ['stored', 'stored', 'full']);
 });

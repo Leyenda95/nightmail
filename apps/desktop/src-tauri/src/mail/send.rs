@@ -46,7 +46,7 @@ use serde::Serialize;
 use ts_rs::TS;
 use zeroize::Zeroizing;
 
-use super::channels::Channels;
+use super::channels::{Channels, Placing};
 use super::client::{MailboxClient, local_now};
 use super::directory::{DirectoryError, Recipient};
 use super::privacy::Privacy;
@@ -55,12 +55,12 @@ use super::sync::SyncTarget;
 use super::e2e::{
     self, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
 };
-use crate::boxes::{self, SealedBox, WriteCap};
+use crate::boxes::{self, SealedBox};
 use crate::crypto::random_bytes;
 use crate::crypto::{is_usable_mailbox_public_key, seal_envelope, seal_envelope_stamped};
 use crate::stamp::{STAMP_NEEDED_WAIT, STAMP_WAIT, Stamp, StampReserve};
 use crate::store::{
-    Address, BoxReceipt, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
+    Address, Delivery, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
     SentRecipient, SentState, StoreError,
 };
 use crate::transport::{HttpResponse, TransportError};
@@ -176,6 +176,13 @@ pub trait SendContext: Sync {
     /// `Orchestrator::resolve_new_recipient`. If the registry cannot be read at all (Midnight not started),
     /// `RegistryUnavailable`.
     fn resolve_recipient(&self, text: &str) -> impl Future<Output = Lookup> + Send;
+}
+
+/// What a recipient's delivery came to: the answer that decides its state, and when the server took it whole for its
+/// private boxes (the server's time), if that is the way it went.
+struct Handed {
+    answer: std::result::Result<HttpResponse, TransportError>,
+    boxed_at: Option<i64>,
 }
 
 /// The stored state a delivery answer leads to, and the `Retry-After` (seconds) of a refusal that gives one.
@@ -617,7 +624,10 @@ impl Outbox {
             return Ok(());
         }
         let (_, auth_seed) = self.sender(ctx, &sent.summary.addr_key).await?;
-        let pending = |r: &&SentRecipient| r.state != SentState::Sent && r.due_at.is_none() && !self.waits(id, r.position);
+        let pending = |r: &&SentRecipient| {
+            let has_it = r.state == SentState::Sent || r.delivery == Delivery::Received;
+            !has_it && r.due_at.is_none() && !self.waits(id, r.position)
+        };
         for r in list.iter().filter(pending) {
             self.deliver_one(ctx, &sent, &list, r.position, &auth_seed).await?;
         }
@@ -780,7 +790,7 @@ impl Outbox {
     /// Once the first recipient has it, the message's copy is queued in the same store transaction.
     ///
     /// With the experimental private boxes on (`super::channels`), the mail goes inside a wrapper that carries our
-    /// channel offer for that recipient, and to our channel's boxes instead of its mailbox once it may.
+    /// channel offer for that recipient, and to the boxes of the channel it gave us, once it has, instead of its mailbox.
     async fn deliver(
         &self,
         id: i64,
@@ -790,13 +800,17 @@ impl Outbox {
         (from, auth_seed): (&[u8; 32], &[u8; 32]),
     ) -> Result<()> {
         let recipient = &to.addr_key;
-        let answer = match self.channels.as_ref().filter(|channels| channels.enabled()) {
-            Some(channels) => self.deliver_wrapped(channels, to, &signed, (from, auth_seed), Some((id, position))).await,
-            None => self.deliver_stamped(recipient, &to.enc_pk, &signed).await,
+        let channels = self.channels.as_ref().filter(|channels| channels.enabled());
+        let handed = match channels {
+            Some(channels) => self.deliver_wrapped(channels, to, &signed, (from, auth_seed)).await,
+            None => {
+                let answer = self.deliver_stamped(recipient, &to.enc_pk, &signed).await;
+                answer.map(|answer| Handed { answer, boxed_at: None })
+            }
         };
-        let (state, retry_after) = match answer {
-            Ok(answer) => outcome(answer),
-            Err(Unsealable) => (SentState::Failed(SendFailure::RecipientKey), None),
+        let ((state, retry_after), boxed_at) = match handed {
+            Ok(Handed { answer, boxed_at }) => (outcome(answer), boxed_at),
+            Err(Unsealable) => ((SentState::Failed(SendFailure::RecipientKey), None), None),
         };
         drop(signed);
         if state == SentState::Sent {
@@ -805,9 +819,15 @@ impl Outbox {
             let now = local_now();
             // Its copy joins its mailbox's batch, at the batch's moment. If it is the first, that moment is the
             // mailbox's next slot, which does not depend on when this delivery went.
-            let from = self.store.with(move |s| Ok(s.get_sent(id)?.map(|sent| sent.summary.addr_key))).await?;
-            let due_if_first = match from {
-                Some(from) => self.copy_slot(&from, now),
+            let sent = self.store.with(move |s| Ok(s.get_sent(id)?.map(|sent| sent.summary))).await?;
+            // First, so that the mail is never told to the other installations before where it was left.
+            if let (Some(channels), Some(boxed_at), Some(sent)) = (channels, boxed_at, &sent) {
+                // Without a date in the answer, never earlier than the mail's own.
+                let boxed_at = boxed_at.max(sent.sent_at);
+                channels.mail_boxed(sent.addr_key, *recipient, sent.message_id, boxed_at).await;
+            }
+            let due_if_first = match sent {
+                Some(sent) => self.copy_slot(&sent.addr_key, now),
                 None => self.privacy.sent_copies().due_at(now),
             };
             let key = *recipient;
@@ -836,7 +856,7 @@ enum Target<'a> {
     Box(&'a [u8; 32]),
 }
 
-/// The server's answer to a box written before (by an earlier try of ours whose answer was lost).
+/// The server's answer to a box written before.
 const BOX_EXISTS: &str = "box_exists";
 
 impl Outbox {
@@ -853,59 +873,91 @@ impl Outbox {
     }
 
     /// With the private boxes on: the signed mail goes inside a wrapper with our note for that recipient
-    /// (`channels::Channels::prepare`), to the boxes of our channel if it may (`written`: the message and recipient
-    /// position it is, for the receipt) and otherwise to the recipient's mailbox, sealed like any mail.
+    /// (`channels::Channels::prepare`), to the boxes of the channel it gave us if there is one and otherwise to its
+    /// mailbox, sealed like any mail.
     async fn deliver_wrapped(
         &self,
         channels: &Channels,
         to: &Recipient,
         signed: &[u8],
         (from, auth_seed): (&[u8; 32], &[u8; 32]),
-        written: Option<(i64, u8)>,
-    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
+    ) -> std::result::Result<Handed, Unsealable> {
+        let public = |answer| Handed { answer, boxed_at: None };
         let prepared = match channels.prepare(*from, auth_seed, to.addr_key, signed).await {
             Ok(Some(prepared)) => prepared,
             // To itself, or the store did not answer: as without the setting.
-            Ok(None) | Err(_) => return self.deliver_stamped(&to.addr_key, &to.enc_pk, signed).await,
+            Ok(None) | Err(_) => return self.deliver_stamped(&to.addr_key, &to.enc_pk, signed).await.map(public),
         };
-        if let (Some(written), true) = (written, prepared.channel.is_some())
-            && let Some(answer) = self.write_boxes(channels, (from, &to.addr_key), written, &prepared.wrapped).await
+        if prepared.private
+            && let Some(answer) = self.write_boxes(channels, (from, &to.addr_key), auth_seed, &prepared.wrapped).await
         {
-            return Ok(answer);
+            let taken = answer.as_ref().ok().filter(|answer| answer.status == 200);
+            let boxed_at = taken.map(|answer| answer.date.and_then(|at| i64::try_from(at).ok()).unwrap_or_else(local_now));
+            return Ok(Handed { answer, boxed_at });
         }
-        self.deliver_stamped(&to.addr_key, &to.enc_pk, &prepared.wrapped).await
+        self.deliver_stamped(&to.addr_key, &to.enc_pk, &prepared.wrapped).await.map(public)
     }
 
-    /// Writes `wrapped` to the boxes of the channel `from` writes to `peer`, one box after the other, each through
-    /// the server's way in like an envelope (a send stamp, bound to the box, or the proof of work). The channel moves
-    /// on with each box the server takes; the last one leaves a receipt. `None`: the channel cannot take it now (no
-    /// longer acked, or a server without boxes), and nothing was written: the mail goes to the mailbox. Otherwise the
-    /// answer that decides the recipient's state: the last box's `200`, or the first refusal (a retry starts the mail
-    /// again in the boxes that follow; the reader drops what was begun).
+    /// The receipts that go on their own now (`super::channels::receipts`): the ones no mail has taken in days, each in
+    /// a box of its conversation's channel. One that cannot go is left for later.
+    pub async fn deliver_receipts(&self, ctx: &impl SendContext) {
+        let Some(channels) = &self.channels else { return };
+        for (me, peer) in channels.receipts_alone().await.unwrap_or_default() {
+            let Ok((_, auth_seed)) = self.sender(ctx, &me).await else { continue };
+            let answer = self.write_boxes(channels, (&me, &peer), &auth_seed, &[]).await;
+            if !matches!(answer, Some(Ok(HttpResponse { status: 200, .. }))) {
+                log::info!("mail: a receipt could not go now; tried again later");
+                channels.receipt_later(me, peer).await;
+            }
+        }
+    }
+
+    /// Writes `wrapped` to the boxes of the channel `peer` gave `from`, one box after the other, each through the
+    /// server's way in like an envelope (a send stamp, bound to the box, or the proof of work). Our place moves on with
+    /// each box the server takes. A box already taken is another installation's of ours (or our own, from a try whose
+    /// answer was lost): the mail starts again at the next free one, so its boxes are always together; the reader
+    /// drops what was begun and keeps one mail per `messageId`. `None`: the server has no boxes, or there is no
+    /// channel, and nothing was written: the mail goes to the mailbox. Otherwise the answer that decides the
+    /// recipient's state: the last box's `200`, or the first refusal (a retry starts the mail again). The week's boxes
+    /// are the server's week's (`Channels::place`): while the server's time is not known nothing is written, and the
+    /// answer is that of a network that failed.
+    ///
+    /// The receipt we owe `peer` goes in what the mail leaves free of its last box; `wrapped` empty, it goes alone (and
+    /// nothing goes if none is owed).
     async fn write_boxes(
         &self,
         channels: &Channels,
         (from, peer): (&[u8; 32], &[u8; 32]),
-        (sent_id, position): (i64, u8),
+        auth_seed: &[u8; 32],
         wrapped: &[u8],
     ) -> Option<std::result::Result<HttpResponse, TransportError>> {
         let _writing = channels.write_guard().await;
         let (from, peer) = (*from, *peer);
-        // Read again under the guard: another mail may have moved the channel, or a note un-acked it.
-        let out = self.store.with(move |s| s.channel_out(&from, &peer)).await.ok()??;
-        let mut cap = out.acked.then(|| WriteCap::from_bytes(&out.write_cap).ok())??;
-        let pieces = boxes::split(wrapped);
-        let mut last = None;
-        for (i, piece) in pieces.iter().enumerate() {
-            // The box's id and the signature that deletes it early are the same whatever goes in the box.
-            let SealedBox { id, tombstone, .. } = cap.seal(&[0; 32], piece).ok()?;
+        // Read under the guard: another mail may have moved it.
+        let mut place = match channels.place(from, peer).await.ok()? {
+            Placing::At(place) => place,
+            Placing::Unknown => return None,
+            // No week to write in: neither a box nor the mailbox, which would tell the server of the conversation.
+            // The mail is tried again like one the network lost, a receipt at another moment.
+            Placing::Later => return Some(Err(TransportError::Interrupted)),
+        };
+        let receipt = channels.receipt_for(from, auth_seed, peer, boxes::tail_room(wrapped.len())).await;
+        if wrapped.is_empty() && receipt.ids.is_empty() {
+            return None;
+        }
+        let pieces = boxes::split_with(wrapped, &receipt.block);
+        let (mut next, mut conflicts, mut wrote) = (0, 0, false);
+        loop {
+            let piece = pieces.get(next)?;
+            // The box's id is the same whatever goes in the box.
+            let SealedBox { id, .. } = place.cap.seal(&[0; 32], piece).ok()?;
             let seal = |stamp: Option<&Stamp>| {
                 // What the stamp was proved for: its key. Without one, bytes that say nothing.
                 let bind = match stamp {
                     Some(stamp) => boxes::stamp_for(stamp.ephemeral(), &id).0,
                     None => random_bytes(),
                 };
-                cap.seal(&bind, piece).map(|sealed| bytes::Bytes::from(sealed.record)).map_err(|_| Unsealable)
+                place.cap.seal(&bind, piece).map(|sealed| bytes::Bytes::from(sealed.record)).map_err(|_| Unsealable)
             };
             let answer = match self.deliver_with(Target::Box(&id), seal).await {
                 Ok(Ok(answer)) => answer,
@@ -915,71 +967,37 @@ impl Outbox {
             let exists = answer.status == 409
                 && serde_json::from_slice::<serde_json::Value>(&answer.body).is_ok_and(|v| v["error"] == BOX_EXISTS);
             match answer.status {
-                200 => {}
-                _ if exists => {}
+                200 => {
+                    wrote = true;
+                    next += 1;
+                    place.cap.advance();
+                }
+                _ if exists => {
+                    conflicts += 1;
+                    if conflicts > channels.config().max_conflicts {
+                        return Some(Err(TransportError::Interrupted));
+                    }
+                    next = 0;
+                    // One taken is most likely another device writing now; two, a device that has not been here.
+                    if conflicts == 1 {
+                        place.cap.advance();
+                    } else if channels.next_free(&mut place).await.is_err() {
+                        return Some(Err(TransportError::Interrupted));
+                    }
+                }
                 // A server without private boxes: nothing of this mail is there.
-                404 | 405 if i == 0 => return None,
+                404 | 405 if !wrote => return None,
                 _ => return Some(Ok(answer)),
             }
-            cap.advance();
-            let receipt = (i + 1 == pieces.len()).then(|| BoxReceipt {
-                box_id: id,
-                addr_key: from,
-                peer_key: peer,
-                sent_id,
-                position,
-                written_at: local_now(),
-                tombstone,
-            });
-            let moved = cap.to_bytes();
-            let stored = self.store.with(move |s| s.channel_out_wrote(&from, &peer, moved.as_ref(), receipt.as_ref()));
-            if stored.await.is_err() {
-                // The box is on the server but the channel did not move here: the next mail finds it written.
+            if channels.keep_place(from, peer, &place).await.is_err() {
+                // Not kept: the next mail finds these boxes taken, and goes on after them.
                 log::warn!("mail: a conversation's position could not be kept");
-                return Some(Err(TransportError::Interrupted));
             }
-            last = Some(HttpResponse { status: 200, date: answer.date, retry_after: None, body: Vec::new() });
+            if next == pieces.len() {
+                channels.receipt_given(from, peer, receipt.ids).await;
+                return Some(Ok(HttpResponse { status: 200, date: answer.date, retry_after: None, body: Vec::new() }));
+            }
         }
-        last.map(Ok)
-    }
-
-    /// A mail written to a channel was not collected in time (`channels::Channels::poll`): the same mail, signed
-    /// again, goes to the recipient's public mailbox, with the offer of a new channel; then the box is deleted with
-    /// its tombstone and the receipt closed. The stored message and its states are not touched (it was sent). `false`:
-    /// not now (the recipient cannot be looked up, the server did not take it); the receipt stays and it is tried
-    /// again.
-    pub async fn deliver_publicly(&self, ctx: &impl SendContext, receipt: BoxReceipt) -> Result<bool> {
-        let Some(channels) = self.channels.as_ref() else { return Ok(false) };
-        let done = move |s: &LocalStore| s.box_receipt_done(&receipt.box_id);
-        let message_id = match self.message_id(receipt.sent_id).await {
-            Ok(message_id) => message_id,
-            // Deleted here since: nothing to deliver.
-            Err(OutboxError::NotFound) => return Ok(self.store.with(done).await.map(|()| true)?),
-            Err(error) => return Err(error),
-        };
-        let _delivering = self.in_flight.lock(message_id).await;
-        let (sent, list) = self.with_recipients(receipt.sent_id).await?;
-        let Some(stored) = list.iter().find(|r| r.position == receipt.position) else {
-            return Ok(self.store.with(done).await.map(|()| true)?);
-        };
-        let (_, auth_seed) = self.sender(ctx, &sent.summary.addr_key).await?;
-        let Ok(recipient) = ctx.resolve_recipient(&stored.address).await else { return Ok(false) };
-        if recipient.addr_key != receipt.peer_key {
-            return Ok(self.store.with(done).await.map(|()| true)?);
-        }
-        let Ok(signed) = sign_again(&sent, &list, &auth_seed, &recipient) else { return Ok(false) };
-        // The channel it was written to is forgotten first: the wrapper then offers a new one.
-        channels.give_up(receipt).await?;
-        let from = (&sent.summary.addr_key, &*auth_seed);
-        let answer = self.deliver_wrapped(channels, &recipient, &signed, from, None).await;
-        if !matches!(answer, Ok(Ok(HttpResponse { status: 200, .. }))) {
-            return Ok(false);
-        }
-        log::info!("mail: a mail not collected from its conversation's boxes went to the mailbox instead");
-        // Best effort: the box would expire by itself, and a mail that arrives twice shows once.
-        let _ = channels.client().box_tombstone(&receipt.box_id, &receipt.tombstone).await;
-        self.store.with(done).await?;
-        Ok(true)
     }
 }
 

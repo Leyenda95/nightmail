@@ -28,11 +28,13 @@ mod mail;
 #[cfg(windows)]
 mod minimized;
 mod native_confirm;
+mod native_file;
 mod nav_guard;
 mod network;
 // `faucet` and a few read paths are not wired to the UI yet.
 #[allow(dead_code)]
 mod orchestrator;
+mod pack;
 mod pow;
 mod prover_guard;
 mod protocol;
@@ -494,6 +496,27 @@ pub fn run() {
             commands::set_privacy_mode,
             commands::get_private_boxes,
             commands::set_private_boxes,
+            commands::get_local_marks,
+            commands::set_local_marks,
+            commands::get_delete_when_held,
+            commands::set_delete_when_held,
+            commands::get_copies,
+            commands::dismiss_copy_reminder,
+            commands::copy_size,
+            commands::export_copy,
+            commands::import_copy,
+            commands::get_server_copy,
+            commands::upload_copy,
+            commands::forget_copy_upload,
+            commands::download_copy,
+            commands::delete_server_copy,
+            commands::cancel_copy,
+            commands::get_devices,
+            commands::set_device_name,
+            commands::forget_device,
+            commands::start_pairing,
+            commands::confirm_pairing,
+            commands::cancel_pairing,
             commands::upload_all,
             commands::upload_status,
             commands::profile_restored,

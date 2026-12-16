@@ -174,6 +174,8 @@ export type MailServerConfig = {
   rounds: boolean;
   /** Length of a round in seconds (NIGHTMAIL_ROUND_S, 10 to 3600; default 300). Only used with `rounds`. */
   roundS: number;
+  /** Drawers for mail nobody downloaded in a week, and 60 days at most for all mail (NIGHTMAIL_DRAWER=on; mailbox/drawer.ts). Off by default. */
+  drawer: boolean;
   /** STARTTLS for SMTP (NIGHTMAIL_SMTP_TLS_CERT_FILE, NIGHTMAIL_SMTP_TLS_KEY_FILE); absent: not offered. */
   smtpTls?: SmtpTls;
 };
@@ -325,6 +327,7 @@ export function loadMailServerConfig(
     boxes: parseChoice('NIGHTMAIL_BOXES', env['NIGHTMAIL_BOXES'], ['off', 'on'] as const, 'off') === 'on',
     rounds: parseChoice('NIGHTMAIL_ROUNDS', env['NIGHTMAIL_ROUNDS'], ['off', 'on'] as const, 'off') === 'on',
     roundS: parseInteger('NIGHTMAIL_ROUND_S', env['NIGHTMAIL_ROUND_S'], DEFAULT_ROUND_S, MIN_ROUND_S, MAX_ROUND_S),
+    drawer: parseChoice('NIGHTMAIL_DRAWER', env['NIGHTMAIL_DRAWER'], ['off', 'on'] as const, 'off') === 'on',
     ...given(loadSmtpTls(env)),
   };
 }

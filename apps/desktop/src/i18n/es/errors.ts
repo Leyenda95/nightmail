@@ -42,6 +42,10 @@ export default {
   retrySoon: RETRY_SOON,
   otherName: OTHER_NAME,
 
+  copyTooLarge: {
+    what: 'La copia supera el tamaño máximo del servidor.',
+    action: 'Súbela sin archivos adjuntos o guárdala en un archivo.',
+  },
   // One message per code without data; `errors.ts` forces them all to be covered.
   simple: {
     // --- Seed phrase and session
@@ -124,6 +128,22 @@ export default {
     ),
     noTestToken: parts(`En esta red no se pueden pedir ${TOKEN_NAME_PLURAL} de prueba.`, null, null),
     internal: GENERIC,
+    // --- Copies of the history
+    copyOffline: parts('Se ha cortado la conexión con el servidor.', null, 'Inténtalo de nuevo cuando vuelva.'),
+    copyRefused: parts('El servidor no acepta copias en este momento.', null, 'Inténtalo más tarde o guarda la copia en un archivo.'),
+    copyServerFull: parts('El servidor no tiene sitio para más copias.', null, 'Inténtalo más tarde o guarda la copia en un archivo.'),
+    copyMissing: parts('Esa copia ya no está en el servidor.', null, 'Sube otra desde el equipo que tiene el correo.'),
+    copyNotOne: parts('Ese archivo no es una copia de NightMail.', null, 'Elige otro archivo.'),
+    copyNewer: parts('Esa copia se hizo con una versión más nueva de NightMail.', null, 'Actualiza la app y vuelve a intentarlo.'),
+    copyOtherProfile: parts(
+      'Esa copia es de otro perfil o se hizo para pasar el historial a otro equipo.',
+      null,
+      'Elige una copia de este perfil.',
+    ),
+    copyDamaged: parts('La copia está incompleta o dañada.', null, 'Haz otra copia. El correo que se haya podido leer ya está en este equipo.'),
+    copyDisk: parts('No se ha podido leer o escribir el archivo.', null, 'Comprueba que hay espacio libre y que el USB sigue conectado.'),
+    copyStorage: STORAGE,
+    copyStopped: parts('La copia se ha parado antes de terminar.', null, null),
     // --- Connection to Midnight
     midnightUnavailable: parts('Ahora mismo no hay conexión con Midnight.', null, RETRY_SOON),
     midnightRestarting: parts('Midnight se está reiniciando.', null, 'Vuelve a intentarlo en unos segundos.'),

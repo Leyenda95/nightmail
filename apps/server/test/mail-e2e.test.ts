@@ -367,6 +367,25 @@ test('shortly after a relayed inclusion (settling), unknown recipients get tempo
   server = await startMailServer(options());
 });
 
+test('with NIGHTMAIL_DRAWER=on, mail nobody downloaded waits in the drawer after a week; off again, the log says it is there', async () => {
+  const file = path.join(dir, 'drawer', `${REGISTRY}.sqlite`);
+  const later = () => Date.now() + 9 * 86_400_000;
+  const run = (extra: object) => startMailServer({ ...options(), databaseFile: file, ...extra });
+  const first = await run({ drawer: true });
+  first.mailboxes.deliver([{ addrKey: juan.addrKey, envelope: sealMailbox(Buffer.from(juan.entry.encPk, 'hex'), Buffer.from('x')) }], Math.floor(Date.now() / 1000));
+  await first.close();
+  const second = await run({ drawer: true, now: later });
+  try {
+    for (let n = 0; n < 200 && second.mailboxes.list(juan.addrKey, 0, 10).messages.length > 0; n++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual([second.mailboxes.list(juan.addrKey, 0, 10).messages.length, second.mailboxes.drawersLeft()], [0, true]);
+  } finally {
+    await second.close();
+  }
+  const from = logs.length;
+  await (await run({})).close();
+  assert.ok(logs.slice(from).some((l) => /NIGHTMAIL_DRAWER is off and there is mail in drawers/.test(l)));
+});
+
 test('if there is no registry at the configured address, it does not start (and leaves nothing open)', async () => {
   const empty = path.join(dir, 'server', 'sin-registro.sqlite');
   const chain: ChainAccess = { fetchAt: async () => null, source: async function* () { /* empty */ } };

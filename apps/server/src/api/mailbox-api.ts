@@ -33,6 +33,16 @@
 //                                                 404 and the app does not take that as "no read marks". The freed
 //                                                 bytes count toward the quota no more, and a deleted `seq` is never
 //                                                 given again, so cursors past it stay valid.
+//   GET /v1/box/<addrKey>/drawer                  only with NIGHTMAIL_DRAWER=on (mailbox/drawer.ts; 404 without it): the
+//                                                 mail nobody downloaded in a week, no longer in the list, in sealed
+//                                                 tranches. 200 `{"tranches":[<id>, …]}`, in order. The listing carries
+//                                                 `drawer`, the id of the last one, while there is any.
+//   GET /v1/box/<addrKey>/drawer/<id>             that tranche and the ones after it, up to DRAWER_READ: each one's id
+//                                                 (16 bytes) and its TRANCHE_BYTES. 404 if it is not there.
+//   POST /v1/box/<addrKey>/drawer/taken?ids=<ids> the owner has stored what those tranches hold (1 to 60 ids, as in
+//                                                 /delete): they go. Any other tranche stays, also one that came
+//                                                 meanwhile. 200 `{"status":"deleted"}`, also if they were not there.
+//                                                 All three signed like the reads.
 //   POST /v1/box/<addrKey>/deliver                stores an envelope sealed by the sender. Unsigned and anonymous:
 //                                                 body `application/octet-stream` with Content-Length, exactly
 //                                                 one envelope (see deliver.ts). 200 `{"status":"delivered"}`;
@@ -88,10 +98,13 @@ import { authenticateRequest, MAILBOX_API_VERSION, type NonceStore, parseAuthHea
 import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import { errorKind, type Logger } from '../log.ts';
 import type { Bulletin } from '../mailbox/bulletin.ts';
+import { type Drawer, MAX_TAKEN } from '../mailbox/drawer.ts';
 import { MAX_DELETES, MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
 import type { Boxes } from './boxes.ts';
 import { parseBoxRoute } from './boxes.ts';
+import { type Lists, parseListRoute } from './lists.ts';
+import { type Packs, parsePackRoute } from './packs.ts';
 import { SINK_HEX, type Sink } from './sink.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
 import type { PowService } from '../pow.ts';
@@ -190,8 +203,14 @@ export type ApiDeps = {
   stamps?: StampService;
   /** The bulletin of news (default: none; its routes then answer 404, like a server older than it). */
   bulletin?: Pick<Bulletin, 'serve' | 'keyOf' | 'id'>;
+  /** The drawers of mail nobody downloaded (NIGHTMAIL_DRAWER=on; default: none, and their paths answer 404). */
+  drawer?: Pick<Drawer, 'list' | 'newest' | 'read' | 'taken'>;
   /** The private boxes (NIGHTMAIL_BOXES=on; default: none, and their paths answer 404 like any unknown one). */
   boxes?: Pick<Boxes, 'handle'>;
+  /** The conversation lists (with the private boxes; default: none, and their paths answer 404). */
+  lists?: Pick<Lists, 'handle'>;
+  /** The backpacks (with the private boxes; default: none, and their paths answer 404). */
+  packs?: Pick<Packs, 'handle'>;
   /**
    * The sink of the apps' cover traffic (NIGHTMAIL_ROUNDS=on; api/sink.ts): deliveries to the
    * reserved mailbox `SINK_HEX` and, with the boxes on, writes of the box `SINK_HEX` are dropped. Default: none, and
@@ -208,6 +227,9 @@ export type Route =
   | { kind: 'message'; addrKey: string; id: string }
   | { kind: 'flags'; addrKey: string; read: string[]; unread: string[] }
   | { kind: 'delete'; addrKey: string; ids: string[] }
+  | { kind: 'drawer'; addrKey: string }
+  | { kind: 'tranches'; addrKey: string; id: string }
+  | { kind: 'taken'; addrKey: string; ids: string[] }
   | { kind: 'deliver'; addrKey: string };
 
 const TIME_PATH = '/v1/time';
@@ -219,7 +241,12 @@ const MESSAGE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages\/([0-9a-f]{32})$/;
 const FLAGS_PATH =
   /^\/v1\/box\/([0-9a-f]{64})\/flags\?(?:read=((?:[0-9a-f]{32})+)(?:&unread=((?:[0-9a-f]{32})+))?|unread=((?:[0-9a-f]{32})+))$/;
 const DELETE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/delete\?ids=((?:[0-9a-f]{32})+)$/;
+const DRAWER_PATH = /^\/v1\/box\/([0-9a-f]{64})\/drawer(?:\/([0-9a-f]{32}))?$/;
+const TAKEN_PATH = /^\/v1\/box\/([0-9a-f]{64})\/drawer\/taken\?ids=((?:[0-9a-f]{32})+)$/;
 const DELIVER_PATH = /^\/v1\/box\/([0-9a-f]{64})\/deliver$/;
+
+/** Tranches of a drawer in one answer: just under 1 MiB. */
+export const DRAWER_READ = 15;
 
 /** Message ids written one after the other. */
 const idsIn = (text: string | undefined) => text?.match(/.{32}/g) ?? [];
@@ -233,11 +260,11 @@ function flagsRoute(match: RegExpExecArray): Route | undefined {
   return { kind: 'flags', addrKey: match[1]!, read, unread };
 }
 
-/** The ids of a delete path, or undefined if there are too many or one is repeated. */
-function deleteRoute(match: RegExpExecArray): Route | undefined {
+/** The ids of a delete path (or of a drawer's confirmation), or undefined if there are too many or one is repeated. */
+function idsRoute(kind: 'delete' | 'taken', match: RegExpExecArray, most: number): Route | undefined {
   const ids = idsIn(match[2]);
-  if (ids.length > MAX_DELETES || new Set(ids).size !== ids.length) return undefined;
-  return { kind: 'delete', addrKey: match[1]!, ids };
+  if (ids.length > most || new Set(ids).size !== ids.length) return undefined;
+  return { kind, addrKey: match[1]!, ids };
 }
 
 /** Route of a request from its raw target; undefined unless it is exactly one of those above. */
@@ -254,7 +281,11 @@ export function parseRoute(url: string | undefined): Route | undefined {
   const flags = FLAGS_PATH.exec(url);
   if (flags) return flagsRoute(flags);
   const remove = DELETE_PATH.exec(url);
-  if (remove) return deleteRoute(remove);
+  if (remove) return idsRoute('delete', remove, MAX_DELETES);
+  const drawer = DRAWER_PATH.exec(url);
+  if (drawer) return drawer[2] ? { kind: 'tranches', addrKey: drawer[1]!, id: drawer[2] } : { kind: 'drawer', addrKey: drawer[1]! };
+  const taken = TAKEN_PATH.exec(url);
+  if (taken) return idsRoute('taken', taken, MAX_TAKEN);
   const deliver = DELIVER_PATH.exec(url);
   return deliver ? { kind: 'deliver', addrKey: deliver[1]! } : undefined;
 }
@@ -265,7 +296,8 @@ const methodNotAllowed = (allow: string) => json(405, { error: 'method_not_allow
 const GET_ONLY = methodNotAllowed('GET');
 const POST_ONLY = methodNotAllowed('POST');
 
-type BoxRoute = Extract<Route, { kind: 'list' | 'message' | 'flags' | 'delete' }>;
+type DrawerRoute = Extract<Route, { kind: 'drawer' | 'tranches' | 'taken' }>;
+type BoxRoute = Extract<Route, { kind: 'list' | 'message' | 'flags' | 'delete' }> | DrawerRoute;
 const SAVED: Reply = json(200, { status: 'saved' });
 const DELETED: Reply = json(200, { status: 'deleted' });
 type Credentials = NonNullable<ReturnType<typeof parseAuthHeaders>>;
@@ -385,9 +417,30 @@ class MailboxApi {
       this.deps.store.delete(box.addrKey, route.ids);
       return DELETED;
     }
+    const { bulletin, drawer } = this.deps;
+    if (route.kind !== 'list') return drawer ? this.drawer(drawer, box, route) : NOT_FOUND;
     const page = this.deps.store.list(box.addrKey, route.since, this.limits.pageSize);
-    const { bulletin } = this.deps;
-    return json(200, bulletin ? { ...page, bulletin: { id: bulletin.id, key: bulletin.keyOf(box.addrKey) } } : page);
+    const newest = drawer?.newest(box.addrKey, this.seconds());
+    return json(200, {
+      ...page,
+      ...(bulletin && { bulletin: { id: bulletin.id, key: bulletin.keyOf(box.addrKey) } }),
+      ...(newest !== undefined && { drawer: newest }),
+    });
+  }
+
+  private seconds(): number {
+    return Math.floor(this.now() / 1000);
+  }
+
+  private drawer(drawer: NonNullable<ApiDeps['drawer']>, { addrKey }: DirectoryEntry, route: DrawerRoute): Reply {
+    if (route.kind === 'taken') {
+      drawer.taken(addrKey, route.ids);
+      return DELETED;
+    }
+    if (route.kind === 'drawer') return json(200, { tranches: drawer.list(addrKey, this.seconds()) });
+    const tranches = drawer.read(addrKey, route.id, DRAWER_READ, this.seconds());
+    if (tranches.length === 0) return NOT_FOUND;
+    return { status: 200, type: 'application/octet-stream', body: Buffer.concat(tranches.flatMap(({ id, sealed }) => [id, sealed])) };
   }
 
   /** The bulletin of news: the same bytes for whoever asks. */
@@ -437,13 +490,18 @@ class MailboxApi {
     const route = parseRoute(req.url);
     const { sink } = this.deps;
     if (!route) {
+      const list = this.deps.lists && parseListRoute(req.url);
+      if (list) return this.deps.lists!.handle(req, list, time);
+      const pack = this.deps.packs && parsePackRoute(req.url);
+      if (pack) return this.deps.packs!.handle(req, pack, time);
       const box = this.deps.boxes && parseBoxRoute(req.url);
       if (box && sink && box.kind === 'box' && box.id === SINK_HEX && req.method === 'POST') return sink.box(req, time);
       return box ? this.deps.boxes!.handle(req, box, time) : NOT_FOUND;
     }
     if (route.kind === 'deliver' && sink && route.addrKey === SINK_HEX && req.method === 'POST') return sink.deliver(req, time);
     if (route.kind === 'deliver') return req.method === 'POST' ? this.deliveries.deliver(req, route.addrKey, time) : POST_ONLY;
-    if (route.kind === 'flags' || route.kind === 'delete') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
+    if ((route.kind === 'drawer' || route.kind === 'tranches' || route.kind === 'taken') && !this.deps.drawer) return NOT_FOUND;
+    if (route.kind === 'flags' || route.kind === 'delete' || route.kind === 'taken') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
     if (req.method !== 'GET') return GET_ONLY;
     if (route.kind === 'time') return json(200, { time: Math.floor(time / 1000) });
     if (route.kind === 'pow') return json(200, { pow: this.deliveries.powChallenge(time) });

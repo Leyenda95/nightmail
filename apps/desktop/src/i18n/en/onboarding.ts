@@ -51,12 +51,17 @@ export default {
     showPhrase: {
       title: 'Your recovery phrase',
       text: 'Keep it somewhere safe and offline. Whoever has these 24 words can access your profile. We cannot recover it for you.',
+      history:
+        'These words recover your addresses and the mail still on the server, not your history. To keep it, make a copy from time to time in ' +
+        'Settings.',
       copy: COPY_PHRASE,
       written: "I've written it down",
     },
     restore: {
       title: 'Restore from your phrase',
-      text: "Enter your 24 words in order, separated by spaces. They don't leave this device.",
+      text:
+        "Enter your 24 words in order, separated by spaces. They don't leave this device. You recover your addresses and the " +
+        'mail still on the server, not the history: that comes from another device, a recent copy or a file.',
       phrase: 'Recovery phrase',
       password: 'Password for this device',
       submit: 'Restore',

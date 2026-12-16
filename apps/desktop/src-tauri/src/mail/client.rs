@@ -24,7 +24,7 @@ use super::random_between;
 use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
 use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
 use crate::stamp::Stamp;
-use crate::transport::{BaseUrl, HttpResponse, Isolation, Transport, TransportError};
+use crate::transport::{BaseUrl, HttpResponse, Isolation, OwnPath, Transport, TransportError};
 
 const TIME_PATH: &str = "/v1/time";
 /// The proof of work a delivery needs now (unsigned, like the time).
@@ -147,6 +147,14 @@ pub struct MessagePage {
     /// This mailbox's tag key for the bulletin of news ([`super::bulletin`]); `None` from a server without it.
     #[serde(default)]
     pub bulletin: Option<TagKey>,
+    /// The last tranche of this mailbox's drawer ([`super::drawer`]), while it has one.
+    #[serde(default)]
+    pub drawer: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DrawerReply {
+    tranches: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -157,7 +165,34 @@ struct TimeReply {
 /// Local clock Unix seconds: only for local dates (store), never for signing.
 pub(crate) fn local_now() -> i64 {
     let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
+    let now = i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX);
+    #[cfg(test)]
+    let now = now.saturating_add(AHEAD.get());
+    now
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: seconds [`local_now`] runs ahead on this thread ([`clock_ahead`]).
+    static AHEAD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: [`local_now`] runs `seconds` further ahead for the code on this thread (a `#[tokio::test]` on its default
+/// single thread, its test server included), so that time goes by without waiting for it.
+#[cfg(test)]
+pub(crate) fn clock_ahead(seconds: i64) {
+    AHEAD.set(AHEAD.get() + seconds);
+}
+
+/// Tests: puts this thread's clock back when dropped ([`clock_ahead`]).
+#[cfg(test)]
+pub(crate) struct ClockBack;
+
+#[cfg(test)]
+impl Drop for ClockBack {
+    fn drop(&mut self) {
+        AHEAD.set(0);
+    }
 }
 
 /// Server time anchored to a monotonic clock instant.
@@ -209,6 +244,33 @@ fn message_path(addr_key: &[u8; 32], id: &str) -> String {
     format!("/v1/box/{}/messages/{id}", hex::encode(addr_key))
 }
 
+/// The signed requests about a backpack ([`super::packs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackOp {
+    Begin,
+    Commit,
+    Delete,
+}
+
+impl PackOp {
+    /// What its signature covers.
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::Begin => 1,
+            Self::Commit => 2,
+            Self::Delete => 3,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Begin => "begin",
+            Self::Commit => "commit",
+            Self::Delete => "delete",
+        }
+    }
+}
+
 /// Most ids one read-marks request carries (the server's limit): its signed path stays within 2048 characters.
 pub const MAX_READ_MARKS: usize = 60;
 /// The answer to read marks is a short fixed JSON body.
@@ -238,9 +300,28 @@ fn delete_path(addr_key: &[u8; 32], ids: &[String]) -> String {
     path
 }
 
+/// `/v1/box/<addrKey>/drawer`, with `rest` for what is asked of it.
+fn drawer_path(addr_key: &[u8; 32], rest: &str) -> String {
+    format!("/v1/box/{}/drawer{rest}", hex::encode(addr_key))
+}
+
+/// A full mailbox is some 5,000 tranches of 35 bytes each in the list.
+const DRAWER_LIST_LIMIT: usize = 1 << 20;
+const TRANCHE_ID_LENGTH: usize = 16;
+/// A sealed tranche: an envelope of a 64 KiB bucket.
+pub const TRANCHE_LENGTH: usize = 65_536 + ENVELOPE_PREFIX_LENGTH;
+/// Most tranches one answer brings (the server's `DRAWER_READ`).
+pub const TRANCHES_PER_READ: usize = 15;
+/// Most tranches one confirmation names (the server's `MAX_TAKEN`).
+pub const MAX_TAKEN: usize = 60;
+
 /// A private box's path, with `suffix` for what is asked of it (`""`, `"/collect"`, `"/tombstone"`).
 fn box_path(id: &[u8; 32], suffix: &str) -> String {
     format!("/v1/boxes/{}{suffix}", hex::encode(id))
+}
+
+fn conversation_list_path(id: &[u8; 32]) -> String {
+    format!("/v1/lists/{}", hex::encode(id))
 }
 
 /// Room for a box's record in an answer.
@@ -275,7 +356,8 @@ fn entry_ok(entry: &ListedMessage) -> bool {
 /// Well-formed page: consistent cursor, at most [`MAX_PAGE_ENTRIES`] and valid entries.
 fn parse_page(body: &[u8], since: u64) -> Result<MessagePage, MailError> {
     let page: MessagePage = serde_json::from_slice(body).map_err(|_| MailError::Protocol)?;
-    let valid = page.messages.len() <= MAX_PAGE_ENTRIES && cursor_ok(&page, since);
+    let drawer_ok = page.drawer.as_deref().is_none_or(is_message_id);
+    let valid = page.messages.len() <= MAX_PAGE_ENTRIES && cursor_ok(&page, since) && drawer_ok;
     if valid && page.messages.iter().all(entry_ok) { Ok(page) } else { Err(MailError::Protocol) }
 }
 
@@ -550,6 +632,71 @@ impl MailboxClient {
         self.box_remove(id, "/collect", secret.to_vec()).await
     }
 
+    /// `GET /v1/lists/<id>`: the profile's sealed list of conversations ([`super::conversations`]), `None` if there
+    /// is none. On a circuit of its own.
+    pub(crate) async fn list_read(&self, id: &[u8; 32]) -> Result<Option<Vec<u8>>, MailError> {
+        let own = self.transport.own_path();
+        let limit = super::conversations::RECORD_LENGTH;
+        let response = self.transport.get(&self.base, &conversation_list_path(id), &[], limit, Isolation::Own(&own)).await?;
+        match response.status {
+            200 if response.body.len() == limit => Ok(Some(response.body)),
+            404 => Ok(None),
+            _ => into_body(response).and(Err(MailError::Protocol)),
+        }
+    }
+
+    /// `POST /v1/lists/<id>`: puts the list in place of the one before it, with the proof of work if asked.
+    pub(crate) async fn list_write(&self, id: &[u8; 32], record: Vec<u8>) -> Result<HttpResponse, TransportError> {
+        self.post_stamped(&conversation_list_path(id), bytes::Bytes::from(record), None).await
+    }
+
+    /// A circuit for the chunks of one backpack ([`super::packs`]).
+    pub(crate) fn pack_circuit(&self) -> OwnPath {
+        self.transport.own_path()
+    }
+
+    /// `GET /v1/packs/<id>`: which packs the server has of this profile, and what it misses of one half sent.
+    pub(crate) async fn pack_state(&self, id: &[u8; 32]) -> Result<HttpResponse, TransportError> {
+        let own = self.transport.own_path();
+        let path = format!("/v1/packs/{}", hex::encode(id));
+        self.transport.get(&self.base, &path, &[], LIST_BODY_LIMIT, Isolation::Own(&own)).await
+    }
+
+    /// `POST /v1/packs/<id>/begin`, `/commit` or `/delete`, signed by its caller; the proof of work if asked.
+    pub(crate) async fn pack_op(&self, id: &[u8; 32], op: PackOp, body: Vec<u8>) -> Result<HttpResponse, TransportError> {
+        let path = format!("/v1/packs/{}/{}", hex::encode(id), op.name());
+        if op == PackOp::Begin {
+            return self.post_stamped(&path, bytes::Bytes::from(body), None).await;
+        }
+        let own = self.transport.own_path();
+        self.transport.post_octets(&self.base, &path, body, DELIVER_BODY_LIMIT, Isolation::Own(&own)).await
+    }
+
+    /// `POST /v1/packs/<id>/<upload>/<position>`: one chunk.
+    pub(crate) async fn pack_put(
+        &self,
+        circuit: &OwnPath,
+        id: &[u8; 32],
+        upload: &str,
+        position: u32,
+        chunk: bytes::Bytes,
+    ) -> Result<HttpResponse, TransportError> {
+        let path = format!("/v1/packs/{}/{upload}/{position}", hex::encode(id));
+        self.transport.post_octets(&self.base, &path, chunk, DELIVER_BODY_LIMIT, Isolation::Own(circuit)).await
+    }
+
+    /// `GET /v1/packs/<id>/<upload>/<position>`: one chunk of the pack in place.
+    pub(crate) async fn pack_get(
+        &self,
+        circuit: &OwnPath,
+        id: &[u8; 32],
+        upload: &str,
+        position: u32,
+    ) -> Result<HttpResponse, TransportError> {
+        let path = format!("/v1/packs/{}/{upload}/{position}", hex::encode(id));
+        self.transport.get(&self.base, &path, &[], crate::pack::CHUNK, Isolation::Own(circuit)).await
+    }
+
     /// A fake write of the cover traffic ([`super::cover`]): the smallest envelope's length of random bytes to the
     /// sink (`apps/server/src/api/sink.ts`), as a delivery (`envelope`) or as a box write, on a Tor path of its own and
     /// asked just like a real one: the proof of work first unless it carries a (fake) stamp.
@@ -644,6 +791,41 @@ impl MailboxClient {
             return Err(MailError::Protocol);
         }
         let path = delete_path(session.addr_key, ids);
+        self.signed(session, Verb::Post, &path, READ_MARKS_BODY_LIMIT).await.map(drop)
+    }
+
+    /// `GET /v1/box/<addrKey>/drawer`: the ids of the drawer's tranches, in order. `NotFound` from a server without it.
+    pub async fn drawer_list(&self, session: &mut Session<'_>) -> Result<Vec<String>, MailError> {
+        let path = drawer_path(session.addr_key, "");
+        let body = self.signed(session, Verb::Get, &path, DRAWER_LIST_LIMIT).await?;
+        let reply: DrawerReply = serde_json::from_slice(&body).map_err(|_| MailError::Protocol)?;
+        if reply.tranches.iter().all(|id| is_message_id(id)) { Ok(reply.tranches) } else { Err(MailError::Protocol) }
+    }
+
+    /// `GET /v1/box/<addrKey>/drawer/<id>`: tranche `id` and some of the ones after it, each with its id, sealed.
+    /// `NotFound` if it is no longer there.
+    pub async fn drawer_read(&self, session: &mut Session<'_>, id: &str) -> Result<Vec<(String, Vec<u8>)>, MailError> {
+        const PIECE: usize = TRANCHE_ID_LENGTH + TRANCHE_LENGTH;
+        if !is_message_id(id) {
+            return Err(MailError::Protocol);
+        }
+        let path = drawer_path(session.addr_key, &format!("/{id}"));
+        let body = self.signed(session, Verb::Get, &path, TRANCHES_PER_READ * PIECE).await?;
+        let pieces: Vec<_> = body
+            .chunks_exact(PIECE)
+            .map(|piece| (hex::encode(&piece[..TRANCHE_ID_LENGTH]), piece[TRANCHE_ID_LENGTH..].to_vec()))
+            .collect();
+        let valid = body.len() % PIECE == 0 && pieces.first().is_some_and(|(first, _)| first == id);
+        if valid { Ok(pieces) } else { Err(MailError::Protocol) }
+    }
+
+    /// `POST /v1/box/<addrKey>/drawer/taken`: everything in these tranches (1 to [`MAX_TAKEN`], none twice) is stored
+    /// here, so the server deletes them. Ids it does not have are ignored.
+    pub async fn drawer_taken(&self, session: &mut Session<'_>, ids: &[String]) -> Result<(), MailError> {
+        if ids.is_empty() || ids.len() > MAX_TAKEN || !ids.iter().all(|id| is_message_id(id)) {
+            return Err(MailError::Protocol);
+        }
+        let path = drawer_path(session.addr_key, &format!("/taken?ids={}", ids.concat()));
         self.signed(session, Verb::Post, &path, READ_MARKS_BODY_LIMIT).await.map(drop)
     }
 

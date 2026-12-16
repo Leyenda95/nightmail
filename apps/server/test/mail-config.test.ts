@@ -40,6 +40,7 @@ test('defaults: nightmail.local, SMTP 2525 and API 8787 on 127.0.0.1, one databa
     boxes: false,
     rounds: false,
     roundS: 300,
+    drawer: false,
   });
   assert.ok(mail.databaseFile.endsWith(path.join('.data', 'server', 'undeployed', `${REGISTRY}.sqlite`)));
 });
@@ -50,6 +51,11 @@ test('rounds and sink: off unless NIGHTMAIL_ROUNDS=on; NIGHTMAIL_ROUND_S within 
   assert.deepEqual([on.rounds, on.roundS], [true, 60]);
   for (const bad of ['', '1', 'On']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_ROUNDS: bad }), /NIGHTMAIL_ROUNDS: expected off, on/);
   for (const bad of ['9', '3601', 'x', '']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_ROUND_S: bad }), /NIGHTMAIL_ROUND_S/);
+});
+
+test('the drawer of mail nobody downloaded: off unless NIGHTMAIL_DRAWER=on', () => {
+  assert.equal(loadMailServerConfig(deployed(), { NIGHTMAIL_DRAWER: 'on' }).drawer, true);
+  for (const bad of ['', '1', 'On']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_DRAWER: bad }), /NIGHTMAIL_DRAWER: expected off, on/);
 });
 
 test('private boxes: off unless NIGHTMAIL_BOXES=on', () => {

@@ -186,6 +186,7 @@ function ShowPhrase({ phrase, onBack, onWritten }: { phrase: string; onBack: () 
       <Back onBack={onBack} disabled={false} />
       <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.title}</h1>
       <p>{s.text}</p>
+      <p>{s.history}</p>
       {/* The words come from the BIP-39 list in English, in both languages: a screen reader reads them in English. */}
       <ol className="nm-semilla nm-semilla--3" lang="en">
         {seedWords(phrase).map((word, i) => (

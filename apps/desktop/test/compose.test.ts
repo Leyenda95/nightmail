@@ -11,6 +11,7 @@ import {
   afterSend,
   bodyOk,
   canRetry,
+  isOut,
   checkDraft,
   composeKey,
   EMPTY_DRAFT,
@@ -45,6 +46,7 @@ import {
   sentSubject,
   showsDomain,
   statusIcon,
+  statusNote,
   statusText,
   subjectOk,
   toFieldText,
@@ -179,6 +181,7 @@ test('send_mail errors go under their field; the rest above the buttons', () => 
 /** The codes of `SendError`, read from the binding the core generates. */
 const SEND_CODES = [...readFileSync(new URL('../src/bindings/SendError.ts', import.meta.url), 'utf8').matchAll(/"code": "(\w+)"/g)].map((m) => m[1]);
 const FAILURES = [...readFileSync(new URL('../src/bindings/SentFailureView.ts', import.meta.url), 'utf8').split('export type')[1].matchAll(/"(\w+)"/g)].map((m) => m[1]);
+const STATUSES = [...readFileSync(new URL('../src/bindings/SentStatusView.ts', import.meta.url), 'utf8').split('export type')[1].matchAll(/"(\w+)"/g)].map((m) => m[1]);
 /** No ";", "//" nor dashes (app texts use a full stop or a comma), and no comforting sentence about what was not sent. */
 const FORBIDDEN = /;|\/\/|—|–|no se ha enviado nada|nothing (was|has been) sent/i;
 
@@ -215,7 +218,9 @@ test('every delivery failure and state has its text in both languages', () => {
     const texts = FAILURES.map((f) => sentFailureText(f as never));
     assert.equal(new Set(texts).size, texts.length, 'one different text per reason');
     for (const text of texts) assert.doesNotMatch(text, FORBIDDEN);
-    for (const status of ['queued', 'sent', 'failed'] as const) assert.ok(statusText(status).trim(), status);
+    const states = STATUSES.map((status) => statusText(status as never));
+    assert.equal(new Set(states).size, states.length, 'one different word per state');
+    for (const status of STATUSES) assert.doesNotMatch(`${statusText(status as never)} ${statusNote(status as never) ?? ''}`, FORBIDDEN, status);
   });
   // A reason this version does not know reads as the generic one, never raw.
   assert.equal(sentFailureText('motivo-nuevo' as never), sentFailureText('failed'));
@@ -254,6 +259,24 @@ test('retrying: not while sent nor before the time the server asked for, which i
   assert.equal(sentActionText({ ...failed, failure: 'tooLarge' }, now), null);
   assert.match(sentActionText({ status: 'queued', failure: null, retryAt: null }, now) ?? '', /todavía no ha salido/);
   assert.equal(sentActionText({ status: 'sent', failure: null, retryAt: null }, now), null);
+});
+
+test('once out: what each state means, and nothing to retry', () => {
+  const now = new Date(2026, 10, 24, 12, 0);
+  for (const status of ['boxed', 'received', 'undelivered', 'unconfirmed'] as const) {
+    const view = { status, failure: null, retryAt: null };
+    assert.ok(isOut(status) && !canRetry(view, now.getTime() / 1000), status);
+    assert.equal(sentActionText(view, now), null);
+    assert.equal(afterSend(status), 'list');
+    assert.ok(statusNote(status), status);
+  }
+  assert.ok(isOut('sent') && !isOut('queued') && !isOut('failed'));
+  // Nothing more is known of a mail that went to a public mailbox.
+  assert.equal(statusNote('sent'), null);
+  assert.equal(statusText('boxed'), 'Entregado en el casillero');
+  assert.equal(statusText('received'), 'Recibido');
+  assert.equal(statusText('undelivered'), 'No se ha entregado');
+  assert.match(statusNote('received') ?? '', /no indica si lo ha leído/);
 });
 
 test('after sending: back to the list if it went out, to "Enviados" if not', () => {

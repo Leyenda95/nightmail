@@ -66,8 +66,12 @@ pub struct AppConfig {
     /// When the conversations through private boxes are read and watched ([`crate::mail::channels`], experimental;
     /// used only while the profile has them on).
     pub channels: crate::mail::channels::ChannelConfig,
+    /// When the profile's sealed list of conversations is asked for and written ([`crate::mail::conversations`]).
+    pub conversations: crate::mail::conversations::ListConfig,
     /// When the profile's own channel is read ([`crate::mail::devices`], experimental; same setting as `channels`).
     pub devices: crate::mail::devices::DevicesConfig,
+    /// How the copies of the history go to and from the server ([`crate::mail::packs`], experimental).
+    pub packs: crate::mail::packs::PacksConfig,
     /// The cover traffic and the shape of the box reads ([`crate::mail::cover`], experimental;
     /// same setting as `channels`).
     pub cover: crate::mail::cover::CoverConfig,
@@ -204,7 +208,9 @@ impl AppConfig {
             privacy: PrivacyPresets::DEFAULT,
             first_send_delay: crate::mail::send::FIRST_DELAY,
             channels: crate::mail::channels::ChannelConfig::default(),
+            conversations: crate::mail::conversations::ListConfig::default(),
             devices: crate::mail::devices::DevicesConfig::default(),
+            packs: crate::mail::packs::PacksConfig::default(),
             cover: crate::mail::cover::CoverConfig::default(),
             upload_all: super::backup::UploadWindow::DEFAULT,
             test_token,

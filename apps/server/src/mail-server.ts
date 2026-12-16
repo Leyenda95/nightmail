@@ -21,11 +21,16 @@ import type { StampConfig } from './config.ts';
 import type { DeliverLimits } from './api/deliver.ts';
 import { type BoxLimits, Boxes } from './api/boxes.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
+import { Lists } from './api/lists.ts';
+import { Packs } from './api/packs.ts';
+import { ListStore } from './boxes/lists.ts';
+import { PackStore } from './boxes/packs.ts';
 import { BoxStore, type BoxStoreOptions } from './boxes/store.ts';
 import { loadPowLevels, type PowLevels, PowService } from './pow.ts';
 import { errorKind, type Logger } from './log.ts';
 import { OnionHost } from './onion-host.ts';
 import { Bulletin } from './mailbox/bulletin.ts';
+import { Drawer, type DrawerOptions, startDrawer } from './mailbox/drawer.ts';
 import { DEFAULT_ROUND_S, HeldMailboxes, startRounds } from './mailbox/rounds.ts';
 import { MailboxStore } from './mailbox/store.ts';
 import { Sink, type SinkLimits } from './api/sink.ts';
@@ -110,6 +115,12 @@ export type MailServerOptions = {
   /** Length of a round in seconds (NIGHTMAIL_ROUND_S; default 300). */
   roundS?: number;
   sinkLimits?: Partial<SinkLimits>;
+  /**
+   * Mail nobody has downloaded in a week waits in a sealed drawer per mailbox (NIGHTMAIL_DRAWER=on; mailbox/drawer.ts),
+   * and all mail, downloaded or not, is deleted 60 days after it arrived. Absent or false: off, it stays as before.
+   */
+  drawer?: boolean;
+  drawerOptions?: DrawerOptions;
   quotaBytes?: number;
   /** Retries of the registry sync (retry.ts). */
   syncBackoff?: RetryPolicy;
@@ -229,12 +240,14 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
   let stopCompaction = () => {};
   let stopOnion = () => {};
   let stopRounds = () => {};
+  let stopDrawer = () => {};
   let stampVerifier: StampVerifier | undefined;
   const close = async () => {
     stop.abort();
     stopCompaction();
     stopOnion();
     stopRounds();
+    stopDrawer();
     await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     await stampVerifier?.close();
     await syncing;
@@ -251,10 +264,12 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     // already stored, so the store (which creates the table) is opened first.
     let bulletin: Bulletin | undefined;
     const mailboxes = new MailboxStore(db, {
-      ...given('quotaBytes', options.quotaBytes),
+      ...given('quotaBytes', options.quotaBytes), ...given('drawer', options.drawer),
       onDelivered: (addrKey, receivedAt) => bulletin?.delivered(addrKey, receivedAt),
     });
     bulletin = new Bulletin(db, Math.floor(now() / 1000));
+    const drawer = options.drawer ? new Drawer(db, options.drawerOptions) : undefined;
+    if (!drawer && mailboxes.drawersLeft()) log.warn('drawer: NIGHTMAIL_DRAWER is off and there is mail in drawers: its owners cannot get it until it is on again');
     const directory = new AddressDirectory(loaded.index);
     const sync = new RegistrySync({
       ...loaded, store: registry, source: chain.source, fetchAt: chain.fetchAt, log, now,
@@ -292,6 +307,8 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     // Private boxes: their table and routes exist only with the switch on.
     const boxStore = options.boxes ? new BoxStore(db, { ...options.boxStore, ...(options.rounds && { held: true }) }) : undefined;
     const boxes = boxStore && new Boxes({ store: boxStore, log, now, pow, ...given('stamps', stamps), ...given('limits', options.boxLimits) });
+    const lists = options.boxes ? new Lists({ store: new ListStore(db), log, now, pow }) : undefined;
+    const packs = options.boxes ? new Packs({ store: new PackStore(db), log, now, pow }) : undefined;
     if (boxStore) log.info(`boxes: on (NIGHTMAIL_BOXES=on), private boxes kept ${boxStore.retentionS / 3600} hours`);
     const sink = options.rounds ? new Sink(log, options.sinkLimits) : undefined;
     if (held) {
@@ -308,13 +325,18 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),
       pow,
-      ...given('stamps', stamps), ...given('boxes', boxes), ...given('sink', sink),
+      ...given('stamps', stamps), ...given('boxes', boxes), ...given('lists', lists), ...given('packs', packs), ...given('sink', sink), ...given('drawer', drawer),
     });
     servers.push(smtp, { close: (done) => { api.closeAllConnections(); api.close(done); } });
     await listen(smtp, options.smtpPort, options.listenHost);
     await listen(api, options.apiPort, options.listenHost);
     const smtpPort = (smtp.server.address() as AddressInfo).port;
     const apiPort = (api.address() as AddressInfo).port;
+    if (drawer) {
+      const encPkOf = (addrKey: Uint8Array) => directory.box(Buffer.from(addrKey).toString('hex'))?.encPk;
+      stopDrawer = startDrawer({ drawer, encPkOf, now, log });
+      log.info(`drawer: on (NIGHTMAIL_DRAWER=on), mail not downloaded in ${drawer.waitS / 86_400} days waits sealed; all mail, downloaded or not, is kept ${drawer.retentionS / 86_400} days`);
+    }
     if (onion) stopOnion = onion.start(options.onionRefreshMs);
     log.info(`SMTP on ${options.listenHost}:${smtpPort} for @${options.mailDomain}; mailbox API on ${options.listenHost}:${apiPort} (signed hosts ${hosts().join(', ')})`);
     return { smtpPort, apiPort, sync, directory, mailboxes, close };

@@ -232,6 +232,9 @@ pub struct Schedule {
     full_at: Instant,
     /// Whether the download in progress is the full one.
     asked_full: bool,
+    /// The addresses whose fetch ended since the last download of the bulletin started: what that download says of
+    /// them may be from before the fetch.
+    fetched_since_asked: HashSet<[u8; 32]>,
     /// Downloads failed in a row.
     failures: u32,
     /// No bulletin read yet in this loop: the news of the first one are backlog.
@@ -269,6 +272,7 @@ impl Schedule {
             bulletin_at: Some(now),
             full_at: now,
             asked_full: false,
+            fetched_since_asked: HashSet::new(),
             failures: 0,
             first_read: true,
         }
@@ -288,6 +292,7 @@ impl Schedule {
     pub fn asking(&mut self, full: bool) {
         self.bulletin_at = None;
         self.asked_full = full;
+        self.fetched_since_asked.clear();
     }
 
     /// Back to polling `key`, from a moment of its own in the opening's window.
@@ -341,6 +346,7 @@ impl Schedule {
             (config.collect_min, config.collect_max)
         };
         let keys: Vec<[u8; 32]> = self.due.keys().copied().collect();
+        let fetched_meanwhile = std::mem::take(&mut self.fetched_since_asked);
         for key in keys {
             let Some(notice) = notices.get(&key) else {
                 if self.following.remove(&key) {
@@ -354,7 +360,10 @@ impl Schedule {
                 self.round.retain(|k| *k != key);
                 self.opening.remove(&key);
             }
-            if self.in_flight.contains_key(&key) {
+            // Being fetched, or fetched while this bulletin was on its way: the bulletin was looked at before that
+            // fetch settled the mailbox's news, so its notice may be of news already fetched, and would have the
+            // server asked a second time for them. News still there are in the next bulletin too.
+            if self.in_flight.contains_key(&key) || fetched_meanwhile.contains(&key) {
                 continue;
             }
             let wait = match notice {
@@ -554,6 +563,9 @@ impl Schedule {
     /// An address that follows the bulletin waits for its next notice instead, and holds nobody back.
     pub fn fetched(&mut self, addr_key: [u8; 32], now: Instant) {
         self.in_flight.remove(&addr_key);
+        if self.bulletin_at.is_none() {
+            self.fetched_since_asked.insert(addr_key);
+        }
         self.from_round.remove(&addr_key);
         self.opening.remove(&addr_key);
         if self.following.contains(&addr_key) {

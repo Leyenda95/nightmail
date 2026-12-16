@@ -624,7 +624,7 @@ impl Transport {
         &self,
         base: &BaseUrl,
         path: &str,
-        body: Vec<u8>,
+        body: impl Into<reqwest::Body>,
         max_body: usize,
         isolation: Isolation<'_>,
     ) -> Result<HttpResponse, TransportError> {

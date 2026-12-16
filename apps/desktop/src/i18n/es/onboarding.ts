@@ -58,12 +58,17 @@ export default {
       text:
         'Guárdala en un lugar seguro, sin conexión. Quien tenga estas 24 palabras puede acceder a tu perfil. Nosotros no ' +
         'podremos recuperarla por ti.',
+      history:
+        'Estas palabras recuperan tus direcciones y el correo que siga en el servidor, no tu historial. Para conservarlo, haz una copia de vez ' +
+        'en cuando desde Ajustes.',
       copy: COPY_PHRASE,
       written: 'La he apuntado',
     },
     restore: {
       title: 'Restaurar desde tu frase',
-      text: 'Escribe tus 24 palabras en orden, separadas por espacios. No salen de este dispositivo.',
+      text:
+        'Escribe tus 24 palabras en orden, separadas por espacios. No salen de este dispositivo. Recuperas tus direcciones y el ' +
+        'correo que siga en el servidor, no el historial: ese viene de otro equipo, de una copia reciente o de un archivo.',
       phrase: 'Frase semilla',
       password: 'Contraseña para este dispositivo',
       submit: 'Restaurar',

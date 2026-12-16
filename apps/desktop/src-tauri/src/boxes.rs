@@ -14,11 +14,13 @@
 //! - **One writer:** the box is signed with the blinded secret `k·a`, whose public key is the id itself. The server
 //!   checks an ordinary Ed25519 signature against the id and learns nothing else; a reader knows `k` and `P` but not
 //!   `a`, so it cannot sign.
+//! - **Handed to the writer, by periods** ([`WriteCap::offer`], [`WriteCap::for_period`]): in a conversation it is the
+//!   reader who makes the channel, from its seed, and gives it to the writer. Each week has a state of its own.
 //! - **Content:** ChaCha20-Poly1305 under the box's key, the nonce derived from the nonce key and the plaintext (the
 //!   same box sealed twice gives the same bytes; two different contents never share a nonce). Always
 //!   [`BOX_PLAINTEXT`] bytes: every box is [`RECORD_LENGTH`] bytes, the smallest mailbox envelope.
 //! - **Collect secret:** the record carries `SHA-256("nightmail/box-collect/v1" ‖ id ‖ secret)`; a reader shows the
-//!   secret to have the box deleted once it has it. **Tombstone:** the writer's signature that deletes it early.
+//!   secret to have the box deleted once it has it (the server takes it; the app does not do it yet). **Tombstone:** the writer's signature that deletes it early.
 //! - **Send stamp:** a box written with one names the stamp's key in the record and brings that key's signature
 //!   over the box's id ([`stamp_for`]): the stamp is good for that box only.
 //!
@@ -35,6 +37,7 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(test)]
 use crate::crypto::fill_random;
 
 /// Bytes of a box as the server stores it: the smallest mailbox envelope (62 + 4096).
@@ -59,7 +62,6 @@ const COLLECT_DOMAIN: &[u8] = b"nightmail/box-collect/v1";
 const STAMP_FOR_DOMAIN: &[u8] = b"nightmail/box-stamp/v1";
 const ROOT_DOMAIN: &[u8] = b"nightmail/box/root/v1";
 const SIGN_DOMAIN: &[u8] = b"nightmail/box/sign-nonce/v1";
-const CAP_ID_DOMAIN: &[u8] = b"nightmail/box/cap-id/v1";
 
 /// A box or a capability that is not what it should be. It never says which check failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +128,8 @@ impl std::fmt::Debug for ReadCap {
 /// A box read with a [`ReadCap`].
 pub struct OpenedBox {
     pub plaintext: Zeroizing<Vec<u8>>,
-    /// What tells the server this reader has the box ([`ReadCap::collect_secret`]).
+    /// What tells the server this reader has the box ([`ReadCap::collect_secret`]): sent once every installation of
+    /// the reader has it (`crate::store::held`).
     pub collect_secret: [u8; 32],
 }
 
@@ -146,11 +149,6 @@ impl ReadCap {
         bytes[..32].copy_from_slice(&self.root);
         bytes[32..].copy_from_slice(self.state.as_ref());
         bytes
-    }
-
-    /// A name for this capability that gives nothing of it away: what the other party sends back to say it has it.
-    pub fn id(&self) -> [u8; 32] {
-        Sha256::new().chain_update(CAP_ID_DOMAIN).chain_update(self.root).chain_update(self.state.as_ref()).finalize().into()
     }
 
     fn position(&self) -> Position {
@@ -249,6 +247,9 @@ pub fn stamp_for(ephemeral: &[u8; 32], id: &[u8; 32]) -> ([u8; 32], [u8; 64]) {
     (bind, signature)
 }
 
+/// Bytes of a channel as it is handed to its writer ([`WriteCap::offer`]): secret scalar and state.
+pub const OFFER_LENGTH: usize = 64;
+
 /// Bytes of a stored write capability: the secret scalar, the root key and the state.
 pub const WRITE_CAP_LENGTH: usize = 96;
 
@@ -256,12 +257,14 @@ pub const WRITE_CAP_LENGTH: usize = 96;
 pub struct SealedBox {
     pub id: [u8; 32],
     pub record: Vec<u8>,
-    /// The writer's signature that deletes the box early (`POST /v1/boxes/<id>/tombstone`).
+    /// The writer's signature that deletes the box early (`POST /v1/boxes/<id>/tombstone`). Not used yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub tombstone: [u8; 64],
 }
 
 impl WriteCap {
     /// A new channel, from fresh randomness.
+    #[cfg(test)]
     pub fn generate() -> Self {
         let mut seed = Zeroizing::new([0u8; 32]);
         fill_random(seed.as_mut());
@@ -295,6 +298,36 @@ impl WriteCap {
         bytes[..32].copy_from_slice(self.secret.as_ref());
         bytes[32..].copy_from_slice(self.read.to_bytes().as_ref());
         bytes
+    }
+
+    /// The channel as it is handed to whoever is to write it. The reader works channels out from its own seed and
+    /// gives them away this way (`mail::channels`), so its 24 words are enough to read them again.
+    pub fn offer(&self) -> Zeroizing<[u8; OFFER_LENGTH]> {
+        let mut bytes = Zeroizing::new([0u8; OFFER_LENGTH]);
+        bytes[..32].copy_from_slice(self.secret.as_ref());
+        bytes[32..].copy_from_slice(self.read.state.as_ref());
+        bytes
+    }
+
+    /// From [`Self::offer`]; refused if it is not one.
+    pub fn from_offer(bytes: &[u8]) -> Result<Self, BoxError> {
+        let bytes: &[u8; OFFER_LENGTH] = bytes.try_into().map_err(|_| BoxError)?;
+        let (secret, state) = bytes.split_at(32);
+        let secret: [u8; 32] = secret.try_into().map_err(|_| BoxError)?;
+        let scalar = Option::<Scalar>::from(Scalar::from_canonical_bytes(secret)).ok_or(BoxError)?;
+        let root = EdwardsPoint::mul_base(&scalar).compress().to_bytes();
+        let read = ReadCap::from_bytes(&[&root[..], state].concat())?;
+        Ok(Self { secret: Zeroizing::new(secret), read })
+    }
+
+    /// The stretch of this channel for one period of time, from its first box: the same key, and a state of its own
+    /// that gives away neither the channel's nor another period's. Whoever holds the channel finds a period's boxes
+    /// without knowing how many were written before it.
+    pub fn for_period(&self, period: u32) -> Self {
+        let mut state = Zeroizing::new([0u8; 32]);
+        let label = [&b"period"[..], &period.to_be_bytes()].concat();
+        expand(&self.read.state, &self.read.root, &label, state.as_mut());
+        Self { secret: self.secret.clone(), read: ReadCap { root: self.read.root, state } }
     }
 
     /// The read capability from the current position on: what the other party is given.
@@ -369,8 +402,20 @@ pub fn room_in(boxes: usize) -> usize {
     if boxes == 0 { 0 } else { FIRST_ROOM + (boxes - 1) * NEXT_ROOM }
 }
 
+/// The bytes left over in the last box of a message of `length` bytes: what a tail ([`split_with`]) may take.
+pub fn tail_room(length: usize) -> usize {
+    room_in(boxes_for(length)) - length
+}
+
 /// The plaintexts of the boxes that carry `message`, each exactly [`BOX_PLAINTEXT`] bytes (zeros after the end).
 pub fn split(message: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    split_with(message, &[])
+}
+
+/// [`split`] with `tail` right after the message, where the zeros would be: it takes no box of its own, the server
+/// cannot see it, and a reader that does not look there ([`Partial::push`]) reads the message as ever. One that does
+/// not fit ([`tail_room`]) is left out.
+pub fn split_with(message: &[u8], tail: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
     let length = u32::try_from(message.len()).expect("a message far below 4 GiB");
     let (head, mut rest) = message.split_at(message.len().min(FIRST_ROOM));
     let mut first = Zeroizing::new(Vec::with_capacity(BOX_PLAINTEXT));
@@ -386,11 +431,18 @@ pub fn split(message: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
         boxes.push(next);
         rest = left;
     }
+    if tail.len() <= tail_room(message.len())
+        && let Some(last) = boxes.last_mut()
+    {
+        last.extend_from_slice(tail);
+    }
     for plaintext in &mut boxes {
         plaintext.resize(BOX_PLAINTEXT, 0);
     }
     boxes
 }
+
+type Bytes = Zeroizing<Vec<u8>>;
 
 /// The message being put together from a channel's boxes, as stored between reads: empty, or the total length (4
 /// bytes big-endian) and what has arrived of it.
@@ -401,6 +453,11 @@ impl Partial {
     /// Takes the next box's plaintext; `Some(message)` once one is whole. A box out of place (a continuation with
     /// nothing begun, an unknown kind, a length no message can have) drops what was begun.
     pub fn push(&mut self, plaintext: &[u8], max_message: usize) -> Option<Zeroizing<Vec<u8>>> {
+        self.push_with_tail(plaintext, max_message).map(|(message, _)| message)
+    }
+
+    /// [`Self::push`], with what comes after the message in its last box ([`split_with`]): its tail and zeros.
+    pub fn push_with_tail(&mut self, plaintext: &[u8], max_message: usize) -> Option<(Bytes, Bytes)> {
         let (&kind, body) = plaintext.split_first()?;
         match kind {
             FIRST if body.len() >= 4 => {
@@ -425,9 +482,10 @@ impl Partial {
             return None;
         }
         let message = Zeroizing::new(self.0[4..4 + total].to_vec());
+        let tail = Zeroizing::new(self.0[4 + total..].to_vec());
         self.0.zeroize();
         self.0.clear();
-        Some(message)
+        Some((message, tail))
     }
 }
 

@@ -3,4 +3,4 @@
 /**
  * Delivery state of a sent message.
  */
-export type SentStatusView = "queued" | "sent" | "failed";
+export type SentStatusView = "queued" | "sent" | "failed" | "boxed" | "received" | "undelivered" | "unconfirmed";

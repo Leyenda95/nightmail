@@ -35,6 +35,10 @@ export default {
   retrySoon: RETRY_SOON,
   otherName: OTHER_NAME,
 
+  copyTooLarge: {
+    what: "The copy is over the server's size limit.",
+    action: 'Upload it without attachments or save it to a file.',
+  },
   simple: {
     // --- Seed phrase and session
     noSeed: parts(
@@ -104,6 +108,22 @@ export default {
     ),
     noTestToken: parts(`${TOKEN_NAME_PLURAL} can't be requested on this network.`, null, null),
     internal: GENERIC,
+    // --- Copies of the history
+    copyOffline: parts('The connection to the server was cut.', null, 'Try again when it is back.'),
+    copyRefused: parts('The server is not taking copies right now.', null, 'Try again later or save the copy to a file.'),
+    copyServerFull: parts('The server has no room for more copies.', null, 'Try again later or save the copy to a file.'),
+    copyMissing: parts('That copy is no longer on the server.', null, 'Upload another one from the device that has the mail.'),
+    copyNotOne: parts('That file is not a NightMail copy.', null, 'Choose another file.'),
+    copyNewer: parts('That copy was made with a newer version of NightMail.', null, 'Update the app and try again.'),
+    copyOtherProfile: parts(
+      'That copy belongs to another profile or was made to pass your history to another device.',
+      null,
+      'Choose a copy of this profile.',
+    ),
+    copyDamaged: parts('The copy is incomplete or damaged.', null, 'Make another copy. The mail that could be read is already on this device.'),
+    copyDisk: parts("The file couldn't be read or written.", null, 'Check that there is free space and that the USB stick is still connected.'),
+    copyStorage: STORAGE,
+    copyStopped: parts('The copy stopped before it was finished.', null, null),
     // --- Connection to Midnight
     midnightUnavailable: parts("There's no connection to Midnight right now.", null, RETRY_SOON),
     midnightRestarting: parts('Midnight is restarting.', null, 'Try again in a few seconds.'),

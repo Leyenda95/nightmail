@@ -192,6 +192,9 @@ impl LocalStore {
             for server_id in server_ids {
                 let args = params![addr_key, server_id];
                 tx.execute("DELETE FROM delete_marks WHERE addr_key = ?1 AND server_id = ?2", args)?;
+                if let Some(unit) = super::held::Unit::named(super::held::MAIL, *addr_key, server_id) {
+                    super::held::forget(tx, &unit)?;
+                }
                 tx.execute("DELETE FROM copy_envelopes WHERE addr_key = ?1 AND server_id = ?2", args)?;
                 tx.execute("DELETE FROM repack_waits WHERE addr_key = ?1 AND server_id = ?2", args)?;
                 tx.execute("DELETE FROM copy_read_marks WHERE addr_key = ?1 AND server_id = ?2", args)?;

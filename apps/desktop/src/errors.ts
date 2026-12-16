@@ -9,6 +9,7 @@
 // `es/errors.ts`). What stays here is the logic: which code says what and which sentence goes with which path.
 // Texts are read at call time, never when the module loads (the language changes while the app is open).
 import type { CommandError } from './bindings/CommandError.ts';
+import type { CopyError } from './bindings/CopyError.ts';
 import type { CoreError } from './bindings/CoreError.ts';
 import type { LinkError } from './bindings/LinkError.ts';
 import type { OrchError } from './bindings/OrchError.ts';
@@ -16,11 +17,12 @@ import type { SendError } from './bindings/SendError.ts';
 import { DICTIONARIES, t } from './i18n/index.ts';
 import { errorCode } from './pending.ts';
 
-type AnyError = CoreError | OrchError | CommandError | LinkError | SendError;
+type AnyError = CopyError | CoreError | OrchError | CommandError | LinkError | SendError;
 type Code = AnyError['code'];
 type ByCode<C extends Code> = Extract<AnyError, { code: C }>;
 type Parametric =
   | 'tooManyAttempts'
+  | 'copyTooLarge'
   | 'nameRejected'
   | 'callRejected'
   | 'rateLimited'
@@ -83,6 +85,7 @@ const PARAMETRIC: { [C in Parametric]: (e: ByCode<C>) => ErrorParts } = {
     const text = t().errors.tooManyAttempts;
     return parts(text.what, null, text.action(waitText(e.waitSecs)));
   },
+  copyTooLarge: () => full(t().errors.copyTooLarge),
   nameRejected: (e) => {
     const { errors } = t();
     const problems: Record<ByCode<'nameRejected'>['reason'], string> = errors.nameRejected.problem;

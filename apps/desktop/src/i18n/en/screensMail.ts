@@ -216,8 +216,8 @@ export default {
     empty: "You haven't sent any messages yet.",
     emptyRestoredTitle: 'There are no sent messages yet.',
     emptyRestored:
-      'Sent messages come back little by little as the mail is fetched. The latest ones can take a little longer. ' +
-      "If they don't show up, open NightMail on the other computer and use \"Upload everything now\", in Settings.",
+      'Sent messages still on the server come back little by little as the mail is fetched. The latest ones can take a little longer. ' +
+      "If they don't show up, bring the history from another device or from a file, in Settings.",
     refresh: 'Refresh the list',
     toSr: 'To ',
     noSubject: '(no subject)',
@@ -226,6 +226,20 @@ export default {
       queued: 'Queued',
       sent: 'Sent',
       failed: 'Not sent',
+      boxed: 'Delivered to the box',
+      received: 'Received',
+      undelivered: 'Not delivered',
+      unconfirmed: 'Not confirmed',
+    },
+    statusNote: {
+      boxed:
+        'The message is encrypted on the server, in a box that only its recipient can open. ' +
+        'There is no confirmation yet that it was received. It may take several days to arrive.',
+      received: "The message is stored on one of its recipient's devices. This doesn't say whether it was read.",
+      undelivered:
+        "The time to collect it has ended and its recipient's confirmation hasn't arrived, so they may not have received it. " +
+        "If the confirmation arrives later, this state changes. NightMail doesn't send it again on its own. If it's important, write to them again.",
+      unconfirmed: "The time to collect it has ended and it can't be known whether its recipient received it.",
     },
     failure: {
       noRecipient: "The recipient's address doesn't exist in NightMail.",

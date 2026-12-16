@@ -76,6 +76,14 @@ impl LocalStore {
         })
     }
 
+    /// Another installation starred or archived (or the opposite) the message `server_id` of our mailbox `addr_key`.
+    /// `false`: no such message here (yet).
+    pub fn device_flags(&self, addr_key: &Bytes32, server_id: &str, starred: Option<bool>, archived: Option<bool>) -> Result<bool> {
+        let sql = "UPDATE messages SET starred = COALESCE(?3, starred), archived = COALESCE(?4, archived)
+                   WHERE addr_key = ?1 AND server_id = ?2";
+        Ok(self.run(sql, params![addr_key, server_id, starred, archived])? > 0)
+    }
+
     /// A mail another installation sent, stored in «Sent» as a copy downloaded from the mailbox would be (`sent`, its
     /// recipients known, in its conversation). `false`: already here, deleted here, from an address abandoned (or not
     /// known) here, or out of the limits. The copy that comes later through the mailbox finds it and keeps it.

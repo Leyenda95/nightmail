@@ -5,7 +5,10 @@ import type { AddressView } from './bindings/AddressView.ts';
 import type { AppStatus } from './bindings/AppStatus.ts';
 import type { BonoInfo } from './bindings/BonoInfo.ts';
 import type { BridgesView } from './bindings/BridgesView.ts';
+import type { CopiesView } from './bindings/CopiesView.ts';
+import type { CopySize } from './bindings/CopySize.ts';
 import type { DeleteOutcome } from './bindings/DeleteOutcome.ts';
+import type { DevicesView } from './bindings/DevicesView.ts';
 import type { FlagsInput } from './bindings/FlagsInput.ts';
 import type { LinkInfo } from './bindings/LinkInfo.ts';
 import type { KeyAlarmView } from './bindings/KeyAlarmView.ts';
@@ -15,6 +18,7 @@ import type { MessageQuery } from './bindings/MessageQuery.ts';
 import type { MessageView } from './bindings/MessageView.ts';
 import type { MidnightHealth } from './bindings/MidnightHealth.ts';
 import type { NameCheck } from './bindings/NameCheck.ts';
+import type { PairRole } from './bindings/PairRole.ts';
 import type { PendingSlot } from './bindings/PendingSlot.ts';
 import type { PlanView } from './bindings/PlanView.ts';
 import type { PrivacyMode } from './bindings/PrivacyMode.ts';
@@ -24,6 +28,7 @@ import type { SeedPhrase } from './bindings/SeedPhrase.ts';
 import type { SentDetail } from './bindings/SentDetail.ts';
 import type { SentQuery } from './bindings/SentQuery.ts';
 import type { SentView } from './bindings/SentView.ts';
+import type { ServerCopyView } from './bindings/ServerCopyView.ts';
 import type { ServerHealth } from './bindings/ServerHealth.ts';
 import type { SidecarStatus } from './bindings/SidecarStatus.ts';
 import type { SlotId } from './bindings/SlotId.ts';
@@ -105,6 +110,35 @@ export const api = {
   // Experimental «Casilleros privados» of the open profile: off unless turned on.
   getPrivateBoxes: () => invoke<boolean>('get_private_boxes'),
   setPrivateBoxes: (on: boolean) => invoke<void>('set_private_boxes', { on }),
+  // Experimental, both off unless turned on: read marks that stay between the profile's
+  // devices, and mail that leaves the server once every device holds it (or a week after the first download).
+  getLocalMarks: () => invoke<boolean>('get_local_marks'),
+  setLocalMarks: (on: boolean) => invoke<void>('set_local_marks', { on }),
+  getDeleteWhenHeld: () => invoke<boolean>('get_delete_when_held'),
+  setDeleteWhenHeld: (on: boolean) => invoke<void>('set_delete_when_held', { on }),
+  // Copies of the history. The jobs run in the core, one at a time: these only start them, and
+  // `getCopies` says how they go. `exportCopy` and `importCopy` open the system's own file dialog: `false` if the user
+  // closed it, and the path never comes here.
+  getCopies: () => invoke<CopiesView>('get_copies'),
+  dismissCopyReminder: () => invoke<void>('dismiss_copy_reminder'),
+  // Reads the whole history: only when a copy is about to be made.
+  copySize: () => invoke<CopySize>('copy_size'),
+  exportCopy: (attachments: boolean) => invoke<boolean>('export_copy', { attachments, lang: currentLocale() }),
+  importCopy: () => invoke<boolean>('import_copy', { lang: currentLocale() }),
+  // Asks the server, so only when the user does.
+  getServerCopy: () => invoke<ServerCopyView>('get_server_copy'),
+  uploadCopy: (attachments: boolean) => invoke<void>('upload_copy', { attachments }),
+  forgetCopyUpload: () => invoke<void>('forget_copy_upload'),
+  downloadCopy: () => invoke<void>('download_copy'),
+  deleteServerCopy: (upload: string) => invoke<void>('delete_server_copy', { upload }),
+  cancelCopy: () => invoke<void>('cancel_copy'),
+  // The profile's devices and the pairing of two of them.
+  getDevices: () => invoke<DevicesView>('get_devices'),
+  setDeviceName: (name: string) => invoke<void>('set_device_name', { name }),
+  forgetDevice: (id: string) => invoke<void>('forget_device', { id }),
+  startPairing: (role: PairRole) => invoke<void>('start_pairing', { role }),
+  confirmPairing: () => invoke<void>('confirm_pairing'),
+  cancelPairing: () => invoke<void>('cancel_pairing'),
   // «Subir todo ahora»: each address uploads what it has waiting at its own moment of the next minute (refused while
   // locked, nothing new while one runs). Both answer what is still waiting and the run under way.
   uploadAll: () => invoke<UploadStatus>('upload_all'),

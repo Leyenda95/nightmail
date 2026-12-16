@@ -25,11 +25,15 @@ mod channels;
 mod cursors;
 mod deletions;
 mod devices;
+mod drawer;
+mod held;
 mod inbox;
 mod messages;
+mod packs;
 mod pins;
 mod privacy;
 mod read_marks;
+mod receipts;
 mod relink;
 mod schema;
 mod sent;
@@ -59,15 +63,19 @@ pub use cursors::*;
 #[allow(unused_imports)]
 pub use deletions::*;
 #[allow(unused_imports)]
+pub use held::{BOXED, DeleteRule, MAIL, TRANCHE, Unit};
 pub use inbox::*;
 #[allow(unused_imports)]
 pub use messages::*;
+pub use packs::*;
 #[allow(unused_imports)]
 pub use pins::*;
 #[allow(unused_imports)]
 pub use privacy::*;
 #[allow(unused_imports)]
 pub use read_marks::*;
+#[allow(unused_imports)]
+pub use receipts::*;
 #[allow(unused_imports)]
 pub use sent::*;
 #[allow(unused_imports)]

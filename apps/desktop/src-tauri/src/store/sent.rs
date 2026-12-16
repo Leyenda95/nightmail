@@ -12,7 +12,8 @@
 use rusqlite::{Row, params};
 use zeroize::Zeroizing;
 
-use super::{Bytes32, LocalStore, Result, SendFailure, SentStatus, StoreError};
+use super::receipts::{DELIVERY_COLUMN, PROGRESS_JOIN};
+use super::{Bytes32, Delivery, LocalStore, Result, SendFailure, SentStatus, StoreError};
 
 /// Bytes of a Message-ID.
 pub const SENT_MESSAGE_ID_LENGTH: usize = 16;
@@ -107,9 +108,11 @@ pub struct SentRecipient {
     pub due_at: Option<i64>,
     /// Its mail goes without `in_reply_to` ([`NewRecipient::reply_hidden`]).
     pub reply_hidden: bool,
+    /// What is known since the server took it (`store::receipts`).
+    pub delivery: Delivery,
 }
 
-opaque_debug!(SentRecipient { position, state, due_at, reply_hidden });
+opaque_debug!(SentRecipient { position, state, due_at, reply_hidden, delivery });
 
 /// A recipient whose envelope's moment has come ([`LocalStore::due_deliveries`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +211,7 @@ fn map_recipient(row: &Row<'_>) -> rusqlite::Result<SentRecipient> {
         state,
         due_at: row.get(5)?,
         reply_hidden: row.get(6)?,
+        delivery: Delivery::from_column(row.get::<_, Option<String>>(7)?.as_deref()),
     })
 }
 
@@ -288,8 +292,9 @@ impl LocalStore {
     /// The recipients of a visible message, in the order written (one for every message sent before v14).
     pub fn sent_recipients(&self, id: i64) -> Result<Vec<SentRecipient>> {
         let sql = format!(
-            "SELECT position, address, addr_key, status, failure, due_at, reply_hidden FROM sent_recipients
-             WHERE sent_id = ?1 AND sent_id IN (SELECT id FROM sent_messages WHERE {VISIBLE}) ORDER BY position"
+            "SELECT r.position, r.address, r.addr_key, r.status, r.failure, r.due_at, r.reply_hidden, {DELIVERY_COLUMN}
+             FROM sent_recipients r JOIN sent_messages m ON m.id = r.sent_id {PROGRESS_JOIN}
+             WHERE r.sent_id = ?1 AND m.{VISIBLE} ORDER BY r.position"
         );
         self.query_all(&sql, [id], map_recipient)
     }
@@ -494,7 +499,7 @@ pub(super) fn set_state(tx: &rusqlite::Transaction<'_>, id: i64, to: SentState) 
 
 fn set_recipient_in(tx: &rusqlite::Transaction<'_>, id: i64, position: u8, to: SentState) -> Result<()> {
     let sql = format!(
-        "SELECT position, address, addr_key, status, failure, due_at, reply_hidden FROM sent_recipients
+        "SELECT position, address, addr_key, status, failure, due_at, reply_hidden, NULL FROM sent_recipients
          WHERE sent_id = ?1 AND position = ?2 AND sent_id IN (SELECT id FROM sent_messages WHERE {VISIBLE})"
     );
     let current = super::first(tx, &sql, params![id, position], map_recipient)?.ok_or(StoreError::NotFound)?;

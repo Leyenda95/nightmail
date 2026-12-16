@@ -5,7 +5,9 @@
 //! Every participant (here: an installation of the profile) keeps a **log** of the messages it has delivered. Each
 //! message it sends carries:
 //!
-//! - its **Lamport clock** (`lamport`): one more than the highest it has seen, so messages sort causally;
+//! - its **Lamport clock** (`lamport`): the time now in milliseconds, or one more than the highest it has seen if that
+//!   is later. Messages sort causally, and a participant that joins late, or comes back after the boxes it missed
+//!   expired, does not sort before what the others said long ago (as the specification says);
 //! - a **causal history**: the ids of the last [`HISTORY`] messages of its log, each with a *retrieval hint* ([`Hint`],
 //!   where the message can be read again). A receiver that lacks one of them holds the message back (the **pending**
 //!   buffer) until the missing one arrives, is fetched by its hint, or [`SdsConfig::pending_max`] passes (then it is
@@ -287,9 +289,11 @@ impl State {
         self.me
     }
 
-    /// The Lamport clock the next message created will carry.
-    pub fn next_lamport(&self) -> u64 {
-        self.lamport + 1
+    /// The Lamport clock a message created at `now` (seconds) will carry: never behind the time, never behind what was
+    /// seen.
+    pub fn next_lamport(&self, now: i64) -> u64 {
+        let millis = u64::try_from(now).unwrap_or(0).saturating_mul(1000);
+        millis.max(self.lamport.saturating_add(1))
     }
 
     fn known(&self, id: &MessageId) -> bool {
@@ -313,7 +317,7 @@ impl State {
     /// A new message with `content` (empty: a sync message). One with content waits in the outgoing buffer until it is
     /// acknowledged; [`Self::published`] once a box holds it.
     pub fn create(&mut self, content: &[u8], now: i64, config: &SdsConfig) -> Message {
-        self.lamport += 1;
+        self.lamport = self.next_lamport(now);
         self.sequence += 1;
         let digest = Sha256::new()
             .chain_update(ID_DOMAIN)
@@ -427,6 +431,11 @@ impl State {
         }
         delivered.sort_by_key(|d| (d.lamport, d.id));
         delivered
+    }
+
+    /// Forgets a participant: its acknowledgements are not waited for, unless it is heard from again.
+    pub fn forget(&mut self, id: &SenderId) {
+        self.peers.retain(|p| &p.id != id);
     }
 
     /// What pending messages wait for and where it can be read: worth fetching.

@@ -66,7 +66,7 @@ fn a_write_capability_survives_storage_and_a_wrong_one_is_refused() {
     order_two[..32].copy_from_slice(&[0xff; 32]);
     (order_two[0], order_two[31]) = (0xec, 0x7f);
     assert!(ReadCap::from_bytes(&order_two).is_err());
-    assert_ne!(writer.read_cap().id(), WriteCap::generate().read_cap().id());
+    assert_ne!(writer.read_cap(), WriteCap::generate().read_cap());
 }
 
 #[test]
@@ -314,4 +314,24 @@ fn a_stamp_key_signs_for_one_box_and_anyone_can_check_it_from_the_x25519_key() {
         assert!(!signed(&id, &elsewhere), "not by another key");
     }
     assert_eq!(signs_seen.len(), 2, "both signs of the secret's point were tried");
+}
+
+#[test]
+fn a_channel_handed_over_writes_what_its_maker_reads_period_by_period() {
+    let maker = WriteCap::from_seed(&[4; 32]);
+    let writer = WriteCap::from_offer(maker.offer().as_ref()).unwrap();
+    assert_eq!(writer.to_bytes()[..], maker.to_bytes()[..]);
+    let plaintext = vec![7u8; BOX_PLAINTEXT];
+    let sealed = writer.for_period(9).seal(&[1; 32], &plaintext).unwrap();
+    let reader = maker.for_period(9).read_cap();
+    assert_eq!(reader.box_id(), sealed.id);
+    assert_eq!(reader.open(&sealed.record).unwrap().plaintext[..], plaintext[..]);
+    // Each period has boxes of its own, none of them the bare channel's.
+    let ids = [maker.box_id(), maker.for_period(8).box_id(), maker.for_period(9).box_id(), maker.for_period(10).box_id()];
+    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+    assert!(maker.for_period(8).read_cap().open(&sealed.record).is_err());
+    // Not an offer: another length, a secret that is no scalar, the zero one.
+    assert!(WriteCap::from_offer(&[1; 63]).is_err());
+    assert!(WriteCap::from_offer(&[0xff; 64]).is_err());
+    assert!(WriteCap::from_offer(&[0; 64]).is_err());
 }

@@ -92,6 +92,9 @@ function stampFor(header: string | string[] | undefined): Buffer | null {
   return typeof header === 'string' && /^[0-9a-f]{128}$/.test(header) ? Buffer.from(header, 'hex') : null;
 }
 
+/** Expired boxes deleted per turn: some 25 ms in a full table. */
+const PRUNE_BOXES = 50;
+
 const STORED = json(200, { status: 'stored' });
 const GONE_NOW = json(200, { status: 'gone' });
 const GONE = json(410, { error: 'gone' });
@@ -103,7 +106,7 @@ const methodNotAllowed = (allow: string) => json(405, { error: 'method_not_allow
 const CONTENT_TYPE = 'application/octet-stream';
 
 /** The body if it is exactly `length` bytes, declared so and received in time; `bad` for another framing or length. */
-async function exactBody(req: IncomingMessage, length: number, timeoutMs: number): Promise<Buffer | 'bad' | null> {
+export async function exactBody(req: IncomingMessage, length: number, timeoutMs: number): Promise<Buffer | 'bad' | null> {
   const { 'content-type': type, 'content-length': declared, 'transfer-encoding': encoding } = req.headers;
   if (encoding !== undefined || type?.toLowerCase() !== CONTENT_TYPE || declared !== String(length)) return 'bad';
   const body = Buffer.alloc(length);
@@ -144,8 +147,22 @@ export class Boxes {
   private prune(time: number): void {
     if (time - this.prunedAt < this.limits.pruneEveryMs) return;
     this.prunedAt = time;
-    const removed = this.deps.store.prune(Math.floor(time / 1000));
-    if (removed > 0) this.deps.log.debug(`boxes: ${removed} expired boxes deleted`);
+    this.pruneSome(Math.floor(time / 1000));
+  }
+
+  /** Deletes expired boxes a few per turn of the event loop, so that nobody waits for a whole day of them. */
+  private pruneSome(seconds: number): void {
+    const { store, log } = this.deps;
+    const removed = store.prune(seconds, PRUNE_BOXES);
+    if (removed > 0) log.debug(`boxes: ${removed} expired boxes deleted`);
+    if (removed < PRUNE_BOXES) return;
+    setImmediate(() => {
+      try {
+        this.pruneSome(seconds);
+      } catch {
+        // The store closed meanwhile: the next start goes on.
+      }
+    });
   }
 
   /** A reply now, or a promise of one (null: the body never arrived whole and the connection is cut). */

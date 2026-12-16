@@ -366,3 +366,22 @@ fn at_domain_reads_the_domain_as_it_shows_on_screen() {
         assert!(!at_domain(kept, "nightmail.local"), "{kept:?}");
     }
 }
+
+#[test]
+fn without_attachments_the_mail_says_the_same_and_still_names_them() {
+    let big = "QUJD".repeat(20_000);
+    let raw = format!(
+        "From: a@example.org\r\nSubject: fotos\r\nContent-Type: multipart/mixed; boundary=z\r\n\r\n\
+         --z\r\nContent-Type: text/plain\r\n\r\nmira\r\n\
+         --z\r\nContent-Type: image/png; name=uno.png\r\nContent-Disposition: attachment; filename=uno.png\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{big}\r\n\
+         --z\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=dos.pdf\r\n\r\nxyz\r\n--z--\r\n"
+    );
+    let short = super::without_attachments(raw.as_bytes()).unwrap();
+    assert!(short.len() < 700, "{}", short.len());
+    let (before, after) = (parse(raw.as_bytes()).unwrap(), parse(&short).unwrap());
+    assert_eq!((&after.text, &after.subject, &after.from), (&before.text, &before.subject, &before.from));
+    let names = |p: &ParsedMessage| p.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&after), names(&before));
+    assert!(super::without_attachments(b"Subject: nada\r\n\r\nhola\r\n").is_none(), "nothing to take out");
+}

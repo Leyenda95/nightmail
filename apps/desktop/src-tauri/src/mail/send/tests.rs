@@ -80,6 +80,9 @@ struct Script {
     states_seen: Vec<Vec<SentState>>,
     /// How long each delivery takes to be answered.
     delay: Duration,
+    /// While the next delivery is under way this many seconds go by on the test's clock (`client::clock_ahead`; the server
+    /// answers on the test's own thread).
+    meanwhile: i64,
 }
 
 struct Fixture {
@@ -116,6 +119,8 @@ fn answer(script: &Mutex<Script>, store: &LocalStore, request: &Request) -> Repl
     if request.target != "/v1/time" {
         let delay = script.lock().unwrap().delay;
         std::thread::sleep(delay);
+        let meanwhile = std::mem::take(&mut script.lock().unwrap().meanwhile);
+        crate::mail::client::clock_ahead(meanwhile);
     }
     let mut script = script.lock().unwrap();
     if request.target == "/v1/time" {
@@ -138,7 +143,7 @@ async fn fixture_with(transport: TransportConfig) -> Fixture {
         Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), carol: TestBox::new(0xc0), fail: Mutex::new(None) };
     store.insert_address(&alice_address(&ctx.alice)).unwrap();
     let script =
-        Script { time: Some(SERVER_TIME), deliveries: VecDeque::new(), states_seen: Vec::new(), delay: Duration::ZERO };
+        Script { time: Some(SERVER_TIME), deliveries: VecDeque::new(), states_seen: Vec::new(), delay: Duration::ZERO, meanwhile: 0 };
     let script = Arc::new(Mutex::new(script));
     let (seen_script, seen_store) = (script.clone(), store.clone());
     let server = TestServer::start(move |request| answer(&seen_script, &seen_store, request)).await;
@@ -904,9 +909,16 @@ async fn a_copy_that_ripens_during_the_upload_waits_for_a_moment_of_its_own() {
     let old = f.send().await;
     f.age(120);
     let young = f.send().await;
-    f.age(56);
-    f.script.lock().unwrap().delay = Duration::from_secs(5);
+    // Half a minute short of ripe when the upload starts, half a minute past it when it ends: the minute goes by on
+    // this test's own clock while the server holds the delivery. Not in a real wait measured against the system
+    // clock: that clock is set back by seconds now and then on some machines, and a wait of 5 s that had to count
+    // as 4 then failed.
+    f.age(30);
+    let _clock = crate::mail::client::ClockBack;
+    f.script.lock().unwrap().meanwhile = 60;
+    let started = local_now();
     assert_eq!(f.deliver_batch().await, BatchDelivery::Delivered);
+    assert!(local_now() >= started + 60, "the minute went by during the upload");
     assert_eq!(f.open_batch(2).len(), 1, "only the one ripe at the start");
     assert!(f.copy(old).is_none());
     let left = f.copy(young).unwrap();

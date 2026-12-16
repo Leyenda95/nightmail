@@ -40,13 +40,13 @@ pub(super) const NO_PACE: ClientConfig = ClientConfig {
     pace_jitter: Duration::ZERO,
 };
 
-struct Fixture {
+pub(super) struct Fixture {
     _dir: TempDir,
-    store: Arc<LocalStore>,
-    fake: Arc<FakeMailbox>,
-    server: TestServer,
+    pub(super) store: Arc<LocalStore>,
+    pub(super) fake: Arc<FakeMailbox>,
+    pub(super) server: TestServer,
     sync: MailSync,
-    boxes: Vec<TestBox>,
+    pub(super) boxes: Vec<TestBox>,
 }
 
 fn address(tb: &TestBox) -> Address {
@@ -78,12 +78,12 @@ async fn fixture_with(count: u8, config: SyncConfig, client: ClientConfig) -> Fi
     Fixture { _dir: dir, store, fake, server, sync, boxes }
 }
 
-async fn fixture(count: u8, config: SyncConfig) -> Fixture {
+pub(super) async fn fixture(count: u8, config: SyncConfig) -> Fixture {
     fixture_with(count, config, NO_PACE).await
 }
 
 impl Fixture {
-    fn targets(&self) -> Vec<SyncTarget> {
+    pub(super) fn targets(&self) -> Vec<SyncTarget> {
         let target = |tb: &TestBox| SyncTarget { addr_key: tb.addr_key, address: address(tb).display, keys: tb.keys() };
         self.boxes.iter().map(target).collect()
     }
@@ -96,7 +96,7 @@ impl Fixture {
         self.store.get_sync_cursor(&tb.addr_key).unwrap()
     }
 
-    fn subjects(&self, tb: &TestBox) -> Vec<String> {
+    pub(super) fn subjects(&self, tb: &TestBox) -> Vec<String> {
         let filter = MessageFilter { addr_key: Some(tb.addr_key), ..MessageFilter::default() };
         let mut subjects: Vec<_> =
             self.store.list_messages(&filter).unwrap().into_iter().filter_map(|m| m.parsed.subject).collect();
@@ -108,25 +108,25 @@ impl Fixture {
         self.server.requests().iter().filter(|r| r.target.contains("/messages/")).count()
     }
 
-    fn skip_reason(&self, tb: &TestBox, id: &str) -> Option<SkipReason> {
+    pub(super) fn skip_reason(&self, tb: &TestBox, id: &str) -> Option<SkipReason> {
         self.store.skip_reason(&tb.addr_key, id).unwrap()
     }
 
     /// Another app session (another `MailSync`) on the same store, against `base`.
-    fn sync_for(&self, base: &BaseUrl, config: SyncConfig) -> MailSync {
+    pub(super) fn sync_for(&self, base: &BaseUrl, config: SyncConfig) -> MailSync {
         let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
         let client = MailboxClient::new(transport, base.clone(), NO_PACE);
         MailSync::new(client, self.store.clone(), config, "nightmail.local")
     }
 
-    fn break_message(&self, id: &str, status: u16) {
+    pub(super) fn break_message(&self, id: &str, status: u16) {
         self.fake.set(|s| {
             s.broken.insert(id.to_owned(), status);
         });
     }
 
     /// `count` messages `m0`, `m1`… for the first address.
-    fn deliver_many(&self, count: usize) -> Vec<String> {
+    pub(super) fn deliver_many(&self, count: usize) -> Vec<String> {
         (0..count).map(|i| self.fake.deliver(&self.boxes[0], plain(&format!("m{i:02}"), "x").as_bytes())).collect()
     }
 }
@@ -510,7 +510,7 @@ async fn the_round_deadline_is_respected() {
 #[test]
 fn cursor_after_a_partial_page() {
     let entry = |i: u8| ListedMessage { id: format!("{i:032}"), size: 4096, received_at: 0, read: None, origin: None };
-    let page = |next| MessagePage { messages: (0..3).map(entry).collect(), next, bulletin: None };
+    let page = |next| MessagePage { messages: (0..3).map(entry).collect(), next, bulletin: None, drawer: None };
     assert_eq!(cursor_after(10, &page(13), 3), 13);
     assert_eq!(cursor_after(10, &page(13), 1), 11);
     assert_eq!(cursor_after(10, &page(20), 3), 20);
@@ -864,7 +864,8 @@ async fn only_old_enough_marks_go_and_a_bad_id_does_not_block_the_queue() {
     assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(0), "too young");
     assert!(f.fake.read_requests().is_empty());
     f.store.rename_server_id(&target.addr_key, &ids[0], "no-hex").unwrap();
-    f.store.age_read_marks(300).unwrap();
+    // Well past the five minutes: the system clock may step back a few seconds meanwhile (it does under WSL).
+    f.store.age_read_marks(360).unwrap();
     assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(1));
     assert_eq!(f.fake.read_mark(&ids[1]), Some(true));
     assert!(!f.store.has_read_marks(&target.addr_key, i64::MAX).unwrap(), "the bad one is gone too");
@@ -961,7 +962,8 @@ async fn deletes_that_do_not_go_stay_and_the_rest_go_sixty_at_a_time() {
     delete_here(&f, &ids);
     let five_minutes_ago = local_now() - 300;
     assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Ok(0), "too young");
-    f.store.age_delete_marks(300).unwrap();
+    // Well past the five minutes: the system clock may step back a few seconds meanwhile (it does under WSL).
+    f.store.age_delete_marks(360).unwrap();
     f.fake.set(|s| s.fail_next = 1);
     assert_eq!(f.sync.push_marks(target, f.sync.generation(), five_minutes_ago).await, Err(MailError::Protocol));
     let generation = f.sync.generation();
@@ -998,6 +1000,39 @@ async fn deleting_the_newest_mail_moves_the_cursor_back_and_the_next_mail_still_
     assert_eq!(next_session.sync_all(&f.targets(), &NoRegistry).await.unwrap().stored, 1);
     assert_eq!(f.subjects(tb), ["m00", "m01", "nuevo"]);
     assert_eq!(f.cursor(tb).as_deref(), Some("4"), "its `seq` is new, never the deleted one's");
+}
+
+/// The server lets everything in a mailbox go 60 days after it came (`NIGHTMAIL_DRAWER=on`): what is stored here,
+/// received or sent, stays whole, in the same session and in a new one, with the setting that empties the server or
+/// without it, and new mail still comes.
+#[tokio::test]
+async fn mail_that_expires_on_the_server_stays_whole_on_this_device() {
+    for holding in [false, true] {
+        let f = fixture(1, QUICK).await;
+        f.store.set_holding_enabled(holding).unwrap();
+        let session = || f.sync_for(&f.server.base, QUICK).with_holding(drawer_tests::sole(Some(false)));
+        let tb = &f.boxes[0];
+        let mut ids = f.deliver_many(3);
+        ids.push(f.fake.deliver_envelope(tb, sent_copy((tb, tb, tb), 1, "Enviado")));
+        let first = session();
+        first.sync_all(&f.targets(), &NoRegistry).await.unwrap();
+        let bodies = || -> Vec<_> {
+            ids[..3].iter().map(|id| f.store.get_message(local_id(&f, id)).unwrap().unwrap().raw).collect()
+        };
+        let before = bodies();
+        assert!(before.iter().all(|raw| !raw.is_empty()));
+        f.fake.expire(&ids);
+        first.sync_all(&f.targets(), &NoRegistry).await.unwrap();
+        let next = session();
+        next.sync_all(&f.targets(), &NoRegistry).await.unwrap();
+        next.push_marks(&f.targets()[0], next.generation(), i64::MAX).await.unwrap();
+        assert_eq!(f.subjects(tb), ["m00", "m01", "m02"]);
+        assert!(bodies() == before);
+        assert_eq!(sent_subjects(&f).len(), 1);
+        f.fake.deliver(tb, plain("nuevo", "x").as_bytes());
+        next.sync_all(&f.targets(), &NoRegistry).await.unwrap();
+        assert_eq!(f.subjects(tb), ["m00", "m01", "m02", "nuevo"]);
+    }
 }
 
 /// A delete mark whose id the server could never take is dropped, and the others still go.

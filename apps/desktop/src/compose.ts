@@ -379,9 +379,26 @@ export function replySubject(subject: string | null): string {
 // --- "Enviados" ---------------------------------------------------------------------------------------------------
 
 /** The icon of each delivery state (design/icons): in progress, done, not delivered. */
-const STATUS_ICON: Record<SentStatusView, IconName> = { queued: 'espera', sent: 'checkmark', failed: 'exclamation-circle' };
+const STATUS_ICON: Record<SentStatusView, IconName> = {
+  queued: 'espera',
+  sent: 'checkmark',
+  failed: 'exclamation-circle',
+  boxed: 'archive-box',
+  received: 'checkmark-circle',
+  undelivered: 'exclamation-circle',
+  unconfirmed: 'info-circle',
+};
 
 export const statusIcon = (status: SentStatusView): IconName => STATUS_ICON[status];
+
+/** The server took it: whatever is known since, there is nothing to retry. */
+export const isOut = (status: SentStatusView): boolean => status !== 'queued' && status !== 'failed';
+
+/** What a state says and what it does not, where its word may be taken for more; `null` if the word is enough. */
+export function statusNote(status: SentStatusView): string | null {
+  const notes: Partial<Record<SentStatusView, string>> = t().screensMail.sent.statusNote;
+  return notes[status] ?? null;
+}
 
 /** The state in words ("En cola", "Enviado", "No enviado"). */
 export function statusText(status: SentStatusView): string {
@@ -399,9 +416,9 @@ export function sentFailureText(failure: SentFailureView | null): string {
  *  mail too large repeats the same. */
 const RETRY_HELPS: readonly SentFailureView[] = ['mailboxFull', 'rateLimited', 'network', 'chainUnavailable', 'failed', 'dailyLimit'];
 
-/** Is retrying worth it now? Not if it is already sent, nor while the server asked to wait (`retryAt`). */
+/** Is retrying worth it now? Not if it is already out, nor while the server asked to wait (`retryAt`). */
 export function canRetry(view: { status: SentStatusView; retryAt: number | null }, nowSecs: number): boolean {
-  return view.status !== 'sent' && !(view.retryAt !== null && view.retryAt > nowSecs);
+  return !isOut(view.status) && !(view.retryAt !== null && view.retryAt > nowSecs);
 }
 
 /** What can be done with a message that did not go out: wait until `retryAt` (the time if it is today, the date
@@ -411,7 +428,7 @@ export function sentActionText(
   now: Date,
 ): string | null {
   const words = t().screensMail.sent;
-  if (view.status === 'sent') return null;
+  if (isOut(view.status)) return null;
   const nowSecs = Math.floor(now.getTime() / 1000);
   if (view.retryAt !== null && view.retryAt > nowSecs) {
     const at = new Date(view.retryAt * 1000);
@@ -437,5 +454,5 @@ export function sentSubject(subject: string): string {
 /** Where the app goes after `send_mail` answers: if it went out, back to the list it came from; otherwise to
  *  "Enviados", with the message open (its state says why and offers to retry). */
 export function afterSend(status: SentStatusView): 'list' | 'sent' {
-  return status === 'sent' ? 'list' : 'sent';
+  return isOut(status) ? 'list' : 'sent';
 }

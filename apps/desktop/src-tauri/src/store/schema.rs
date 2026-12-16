@@ -600,6 +600,141 @@ CREATE TABLE device_queue (
 ) STRICT;
 ";
 
+/// v21: conversations that every installation, and a profile restored from its 24 words, can find again
+/// (`mail::channels`, `mail::conversations`). It replaces the four tables of v19 (channels made at random by
+/// their writer, collects and receipts), which held nothing but this channel's state.
+/// - `conversations`: one of our addresses (`addr_key`) and a correspondent (`peer_key`). The channel we read is not
+///   stored: it comes from the profile's seed. `peer_offer` is the one the correspondent gave us to write to it.
+///   `read_since`: everything written before this moment has been read. `write_period`, `write_cap`: where we write
+///   next. `told`: the other installations know it; `listed`: it is in the profile's sealed list on the server.
+///   No foreign key to `addresses`: a restored profile learns its conversations before it recovers its addresses.
+/// - `conversation_reads`: how far each week of a channel has been read, and the message being put together.
+const MIGRATION_V21: &str = "
+DROP TABLE box_receipts;
+DROP TABLE box_collects;
+DROP TABLE channels_in;
+DROP TABLE channels_out;
+CREATE TABLE conversations (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  peer_offer BLOB CHECK(peer_offer IS NULL OR length(peer_offer) = 64),
+  read_since INTEGER NOT NULL DEFAULT 0,
+  write_period INTEGER,
+  write_cap BLOB CHECK(write_cap IS NULL OR length(write_cap) = 96),
+  told INTEGER NOT NULL DEFAULT 0 CHECK(told IN (0, 1)),
+  listed INTEGER NOT NULL DEFAULT 0 CHECK(listed IN (0, 1)),
+  last_used INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(addr_key, peer_key)
+) STRICT;
+CREATE TABLE conversation_reads (
+  addr_key BLOB NOT NULL,
+  peer_key BLOB NOT NULL,
+  period INTEGER NOT NULL,
+  read_cap BLOB NOT NULL CHECK(length(read_cap) = 64),
+  partial BLOB NOT NULL DEFAULT x'',
+  first_box BLOB CHECK(first_box IS NULL OR length(first_box) = 32),
+  PRIMARY KEY(addr_key, peer_key, period),
+  FOREIGN KEY(addr_key, peer_key) REFERENCES conversations(addr_key, peer_key) ON DELETE CASCADE
+) STRICT;
+";
+
+/// v22, additive (backpacks, `store::packs`): `messages.trimmed`, a mail that came in a backpack made without
+/// attachments: its MIME keeps the headers of each attachment and not its content. One that brings the whole mail
+/// later fills it in.
+const MIGRATION_V22: &str = "
+ALTER TABLE messages ADD COLUMN trimmed INTEGER NOT NULL DEFAULT 0 CHECK(trimmed IN (0, 1));
+";
+
+/// v23, additive (the server's drawer, `store::drawer`): the tranches of each mailbox's drawer gone through here and
+/// still on the server. `whole`: everything in it is stored here.
+const MIGRATION_V23: &str = "
+CREATE TABLE drawer_tranches (
+  addr_key BLOB NOT NULL REFERENCES addresses(addr_key) ON DELETE CASCADE,
+  tranche TEXT NOT NULL,
+  whole INTEGER NOT NULL CHECK(whole IN (0, 1)),
+  PRIMARY KEY(addr_key, tranche)
+) STRICT;
+";
+
+/// v24, additive (delivery receipts of the conversations through private boxes, `store::receipts`):
+/// - `receipts_owed`: mails received in a conversation, by the sender's Message-ID, and whether it has been told that
+///   they are here (`given`; by this installation or another, perhaps before the mail itself gets here).
+/// - `receipts_unchecked`: receipts read from a conversation whose signature has not been checked yet.
+/// - `sent_progress`: what is known of a mail of ours for one recipient once the server took it: when it was left in
+///   its private boxes (`boxed_at`, the server's time) and whether the recipient's app was known then to send receipts
+///   (`expected`), when its receipt was taken, and how the wait ended without one. It may come before the mail is in
+///   «Sent»; it goes with it.
+/// - `conversations.wrote`: an installation of ours has written in it, so a receipt may go on its own, at
+///   `receipt_due`; `peer_receipts`: the correspondent's app sends receipts.
+const MIGRATION_V24: &str = "
+CREATE TABLE receipts_owed (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  message_id BLOB NOT NULL CHECK(length(message_id) = 16),
+  at INTEGER NOT NULL,
+  given INTEGER NOT NULL DEFAULT 0 CHECK(given IN (0, 1)),
+  PRIMARY KEY(addr_key, peer_key, message_id)
+) STRICT;
+CREATE TABLE receipts_unchecked (
+  id INTEGER PRIMARY KEY,
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  block BLOB NOT NULL,
+  at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE sent_progress (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  message_id BLOB NOT NULL CHECK(length(message_id) = 16),
+  at INTEGER NOT NULL,
+  boxed_at INTEGER,
+  expected INTEGER NOT NULL DEFAULT 0 CHECK(expected IN (0, 1)),
+  received_at INTEGER,
+  ended TEXT CHECK(ended IS NULL OR ended IN ('undelivered', 'unconfirmed')),
+  PRIMARY KEY(addr_key, peer_key, message_id)
+) STRICT;
+CREATE TRIGGER sent_progress_goes AFTER DELETE ON sent_messages BEGIN
+  DELETE FROM sent_progress WHERE message_id = OLD.message_id;
+END;
+ALTER TABLE conversations ADD COLUMN wrote INTEGER NOT NULL DEFAULT 0 CHECK(wrote IN (0, 1));
+ALTER TABLE conversations ADD COLUMN receipt_due INTEGER;
+ALTER TABLE conversations ADD COLUMN peer_receipts INTEGER NOT NULL DEFAULT 0 CHECK(peer_receipts IN (0, 1));
+UPDATE conversations SET wrote = 1 WHERE EXISTS(
+  SELECT 1 FROM sent_recipients r JOIN sent_messages s ON s.id = r.sent_id
+  WHERE s.addr_key = conversations.addr_key AND r.addr_key = conversations.peer_key);
+";
+
+/// v25, additive (mail that leaves the server once every installation holds it, `store::held`):
+/// - `messages.raw_digest`: the SHA-256 of `raw` as it was in memory when stored (`NULL` for what was stored before, or
+///   brought by a copy), to read a message back.
+/// - `held_units`: what the server holds that this installation holds too (`here`, read back) or knows another one
+///   does; `first_at`: its first download, by the mail server's clock; `boxes`: of a message in boxes, each box's id
+///   and collect secret.
+/// - `unit_holders`: the other installations that said they hold a unit.
+/// - `conversation_reads.run`: the boxes (id and collect secret) of the message being put together.
+const MIGRATION_V25: &str = "
+ALTER TABLE messages ADD COLUMN raw_digest BLOB;
+ALTER TABLE conversation_reads ADD COLUMN run BLOB;
+CREATE TABLE held_units (
+  kind INTEGER NOT NULL CHECK(kind IN (1, 2, 3)),
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  unit BLOB NOT NULL CHECK(length(unit) = 16),
+  first_at INTEGER,
+  here INTEGER NOT NULL DEFAULT 0 CHECK(here IN (0, 1)),
+  told INTEGER NOT NULL DEFAULT 0 CHECK(told IN (0, 1)),
+  boxes BLOB,
+  noted_at INTEGER NOT NULL,
+  PRIMARY KEY(kind, addr_key, unit)
+) STRICT;
+CREATE TABLE unit_holders (
+  kind INTEGER NOT NULL,
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  unit BLOB NOT NULL CHECK(length(unit) = 16),
+  device BLOB NOT NULL CHECK(length(device) = 16),
+  PRIMARY KEY(kind, addr_key, unit, device)
+) STRICT;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -621,6 +756,11 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V18,
     MIGRATION_V19,
     MIGRATION_V20,
+    MIGRATION_V21,
+    MIGRATION_V22,
+    MIGRATION_V23,
+    MIGRATION_V24,
+    MIGRATION_V25,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

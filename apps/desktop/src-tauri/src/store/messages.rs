@@ -201,7 +201,11 @@ impl LocalStore {
                 is_read
             ],
         )?;
-        Ok((rows == 1).then(|| conn.last_insert_rowid()))
+        let id = (rows == 1).then(|| conn.last_insert_rowid());
+        if let Some(id) = id {
+            super::held::note_digest(&conn, id, &m.raw)?;
+        }
+        Ok(id)
     }
 
     /// Notes where a stored message that is not end-to-end mail came in by: the server's own SMTP entrance
@@ -285,9 +289,12 @@ impl LocalStore {
                 }
                 // Deleted: the server deletes it too (and is not told it was read first); undeleted before that: not.
                 match deleted {
-                    Some(true) if !was_deleted => {
+                    // Unless the marks stay between the installations and the mail leaves the server by the rule
+                    // (`store::held`): the server is asked nothing because of what the user does.
+                    Some(true) if !was_deleted && !super::held::deletion_stays(tx, &addr_key, &server_id)? => {
                         super::deletions::queue_delete_mark(tx, &addr_key, &server_id, mark_set_now())?;
                     }
+                    Some(true) if !was_deleted => {}
                     Some(false) if was_deleted => super::deletions::unqueue_delete_mark(tx, &addr_key, &server_id)?,
                     _ => {}
                 }
