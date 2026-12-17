@@ -14,8 +14,11 @@ import { Boxes } from '../src/api/boxes.ts';
 import { createApiServer } from '../src/api/mailbox-api.ts';
 import { Lists } from '../src/api/lists.ts';
 import { Packs } from '../src/api/packs.ts';
+import { Parcels } from '../src/api/parcels.ts';
+import { ParcelStore } from '../src/boxes/parcels.ts';
 import { ListStore } from '../src/boxes/lists.ts';
 import { PackStore } from '../src/boxes/packs.ts';
+import { BoxNews, padForRound } from '../src/boxes/news.ts';
 import { BoxStore } from '../src/boxes/store.ts';
 import { POW_OFF, PowService } from '../src/pow.ts';
 import { silentLogger } from '../src/log.ts';
@@ -53,14 +56,25 @@ const withBoxes = process.env['NIGHTMAIL_BOXES'] === 'on';
 const withRounds = process.env['NIGHTMAIL_ROUNDS'] === 'on';
 // NIGHTMAIL_DRAWER=on: the drawer, with mail going to it at once instead of a week later.
 const withDrawer = process.env['NIGHTMAIL_DRAWER'] === 'on';
+// NIGHTMAIL_PARCELS=on: the parcels of long mail, in a database of their own as the mail
+// server keeps them. NIGHTMAIL_PARCELS_MB bounds it (to try a full store).
+const withParcels = withBoxes && process.env['NIGHTMAIL_PARCELS'] === 'on';
+const parcelsMb = Number(process.env['NIGHTMAIL_PARCELS_MB'] ?? 8192);
 const mailboxes = new MailboxStore(db, { drawer: withDrawer });
 const drawer = withDrawer ? new Drawer(db) : undefined;
 const held = withRounds ? new HeldMailboxes(db, mailboxes) : undefined;
 const boxStore = withBoxes ? new BoxStore(db, { held: withRounds }) : undefined;
+const roundS = Number(process.env['NIGHTMAIL_ROUND_S'] ?? 10);
+// The news of the boxes, as the mail server wires them: with boxes and rounds. NIGHTMAIL_TEST_BOX_NEWS=off leaves them
+// out, to try an app against a server older than them.
+const boxNews = boxStore && withRounds && process.env['NIGHTMAIL_TEST_BOX_NEWS'] !== 'off'
+  ? new BoxNews(db, boxStore, Math.floor(Date.now() / 1000), { padTo: padForRound(roundS) })
+  : undefined;
 const stopRounds = held
-  ? startRounds(Number(process.env['NIGHTMAIL_ROUND_S'] ?? 10), (s) => {
+  ? startRounds(roundS, (s) => {
     held.flush(s);
-    boxStore?.publish(s);
+    if (boxNews) boxNews.publish(s);
+    else boxStore?.publish(s);
   }, Date.now, silentLogger)
   : () => {};
 const directory = new AddressDirectory(index);
@@ -74,9 +88,11 @@ const server = createApiServer({
   hosts: () => [canonicalHost(base)],
   directory,
   store: held ?? mailboxes,
-  ...(boxStore && { boxes: new Boxes({ store: boxStore, log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
+  ...(boxStore && { boxes: new Boxes({ store: boxStore, ...(boxNews && { news: boxNews }), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
+  ...(held && { roundS }),
   ...(withBoxes && { packs: new Packs({ store: new PackStore(db), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
   ...(withBoxes && { lists: new Lists({ store: new ListStore(db), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
+  ...(withParcels && { parcels: new Parcels({ store: new ParcelStore(openDatabase(MEMORY), { maxBytes: parcelsMb * 1_048_576 }), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
   ...(drawer && { drawer }),
   ...(withRounds && { sink: new Sink(silentLogger) }),
   // Started an hour back: a real server refuses signed requests in its first minute (their nonces may have been seen

@@ -28,6 +28,9 @@
 //! 7. The answer becomes the recipient's stored state ([`outcome`]); the message's is what they add up to. Only a
 //!    `200` makes a recipient `sent`.
 //!
+//! With «Casilleros privados» on, nothing goes when the user presses send: every envelope, and every box, waits for a
+//! moment of the cover traffic's pace instead of those of step 6 ([`paced`]).
+//!
 //! Once one recipient has the mail, a copy of it is queued for the sender's own address ([`super::sent_copies`]),
 //! so a restore brings «Sent» back; [`Outbox::deliver_batch`] sends it with the other copies of its mailbox when their
 //! moment comes.
@@ -48,6 +51,7 @@ use zeroize::Zeroizing;
 
 use super::channels::{Channels, Placing};
 use super::client::{MailboxClient, local_now};
+use super::cover::Turn;
 use super::directory::{DirectoryError, Recipient};
 use super::privacy::Privacy;
 use super::sent_copies::{first_piece, piece_spacing};
@@ -195,7 +199,7 @@ struct Handed {
 /// | `429` `{"error":"stamp_required"}` | `failed` `daily-limit` (with `Retry-After`): the server wants a send stamp |
 /// | `507` | `failed` `mailbox-full` |
 /// | `413` | `failed` `too-large` |
-/// | `503` | `failed` `chain-unavailable` (with `Retry-After`): the server cannot check the box, or the stamp, now |
+/// | `503` | `failed` `chain-unavailable` (with `Retry-After`): the server cannot check the box or the stamp, or keep a piece of a parcel, now (shown as "the server cannot handle this send now") |
 /// | `502`, `504` (a proxy without the server behind) | `failed` `network` |
 /// | `400`, a redirect, anything else | `failed` `failed` |
 /// | no answer, deadline, answer cut short | `failed` `network` |
@@ -345,7 +349,7 @@ pub struct Outbox {
     /// Mailboxes whose batch the server asked to wait (`Retry-After`), for «Subir todo ahora» to say so.
     asked_to_wait: Mutex<std::collections::HashSet<[u8; 32]>>,
     /// Told when a message with recipients waiting for their moment is saved ([`Self::deliveries_changed`]).
-    deliveries: tokio::sync::Notify,
+    deliveries: Arc<paced::Deliveries>,
     /// The profile's send stamps (`crate::stamp`): one per envelope to a recipient when there is one. None: no stamps.
     stamps: Option<Arc<StampReserve>>,
     /// How long the first recipient's envelope waits before it goes ([`Outbox::with_first_delay`]).
@@ -408,7 +412,7 @@ impl Outbox {
         let privacy = Arc::new(Privacy::default());
         let (in_flight, batches, piece_limits) = (Locks::default(), Locks::default(), Mutex::default());
         let asked_to_wait = Mutex::default();
-        let deliveries = tokio::sync::Notify::new();
+        let deliveries = Arc::default();
         Self {
             client,
             store,
@@ -448,7 +452,7 @@ impl Outbox {
     /// Resolves once a message with recipients waiting for their moment has been saved since the last call (or
     /// during it): the session then looks at the moments again.
     pub async fn deliveries_changed(&self) {
-        self.deliveries.notified().await;
+        self.deliveries.changed.notified().await;
     }
 
     /// With the session's privacy mode.
@@ -478,7 +482,8 @@ impl Outbox {
     /// Sends a mail from our address `from` (its `addrKey`) to the addresses written in `to` (in that order), and
     /// returns the id of the stored message. An `Err` means that nothing was stored or delivered; once stored, a
     /// refused delivery is not an error but the recipient's state (`failed` and its reason), to retry with
-    /// [`Self::retry`]. The first recipient's envelope goes before this returns; the others' at their moments.
+    /// [`Self::retry`]. The first recipient's envelope goes before this returns; the others' at their moments. At the
+    /// pace of the cover traffic ([`paced`]) none has gone yet when this returns.
     pub async fn send(
         &self,
         ctx: &impl SendContext,
@@ -561,12 +566,14 @@ impl Outbox {
 
         let _delivering = self.in_flight.lock(message_id).await;
         let now = local_now();
+        // Read once: a switch of the setting meanwhile changes nothing for this mail.
+        let paced = self.paced();
         let list: Vec<NewRecipient> = (0..)
             .zip(&recipients)
             .map(|(i, r)| NewRecipient {
                 address: r.address.clone(),
                 addr_key: r.addr_key,
-                due_at: (i > 0).then(|| spread_due(now)),
+                due_at: if paced { Some(now) } else { (i > 0).then(|| spread_due(now)) },
                 reply_hidden: in_reply_to.is_some() && !had_it(r),
             })
             .collect();
@@ -587,8 +594,11 @@ impl Outbox {
             // A fresh random Message-ID is never already there.
             Ok(SentInsert::Existing(_)) | Err(_) => return Err(OutboxError::Store),
         };
-        if recipients.len() > 1 {
-            self.deliveries.notify_one();
+        if paced || recipients.len() > 1 {
+            self.deliveries.changed.notify_one();
+        }
+        if paced {
+            return Ok(id);
         }
         // Not at once: the mail is already stored as queued, so an app closed during this wait delivers
         // it when it opens again, like any queued mail.
@@ -596,7 +606,7 @@ impl Outbox {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
-        let delivered = self.deliver(id, 0, first, signed, (from, &auth_seed)).await;
+        let delivered = self.deliver(id, 0, first, signed, (from, &auth_seed), &mut Way::default()).await;
         if recipients.len() > 1 {
             // The others' moments count from when the first one went, however long that took (Tor): drawn again
             // here, still under the lock that kept them from going meanwhile, so they never leave together.
@@ -614,7 +624,8 @@ impl Outbox {
     /// for its moment, the same mail (Message-ID, date, list, subject and body) signed and sealed anew to its key,
     /// looked up again. Already `sent`, or refused with a `Retry-After` that has not run out ([`Self::retry_at`]):
     /// nothing goes out. A recipient that cannot be looked up now stays `failed` with the reason. `NotFound` if there
-    /// is no such message.
+    /// is no such message. At the pace of the cover traffic ([`paced`]) they wait for their turns, and this returns at
+    /// once.
     pub async fn retry(&self, ctx: &impl SendContext, id: i64) -> Result<()> {
         let message_id = self.message_id(id).await?;
         let _delivering = self.in_flight.lock(message_id).await;
@@ -624,12 +635,19 @@ impl Outbox {
             return Ok(());
         }
         let (_, auth_seed) = self.sender(ctx, &sent.summary.addr_key).await?;
+        let paced = self.paced();
         let pending = |r: &&SentRecipient| {
             let has_it = r.state == SentState::Sent || r.delivery == Delivery::Received;
             !has_it && r.due_at.is_none() && !self.waits(id, r.position)
         };
         for r in list.iter().filter(pending) {
-            self.deliver_one(ctx, &sent, &list, r.position, &auth_seed).await?;
+            if paced {
+                let (position, now) = (r.position, local_now());
+                self.store.with(move |s| s.queue_recipient(id, position, now)).await?;
+                self.deliveries.changed.notify_one();
+            } else {
+                self.deliver_one(ctx, &sent, &list, r.position, &auth_seed, &mut Way::default()).await?;
+            }
         }
         Ok(())
     }
@@ -638,6 +656,11 @@ impl Outbox {
     /// stored mail signed again and sealed to the recipient's key, looked up again. One no longer waiting (delivered,
     /// failed, deleted, its address abandoned) is left as it is.
     pub async fn deliver_due(&self, ctx: &impl SendContext, id: i64, position: u8) -> Result<()> {
+        self.deliver_at(ctx, id, position, &mut Way::default()).await
+    }
+
+    /// [`Self::deliver_due`], going `way`.
+    async fn deliver_at(&self, ctx: &impl SendContext, id: i64, position: u8, way: &mut Way) -> Result<()> {
         let message_id = match self.message_id(id).await {
             Ok(message_id) => message_id,
             Err(OutboxError::NotFound) => return Ok(()),
@@ -656,9 +679,9 @@ impl Outbox {
         }
         let auth_seed = match self.sender(ctx, &sent.summary.addr_key).await {
             Ok((_, seed)) => seed,
-            Err(_) => return self.set_recipient(id, position, SentState::Failed(SendFailure::Failed)).await,
+            Err(_) => return self.refused(id, position, SendFailure::Failed, way).await,
         };
-        self.deliver_one(ctx, &sent, &list, position, &auth_seed).await
+        self.deliver_one(ctx, &sent, &list, position, &auth_seed, way).await
     }
 
     /// The moments of the recipients still waiting that `now` has gone past by more than a little (an app that was
@@ -686,6 +709,7 @@ impl Outbox {
         list: &[SentRecipient],
         position: u8,
         auth_seed: &[u8; 32],
+        way: &mut Way,
     ) -> Result<()> {
         let id = sent.summary.id;
         let Some(stored) = list.iter().find(|r| r.position == position) else { return Ok(()) };
@@ -697,15 +721,21 @@ impl Outbox {
             {
                 recipient
             }
-            Ok(_) => return self.set_recipient(id, position, SentState::Failed(SendFailure::NoRecipient)).await,
-            Err(error) => return self.set_recipient(id, position, SentState::Failed(lookup_failure(error))).await,
+            Ok(_) => return self.refused(id, position, SendFailure::NoRecipient, way).await,
+            // Not read yet (the app has just opened, Midnight does not answer): nobody is there to press «Reintentar».
+            Err(DirectoryError::RegistryUnavailable | DirectoryError::RegistryStale) if way.keeps_place => {
+                return self.again_later(id, position).await;
+            }
+            Err(error) => return self.refused(id, position, lookup_failure(error), way).await,
         };
         let signed = match sign_again(sent, list, auth_seed, &recipient) {
             Ok(signed) => signed,
-            Err(reason) => return self.set_recipient(id, position, SentState::Failed(reason)).await,
+            Err(reason) => return self.refused(id, position, reason, way).await,
         };
-        self.set_recipient(id, position, SentState::Queued).await?;
-        self.deliver(id, position, &recipient, signed, (&sent.summary.addr_key, auth_seed)).await
+        if !way.keeps_place {
+            self.set_recipient(id, position, SentState::Queued).await?;
+        }
+        self.deliver(id, position, &recipient, signed, (&sent.summary.addr_key, auth_seed), way).await
     }
 
     /// The message and its recipients, under the caller's lock. `NotFound` if it is gone or hidden.
@@ -786,6 +816,15 @@ impl Outbox {
         Ok(self.store.with(move |s| s.set_recipient_state(id, position, state)).await?)
     }
 
+    /// Recipient `position` does not get it, and nothing tries again by itself. One that waited for its turn failed
+    /// with nobody looking: the app tells the user ([`LocalStore::failed_unseen`]).
+    async fn refused(&self, id: i64, position: u8, reason: SendFailure, way: &Way) -> Result<()> {
+        if way.keeps_place {
+            return Ok(self.store.with(move |s| s.fail_in_queue(id, position, reason)).await?);
+        }
+        self.set_recipient(id, position, SentState::Failed(reason)).await
+    }
+
     /// Seals the signed mail to recipient `position`, hands the envelope to the server and stores what it answered.
     /// Once the first recipient has it, the message's copy is queued in the same store transaction.
     ///
@@ -798,16 +837,23 @@ impl Outbox {
         to: &Recipient,
         signed: Zeroizing<Vec<u8>>,
         (from, auth_seed): (&[u8; 32], &[u8; 32]),
+        way: &mut Way,
     ) -> Result<()> {
         let recipient = &to.addr_key;
         let channels = self.channels.as_ref().filter(|channels| channels.enabled());
         let handed = match channels {
-            Some(channels) => self.deliver_wrapped(channels, to, &signed, (from, auth_seed)).await,
+            Some(channels) => {
+                self.deliver_wrapped(channels, (id, position), to, &signed, (from, auth_seed), &mut way.turn).await
+            }
             None => {
-                let answer = self.deliver_stamped(recipient, &to.enc_pk, &signed).await;
+                let answer = self.deliver_stamped(recipient, &to.enc_pk, &signed, &mut way.turn).await;
                 answer.map(|answer| Handed { answer, boxed_at: None })
             }
         };
+        if way.keeps_place && matches!(&handed, Ok(Handed { answer: Err(TransportError::NoTor), .. })) {
+            // Nothing was sent.
+            return self.again_later(id, position).await;
+        }
         let ((state, retry_after), boxed_at) = match handed {
             Ok(Handed { answer, boxed_at }) => (outcome(answer), boxed_at),
             Err(Unsealable) => ((SentState::Failed(SendFailure::RecipientKey), None), None),
@@ -832,8 +878,8 @@ impl Outbox {
             };
             let key = *recipient;
             self.store.with(move |s| s.recipient_delivered(id, position, &key, now, due_if_first)).await?;
-        } else {
-            self.set_recipient(id, position, state).await?;
+        } else if let SentState::Failed(reason) = state {
+            self.refused(id, position, reason, way).await?;
         }
         let mut retry = self.retry_map();
         match retry_after {
@@ -842,6 +888,15 @@ impl Outbox {
         };
         Ok(())
     }
+}
+
+/// How a delivery goes: with which moment of the pace, if it already has one (the first request takes it; each other
+/// one waits for its own), and whether its recipient keeps its place in the queue until there is an answer
+/// ([`paced`]). The default is the way without the private boxes.
+#[derive(Default)]
+struct Way {
+    turn: Turn,
+    keeps_place: bool,
 }
 
 /// The envelope cannot be sealed to the recipient's key.
@@ -860,42 +915,62 @@ enum Target<'a> {
 const BOX_EXISTS: &str = "box_exists";
 
 impl Outbox {
+    /// Holds a moment of the pace in `turn` to go with: the one it has, or the next. At once without a pace.
+    async fn hold(&self, turn: &mut Turn) {
+        if !turn.fresh() {
+            *turn = self.client.turn().await;
+        }
+    }
+
+    /// One request with the moment `turn`, which is spent.
     async fn post(
         &self,
         target: Target<'_>,
         body: bytes::Bytes,
         stamp: Option<&Stamp>,
+        turn: &mut Turn,
     ) -> std::result::Result<HttpResponse, TransportError> {
+        self.hold(turn).await;
+        *turn = Turn::default();
+        self.client.wrote(stamp);
         match target {
             Target::Mailbox(recipient) => self.client.deliver_stamped(recipient, body, stamp).await,
-            Target::Box(id) => self.client.box_write(id, body, stamp).await,
+            Target::Box(id) => self.client.box_write_now(id, body, stamp).await,
         }
     }
 
     /// With the private boxes on: the signed mail goes inside a wrapper with our note for that recipient
-    /// (`channels::Channels::prepare`), to the boxes of the channel it gave us if there is one and otherwise to its
-    /// mailbox, sealed like any mail.
+    /// (`channels::Channels::prepare`), to the boxes of the channel it gave us if there is one (whole, or as a parcel
+    /// and its ticket if it is too long for them: [`parcels`]) and otherwise to its mailbox, sealed like any mail.
     async fn deliver_wrapped(
         &self,
         channels: &Channels,
+        key: (i64, u8),
         to: &Recipient,
         signed: &[u8],
         (from, auth_seed): (&[u8; 32], &[u8; 32]),
+        turn: &mut Turn,
     ) -> std::result::Result<Handed, Unsealable> {
         let public = |answer| Handed { answer, boxed_at: None };
         let prepared = match channels.prepare(*from, auth_seed, to.addr_key, signed).await {
             Ok(Some(prepared)) => prepared,
             // To itself, or the store did not answer: as without the setting.
-            Ok(None) | Err(_) => return self.deliver_stamped(&to.addr_key, &to.enc_pk, signed).await.map(public),
+            Ok(None) | Err(_) => return self.deliver_stamped(&to.addr_key, &to.enc_pk, signed, turn).await.map(public),
         };
-        if prepared.private
-            && let Some(answer) = self.write_boxes(channels, (from, &to.addr_key), auth_seed, &prepared.wrapped).await
-        {
+        let boxed = if prepared.private {
+            self.write_boxes(channels, (from, &to.addr_key), auth_seed, &prepared.wrapped, turn).await
+        } else if prepared.parcel {
+            // Too long for the boxes: its pieces to the server's store, and only a ticket through the boxes.
+            self.send_parcel(channels, key, (from, &to.addr_key), auth_seed, &prepared.wrapped, turn).await
+        } else {
+            None
+        };
+        if let Some(answer) = boxed {
             let taken = answer.as_ref().ok().filter(|answer| answer.status == 200);
             let boxed_at = taken.map(|answer| answer.date.and_then(|at| i64::try_from(at).ok()).unwrap_or_else(local_now));
             return Ok(Handed { answer, boxed_at });
         }
-        self.deliver_stamped(&to.addr_key, &to.enc_pk, &prepared.wrapped).await.map(public)
+        self.deliver_stamped(&to.addr_key, &to.enc_pk, &prepared.wrapped, turn).await.map(public)
     }
 
     /// The receipts that go on their own now (`super::channels::receipts`): the ones no mail has taken in days, each in
@@ -904,7 +979,7 @@ impl Outbox {
         let Some(channels) = &self.channels else { return };
         for (me, peer) in channels.receipts_alone().await.unwrap_or_default() {
             let Ok((_, auth_seed)) = self.sender(ctx, &me).await else { continue };
-            let answer = self.write_boxes(channels, (&me, &peer), &auth_seed, &[]).await;
+            let answer = self.write_boxes(channels, (&me, &peer), &auth_seed, &[], &mut Turn::default()).await;
             if !matches!(answer, Some(Ok(HttpResponse { status: 200, .. }))) {
                 log::info!("mail: a receipt could not go now; tried again later");
                 channels.receipt_later(me, peer).await;
@@ -930,6 +1005,7 @@ impl Outbox {
         (from, peer): (&[u8; 32], &[u8; 32]),
         auth_seed: &[u8; 32],
         wrapped: &[u8],
+        turn: &mut Turn,
     ) -> Option<std::result::Result<HttpResponse, TransportError>> {
         let _writing = channels.write_guard().await;
         let (from, peer) = (*from, *peer);
@@ -959,7 +1035,7 @@ impl Outbox {
                 };
                 place.cap.seal(&bind, piece).map(|sealed| bytes::Bytes::from(sealed.record)).map_err(|_| Unsealable)
             };
-            let answer = match self.deliver_with(Target::Box(&id), seal).await {
+            let answer = match self.deliver_with(Target::Box(&id), seal, turn).await {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(error)) => return Some(Err(error)),
                 Err(Unsealable) => return None,
@@ -1041,6 +1117,7 @@ impl Outbox {
         recipient: &[u8; 32],
         enc_pk: &[u8; 32],
         plaintext: &[u8],
+        turn: &mut Turn,
     ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
         let seal = |stamp: Option<&Stamp>| {
             let sealed = match stamp {
@@ -1049,22 +1126,26 @@ impl Outbox {
             };
             sealed.map(bytes::Bytes::from).map_err(|_| Unsealable)
         };
-        self.deliver_with(Target::Mailbox(recipient), seal).await
+        self.deliver_with(Target::Mailbox(recipient), seal, turn).await
     }
 
     /// [`Self::deliver_stamped`] for anything that goes through the server's anonymous way in: `seal` makes the body
-    /// for the stamp it goes with (or for none), and `target` says where it is posted.
+    /// for the stamp it goes with (or for none), and `target` says where it is posted. Each request goes at a moment of
+    /// the pace, if there is one (the first at `turn`, if it holds one), and a stamp is taken once it has come: stamps
+    /// are good for a day and a checkpoint, and the queue may be long.
     async fn deliver_with(
         &self,
         target: Target<'_>,
         seal: impl Fn(Option<&Stamp>) -> std::result::Result<bytes::Bytes, Unsealable>,
+        turn: &mut Turn,
     ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
         // Stamps tried, whether the server refused one outright, and whether one was waited for on its request.
         let (mut tries, mut refused, mut waited) = (0u8, false, false);
+        self.hold(turn).await;
         let mut stamp = self.stamp(false).await;
         loop {
             let Some(with) = stamp.take() else {
-                let answer = match self.post(target, seal(None)?, None).await {
+                let answer = match self.post(target, seal(None)?, None, turn).await {
                     Ok(answer) => answer,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -1084,7 +1165,7 @@ impl Outbox {
             let envelope = seal(Some(&with))?;
             let mut unknown = 0;
             let answer = loop {
-                let answer = match self.post(target, envelope.clone(), Some(&with)).await {
+                let answer = match self.post(target, envelope.clone(), Some(&with), turn).await {
                     Ok(answer) => answer,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -1099,6 +1180,7 @@ impl Outbox {
             match (answer.status, answer_error(&answer)) {
                 (409, Some(STAMP_USED)) => {
                     log::info!("mail: a send stamp was already used; the next one goes");
+                    self.hold(turn).await;
                     stamp = if tries < MAX_STAMPS_PER_ENVELOPE { self.stamp(false).await } else { None };
                 }
                 // 431: a server from before stamps (its request head is at most 8 KiB, and a stamp alone is about
@@ -1156,6 +1238,9 @@ impl Outbox {
 
     async fn deliver_batch_of(&self, from: &SyncTarget, whole: Option<i64>) -> Result<BatchDelivery> {
         let addr_key = from.addr_key;
+        // At the pace of the cover traffic the moment comes first: what goes is what is there by then (a mail deleted
+        // while it waited has no copy in it).
+        let mut turn = self.client.turn().await;
         let _delivering = self.batches.lock(addr_key).await;
         // Ripe at the start: a copy that ripens during the upload is not sent right after it as a second envelope.
         let ripe_by = whole.unwrap_or_else(|| self.privacy.sent_copies().ripe_by(local_now()));
@@ -1196,7 +1281,7 @@ impl Outbox {
         let own_key = &from.keys.enc_public;
         let answer = match e2e::sign_sent_batch(&from.keys.auth_seed, &addr_key, &bytes) {
             Ok(batch) if is_usable_mailbox_public_key(own_key) => {
-                self.deliver_stamped(&addr_key, own_key, &batch).await.ok()
+                self.deliver_stamped(&addr_key, own_key, &batch, &mut turn).await.ok()
             }
             _ => None,
         };
@@ -1366,6 +1451,9 @@ fn sign_again(
     let signed = e2e::sign_mail(auth_seed, &mail).map_err(|_| SendFailure::Failed)?;
     if is_usable_mailbox_public_key(&recipient.enc_pk) { Ok(signed) } else { Err(SendFailure::RecipientKey) }
 }
+
+pub mod paced;
+mod parcels;
 
 #[cfg(test)]
 mod tests;

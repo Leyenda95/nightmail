@@ -149,7 +149,9 @@ test('held boxes: unreadable until the round, still written once, a tombstone dr
   assert.equal(store.write(a.id, recordOf(a), T0 + 20), 'exists', 'its id is taken already');
   assert.equal(store.collect(a.id, a.secret), 'absent');
   assert.equal(store.write(b.id, recordOf(b), T0 + 30), 'stored');
-  assert.equal(store.tombstone(b.id, T0 + 40), 'gone');
+  assert.equal(store.tombstone(b.id), 'gone');
+  assert.deepEqual(store.read(b.id), { kind: 'absent' }, 'nothing of it shows before its round');
+  assert.equal(store.tombstone(b.id), 'gone', 'a repeat is harmless');
   assert.equal(store.write(b.id, recordOf(b), T0 + 50), 'exists', 'nor after its tombstone');
   assert.equal(store.write(c.id, recordOf(c), T0 + 60), 'stored');
   assert.equal(store.write(d.id, recordOf(d), T0 + 70), 'full', 'waiting boxes count toward the cap');

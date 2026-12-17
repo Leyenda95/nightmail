@@ -23,7 +23,7 @@ import { t } from '../i18n/index.ts';
 import { conversations, emptyState, headingFor, inAddress, isCapped, unreadCounts, type Unread } from '../inbox.ts';
 import { isArrival, nextArrivals, NO_ARRIVALS } from '../motion.ts';
 import { useMailNotice } from '../newMail.ts';
-import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocusSelectors, openHere, panes, quietSwap, START, type List, type SwapState, type Nav, type NavAction, type View } from '../nav.ts';
+import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocusSelectors, openHere, panes, quietSwap, SENT_TITLE_ID, START, type List, type SwapState, type Nav, type NavAction, type View } from '../nav.ts';
 import { classes } from '../pieces.ts';
 import { prefs, useEffectiveLayout, usePrefs, type Layout } from '../prefs.ts';
 import { listWidthStyle } from '../resize.ts';
@@ -44,6 +44,7 @@ import { MailDownNotice, MailDownStatus } from './MailDownNotice.tsx';
 import { NewMailNotice, NewMailStatus } from './NewMailNotice.tsx';
 import { PendingSection } from './PendingSection.tsx';
 import { PlanSection } from './PlanSection.tsx';
+import { QueueFailedNotice } from './QueueFailedNotice.tsx';
 import { Reader } from './Reader.tsx';
 import { RecoveryDialog, RecoveryRetry } from './Recovery.tsx';
 import { ResumeNotices } from './ResumeNotices.tsx';
@@ -243,9 +244,9 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
   const [sentOpen, setSentOpen] = useState<number | null>(null);
   // Rises when something was sent: "Enviados" is re-read.
   const [sentTick, setSentTick] = useState(0);
-  // "Mensaje enviado.", over the list the app returned to. It leaves as soon as another view is shown.
-  const [notice, setNotice] = useState<View | null>(null);
-  if (notice !== null && nav.view !== notice) setNotice(null);
+  // "Mensaje enviado." (or that it waits for its turn, `waits`), over the list the app returned to. It leaves as soon as another view is shown.
+  const [notice, setNotice] = useState<{ view: View; waits: boolean } | null>(null);
+  if (notice !== null && nav.view !== notice.view) setNotice(null);
   // The "sent" drawing (`SentDrawing`): when it was shown, and its key. Unlike the notice, it does not follow the view: it
   // goes by itself after its 5 s, or on a click.
   const [sentDrawing, setSentDrawing] = useState<{ key: number; at: number } | null>(null);
@@ -295,7 +296,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
   };
   const onSent = (view: SentView) => {
     setSentTick((n) => n + 1);
-    const outcome = afterSend(view.status);
+    const outcome = afterSend(view);
     // It went out: the "sent" drawing, if the drawings are on (a new key starts it again).
     if (showSentDrawing(prefs.get().drawings, outcome)) {
       setSentDrawing((d) => ({ key: (d?.key ?? 0) + 1, at: performance.now() }));
@@ -308,7 +309,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
     }
     const list: List = compose && isList(compose.returnTo) ? compose.returnTo : 'bandeja';
     leave(list);
-    setNotice(list);
+    setNotice({ view: list, waits: outcome === 'turn' });
     focusSoon(noticeFocusSelectors(list).map((selector) => () => document.querySelector<HTMLElement>(selector)));
   };
 
@@ -438,6 +439,20 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
   // New mail while looking at something else: notice and sound (`newMail.ts`).
   const newMail = useMailNotice(events.mailArrived, view === 'bandeja');
   const goToInbox = useCallback(() => onNav({ type: 'go', view: 'bandeja' }), [onNav]);
+  // The mail of the queue that could not go: its message in "Enviados", or the list if they are several.
+  const { setSentOpen } = composer;
+  const onQueueFailed = useCallback(
+    (id: number | null) => {
+      setSentOpen(id);
+      onNav({ type: 'go', view: 'enviados' });
+      // The message open there or, with none, the title of the list.
+      focusSoon([
+        () => document.querySelector<HTMLElement>('.nm-paneles:not([hidden]) article.nm-lector'),
+        () => document.getElementById(SENT_TITLE_ID),
+      ]);
+    },
+    [onNav, setSentOpen],
+  );
   const recovered = late ?? events.recovered;
   const mailDown = mailDownShown(isList(view), serverNow);
   const { notice: torNotice, slow: torSlow } = tor;
@@ -488,12 +503,12 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             {/* After sending: discreet, over the list it returned to, until another view is shown. */}
             {composer.notice !== null && (
               <Aviso
-                tone="exito"
+                tone={composer.notice.waits ? 'info' : 'exito'}
                 strip
                 autoHide={composer.dismissNotice}
                 dismiss={{ label: words.dismiss, onDismiss: composer.dismissNotice }}
               >
-                <p>{words.sent}</p>
+                <p>{composer.notice.waits ? words.waitsTurn : words.sent}</p>
               </Aviso>
             )}
             {/* Once over the list and the reader (inbox and archive), also with the empty inbox. */}
@@ -501,6 +516,11 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             {newMail.count > 0 && <NewMailNotice count={newMail.count} onGo={goToInbox} onDismiss={newMail.dismiss} onHold={newMail.hold} />}
             {events.exitDeferred && <ExitNotice />}
             {events.exitAsk && <ExitDialog busy={events.exitAsk} onStay={events.dismissExitAsk} />}
+            <QueueFailedNotice
+              reloadKey={composer.sentTick + events.syncTick}
+              openId={view === 'enviados' ? composer.sentOpen : null}
+              onOpen={onQueueFailed}
+            />
             <ResumeNotices events={events} pending={pending.slots} />
             <KeyAlarmNotice reloadKey={events.syncTick} />
             <PlanExpiredNotice reloadKey={planTick + events.syncTick} hidden={view === 'plan'} onPlan={() => onNav({ type: 'go', view: 'plan' })} />

@@ -226,6 +226,7 @@ test('every delivery failure and state has its text in both languages', () => {
   assert.equal(sentFailureText('motivo-nuevo' as never), sentFailureText('failed'));
   assert.equal(sentFailureText(null), sentFailureText('failed'));
   assert.equal(sentFailureText('dailyLimit'), 'Límite diario de envíos alcanzado.');
+  assert.match(sentFailureText('chainUnavailable'), /guardar el mensaje/);
 });
 
 test('states of the list: icon and word for each, and the subject when there is none', () => {
@@ -267,7 +268,7 @@ test('once out: what each state means, and nothing to retry', () => {
     const view = { status, failure: null, retryAt: null };
     assert.ok(isOut(status) && !canRetry(view, now.getTime() / 1000), status);
     assert.equal(sentActionText(view, now), null);
-    assert.equal(afterSend(status), 'list');
+    assert.equal(afterSend({ status }), 'list');
     assert.ok(statusNote(status), status);
   }
   assert.ok(isOut('sent') && !isOut('queued') && !isOut('failed'));
@@ -280,9 +281,22 @@ test('once out: what each state means, and nothing to retry', () => {
 });
 
 test('after sending: back to the list if it went out, to "Enviados" if not', () => {
-  assert.equal(afterSend('sent'), 'list');
-  assert.equal(afterSend('failed'), 'sent');
-  assert.equal(afterSend('queued'), 'sent');
+  assert.equal(afterSend({ status: 'sent', waitingTurn: false }), 'list');
+  assert.equal(afterSend({ status: 'failed', waitingTurn: false }), 'sent');
+  assert.equal(afterSend({ status: 'queued', waitingTurn: false }), 'sent');
+});
+
+test('waiting for its turn: never "sent" before the server has it, and nothing to retry', () => {
+  const now = new Date(2026, 10, 24, 12, 0);
+  const view = { status: 'queued', failure: null, retryAt: null, waitingTurn: true, to: [{ dueAt: 1 }, { dueAt: 1 }] } as const;
+  assert.equal(afterSend(view), 'turn', 'back to the list, but not as a sent one');
+  assert.equal(statusText(view.status), 'En cola');
+  assert.equal(sentActionText(view, now), DICTIONARIES.es.screensMail.sent.turnNote);
+  assert.ok(!canRetry(view, now.getTime() / 1000));
+  assert.doesNotMatch(DICTIONARIES.es.screensMail.compose.waitsTurn, /enviado\b/i);
+  // One of its recipients failed: the rest still go, and it can be retried once they have.
+  const failed = { ...view, status: 'failed', failure: 'mailboxFull' } as const;
+  assert.ok(canRetry(failed, now.getTime() / 1000));
 });
 
 test('"Re:" goes in front once, whatever its capitals or spaces', () => {

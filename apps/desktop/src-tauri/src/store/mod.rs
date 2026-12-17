@@ -30,6 +30,7 @@ mod held;
 mod inbox;
 mod messages;
 mod packs;
+mod parcels;
 mod pins;
 mod privacy;
 mod read_marks;
@@ -42,6 +43,7 @@ mod slots;
 mod stamps;
 mod threads;
 mod types;
+mod unsent;
 mod upload_all;
 
 use std::path::{Path, PathBuf};
@@ -68,6 +70,7 @@ pub use inbox::*;
 #[allow(unused_imports)]
 pub use messages::*;
 pub use packs::*;
+pub use parcels::ParcelIn;
 #[allow(unused_imports)]
 pub use pins::*;
 #[allow(unused_imports)]

@@ -110,6 +110,9 @@ export const api = {
   // Experimental «Casilleros privados» of the open profile: off unless turned on.
   getPrivateBoxes: () => invoke<boolean>('get_private_boxes'),
   setPrivateBoxes: (on: boolean) => invoke<void>('set_private_boxes', { on }),
+  // Experimental, off unless turned on: the fake writes of the cover traffic.
+  getCoverWrites: () => invoke<boolean>('get_cover_writes'),
+  setCoverWrites: (on: boolean) => invoke<void>('set_cover_writes', { on }),
   // Experimental, both off unless turned on: read marks that stay between the profile's
   // devices, and mail that leaves the server once every device holds it (or a week after the first download).
   getLocalMarks: () => invoke<boolean>('get_local_marks'),
@@ -148,6 +151,9 @@ export const api = {
   // Actions after an error.
   retryStale: () => invoke<void>('retry_stale'),
   listPendingSlots: () => invoke<PendingSlot[]>('list_pending_slots'),
+  // Sent messages that failed while they waited for their turn, until the notice is seen or closed (`QueueFailedNotice`).
+  listQueueFailures: () => invoke<number[]>('list_queue_failures'),
+  dismissQueueFailures: (ids: number[]) => invoke<void>('dismiss_queue_failures', { ids }),
   listLostAddresses: () => invoke<LostAddressView[]>('list_lost_addresses'),
   dismissLostAddresses: (ids: number[]) => invoke<void>('dismiss_lost_addresses', { ids }),
   listKeyAlarms: () => invoke<KeyAlarmView[]>('list_key_alarms'),

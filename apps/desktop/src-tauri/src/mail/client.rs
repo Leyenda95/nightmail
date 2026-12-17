@@ -18,8 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
+use super::box_news::{self, Coverage, Tranche};
 use super::bulletin::{self, Bulletin, TagKey};
-use super::cover::Cover;
+use super::cover::{Cover, Turn};
 use super::random_between;
 use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
 use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
@@ -31,6 +32,7 @@ const TIME_PATH: &str = "/v1/time";
 const POW_PATH: &str = "/v1/pow";
 /// The bulletin of news ([`super::bulletin`]): the last 2 hours, or the last 7 days (unsigned, like the time).
 const BULLETIN_PATH: &str = "/v1/bulletin";
+const BOX_NEWS_PATH: &str = "/v1/boxes/news";
 const BULLETIN_FULL_PATH: &str = "/v1/bulletin/full";
 const POW_BODY_LIMIT: usize = 1024;
 const API_VERSION: u8 = 1;
@@ -160,6 +162,9 @@ struct DrawerReply {
 #[derive(Deserialize)]
 struct TimeReply {
     time: u64,
+    /// The length of the server's rounds in seconds, from a server that has them and says so.
+    #[serde(default)]
+    round: Option<u64>,
 }
 
 /// Local clock Unix seconds: only for local dates (store), never for signing.
@@ -337,6 +342,24 @@ pub enum BoxAnswer {
     Gone,
 }
 
+/// The proof of work a piece of a parcel needs now; `404` from a server without that store.
+const PARCEL_POW_PATH: &str = "/v1/parcels/pow";
+
+/// The path of a piece of a parcel, with `suffix` for what is asked of it (`""`, `"/erase"`).
+fn parcel_path(name: &[u8; 32], suffix: &str) -> String {
+    format!("/v1/parcels/{}{suffix}", hex::encode(name))
+}
+
+/// What the server says of a piece of a parcel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PieceAnswer {
+    Piece(Vec<u8>),
+    /// Never written, or expired.
+    Absent,
+    /// Erased by whoever held its ticket.
+    Gone,
+}
+
 pub(crate) fn deliver_path(addr_key: &[u8; 32]) -> String {
     format!("/v1/box/{}/deliver", hex::encode(addr_key))
 }
@@ -456,6 +479,36 @@ impl MailboxClient {
         self.cover.as_ref().filter(|cover| cover.active())
     }
 
+    /// Whether this client has a cover traffic that is turned on (it may not be running yet: [`Self::pace_runs`]).
+    pub(crate) fn has_pace(&self) -> bool {
+        self.cover.as_ref().is_some_and(|cover| cover.enabled())
+    }
+
+    /// Whether the cover traffic gives write moments now.
+    pub(crate) fn pace_runs(&self) -> bool {
+        self.shaped().is_some()
+    }
+
+    /// The next write moment of the cover traffic; at once, and not granted, without it.
+    pub(crate) async fn turn(&self) -> Turn {
+        match self.shaped() {
+            Some(cover) => cover.turn().await,
+            None => Turn::default(),
+        }
+    }
+
+    /// A real write goes now, with `stamp` or without one ([`Cover::seen`]).
+    pub(crate) fn wrote(&self, stamp: Option<&Stamp>) {
+        if let Some(cover) = self.shaped() {
+            cover.seen(stamp);
+        }
+    }
+
+    /// Whether a request would go out now instead of waiting for Tor.
+    pub(crate) async fn reachable(&self) -> bool {
+        self.transport.reachable(&self.base).await
+    }
+
     /// Shares the session's [`ServerClock`] with its other clients.
     pub fn with_clock(mut self, clock: Arc<ServerClock>) -> Self {
         self.clock = clock;
@@ -481,6 +534,34 @@ impl MailboxClient {
         let response = self.transport.get(&self.base, TIME_PATH, &[], TIME_BODY_LIMIT, isolation).await?;
         let reply: TimeReply = serde_json::from_slice(&into_body(response)?).map_err(|_| MailError::Protocol)?;
         if reply.time <= MAX_TIMESTAMP { Ok(reply.time) } else { Err(MailError::Protocol) }
+    }
+
+    /// The length of the server's rounds (`round` of `GET /v1/time`, on a Tor circuit of its own); `None` from a
+    /// server that has none or does not say ([`super::cover`]).
+    pub(crate) async fn server_round(&self) -> Result<Option<Duration>, MailError> {
+        let response = self.transport.get(&self.base, TIME_PATH, &[], TIME_BODY_LIMIT, Isolation::Fresh).await?;
+        let reply: TimeReply = serde_json::from_slice(&into_body(response)?).map_err(|_| MailError::Protocol)?;
+        Ok(reply.round.map(Duration::from_secs))
+    }
+
+    /// `GET /v1/boxes/news` (or `/<day>`), unsigned: a tranche of the news of the private boxes
+    /// ([`super::box_news`]), each time on a Tor circuit of its own, the same bytes for whoever asks. `None`: the
+    /// server has no news, or nothing of that day (`404`).
+    pub(crate) async fn box_news(&self, day: Option<u64>) -> Result<Option<Tranche>, MailError> {
+        let path = day.map_or_else(|| BOX_NEWS_PATH.to_owned(), |day| format!("{BOX_NEWS_PATH}/{day}"));
+        let response = self.transport.get(&self.base, &path, &[], box_news::BODY_LIMIT, Isolation::Fresh).await?;
+        match into_body(response) {
+            Ok(body) => Tranche::parse(&body).map(Some).ok_or(MailError::Protocol),
+            Err(MailError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The news of the boxes this session holds, back to `need` if the server's days allow ([`Cover::coverage`]).
+    /// `None`: no cover traffic runs, the server has no news, or they could not be had this round: whoever reads
+    /// asks box by box.
+    pub(crate) async fn box_coverage(&self, need: u64) -> Option<Arc<Coverage>> {
+        self.shaped()?.coverage(need).await
     }
 
     /// `GET /v1/bulletin` (or `/full`), unsigned: the bulletin of news, each time on a Tor circuit of its own, so the
@@ -695,6 +776,70 @@ impl MailboxClient {
     ) -> Result<HttpResponse, TransportError> {
         let path = format!("/v1/packs/{}/{upload}/{position}", hex::encode(id));
         self.transport.get(&self.base, &path, &[], crate::pack::CHUNK, Isolation::Own(circuit)).await
+    }
+
+    /// `POST /v1/parcels/<name>`: one piece of a parcel (`crate::parcel`), anonymous, on a Tor circuit of its own and
+    /// with no send stamp: its mail spends one, on the box of its ticket. The proof of work is asked for first, on
+    /// that circuit, so the piece is never sent to be told `428`. A server without the store answers that question
+    /// with `404`, which is returned as it is, nothing sent. Whatever the cover traffic: a piece is not a box, and has
+    /// no moment of the pace.
+    pub(crate) async fn parcel_put(&self, name: &[u8; 32], piece: bytes::Bytes) -> Result<HttpResponse, TransportError> {
+        let own = self.transport.own_path();
+        let mut budget = PowBudget::default();
+        let busy = || HttpResponse { status: 429, date: None, retry_after: Some(BUSY_RETRY_S), body: Vec::new() };
+        let asked = self.transport.get(&self.base, PARCEL_POW_PATH, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await?;
+        if asked.status != 200 {
+            return Ok(asked);
+        }
+        let mut pow = match Challenge::from_query(&asked.body) {
+            Ok(Some(challenge)) => match budget.pay(challenge).await {
+                Some(header) => Some(header),
+                None => return Ok(busy()),
+            },
+            Ok(None) | Err(()) => None,
+        };
+        let path = parcel_path(name, "");
+        loop {
+            let response = self
+                .transport
+                .post_delivery(&self.base, &path, piece.clone(), DELIVER_BODY_LIMIT, &own, pow.as_ref(), None)
+                .await?;
+            if response.status != 428 {
+                return Ok(response);
+            }
+            let Some(challenge) = Challenge::from_required(&response.body) else { return Ok(response) };
+            match budget.pay(challenge).await {
+                Some(header) => pow = Some(header),
+                None => return Ok(busy()),
+            }
+        }
+    }
+
+    /// `GET /v1/parcels/<name>`: a piece of `size` bytes, or that it is not there (yet, or any more) or erased. On a
+    /// circuit only the requests about this one piece share: two pieces of a parcel are never asked on the same one.
+    pub(crate) async fn parcel_get(&self, name: &[u8; 32], size: usize) -> Result<PieceAnswer, MailError> {
+        let hex = hex::encode(name);
+        let response = self.transport.get(&self.base, &parcel_path(name, ""), &[], size, Isolation::Path("parcel", &hex)).await?;
+        match response.status {
+            200 => Ok(PieceAnswer::Piece(response.body)),
+            404 => Ok(PieceAnswer::Absent),
+            410 => Ok(PieceAnswer::Gone),
+            _ => into_body(response).and(Err(MailError::Protocol)),
+        }
+    }
+
+    /// `POST /v1/parcels/<name>/erase`: erases a piece with the secret its name was made from. `true` once there is
+    /// nothing more to ask (erased now, or already gone or expired).
+    pub(crate) async fn parcel_erase(&self, name: &[u8; 32], secret: &[u8; 32]) -> Result<bool, MailError> {
+        let hex = hex::encode(name);
+        let (path, isolation) = (parcel_path(name, "/erase"), Isolation::Path("parcel", &hex));
+        let response = self.transport.post_octets(&self.base, &path, secret.to_vec(), DELIVER_BODY_LIMIT, isolation).await?;
+        match response.status {
+            200 | 404 | 410 => Ok(true),
+            // Not this piece's secret: asking again would change nothing.
+            403 => Ok(true),
+            _ => into_body(response).map(|_| false),
+        }
     }
 
     /// A fake write of the cover traffic ([`super::cover`]): the smallest envelope's length of random bytes to the

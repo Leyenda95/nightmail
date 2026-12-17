@@ -15,7 +15,10 @@
 // - `maxBoxes` bounds the table (records and tombstones together): past it writes are refused as `full`.
 // - With `held` (rounds: mailbox/rounds.ts) a write waits in `held_box` until the next round
 //   (`publish`): until then a read finds nothing (`absent`), a second write of the id is still `exists`, a collect
-//   finds nothing and a tombstone drops it. `held_box` has no time column and no rowid, and is empty after each round.
+//   finds nothing and a tombstone marks it (`held_gone`), so that the round stores it as gone: nothing of a box, not
+//   even that its writer took it back, shows before its round. `held_box` and `held_gone` have no time column and no
+//   rowid, and are empty after each round. Every row of `private_box` is then born in a round, under that round's
+//   hour: the news of the boxes (boxes/news.ts) counts on it.
 import { timingSafeEqual } from 'node:crypto';
 import { type Database, inTransaction } from '../storage/db.ts';
 import { BOX_ID_BYTES, BOX_RECORD_BYTES, collectTagFor, collectTagOf } from './format.ts';
@@ -44,6 +47,9 @@ const HELD_SCHEMA = `
 CREATE TABLE IF NOT EXISTS held_box (
   id BLOB PRIMARY KEY CHECK (length(id) = ${BOX_ID_BYTES}),
   record BLOB NOT NULL CHECK (length(record) = ${BOX_RECORD_BYTES})
+) WITHOUT ROWID, STRICT;
+CREATE TABLE IF NOT EXISTS held_gone (
+  id BLOB PRIMARY KEY CHECK (length(id) = ${BOX_ID_BYTES})
 ) WITHOUT ROWID, STRICT;`;
 
 export type BoxStoreOptions = {
@@ -66,6 +72,8 @@ export class BoxStore {
   private readonly held: boolean;
   /** Rows held, kept here because counting a full table takes 8 ms; put right at each `prune`. */
   private rows: number;
+  /** The hour of the last round published (`roundHour`). */
+  private lastHour = 0;
 
   constructor(db: Database, options: BoxStoreOptions = {}) {
     this.db = db;
@@ -132,15 +140,12 @@ export class BoxStore {
 
   /**
    * The writer's tombstone, its signature already checked (format.ts `isTombstone`). A box still waiting for its round
-   * is dropped and left as gone from `nowSeconds`'s hour, so the id cannot be written again.
+   * is marked: the round stores it as gone, without its record, so the id cannot be written again.
    */
-  tombstone(id: Uint8Array, nowSeconds = 0): BoxRemoval {
+  tombstone(id: Uint8Array): BoxRemoval {
     if (this.isWaiting(id)) {
-      return inTransaction(this.db, () => {
-        this.db.prepare('DELETE FROM held_box WHERE id = ?').run(id);
-        this.db.prepare('INSERT INTO private_box (id, stored_hour, record) VALUES (?, ?, NULL)').run(id, Math.floor(nowSeconds / HOUR_S));
-        return 'gone';
-      });
+      this.db.prepare('INSERT OR IGNORE INTO held_gone (id) VALUES (?)').run(id);
+      return 'gone';
     }
     return this.remove(id, () => true);
   }
@@ -151,17 +156,31 @@ export class BoxStore {
   }
 
   /**
-   * The round (with `held`): every box waiting becomes readable, stored with `nowSeconds`'s hour, all in one
-   * transaction. Returns how many.
+   * The hour a round at `nowSeconds` stores its boxes under. A clock that steps back over the edge of an hour between
+   * two rounds does not take the hour back with it: a list of news already served up to the later hour would miss
+   * what came under the earlier one. A clock further back than that is followed.
    */
-  publish(nowSeconds: number): number {
+  private roundHour(nowSeconds: number): number {
+    const hour = Math.floor(nowSeconds / HOUR_S);
+    this.lastHour = this.lastHour - hour === 1 ? this.lastHour : hour;
+    return this.lastHour;
+  }
+
+  /**
+   * The round (with `held`): every box waiting becomes readable, stored with the round's hour, and the ones their
+   * writers took back meanwhile are stored as gone, all in one transaction. Returns how many became readable.
+   * `alsoInTransaction` hears, in that transaction, of the hour and of how many rows the round added.
+   */
+  publish(nowSeconds: number, alsoInTransaction?: (hour: number, added: number) => void): number {
     if (!this.held) return 0;
+    const hour = this.roundHour(nowSeconds);
     return inTransaction(this.db, () => {
-      const moved = this.db
-        .prepare('INSERT INTO private_box (id, stored_hour, record) SELECT id, ?, record FROM held_box WHERE true ON CONFLICT (id) DO NOTHING')
-        .run(Math.floor(nowSeconds / HOUR_S)).changes;
-      this.db.exec('DELETE FROM held_box');
-      return Number(moved);
+      const into = 'INSERT INTO private_box (id, stored_hour, record) SELECT id, ?,';
+      const gone = Number(this.db.prepare(`${into} NULL FROM held_gone WHERE true ON CONFLICT (id) DO NOTHING`).run(hour).changes);
+      const readable = Number(this.db.prepare(`${into} record FROM held_box WHERE true ON CONFLICT (id) DO NOTHING`).run(hour).changes);
+      this.db.exec('DELETE FROM held_box; DELETE FROM held_gone');
+      alsoInTransaction?.(hour, gone + readable);
+      return readable;
     });
   }
 

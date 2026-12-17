@@ -212,6 +212,8 @@ export default {
     discardYes: 'Descartar',
     replaceYes: 'Descartar y responder',
     sent: 'Mensaje enviado.',
+    /** With «Casilleros privados» on: nothing has gone out yet. */
+    waitsTurn: 'Mensaje en cola. Saldrá solo en unos minutos: puedes seguir su estado en Enviados.',
     dismiss: 'Cerrar el aviso',
   },
   // screens/Sent.tsx: the "Enviados" folder and its reader.
@@ -262,7 +264,7 @@ export default {
       rateLimited: 'Has enviado muchos mensajes en poco tiempo y el servidor pide esperar.',
       tooLarge: 'El servidor de NightMail no acepta un mensaje tan grande.',
       network: 'El servidor de NightMail no ha respondido.',
-      chainUnavailable: 'No se ha podido comprobar la dirección de destino.',
+      chainUnavailable: 'El servidor no puede atender este envío ahora: no ha podido comprobar la dirección de destino o guardar el mensaje.',
       failed: 'El servidor de NightMail no ha aceptado el mensaje.',
       dailyLimit: 'Límite diario de envíos alcanzado.',
     },
@@ -272,6 +274,10 @@ export default {
     queuedNote: 'Este mensaje todavía no ha salido. Si lleva un rato así, pulsa Reintentar.',
     /** A mail to several: each of the others gets it at its own moment, within a minute of the first. */
     spreadNote: 'Sale a cada destinatario por separado, en el minuto siguiente al primero, para que no salgan juntos.',
+    /** With «Casilleros privados» on: everything waits for its turn, one a minute on average. */
+    turnNote:
+      'Este mensaje espera su turno y saldrá solo. Los envíos salen de uno en uno, cerca de un minuto entre cada uno, para que el ' +
+      'momento no diga cuándo escribes. Si cierras la app antes, saldrá cuando vuelvas a abrirla.',
     retry: 'Reintentar',
     retrying: 'Reintentando…',
     retried: 'Mensaje enviado.',
@@ -306,6 +312,14 @@ export default {
     logOut: 'Cerrar sesión',
   },
   // screens/NewMailNotice.tsx: the new-mail notice outside the inbox. Only how many, never from whom nor the subject.
+  // screens/QueueFailedNotice.tsx: mail that waited for its turn and could not go.
+  queueFailed: {
+    title: (n: number): string =>
+      plural(n, { one: 'Un mensaje que estaba en cola no se ha podido enviar.', other: `${n} mensajes que estaban en cola no se han podido enviar.` }, 'es'),
+    next: 'En Enviados verás el motivo y qué puedes hacer.',
+    open: 'Ver en Enviados',
+    dismiss: 'Cerrar el aviso',
+  },
   newMail: {
     count: (n: number): string => plural(n, { one: '1 mensaje nuevo', other: `${n} mensajes nuevos` }, 'es'),
     goToInbox: 'Ir a la bandeja',

@@ -8,6 +8,8 @@ use super::{Bytes32, LocalStore, Result, StoreError};
 
 /// `meta` key of the experimental setting «Casilleros privados»: present (`1`) when on.
 pub const BOXES_SETTING_KEY: &str = "experimental.boxes";
+/// `meta` key of the experimental setting of the fake writes of the cover traffic: present (`1`) when on.
+pub const COVER_WRITES_KEY: &str = "experimental.cover_writes";
 /// `meta` key: when (Unix seconds, text) this installation last had its list of conversations as the server does.
 const LIST_SYNCED_KEY: &str = "conversations.synced";
 
@@ -75,6 +77,19 @@ impl LocalStore {
             self.set_meta(BOXES_SETTING_KEY, b"1")
         } else {
             self.exec("DELETE FROM meta WHERE key = ?1", [BOXES_SETTING_KEY])
+        }
+    }
+
+    /// Whether the fake writes of the cover traffic are on (`mail::cover`; off unless set).
+    pub fn cover_writes(&self) -> Result<bool> {
+        Ok(self.get_meta(COVER_WRITES_KEY)?.as_deref() == Some(b"1"))
+    }
+
+    pub fn set_cover_writes(&self, on: bool) -> Result<()> {
+        if on {
+            self.set_meta(COVER_WRITES_KEY, b"1")
+        } else {
+            self.exec("DELETE FROM meta WHERE key = ?1", [COVER_WRITES_KEY])
         }
     }
 
@@ -212,6 +227,33 @@ impl LocalStore {
         self.exec(sql, values)
     }
 
+    /// The mail server's time at which each week of each conversation had nothing left to read, as the news of the
+    /// boxes told it (`mail::box_news`); the weeks never marked are not there.
+    pub fn conversation_news(&self) -> Result<Vec<(Bytes32, Bytes32, u32, u64)>> {
+        let sql = "SELECT addr_key, peer_key, period, news_until FROM conversation_reads WHERE news_until > 0";
+        self.query_all(sql, [], |r| {
+            let until: i64 = r.get(3)?;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, u64::try_from(until).unwrap_or(0)))
+        })
+    }
+
+    /// `period` of that conversation had nothing left to read at `until` (the mail server's time). A week nothing
+    /// was read of yet is kept at `read_cap`, its first box. Taken as given, also when earlier than the one kept.
+    pub fn conversation_news_until(
+        &self,
+        addr_key: &Bytes32,
+        peer_key: &Bytes32,
+        period: u32,
+        read_cap: &[u8],
+        until: u64,
+    ) -> Result<()> {
+        let sql = "INSERT INTO conversation_reads (addr_key, peer_key, period, read_cap, news_until)
+                   VALUES (?1, ?2, ?3, ?4, ?5)
+                   ON CONFLICT DO UPDATE SET news_until = excluded.news_until";
+        let until = i64::try_from(until).unwrap_or(0);
+        self.exec(sql, params![addr_key, peer_key, period, read_cap, until])
+    }
+
     /// Everything written to that conversation before `since` has been read: the places of the periods before
     /// `oldest_period` are not needed any more. `since` is taken as given, also when it is earlier than the one kept:
     /// a clock that was ahead and is put right must not leave a moment still to come here, which would stop the
@@ -292,6 +334,43 @@ mod tests {
         assert!(s.boxes_enabled().unwrap());
         s.set_boxes_enabled(false).unwrap();
         assert!(!s.boxes_enabled().unwrap());
+    }
+
+    #[test]
+    fn the_fake_writes_are_off_until_turned_on_apart_from_the_boxes() {
+        let (_d, s) = store();
+        s.set_boxes_enabled(true).unwrap();
+        assert!(!s.cover_writes().unwrap(), "turning the boxes on does not turn them on");
+        s.set_cover_writes(true).unwrap();
+        assert!(s.cover_writes().unwrap());
+        s.set_boxes_enabled(false).unwrap();
+        assert!(s.cover_writes().unwrap());
+        s.set_cover_writes(false).unwrap();
+        assert!(!s.cover_writes().unwrap());
+    }
+
+    #[test]
+    fn a_weeks_mark_keeps_its_place_and_goes_with_the_week() {
+        let (_d, s) = store();
+        s.conversation_open(&ME, &PEER, 10).unwrap();
+        assert!(s.conversation_news().unwrap().is_empty());
+        // A week nothing was read of: kept at its first box, as if not begun.
+        s.conversation_news_until(&ME, &PEER, 7, &[1; 64], 500).unwrap();
+        let kept = s.conversation_reading(&ME, &PEER, 7).unwrap().unwrap();
+        assert!(kept.read_cap.as_slice() == [1; 64] && kept.partial.is_empty() && kept.first_box.is_none());
+        // One being read: the mark changes nothing of where it is, and a step nothing of the mark.
+        let step = Reading { read_cap: Zeroizing::new(vec![2; 64]), partial: Zeroizing::new(vec![9]), first_box: Some([4; 32]), run: Zeroizing::new(vec![]) };
+        s.conversation_read_step(&ME, &PEER, 7, &step).unwrap();
+        s.conversation_news_until(&ME, &PEER, 7, &[3; 64], 400).unwrap();
+        let kept = s.conversation_reading(&ME, &PEER, 7).unwrap().unwrap();
+        assert!(kept.read_cap.as_slice() == [2; 64] && kept.partial.as_slice() == [9]);
+        assert_eq!(s.conversation_news().unwrap(), [(ME, PEER, 7, 400)], "taken as given, also when earlier");
+        s.conversation_read_step(&ME, &PEER, 7, &step).unwrap();
+        s.conversation_read_step(&ME, &PEER, 8, &step).unwrap();
+        assert_eq!(s.conversation_news().unwrap(), [(ME, PEER, 7, 400)], "a week never marked is not there");
+        // The weeks left behind take their marks with them.
+        s.conversation_read_until(&ME, &PEER, 1000, 8).unwrap();
+        assert!(s.conversation_news().unwrap().is_empty());
     }
 
     #[test]

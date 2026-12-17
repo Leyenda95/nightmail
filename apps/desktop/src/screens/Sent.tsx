@@ -252,8 +252,10 @@ function Delivery({ view, retried, busy, onRetry }: { view: SentView; retried: b
       {busy ? words.retrying : words.retry}
     </button>
   );
+  // Waiting for its turn it goes by itself: there is nothing to press.
+  const actions = view.status === 'queued' && view.waitingTurn ? undefined : button;
   return (
-    <Aviso tone={view.status === 'failed' ? 'error' : 'info'} actions={button}>
+    <Aviso tone={view.status === 'failed' ? 'error' : 'info'} actions={actions}>
       {view.status === 'failed' && <p>{sentFailureText(view.failure)}</p>}
       {action && <p>{action}</p>}
     </Aviso>

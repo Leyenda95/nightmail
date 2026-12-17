@@ -2,6 +2,7 @@
 // Pure, so it can be tested with `node --test`. Always night (also in the light theme),
 // one drawing per front-screen step in the night panel, and inside the unlocked mailbox a setting can turn the big
 // drawings off (`Prefs.drawings`: then the empty states show them still and nothing appears on sending).
+import type { AfterSend } from './compose.ts';
 import type { EmptyState } from './inbox.ts';
 import type { Drawings } from './prefs.ts';
 
@@ -52,7 +53,7 @@ export const STARTUP_DRAWING_MS = 700;
 export const SENT_DRAWING_MS = 5000;
 
 /** After sending: the drawing shows only when the message went out (`afterSend` gave "list") and the drawings are on. */
-export function showSentDrawing(drawings: Drawings, outcome: 'list' | 'sent'): boolean {
+export function showSentDrawing(drawings: Drawings, outcome: AfterSend): boolean {
   return drawings === 'on' && outcome === 'list';
 }
 

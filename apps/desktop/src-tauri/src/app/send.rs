@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{AppError, CoreError, MAX_PAGE, Result, Secret, Session, check_len};
+use super::{AppError, CoreError, MAX_BULK_IDS, MAX_PAGE, Result, Secret, Session, check_len};
 use crate::mail::directory::{DirectoryError, Recipient};
 use crate::mail::e2e::{MAX_MAIL_LENGTH, MAX_SUBJECT_LENGTH};
 use crate::mail::send::{OutboxError, SendContext, SendError};
@@ -106,6 +106,9 @@ pub struct SentView {
     /// go out. Kept only while the app is unlocked.
     #[ts(type = "number | null")]
     pub retry_at: Option<i64>,
+    /// With «Casilleros privados» on: nothing is wrong, some recipient waits for its turn to go (`mail::send::paced`),
+    /// and will without anybody retrying.
+    pub waiting_turn: bool,
 }
 
 /// One recipient of a sent message and how its delivery went.
@@ -206,7 +209,14 @@ impl SentView {
             status,
             failure,
             retry_at,
+            waiting_turn: false,
         }
+    }
+
+    /// With whether the mail goes by turns now.
+    fn paced(mut self, paced: bool) -> Self {
+        self.waiting_turn = paced && self.to.iter().any(|r| r.due_at.is_some());
+        self
     }
 }
 
@@ -300,7 +310,7 @@ impl SendContext for Session {
 impl Session {
     /// Sends a mail from our address `from_addr_key` (hex) to the NightMail addresses in `to` (1 to 10, in the order
     /// written), and returns it as stored (`sent`, `queued` while the others wait for their moment, or `failed` with
-    /// the reason). Errors only when nothing was stored or sent; one about a recipient says which. Its progress
+    /// the reason; with «Casilleros privados» on, always `queued` and `waiting_turn`: it goes later, by itself). Errors only when nothing was stored or sent; one about a recipient says which. Its progress
     /// (checking a recipient created a moment ago) goes out with the operation id `op`. `reply_to`: the received
     /// message it answers (its id), signed into the mail when it is end-to-end mail of that same address and sender.
     pub async fn send_mail(
@@ -347,7 +357,40 @@ impl Session {
     }
 
     fn views(&self, list: &[(SentSummary, Vec<SentRecipient>)]) -> Vec<SentView> {
-        list.iter().map(|(summary, to)| SentView::new(summary, to, self.outbox.retry_at(summary.id))).collect()
+        let paced = self.outbox.paced();
+        let view = |(summary, to): &(SentSummary, Vec<SentRecipient>)| {
+            SentView::new(summary, to, self.outbox.retry_at(summary.id)).paced(paced)
+        };
+        list.iter().map(view).collect()
+    }
+
+    /// The messages that failed while they waited for their turn and that the user was not told about yet (with
+    /// «Casilleros privados» on; see `store::unsent`), oldest failure first. One with a recipient still waiting is not
+    /// among them until it ends.
+    pub async fn queue_failures(&self) -> Result<Vec<i64>> {
+        let _op = self.enter("queue_failures")?;
+        let read = |s: &crate::store::LocalStore| {
+            let mut failed = Vec::new();
+            for id in s.failed_unseen()? {
+                let Some(message) = s.get_sent(id)? else { continue };
+                let view = SentView::new(&message.summary, &s.sent_recipients(id)?, None);
+                if view.status == SentStatusView::Failed {
+                    failed.push(id);
+                }
+            }
+            Ok(failed)
+        };
+        Ok(self.store.with(read).await?)
+    }
+
+    /// The user saw or closed that notice: only the messages it showed (`ids`) are forgotten. More than
+    /// [`MAX_BULK_IDS`]: `InvalidInput`.
+    pub async fn dismiss_queue_failures(&self, ids: Vec<i64>) -> Result<()> {
+        if ids.len() > MAX_BULK_IDS {
+            return Err(AppError::Core(CoreError::InvalidInput));
+        }
+        let _op = self.enter("dismiss_queue_failures")?;
+        Ok(self.store.with(move |s| s.forget_failed_unseen(&ids)).await?)
     }
 
     /// How many are listed for that address (`addrKey` in hex), or for all.
@@ -378,7 +421,7 @@ impl Session {
         let _op = self.enter("get_sent")?;
         let found = self.store.with(move |s| Ok(s.get_sent(id)?.map(|m| (m, s.sent_recipients(id))))).await?;
         let (message, to) = found.ok_or(CoreError::NotFound)?;
-        let summary = SentView::new(&message.summary, &to?, self.outbox.retry_at(id));
+        let summary = SentView::new(&message.summary, &to?, self.outbox.retry_at(id)).paced(self.outbox.paced());
         Ok(SentDetail { summary, body: message.body.as_str().to_owned() })
     }
 
@@ -397,7 +440,7 @@ impl Session {
     async fn sent_view(&self, id: i64) -> Result<SentView> {
         let found = self.store.with(move |s| Ok(s.get_sent(id)?.map(|m| (m.summary, s.sent_recipients(id))))).await?;
         let (summary, to) = found.ok_or(CoreError::NotFound)?;
-        Ok(SentView::new(&summary, &to?, self.outbox.retry_at(id)))
+        Ok(SentView::new(&summary, &to?, self.outbox.retry_at(id)).paced(self.outbox.paced()))
     }
 }
 

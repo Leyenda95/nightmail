@@ -665,6 +665,19 @@ pub async fn set_private_boxes(state: State<'_>, on: bool) -> Reply<()> {
     state.profile().await.app()?.session().await?.set_private_boxes(on).await
 }
 
+/// Whether the fake writes of the cover traffic are on for the open profile (off by
+/// default).
+#[tauri::command]
+pub async fn get_cover_writes(state: State<'_>) -> Reply<bool> {
+    state.profile().await.app()?.session().await?.cover_writes().await
+}
+
+/// Turns them on or off for the open profile.
+#[tauri::command]
+pub async fn set_cover_writes(state: State<'_>, on: bool) -> Reply<()> {
+    state.profile().await.app()?.session().await?.set_cover_writes(on).await
+}
+
 /// Whether read marks stay between the open profile's devices (off by default).
 #[tauri::command]
 pub async fn get_local_marks(state: State<'_>) -> Reply<bool> {
@@ -864,6 +877,18 @@ pub async fn forget_pending_bono(state: State<'_>, n: u32, k: u32) -> Reply<()> 
 #[tauri::command]
 pub async fn list_pending_slots(state: State<'_>) -> Reply<Vec<PendingSlot>> {
     state.profile().await.app()?.session().await?.pending_slots().await
+}
+
+/// Sent messages (their `id`s) that failed while they waited for their turn, until the user sees or closes the notice.
+#[tauri::command]
+pub async fn list_queue_failures(state: State<'_>) -> Reply<Vec<i64>> {
+    session_of(&state).await?.queue_failures().await
+}
+
+/// The user saw or closed that notice: forgets the messages it showed.
+#[tauri::command]
+pub async fn dismiss_queue_failures(state: State<'_>, ids: Vec<i64>) -> Reply<()> {
+    session_of(&state).await?.dismiss_queue_failures(ids).await
 }
 
 /// Addresses shown as created that never reached the chain, until the user closes the notice.
@@ -1477,6 +1502,8 @@ pub const COMMANDS: &[&str] = &[
     "set_privacy_mode",
     "get_private_boxes",
     "set_private_boxes",
+    "get_cover_writes",
+    "set_cover_writes",
     "get_local_marks",
     "set_local_marks",
     "get_delete_when_held",
@@ -1507,6 +1534,8 @@ pub const COMMANDS: &[&str] = &[
     "abandon_slot",
     "forget_pending_bono",
     "list_pending_slots",
+    "list_queue_failures",
+    "dismiss_queue_failures",
     "list_lost_addresses",
     "dismiss_lost_addresses",
     "list_key_alarms",

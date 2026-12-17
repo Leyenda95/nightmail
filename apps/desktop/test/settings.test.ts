@@ -250,3 +250,15 @@ test("live: changing the language does not change the bar's wait reason (the gre
   assert.deepEqual(es.map(waitReason), ['silent', 'checking', 'checking', 'notChecked']);
   assert.notDeepEqual(en.map((l) => l.text), es.map((l) => l.text));
 });
+
+test('"Relleno de escrituras": both languages say what it costs, measured, and what stays visible without it', () => {
+  for (const locale of LOCALES) {
+    const s = DICTIONARIES[locale].settings.coverWrites;
+    // The figure `what_the_cover_costs_in_data` measures (mail::cover), in megabytes a day.
+    assert.match(s.on.text, /13 MB/);
+    assert.match(s.on.text, locale === 'es' ? /medido/ : /measured/);
+    // Off is the default, and its text does not promise what only the cover gives.
+    assert.match(s.off.text, locale === 'es' ? /puede ver cuándo/ : /can see when/);
+    assert.match(s.legend, /experimental/);
+  }
+});

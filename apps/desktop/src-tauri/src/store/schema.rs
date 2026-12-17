@@ -735,6 +735,52 @@ CREATE TABLE unit_holders (
 ) STRICT;
 ";
 
+/// v26, additive (the news of the private boxes, `mail::box_news`): `conversation_reads.news_until`, the mail server's
+/// time (as a tranche of the news told it) at which that week of the channel had nothing left to read; 0: not known.
+const MIGRATION_V26: &str = "
+ALTER TABLE conversation_reads ADD COLUMN news_until INTEGER NOT NULL DEFAULT 0;
+";
+
+/// v27, additive (parcels of long mail, `store::parcels`): `parcel_out`, the parcels going up, by recipient of a sent
+/// mail; `parcel_in`, the tickets read from a conversation; `parcel_piece`, the pieces downloaded of them.
+const MIGRATION_V27: &str = "
+CREATE TABLE parcel_out (
+  id INTEGER PRIMARY KEY,
+  sent_id INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  seed BLOB NOT NULL CHECK(length(seed) = 32),
+  length INTEGER NOT NULL CHECK(length > 0),
+  digest BLOB NOT NULL CHECK(length(digest) = 32),
+  done BLOB NOT NULL,
+  begun_at INTEGER NOT NULL,
+  abandoned INTEGER NOT NULL DEFAULT 0 CHECK(abandoned IN (0, 1))
+) STRICT;
+CREATE UNIQUE INDEX parcel_out_going ON parcel_out (sent_id, position) WHERE abandoned = 0;
+CREATE TRIGGER parcel_out_goes AFTER DELETE ON sent_messages BEGIN
+  UPDATE parcel_out SET abandoned = 1 WHERE sent_id = OLD.id;
+END;
+CREATE TABLE parcel_in (
+  id INTEGER PRIMARY KEY,
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  first_box BLOB NOT NULL CHECK(length(first_box) = 32),
+  ticket BLOB NOT NULL,
+  run BLOB NOT NULL,
+  server_at INTEGER,
+  noted_at INTEGER NOT NULL,
+  state INTEGER NOT NULL DEFAULT 0 CHECK(state IN (0, 1, 2)),
+  tries INTEGER NOT NULL DEFAULT 0,
+  next_try INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(addr_key, first_box)
+) STRICT;
+CREATE TABLE parcel_piece (
+  parcel INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  bytes BLOB NOT NULL,
+  PRIMARY KEY(parcel, position)
+) STRICT;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -761,6 +807,8 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V23,
     MIGRATION_V24,
     MIGRATION_V25,
+    MIGRATION_V26,
+    MIGRATION_V27,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

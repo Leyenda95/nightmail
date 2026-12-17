@@ -18,16 +18,19 @@
 //   POST /v1/boxes/<id>/collect    body: the collect secret (32 bytes) a reader of the channel knows.
 //                                  200 `{"status":"gone"}`. Both: 404 for a box that is not there, 403 for a
 //                                  signature or a secret that is not the box's; a repeat finds it gone (200).
+//   GET  /v1/boxes/news            only with NIGHTMAIL_ROUNDS=on too (404 without it): the news of the boxes, the same
+//   GET  /v1/boxes/news/<day>      bytes for whoever asks (boxes/news.ts: the format, the tranches and their use).
 //
-// Limits: a cap from everyone on writes (watched by the proof of work), one on reads and one on removals; nothing per
-// client (the server reads no IP) and nothing per box or channel (it knows none). Expired boxes are deleted every
-// `pruneEveryMs` (checked on requests: no timer).
+// Limits: a cap from everyone on writes (watched by the proof of work), one on reads, one on removals and one on the
+// downloads of the news; nothing per client (the server reads no IP) and nothing per box or channel (it knows none).
+// Expired boxes are deleted every `pruneEveryMs` (checked on requests: no timer).
 import type { IncomingMessage } from 'node:http';
 import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
 import type { PowService } from '../pow.ts';
 import type { StampService } from '../stamp/stamps.ts';
 import { BOX_COLLECT_SECRET_BYTES, BOX_RECORD_BYTES, BOX_SIGNATURE_BYTES, bindOf, isSignedRecord, isStampFor, isTombstone } from '../boxes/format.ts';
+import type { BoxNews } from '../boxes/news.ts';
 import type { BoxStore } from '../boxes/store.ts';
 import { type Admission, AdmissionSpent, admitThrough, PowAdmission, StampAdmission } from './admission.ts';
 import { untilDone } from './deliver.ts';
@@ -40,6 +43,8 @@ export type BoxLimits = {
   reads: RateLimit;
   /** Tombstones and collects from everyone. */
   removals: RateLimit;
+  /** Downloads of the news of the boxes, from everyone. */
+  news: RateLimit;
   /** Failed stamp checks on writes, from everyone (as `stampFailures` of a delivery). */
   stampFailures: RateLimit;
   /** Deadline to receive a body. */
@@ -56,17 +61,28 @@ export const DEFAULT_BOX_LIMITS: BoxLimits = {
   // An app asks for the next box of each of its conversations about once a minute.
   reads: { limit: 60_000, windowMs: 60_000 },
   removals: { limit: 6000, windowMs: 60_000 },
+  // As the bulletin of the mailboxes: an app downloads the recent tranche once a round.
+  news: { limit: 6000, windowMs: 60_000 },
   stampFailures: { limit: 600, windowMs: HOUR_MS },
   bodyTimeoutMs: 10_000,
   pruneEveryMs: 10 * 60_000,
 };
 
-export type BoxRoute = { kind: 'box'; id: string } | { kind: 'tombstone'; id: string } | { kind: 'collect'; id: string };
+export type BoxRoute =
+  | { kind: 'box'; id: string }
+  | { kind: 'tombstone'; id: string }
+  | { kind: 'collect'; id: string }
+  /** The news of the boxes: the recent tranche, or the one of a UTC day. */
+  | { kind: 'news'; day?: number };
 
 const BOX_PATH = /^\/v1\/boxes\/([0-9a-f]{64})(\/tombstone|\/collect)?$/;
+const NEWS_PATH = /^\/v1\/boxes\/news(?:\/([1-9][0-9]{0,5}))?$/;
 
 export function parseBoxRoute(url: string | undefined): BoxRoute | undefined {
-  const match = url === undefined ? null : BOX_PATH.exec(url);
+  if (url === undefined) return undefined;
+  const news = NEWS_PATH.exec(url);
+  if (news) return news[1] === undefined ? { kind: 'news' } : { kind: 'news', day: Number(news[1]) };
+  const match = BOX_PATH.exec(url);
   if (!match) return undefined;
   const kind = match[2] === '/tombstone' ? 'tombstone' : match[2] === '/collect' ? 'collect' : 'box';
   return { kind, id: match[1]! };
@@ -74,6 +90,8 @@ export function parseBoxRoute(url: string | undefined): BoxRoute | undefined {
 
 export type BoxDeps = {
   store: BoxStore;
+  /** The news of the boxes (with rounds; default: none, and its paths answer 404 like any unknown one). */
+  news?: Pick<BoxNews, 'serve'>;
   log: Logger;
   now: () => number;
   /** The mail service's proof of work (the same service deliveries use, a gate of its own). */
@@ -126,13 +144,15 @@ export class Boxes {
   private readonly writes: GlobalCap;
   private readonly reads: GlobalCap;
   private readonly removals: GlobalCap;
+  private readonly newsReads: GlobalCap;
   private readonly admissions: readonly Admission[];
   private prunedAt = Number.NEGATIVE_INFINITY;
 
   constructor(deps: BoxDeps) {
     this.deps = deps;
     this.limits = { ...DEFAULT_BOX_LIMITS, ...deps.limits };
-    const { writes, reads, removals, stampFailures } = this.limits;
+    const { writes, reads, removals, news, stampFailures } = this.limits;
+    this.newsReads = new GlobalCap('box-news', news, deps.log);
     this.writes = new GlobalCap('box-writes', writes, deps.log);
     this.reads = new GlobalCap('box-reads', reads, deps.log);
     this.removals = new GlobalCap('box-removals', removals, deps.log);
@@ -168,12 +188,23 @@ export class Boxes {
   /** A reply now, or a promise of one (null: the body never arrived whole and the connection is cut). */
   handle(req: IncomingMessage, route: BoxRoute, time: number): Reply | Promise<Reply | null> {
     this.prune(time);
+    if (route.kind === 'news') return this.news(req, route.day, time);
     const id = Buffer.from(route.id, 'hex');
     if (route.kind === 'box' && req.method === 'GET') return this.read(id, time);
     if (req.method !== 'POST') return methodNotAllowed(route.kind === 'box' ? 'GET, POST' : 'POST');
     if (route.kind === 'box') return this.write(req, id, time);
     if (!this.removals.hit(time)) return rateLimited(this.limits.removals);
     return this.remove(req, id, route.kind);
+  }
+
+  /** The news of the boxes: the same bytes for whoever asks. */
+  private news(req: IncomingMessage, day: number | undefined, time: number): Reply {
+    const { news } = this.deps;
+    if (!news) return NOT_FOUND;
+    if (req.method !== 'GET') return methodNotAllowed('GET');
+    if (!this.newsReads.hit(time)) return rateLimited(this.limits.news);
+    const body = news.serve(time, day);
+    return body ? { status: 200, type: CONTENT_TYPE, body } : NOT_FOUND;
   }
 
   private read(id: Buffer, time: number): Reply {
@@ -232,7 +263,7 @@ export class Boxes {
     if (body === null) return null;
     if (body === 'bad') return BAD_REQUEST;
     if (kind === 'tombstone' && !isTombstone(id, body)) return FORBIDDEN;
-    const removed = kind === 'tombstone' ? this.deps.store.tombstone(id, Math.floor(this.deps.now() / 1000)) : this.deps.store.collect(id, body);
+    const removed = kind === 'tombstone' ? this.deps.store.tombstone(id) : this.deps.store.collect(id, body);
     return removed === 'gone' ? GONE_NOW : removed === 'absent' ? NOT_FOUND : FORBIDDEN;
   }
 }

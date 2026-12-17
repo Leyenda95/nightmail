@@ -205,6 +205,7 @@ export default {
     discardYes: 'Discard',
     replaceYes: 'Discard and reply',
     sent: 'Message sent.',
+    waitsTurn: 'Message queued. It will go out by itself in a few minutes: you can follow its status in Sent.',
     dismiss: 'Dismiss notice',
   },
   // screens/Sent.tsx
@@ -248,7 +249,7 @@ export default {
       rateLimited: "You've sent many messages in a short time and the server asks you to wait.",
       tooLarge: "The NightMail server doesn't accept a message this large.",
       network: "The NightMail server didn't respond.",
-      chainUnavailable: "The recipient's address couldn't be checked.",
+      chainUnavailable: "The server can't handle this send right now: it couldn't check the recipient's address or store the message.",
       failed: "The NightMail server didn't accept the message.",
       dailyLimit: 'Daily sending limit reached.',
     },
@@ -257,6 +258,9 @@ export default {
     retryAtDate: (date: string): string => `You can retry from ${date}.`,
     queuedNote: "This message hasn't gone out yet. If it stays like this for a while, press Retry.",
     spreadNote: 'It goes to each recipient separately, within a minute of the first, so they do not leave together.',
+    turnNote:
+      'This message is waiting for its turn and will go out by itself. Mail goes out one at a time, about a minute apart, so that the ' +
+      'moment does not tell when you write. If you close the app first, it will go out when you open it again.',
     retry: 'Retry',
     retrying: 'Retrying…',
     retried: 'Message sent.',
@@ -290,6 +294,13 @@ export default {
     logOut: 'Log out',
   },
   // screens/NewMailNotice.tsx
+  queueFailed: {
+    title: (n: number): string =>
+      plural(n, { one: "A queued message couldn't be sent.", other: `${n} queued messages couldn't be sent.` }, 'en'),
+    next: 'Sent shows why and what you can do.',
+    open: 'View in Sent',
+    dismiss: 'Dismiss notice',
+  },
   newMail: {
     count: (n: number): string => plural(n, { one: '1 new message', other: `${n} new messages` }, 'en'),
     goToInbox: 'Go to inbox',

@@ -108,6 +108,18 @@ export function resumeSummary(
   return { cause: causes.length > 0 ? causes.join(' ') : null, lines, stale };
 }
 
+/** The notice about mail that failed while it waited for its turn (`ids`, as the core lists it), one for all of it, or
+ *  `null` if there is none to tell: the message open in "Enviados" (`openId`) already says it there. `openable`: the
+ *  message its button opens, or `null` with several (then the button shows the list). */
+export function queueFailedNotice(
+  ids: readonly number[],
+  openId: number | null,
+): { title: string; ids: number[]; openable: number | null } | null {
+  const left = ids.filter((id) => id !== openId);
+  if (left.length === 0) return null;
+  return { title: t().screensMail.queueFailed.title(left.length), ids: left, openable: left.length === 1 ? left[0]! : null };
+}
+
 /** One group of the lost-addresses notice: the addresses it is about and what happens to them. */
 export interface LostGroup {
   key: 'retrying' | 'spent';

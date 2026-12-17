@@ -70,12 +70,42 @@ export default {
     },
     on: {
       title: 'On',
-      text: 'Used only with those who have them on too. With everyone else, mail goes as always.',
+      text:
+        'Used only with those who have them on too. With everyone else, mail goes to their mailbox. What you send waits ' +
+        'for its turn and goes out by itself: about a minute per recipient, and longer if other mail is ahead.',
     },
     note:
       'A feature under test. It only changes this profile on this computer. The server keeps an encrypted list of ' +
       'your conversations, without messages. With your 24 words you recover your addresses, those conversations and the mail still on the server, not your history. Whoever writes to you through boxes ' +
       "gets a confirmation when their mail reaches one of your devices, but doesn't know whether you read it.",
+    failed: "Couldn't change this setting. Try again.",
+    loadFailed: "Couldn't read this setting. Open Settings again.",
+  },
+  // "Cover writes": experimental, off by default. The figures are the ones
+  // `what_the_cover_costs_in_data` measures (mail::cover).
+  coverWrites: {
+    legend: 'Cover writes (experimental)',
+    text:
+      'With “Private boxes (experimental)” on, what you write to a box does not go out at once: it waits for its ' +
+      'turn, about one a minute. With cover writes, the turns in which you have nothing to write send a fake box, ' +
+      'which the server drops.',
+    off: {
+      title: 'Off',
+      text:
+        'A box goes out only when there is something to write. Whoever watches your connection can see when that ' +
+        'happens, about a minute late, and how many boxes it takes. They do not see who you write to, or what.',
+    },
+    on: {
+      title: 'On',
+      text:
+        'A box goes out every minute, whether you write or not: whoever watches your connection cannot tell the real ones. ' +
+        'Long mail can be told, by its size, whether it goes to a mailbox or apart in pieces. ' +
+        'It uses about 13 MB of upload a day per device (measured, and about 14 MB over Tor), while the app is open.',
+    },
+    note:
+      'A feature under test. It only changes this profile on this computer and does nothing without “Private boxes (experimental)”. ' +
+      'The server does tell cover writes apart: against it, what protects is the turn and that boxes carry no sender. ' +
+      'If the server takes no cover writes, they stop until you open the app again.',
     failed: "Couldn't change this setting. Try again.",
     loadFailed: "Couldn't read this setting. Open Settings again.",
   },

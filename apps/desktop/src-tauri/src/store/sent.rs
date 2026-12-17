@@ -325,6 +325,19 @@ impl LocalStore {
         self.exec(sql, params![id, position, due_at])
     }
 
+    /// A recipient that did not get it waits again for a turn, from `due_at` on (local Unix seconds): `queued`, in one
+    /// transaction. Missing or hidden: `NotFound`; one that has it: `InvalidTransition`.
+    pub fn queue_recipient(&self, id: i64, position: u8, due_at: i64) -> Result<()> {
+        self.write(|tx| {
+            set_recipient_in(tx, id, position, SentState::Queued)?;
+            tx.execute(
+                "UPDATE sent_recipients SET due_at = ?3 WHERE sent_id = ?1 AND position = ?2",
+                params![id, position, due_at],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Changes one recipient's delivery state ([`SentState::can_become`]; otherwise `InvalidTransition`), clears its
     /// moment, and settles the message's state. Missing or hidden: `NotFound`.
     pub fn set_recipient_state(&self, id: i64, position: u8, to: SentState) -> Result<()> {
@@ -497,7 +510,7 @@ pub(super) fn set_state(tx: &rusqlite::Transaction<'_>, id: i64, to: SentState) 
     settle(tx, id)
 }
 
-fn set_recipient_in(tx: &rusqlite::Transaction<'_>, id: i64, position: u8, to: SentState) -> Result<()> {
+pub(super) fn set_recipient_in(tx: &rusqlite::Transaction<'_>, id: i64, position: u8, to: SentState) -> Result<()> {
     let sql = format!(
         "SELECT position, address, addr_key, status, failure, due_at, reply_hidden, NULL FROM sent_recipients
          WHERE sent_id = ?1 AND position = ?2 AND sent_id IN (SELECT id FROM sent_messages WHERE {VISIBLE})"
@@ -508,6 +521,10 @@ fn set_recipient_in(tx: &rusqlite::Transaction<'_>, id: i64, position: u8, to: S
     }
     let sql = "UPDATE sent_recipients SET status = ?3, failure = ?4, due_at = NULL WHERE sent_id = ?1 AND position = ?2";
     tx.execute(sql, params![id, position, to.status(), to.failure()])?;
+    if to == SentState::Queued {
+        // It goes again: how it ended before no longer needs a notice.
+        super::unsent::forget(tx, id)?;
+    }
     settle(tx, id)
 }
 

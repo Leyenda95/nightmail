@@ -56,6 +56,10 @@ pub(crate) struct BoxServer {
     requests: AtomicUsize,
     /// Answers every box request with an error.
     down: std::sync::atomic::AtomicBool,
+    /// A server with the news of the boxes (`apps/server/src/boxes/news.ts`): every box written is listed.
+    news: std::sync::atomic::AtomicBool,
+    /// Boxes asked for (`GET`), whether they were there or not.
+    asked: Mutex<Vec<[u8; 32]>>,
 }
 
 impl BoxServer {
@@ -78,7 +82,22 @@ impl BoxServer {
         if self.down.load(Ordering::SeqCst) {
             return Some(Reply::new(500));
         }
+        if rest == "news" && self.news.load(Ordering::SeqCst) {
+            // The recent tranche; everything here was written in the last moments.
+            let now = u64::try_from(local_now()).unwrap();
+            let mut body = b"NMC1".to_vec();
+            for number in [now, now - now % 3600 - 3600, now] {
+                body.extend_from_slice(&number.to_be_bytes());
+            }
+            let boxes = self.boxes.lock().unwrap();
+            body.extend_from_slice(&u32::try_from(boxes.len()).unwrap().to_be_bytes());
+            boxes.keys().for_each(|id| body.extend_from_slice(&crate::mail::box_news::tag(id).to_be_bytes()));
+            return Some(Reply::new(200).body(body));
+        }
         let id: [u8; 32] = hex::decode(rest).ok()?.try_into().ok()?;
+        if request.method == "GET" {
+            self.asked.lock().unwrap().push(id);
+        }
         let mut boxes = self.boxes.lock().unwrap();
         Some(match request.method.as_str() {
             "GET" => match boxes.get(&id) {
@@ -697,3 +716,102 @@ async fn a_channel_that_cannot_be_read_never_says_it_is_the_only_one() {
 }
 
 mod held;
+
+// ---------- The news of the boxes ----------
+
+/// An installation of Alice's profile whose box requests go through a cover traffic of its own, as in the app.
+fn covered(base: &BaseUrl, keys: &TestBox) -> (Device, Arc<crate::mail::cover::Cover>, tokio::sync::watch::Sender<bool>) {
+    use crate::mail::cover::{Cover, CoverConfig};
+    let quick = CoverConfig {
+        round: Duration::from_millis(200),
+        round_bounds: (Duration::from_millis(100), Duration::from_secs(3600)),
+        recheck: Duration::from_secs(3600),
+        reads_per_round: 4,
+        write_mean: Duration::from_millis(15),
+        decoy_life: 1000,
+    };
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let cover = Arc::new(Cover::new(MailboxClient::new(transport.clone(), base.clone(), NO_PACE), quick, true));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(cover.clone().run(stopped));
+    let mut device = device(base, keys, ALICE, PROFILE_SEED, true);
+    let client = MailboxClient::new(transport, base.clone(), NO_PACE).with_cover(cover.clone());
+    device.devices = Arc::new(ProfileSync::new(device.store.clone(), client, Zeroizing::new(PROFILE_SEED), CONFIG, true));
+    (device, cover, stop)
+}
+
+/// What the loop does: a round of the profile's channel at the start of a round of the cover traffic.
+async fn turn(device: &Device, cover: &crate::mail::cover::Cover) -> Round {
+    let mut rounds = cover.rounds();
+    rounds.borrow_and_update();
+    rounds.changed().await.unwrap();
+    device.devices.round().await
+}
+
+#[tokio::test]
+async fn with_the_news_the_profiles_channel_asks_only_for_the_boxes_announced() {
+    let w = world(true).await;
+    w.boxes.news.store(true, Ordering::SeqCst);
+    let alice = TestBox::new(0xa1);
+    let (laptop, laptop_cover, _stop_laptop) = covered(&w._server.base, &alice);
+    let (desktop, desktop_cover, _stop_desktop) = covered(&w._server.base, &alice);
+    let (me, peer) = (laptop.me.addr_key, w.bob.me.addr_key);
+    let known = |d: &Device| d.store.conversations().unwrap().len();
+
+    // The first rounds read the days of the window box by box, as before, and mark them; both say hello.
+    for _ in 0..3 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+    }
+    // Up to date and marked: rounds with nothing new ask for no box.
+    w.boxes.asked.lock().unwrap().clear();
+    for _ in 0..2 {
+        assert_eq!(turn(&laptop, &laptop_cover).await.read, 0);
+        assert_eq!(turn(&desktop, &desktop_cover).await.read, 0);
+    }
+    assert_eq!(w.boxes.asked.lock().unwrap().len(), 0);
+
+    // The laptop tells of a conversation: the desktop asks for that box, which is there, and for no other.
+    laptop.store.conversation_open(&me, &peer, 1).unwrap();
+    assert_eq!(turn(&laptop, &laptop_cover).await.written, 1);
+    let round = turn(&desktop, &desktop_cover).await;
+    assert_eq!((round.read, known(&desktop)), (1, 1));
+    let asked = w.boxes.asked.lock().unwrap().clone();
+    assert!(!asked.is_empty() && asked.iter().all(|id| w.boxes.boxes.lock().unwrap().contains_key(id)), "{}", asked.len());
+    for cover in [&laptop_cover, &desktop_cover] {
+        assert!(cover.with_news() && cover.counts().decoy_reads == 0);
+    }
+}
+
+#[tokio::test]
+async fn with_the_news_two_installations_that_write_at_the_same_place_still_hear_each_other() {
+    let w = world(true).await;
+    w.boxes.news.store(true, Ordering::SeqCst);
+    let alice = TestBox::new(0xa1);
+    let (laptop, laptop_cover, _stop_laptop) = covered(&w._server.base, &alice);
+    let (desktop, desktop_cover, _stop_desktop) = covered(&w._server.base, &alice);
+    let me = laptop.me.addr_key;
+    for _ in 0..3 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+    }
+    // Each begins a conversation and both write in the same round, at the same next box of the day: one finds it
+    // taken, reads it and writes after it.
+    laptop.store.conversation_open(&me, &[0xc1; 32], 1).unwrap();
+    desktop.store.conversation_open(&me, &[0xc2; 32], 1).unwrap();
+    let (first, second) = tokio::join!(laptop.devices.round(), desktop.devices.round());
+    assert_eq!(first.written + second.written, 2);
+    assert_eq!(first.conflicts + second.conflicts, 1);
+    for _ in 0..3 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+    }
+    for device in [&laptop, &desktop] {
+        assert_eq!(device.store.conversations().unwrap().len(), 2);
+    }
+    // And once both are up to date, nothing is asked again.
+    w.boxes.asked.lock().unwrap().clear();
+    turn(&laptop, &laptop_cover).await;
+    turn(&desktop, &desktop_cover).await;
+    assert_eq!(w.boxes.asked.lock().unwrap().len(), 0);
+}

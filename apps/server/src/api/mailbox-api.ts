@@ -1,7 +1,10 @@
 // Mailbox API: the app downloads the mail of one address with requests signed by that address's
 // Ed25519 key. No username or password, and nothing that links two addresses.
 //
-//   GET /v1/time                                  server time (Unix seconds). Unsigned.
+//   GET /v1/time                                  server time (Unix seconds): `{"time":<n>}`. Unsigned. With rounds
+//                                                 (NIGHTMAIL_ROUNDS=on, mailbox/rounds.ts) also `round`, their length
+//                                                 in seconds: they end at whole multiples of it since 1970, by this
+//                                                 clock. Older apps ignore it; a server without rounds does not say it.
 //   GET /v1/pow                                   the proof of work a delivery needs now: `{"pow":null}` or
 //                                                 `{"pow":{"v":1,"seed","effort","ttlS"}}` (pow.ts), a fresh seed each
 //                                                 time. Unsigned and free like /v1/time. The app asks it just before a
@@ -105,6 +108,7 @@ import type { Boxes } from './boxes.ts';
 import { parseBoxRoute } from './boxes.ts';
 import { type Lists, parseListRoute } from './lists.ts';
 import { type Packs, parsePackRoute } from './packs.ts';
+import { type Parcels, parseParcelRoute } from './parcels.ts';
 import { SINK_HEX, type Sink } from './sink.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
 import type { PowService } from '../pow.ts';
@@ -211,12 +215,16 @@ export type ApiDeps = {
   lists?: Pick<Lists, 'handle'>;
   /** The backpacks (with the private boxes; default: none, and their paths answer 404). */
   packs?: Pick<Packs, 'handle'>;
+  /** The parcels of long mail (with the private boxes and their own switch; default: none, and their paths answer 404). */
+  parcels?: Pick<Parcels, 'handle'>;
   /**
    * The sink of the apps' cover traffic (NIGHTMAIL_ROUNDS=on; api/sink.ts): deliveries to the
    * reserved mailbox `SINK_HEX` and, with the boxes on, writes of the box `SINK_HEX` are dropped. Default: none, and
    * those are an unknown mailbox (404) and a box write with a bad signature (400), as before.
    */
   sink?: Pick<Sink, 'deliver' | 'box'>;
+  /** The length of a round in seconds, told in `/v1/time` (with rounds; default: none, and nothing is told). */
+  roundS?: number;
 };
 
 export type Route =
@@ -494,6 +502,8 @@ class MailboxApi {
       if (list) return this.deps.lists!.handle(req, list, time);
       const pack = this.deps.packs && parsePackRoute(req.url);
       if (pack) return this.deps.packs!.handle(req, pack, time);
+      const parcel = this.deps.parcels && parseParcelRoute(req.url);
+      if (parcel) return this.deps.parcels!.handle(req, parcel, time);
       const box = this.deps.boxes && parseBoxRoute(req.url);
       if (box && sink && box.kind === 'box' && box.id === SINK_HEX && req.method === 'POST') return sink.box(req, time);
       return box ? this.deps.boxes!.handle(req, box, time) : NOT_FOUND;
@@ -503,7 +513,7 @@ class MailboxApi {
     if ((route.kind === 'drawer' || route.kind === 'tranches' || route.kind === 'taken') && !this.deps.drawer) return NOT_FOUND;
     if (route.kind === 'flags' || route.kind === 'delete' || route.kind === 'taken') return req.method === 'POST' ? this.box(req, route, time) : POST_ONLY;
     if (req.method !== 'GET') return GET_ONLY;
-    if (route.kind === 'time') return json(200, { time: Math.floor(time / 1000) });
+    if (route.kind === 'time') return json(200, { time: Math.floor(time / 1000), ...(this.deps.roundS !== undefined && { round: this.deps.roundS }) });
     if (route.kind === 'pow') return json(200, { pow: this.deliveries.powChallenge(time) });
     if (route.kind === 'bulletin') return this.bulletin(route.full, time);
     return this.box(req, route, time);

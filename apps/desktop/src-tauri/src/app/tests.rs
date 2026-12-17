@@ -3473,3 +3473,114 @@ async fn unlocking_looks_for_new_addresses_quietly() {
     );
     app.shutdown().await;
 }
+
+/// With «Casilleros privados» on, the mail waiting for its turn ([`crate::mail::send::paced`]) outlives a lock, an
+/// unlock and a close: while the registry cannot be read it neither goes nor fails, the lock still closes, and the
+/// next opening takes it up. Turned off, it goes as it always did: with the registry down, it fails and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_waiting_for_its_turn_outlives_locks_and_closes() {
+    use crate::store::{NewRecipient, NewSentMessage, SendFailure, SentState};
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let quick = |c: &mut AppConfig| c.cover.write_mean = Duration::from_millis(20);
+    let (app, session, events) = polling_app_with(dir.path(), &server, quick).await;
+    session.set_private_boxes(true).await.unwrap();
+    assert!(session.outbox.paced());
+    let now = crate::mail::client::local_now();
+    let mail = NewSentMessage {
+        message_id: [3; 16],
+        addr_key: [7; 32],
+        from_addr: "a7@nightmail.local".into(),
+        to_addr: "bob@nightmail.local".into(),
+        subject: "Hola".into(),
+        body: zeroize::Zeroizing::new("Hola, Bob.".into()),
+        sent_at: 1_900_000_000,
+        in_reply_to: None,
+    };
+    let to = NewRecipient { address: mail.to_addr.clone(), addr_key: [0xb0; 32], due_at: Some(now - 5), reply_hidden: false };
+    let id = session.store.with(move |s| Ok(s.insert_sent_many(&mail, &[to])?.id())).await.unwrap();
+    let due = |s: &Session| s.store.sent_recipients(id).unwrap()[0].due_at;
+    let state = |s: &Session| s.store.sent_recipients(id).unwrap()[0].state;
+    let view = session.get_sent(id).await.unwrap();
+    assert!(view.summary.waiting_turn && view.summary.status == super::send::SentStatusView::Queued);
+
+    // A lock while it waits: it is tried behind the lock screen (the registry does not answer: it keeps its place, for
+    // later), and the session still closes.
+    app.lock().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(90), app.wait_closed()).await.expect("the lock closes");
+    assert_eq!(state(&session), SentState::Queued);
+    assert!(due(&session).is_some_and(|at| at > now), "tried once, and again later");
+    let store = Arc::clone(&session.store);
+    store.set_recipient_due(id, 0, now - 5).unwrap();
+    drop(session);
+
+    // The next opening: the pace runs from the start and the loop takes it up.
+    app.unlock(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert!(eventually_within(Duration::from_secs(20), || due(&session).is_some_and(|at| at > now)).await);
+    assert_eq!(state(&session), SentState::Queued, "it never failed by itself");
+    assert_eq!(batches_delivered(&server), 0);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(e, AppEvent::Synced { .. })), "the list is drawn again");
+
+    // Off: the loop of always.
+    session.set_private_boxes(false).await.unwrap();
+    session.store.set_recipient_due(id, 0, now).unwrap();
+    let failed = SentState::Failed(SendFailure::ChainUnavailable);
+    session.outbox.deliver_due(&*session, id, 0).await.unwrap();
+    assert_eq!((state(&session), due(&session)), (failed, None));
+    assert!(!session.get_sent(id).await.unwrap().summary.waiting_turn);
+    app.shutdown().await;
+}
+
+/// A mail that failed while it waited for its turn: the notice lists it once none of its recipients waits, also after
+/// the app was closed, and no more once seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_in_the_queue_is_told_at_the_next_opening_and_only_until_seen() {
+    use crate::store::{NewRecipient, NewSentMessage, SendFailure, SentState};
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |_| {}).await;
+    let later = crate::mail::client::local_now() + 100_000;
+    let insert = |tag: u8| {
+        let to = |name: &str, key: u8| NewRecipient {
+            address: format!("{name}@nightmail.local"),
+            addr_key: [key; 32],
+            due_at: Some(later),
+            reply_hidden: false,
+        };
+        let mail = NewSentMessage {
+            message_id: [tag; 16],
+            addr_key: [7; 32],
+            from_addr: "a7@nightmail.local".into(),
+            to_addr: "bob@nightmail.local".into(),
+            subject: "Hola".into(),
+            body: zeroize::Zeroizing::new("Hola.".into()),
+            sent_at: 1_900_000_000,
+            in_reply_to: None,
+        };
+        session.store.insert_sent_many(&mail, &[to("bob", 0xb0), to("carol", 0xc0)]).unwrap().id()
+    };
+    let (one, other) = (insert(3), insert(4));
+    session.store.fail_in_queue(one, 0, SendFailure::Network).unwrap();
+    assert!(session.queue_failures().await.unwrap().is_empty(), "the other recipient still waits");
+    session.store.set_recipient_state(one, 1, SentState::Sent).unwrap();
+    assert_eq!(session.queue_failures().await.unwrap(), [one]);
+    for position in [0, 1] {
+        session.store.fail_in_queue(other, position, SendFailure::DailyLimit).unwrap();
+    }
+    drop(session);
+    app.lock().await.unwrap();
+    app.unlock(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert_eq!(session.queue_failures().await.unwrap(), [one, other], "nobody saw them before the lock");
+    let too_many = vec![0; super::MAX_BULK_IDS + 1];
+    assert_eq!(session.dismiss_queue_failures(too_many).await.unwrap_err(), AppError::Core(CoreError::InvalidInput));
+    session.dismiss_queue_failures(vec![one]).await.unwrap();
+    assert_eq!(session.queue_failures().await.unwrap(), [other]);
+    session.dismiss_queue_failures(vec![other]).await.unwrap();
+    drop(session);
+    app.lock().await.unwrap();
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(app.session().await.unwrap().queue_failures().await.unwrap().is_empty());
+    app.shutdown().await;
+}

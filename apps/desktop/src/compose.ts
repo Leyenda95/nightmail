@@ -416,20 +416,29 @@ export function sentFailureText(failure: SentFailureView | null): string {
  *  mail too large repeats the same. */
 const RETRY_HELPS: readonly SentFailureView[] = ['mailboxFull', 'rateLimited', 'network', 'chainUnavailable', 'failed', 'dailyLimit'];
 
-/** Is retrying worth it now? Not if it is already out, nor while the server asked to wait (`retryAt`). */
-export function canRetry(view: { status: SentStatusView; retryAt: number | null }, nowSecs: number): boolean {
-  return !isOut(view.status) && !(view.retryAt !== null && view.retryAt > nowSecs);
+/** Is retrying worth it now? Not if it is already out, nor while the server asked to wait (`retryAt`), nor while it
+ *  waits for its turn (it goes by itself). */
+export function canRetry(view: { status: SentStatusView; retryAt: number | null; waitingTurn?: boolean }, nowSecs: number): boolean {
+  return !isOut(view.status) && !(view.status === 'queued' && view.waitingTurn === true) && !(view.retryAt !== null && view.retryAt > nowSecs);
 }
 
 /** What can be done with a message that did not go out: wait until `retryAt` (the time if it is today, the date
  *  otherwise), retry, or nothing. */
 export function sentActionText(
-  view: { status: SentStatusView; failure: SentFailureView | null; retryAt: number | null; to?: readonly { dueAt: number | null }[] },
+  view: {
+    status: SentStatusView;
+    failure: SentFailureView | null;
+    retryAt: number | null;
+    waitingTurn?: boolean;
+    to?: readonly { dueAt: number | null }[];
+  },
   now: Date,
 ): string | null {
   const words = t().screensMail.sent;
   if (isOut(view.status)) return null;
   const nowSecs = Math.floor(now.getTime() / 1000);
+  // With «Casilleros privados» on everything waits for its turn, and goes without anybody retrying.
+  if (view.status === 'queued' && view.waitingTurn) return words.turnNote;
   if (view.retryAt !== null && view.retryAt > nowSecs) {
     const at = new Date(view.retryAt * 1000);
     const sameDay = at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
@@ -451,8 +460,12 @@ export function sentSubject(subject: string): string {
   return subject.trim() === '' ? t().screensMail.sent.noSubject : subject;
 }
 
-/** Where the app goes after `send_mail` answers: if it went out, back to the list it came from; otherwise to
- *  "Enviados", with the message open (its state says why and offers to retry). */
-export function afterSend(status: SentStatusView): 'list' | 'sent' {
-  return isOut(status) ? 'list' : 'sent';
+/** What follows `send_mail`'s answer: if it went out (`list`) or waits for its turn to (`turn`: it goes by itself, and
+ *  nothing says "sent" yet), back to the list it came from; otherwise to "Enviados" (`sent`), with the message open
+ *  (its state says why and offers to retry). */
+export type AfterSend = 'list' | 'turn' | 'sent';
+
+export function afterSend(view: { status: SentStatusView; waitingTurn?: boolean }): AfterSend {
+  if (isOut(view.status)) return 'list';
+  return view.status === 'queued' && view.waitingTurn ? 'turn' : 'sent';
 }

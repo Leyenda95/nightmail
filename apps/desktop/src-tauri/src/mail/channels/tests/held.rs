@@ -4,13 +4,13 @@ use super::*;
 use crate::mail::sync::Holding;
 use crate::store::{DeleteRule, Delivery};
 
-const SOLE: DeleteRule = DeleteRule { everyone: Some(Vec::new()), before: i64::MIN };
+pub(super) const SOLE: DeleteRule = DeleteRule { everyone: Some(Vec::new()), before: i64::MIN };
 /// Other installations there, none of which has said anything, and the week not over.
-const OTHERS: DeleteRule = DeleteRule { everyone: None, before: i64::MIN };
+pub(super) const OTHERS: DeleteRule = DeleteRule { everyone: None, before: i64::MIN };
 
 impl Peer {
     /// The setting on, with the profile's channel saying `rule` (changed through what is returned).
-    fn held(&self, rule: Option<DeleteRule>) -> Arc<Mutex<Option<DeleteRule>>> {
+    pub(super) fn held(&self, rule: Option<DeleteRule>) -> Arc<Mutex<Option<DeleteRule>>> {
         self.store.set_holding_enabled(true).unwrap();
         let said = Arc::new(Mutex::new(rule));
         let asked = said.clone();

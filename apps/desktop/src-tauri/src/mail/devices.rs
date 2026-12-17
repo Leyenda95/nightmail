@@ -21,6 +21,12 @@
 //! installation away for more than [`DevicesConfig::window_days`] missed comes again: SDS sends again what an active installation has not
 //! acknowledged ([`crate::sds::SdsConfig::resend_after`]).
 //!
+//! **Reading by the news of the boxes** (`super::box_news`; only while the cover traffic runs and the server
+//! has them): each day of the channel keeps the server's time at which it had nothing left to read. A day whose mark
+//! the news held reach back to asks nothing unless the tag of its next box is listed; any other day (a new one, the
+//! first round after a long while) is read box by box as before and marked. The mark moves only when the day was read
+//! to its end, and is kept with the rest of the round's state.
+//!
 //! **Conversations through private boxes** (`super::channels`): each installation tells the others which ones it has,
 //! and each reads the mail in them by itself, receipts included. They tell each other which receipts they gave, so
 //! that a mail gets one and not one per installation, and which mails they left in boxes.
@@ -47,6 +53,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use self::pairing::{PairMessage, PairRole, PairWork, Pairing, Phase, Step};
+use super::box_news::Coverage;
 use super::client::{BoxAnswer, MailError, MailboxClient, local_now};
 use crate::transport::HttpResponse;
 use crate::boxes::{self, Partial, ReadCap, WriteCap};
@@ -512,6 +519,10 @@ struct Kept {
     /// clock) each still counts as one that may come back ([`GHOST_FOR`]).
     #[serde(default)]
     ghosts: BTreeMap<String, i64>,
+    /// Per day, the mail server's time at which the day's channel had nothing left to read, as the news of the boxes
+    /// told it (`super::box_news`).
+    #[serde(default)]
+    clean: BTreeMap<u32, u64>,
 }
 
 impl Kept {
@@ -528,6 +539,7 @@ impl Kept {
             hello_at: 0,
             wrote_at: 0,
             ghosts: BTreeMap::new(),
+            clean: BTreeMap::new(),
         }
     }
 }
@@ -941,14 +953,20 @@ impl ProfileSync {
             return round;
         }
         let _one = self.busy.lock().await;
-        self.urgent.send_replace(self.starting.load(Ordering::SeqCst) || self.pairing_active());
+        let urgent = self.starting.load(Ordering::SeqCst) || self.pairing_active();
+        self.urgent.send_replace(urgent);
         let Ok(mut kept) = self.load().await else { return round };
         let now = self.now();
         let today = self.today();
         let back = if self.first_done.load(Ordering::SeqCst) { 1 } else { self.config.window_days };
         let mut whole = true;
-        for day in today.saturating_sub(back)..=today {
-            if self.read_day(&mut kept, day, &mut round).await.is_err() {
+        let days = today.saturating_sub(back)..=today;
+        // The news of the boxes, taken before anything is asked, back to the oldest mark of the days to read.
+        let need = days.clone().filter_map(|day| kept.clean.get(&day).copied()).min().unwrap_or(0);
+        // Not while two devices wait for each other: their rounds go one after the other, faster than the news come.
+        let coverage = if urgent { None } else { self.client.box_coverage(need).await };
+        for day in days {
+            if self.read_day(&mut kept, day, &mut round, coverage.as_deref()).await.is_err() {
                 log::warn!("devices: the profile's channel could not be read; tried again later");
                 whole = false;
                 break;
@@ -963,6 +981,7 @@ impl ProfileSync {
         kept.sds.prune(now, &self.config.sds);
         let oldest = today.saturating_sub(self.config.window_days + 1);
         kept.days.retain(|&day, _| day >= oldest);
+        kept.clean.retain(|&day, _| day >= oldest);
         kept.marks.retain(|_, (_, _, at)| now.saturating_sub(*at) < self.config.sds.keep_log);
         kept.waiting.retain(|w| now.saturating_sub(w.at) < self.config.mark_wait);
         let silent = |p: &DevicePeer| now.saturating_sub(p.last_seen) >= self.config.sds.keep_log;
@@ -994,13 +1013,24 @@ impl ProfileSync {
         round
     }
 
-    /// Reads `day`'s boxes from where this installation stopped until one is not there yet.
-    async fn read_day(&self, kept: &mut Kept, day: u32, round: &mut Round) -> Result<(), ()> {
+    /// Reads `day`'s boxes from where this installation stopped until one is not there yet. With the news of the
+    /// boxes (`news`) reaching back to the day's mark, a box is asked only if its tag is listed. A day read to its end
+    /// is marked as clean at the news' last moment: they were taken before anything was asked.
+    async fn read_day(&self, kept: &mut Kept, day: u32, round: &mut Round, news: Option<&Coverage>) -> Result<(), ()> {
         let mut index = kept.days.get(&day).copied().unwrap_or(0);
         let mut cap = self.cap(day, index).read_cap();
+        let announced = news.filter(|news| kept.clean.get(&day).is_some_and(|&clean| news.covers(clean)));
+        let mut whole = false;
         for _ in 0..self.config.max_reads {
+            if announced.is_some_and(|news| !news.has(&cap.box_id())) {
+                whole = true;
+                break;
+            }
             match self.read_box(&cap.box_id()).await.map_err(|_| ())? {
-                BoxAnswer::Absent => break,
+                BoxAnswer::Absent => {
+                    whole = true;
+                    break;
+                }
                 BoxAnswer::Gone => {}
                 BoxAnswer::Record(record) => {
                     round.read += 1;
@@ -1010,6 +1040,9 @@ impl ProfileSync {
             index += 1;
             cap.advance();
             kept.days.insert(day, index);
+        }
+        if let (true, Some(news)) = (whole, news) {
+            kept.clean.insert(day, news.until);
         }
         Ok(())
     }

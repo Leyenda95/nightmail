@@ -6,7 +6,8 @@ import type { LostAddressView } from '../src/bindings/LostAddressView.ts';
 import type { OrchError } from '../src/bindings/OrchError.ts';
 import type { ResumeReport } from '../src/bindings/ResumeReport.ts';
 import { errorParts } from '../src/errors.ts';
-import { lostNotice, resumeBusy, resumeTitle, resumeSummary, serverBackText, serverDownText } from '../src/notices.ts';
+import { DICTIONARIES } from '../src/i18n/index.ts';
+import { lostNotice, queueFailedNotice, resumeBusy, resumeTitle, resumeSummary, serverBackText, serverDownText } from '../src/notices.ts';
 
 const lostOne = (id: number, display: string, retrying = true): LostAddressView => ({
   id,
@@ -253,4 +254,22 @@ test('keyAlarmNotice: the mail server sealing with another key has its own expla
   assert.equal(notice.registry, null);
   assert.match(notice.serverSeal ?? '', /una clave que no es la de ese buzón/);
   assert.deepEqual(notice.groups.map((g) => g.key), ['serverSeal']);
+});
+
+test('queueFailedNotice: one notice for every mail of the queue that failed, and none for the one in view', () => {
+  assert.equal(queueFailedNotice([], null), null);
+  assert.deepEqual(queueFailedNotice([7], null), {
+    title: 'Un mensaje que estaba en cola no se ha podido enviar.',
+    ids: [7],
+    openable: 7,
+  });
+  assert.deepEqual(queueFailedNotice([7, 9, 12], null), {
+    title: '3 mensajes que estaban en cola no se han podido enviar.',
+    ids: [7, 9, 12],
+    openable: null,
+  });
+  assert.equal(queueFailedNotice([7], 7), null, 'its reader already says it');
+  assert.deepEqual(queueFailedNotice([7, 9], 7)?.ids, [9]);
+  assert.equal(DICTIONARIES.en.screensMail.queueFailed.title(1), "A queued message couldn't be sent.");
+  assert.equal(DICTIONARIES.en.screensMail.queueFailed.title(2), "2 queued messages couldn't be sent.");
 });

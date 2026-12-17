@@ -79,12 +79,42 @@ export default {
     },
     on: {
       title: 'Activados',
-      text: 'Solo se usan con quien también los tenga activados. Con los demás, el correo va como siempre.',
+      text:
+        'Solo se usan con quien también los tenga activados. Con los demás, el correo va a su buzón. Lo que envías ' +
+        'espera su turno y sale solo: cerca de un minuto por destinatario, y más si hay otros envíos antes.',
     },
     note:
       'Función en pruebas. Solo cambia este perfil en este equipo. El servidor guarda una lista cifrada de tus ' +
       'conversaciones, sin mensajes. Con tus 24 palabras recuperas tus direcciones, esas conversaciones y el correo que siga en el servidor, no el historial. Quien te escribe por casilleros ' +
       'recibe una confirmación cuando su correo llega a uno de tus equipos, pero no sabe si lo has leído.',
+    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
+    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
+  },
+  // «Relleno de escrituras» (Settings.tsx, `get_cover_writes` and `set_cover_writes`):
+  // experimental, off by default. The figures are the ones `what_the_cover_costs_in_data` measures (mail::cover).
+  coverWrites: {
+    legend: 'Relleno de escrituras (experimental)',
+    text:
+      'Con «Casilleros privados (experimental)» activados, lo que escribes en un casillero no sale al momento: espera ' +
+      'su turno, más o menos uno por minuto. Con el relleno, los turnos en los que no tienes nada que escribir envían ' +
+      'un casillero falso, que el servidor tira.',
+    off: {
+      title: 'Desactivado',
+      text:
+        'Solo sale un casillero cuando hay algo que escribir. Quien vigile tu conexión puede ver cuándo ocurre, con ' +
+        'cerca de un minuto de retraso, y cuántos casilleros son. No ve a quién escribes ni qué.',
+    },
+    on: {
+      title: 'Activado',
+      text:
+        'Sale un casillero por minuto, escribas o no: quien vigile tu conexión no distingue los de verdad. ' +
+        'Los correos largos sí se distinguen, por su tamaño, vayan a un buzón o aparte en trozos. ' +
+        'Gasta unos 13 MB de subida al día por equipo (medido, y unos 14 MB por Tor), con la app abierta.',
+    },
+    note:
+      'Función en pruebas. Solo cambia este perfil en este equipo y no hace nada sin «Casilleros privados (experimental)». ' +
+      'El servidor sí distingue el relleno: frente a él protegen el turno y que los casilleros no llevan remitente. ' +
+      'Si el servidor no admite relleno, se deja de enviar hasta que vuelvas a abrir la app.',
     failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
   },

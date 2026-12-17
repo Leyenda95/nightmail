@@ -38,6 +38,8 @@ test('defaults: nightmail.local, SMTP 2525 and API 8787 on 127.0.0.1, one databa
     powLevels: { minLevel: 0, maxLevel: 4 },
     stamp: { mode: 'optional', verifierBinary: DEFAULT_STAMP_VERIFIER, groupCloseMs: 3_600_000, deployFile: STAMP_DEPLOY_FILE },
     boxes: false,
+    parcels: false,
+    parcelsMb: 8192,
     rounds: false,
     roundS: 300,
     drawer: false,
@@ -51,6 +53,14 @@ test('rounds and sink: off unless NIGHTMAIL_ROUNDS=on; NIGHTMAIL_ROUND_S within 
   assert.deepEqual([on.rounds, on.roundS], [true, 60]);
   for (const bad of ['', '1', 'On']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_ROUNDS: bad }), /NIGHTMAIL_ROUNDS: expected off, on/);
   for (const bad of ['9', '3601', 'x', '']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_ROUND_S: bad }), /NIGHTMAIL_ROUND_S/);
+});
+
+test('the parcels of long mail: off unless NIGHTMAIL_PARCELS=on; NIGHTMAIL_PARCELS_MB within 64 MiB to a tebibyte', () => {
+  assert.deepEqual([loadMailServerConfig(deployed(), {}).parcels, loadMailServerConfig(deployed(), {}).parcelsMb], [false, 8192]);
+  const on = loadMailServerConfig(deployed(), { NIGHTMAIL_PARCELS: 'on', NIGHTMAIL_PARCELS_MB: '500' });
+  assert.deepEqual([on.parcels, on.parcelsMb], [true, 500]);
+  for (const bad of ['', '1', 'On']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_PARCELS: bad }), /NIGHTMAIL_PARCELS: expected off, on/);
+  for (const bad of ['63', '1048577', 'x', '']) assert.throws(() => loadMailServerConfig(deployed(), { NIGHTMAIL_PARCELS_MB: bad }), /NIGHTMAIL_PARCELS_MB/);
 });
 
 test('the drawer of mail nobody downloaded: off unless NIGHTMAIL_DRAWER=on', () => {

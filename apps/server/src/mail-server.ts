@@ -15,6 +15,7 @@
 // stops the startup; in `optional` mode the server starts anyway, ignores stamps (deliveries ask the proof of work as
 // before) and keeps trying to start it.
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import { canonicalHost, MemoryNonceStore } from '@nightmail/core-ts';
 import { ctx, fetchRegistry, type RegistryAt, toHex } from '@nightmail/midnight';
 import type { StampConfig } from './config.ts';
@@ -23,8 +24,11 @@ import { type BoxLimits, Boxes } from './api/boxes.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
 import { Lists } from './api/lists.ts';
 import { Packs } from './api/packs.ts';
+import { type ParcelLimits, Parcels } from './api/parcels.ts';
 import { ListStore } from './boxes/lists.ts';
 import { PackStore } from './boxes/packs.ts';
+import { ParcelStore, type ParcelStoreOptions } from './boxes/parcels.ts';
+import { BoxNews, type BoxNewsOptions, padForRound } from './boxes/news.ts';
 import { BoxStore, type BoxStoreOptions } from './boxes/store.ts';
 import { loadPowLevels, type PowLevels, PowService } from './pow.ts';
 import { errorKind, type Logger } from './log.ts';
@@ -107,6 +111,17 @@ export type MailServerOptions = {
   boxes?: boolean;
   boxLimits?: Partial<BoxLimits>;
   boxStore?: BoxStoreOptions;
+  /** The news of the boxes (boxes/news.ts): they exist with `boxes` and `rounds` both on. */
+  boxNews?: BoxNewsOptions;
+  /**
+   * The parcels of long mail (NIGHTMAIL_PARCELS=on; boxes/parcels.ts), only with `boxes`. Absent or false: off,
+   * nothing of them exists and the apps send long mail as before.
+   */
+  parcels?: boolean;
+  /** Megabytes of pieces held at most (NIGHTMAIL_PARCELS_MB; default 8192). */
+  parcelsMb?: number;
+  parcelStore?: ParcelStoreOptions;
+  parcelLimits?: Partial<ParcelLimits>;
   /**
    * Rounds and the sink of cover traffic (NIGHTMAIL_ROUNDS=on). Absent or false: off, received
    * mail is published at once, as before, and nothing of them exists.
@@ -184,6 +199,13 @@ function listen(server: Listener, port: number, host: string): Promise<void> {
 }
 
 /** `{ [key]: value }`, or `{}` when unset (the options use `exactOptionalPropertyTypes`). */
+/** Where the pieces of the parcels are kept: a file of its own beside the mail database (in memory if that one is). */
+export function parcelFile(databaseFile: string): string {
+  if (databaseFile === MEMORY) return MEMORY;
+  const { dir, name, ext } = path.parse(databaseFile);
+  return path.join(dir, `${name}.parcels${ext}`);
+}
+
 function given<K extends string, V>(key: K, value: V | undefined): { [P in K]?: V } {
   return (value === undefined ? {} : { [key]: value }) as { [P in K]?: V };
 }
@@ -242,6 +264,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
   let stopRounds = () => {};
   let stopDrawer = () => {};
   let stampVerifier: StampVerifier | undefined;
+  let parcelDb: Database | undefined;
   const close = async () => {
     stop.abort();
     stopCompaction();
@@ -251,6 +274,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
     await stampVerifier?.close();
     await syncing;
+    parcelDb?.close();
     db.close();
   };
 
@@ -306,16 +330,31 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     const pow = options.pow ?? new PowService('mail', options.powLevels ?? loadPowLevels({}), log);
     // Private boxes: their table and routes exist only with the switch on.
     const boxStore = options.boxes ? new BoxStore(db, { ...options.boxStore, ...(options.rounds && { held: true }) }) : undefined;
-    const boxes = boxStore && new Boxes({ store: boxStore, log, now, pow, ...given('stamps', stamps), ...given('limits', options.boxLimits) });
+    const roundS = options.roundS ?? DEFAULT_ROUND_S;
+    // The news of the boxes are told round by round: without rounds there are none, and the apps ask box by box.
+    const boxNews = boxStore && options.rounds
+      ? new BoxNews(db, boxStore, Math.floor(now() / 1000), { padTo: padForRound(roundS), ...options.boxNews })
+      : undefined;
+    if (boxNews) log.info(`boxes: news on, ${boxNews.size} tags listed`);
+    const boxes = boxStore && new Boxes({ store: boxStore, log, now, pow, ...given('news', boxNews), ...given('stamps', stamps), ...given('limits', options.boxLimits) });
     const lists = options.boxes ? new Lists({ store: new ListStore(db), log, now, pow }) : undefined;
     const packs = options.boxes ? new Packs({ store: new PackStore(db), log, now, pow }) : undefined;
     if (boxStore) log.info(`boxes: on (NIGHTMAIL_BOXES=on), private boxes kept ${boxStore.retentionS / 3600} hours`);
+    // The parcels of long mail: a file of their own beside the database (boxes/parcels.ts says why), only with the boxes.
+    let parcels: Parcels | undefined;
+    if (options.parcels && !options.boxes) log.warn('parcels: NIGHTMAIL_PARCELS is on without NIGHTMAIL_BOXES: there are no parcels');
+    if (options.parcels && options.boxes) {
+      parcelDb = openDatabase(parcelFile(options.databaseFile));
+      const parcelStore = new ParcelStore(parcelDb, { ...(options.parcelsMb !== undefined && { maxBytes: options.parcelsMb * 1_048_576 }), ...options.parcelStore });
+      parcels = new Parcels({ store: parcelStore, log, now, pow, ...given('limits', options.parcelLimits) });
+      log.info(`parcels: on (NIGHTMAIL_PARCELS=on), ${Math.round(parcelStore.bytes() / 1_048_576)} of ${Math.round(parcelStore.maxBytes / 1_048_576)} MiB held, pieces kept ${parcelStore.retentionS / 3600} hours`);
+    }
     const sink = options.rounds ? new Sink(log, options.sinkLimits) : undefined;
     if (held) {
-      const roundS = options.roundS ?? DEFAULT_ROUND_S;
       stopRounds = startRounds(roundS, (seconds) => {
         held.flush(seconds);
-        boxStore?.publish(seconds);
+        if (boxNews) boxNews.publish(seconds);
+        else boxStore?.publish(seconds);
       }, now, log);
       log.info(`rounds: on (NIGHTMAIL_ROUNDS=on), received mail${boxStore ? ' and boxes' : ''} published every ${roundS} s; cover traffic dropped`);
     }
@@ -324,8 +363,8 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       // In memory: it records its start time, so the API rejects requests that could predate it (replays).
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),
-      pow,
-      ...given('stamps', stamps), ...given('boxes', boxes), ...given('lists', lists), ...given('packs', packs), ...given('sink', sink), ...given('drawer', drawer),
+      pow, ...(held && { roundS }),
+      ...given('stamps', stamps), ...given('boxes', boxes), ...given('lists', lists), ...given('packs', packs), ...given('parcels', parcels), ...given('sink', sink), ...given('drawer', drawer),
     });
     servers.push(smtp, { close: (done) => { api.closeAllConnections(); api.close(done); } });
     await listen(smtp, options.smtpPort, options.listenHost);

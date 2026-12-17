@@ -18,6 +18,8 @@ const QUICK: CoverConfig = CoverConfig {
     reads_per_round: 4,
     write_mean: Duration::from_millis(60),
     decoy_life: 1000,
+    round_bounds: (Duration::from_millis(100), Duration::from_secs(3600)),
+    recheck: Duration::from_secs(3600),
 };
 
 /// What the server saw, with when.
@@ -32,7 +34,7 @@ impl Seen {
     fn reads(&self) -> Vec<(Instant, String)> {
         self.all()
             .into_iter()
-            .filter(|(_, r)| r.method == "GET" && r.target.starts_with("/v1/boxes/"))
+            .filter(|(_, r)| r.method == "GET" && r.target.starts_with("/v1/boxes/") && !r.target.starts_with("/v1/boxes/news"))
             .map(|(at, r)| (at, r.target["/v1/boxes/".len()..].to_owned()))
             .collect()
     }
@@ -46,8 +48,35 @@ impl Seen {
     }
 }
 
+/// What a server with rounds and news adds: the length of its rounds in `/v1/time`, and the news of the boxes with this many tags.
+#[derive(Default, Clone, Copy)]
+struct Newer {
+    round: Option<u64>,
+    news: Option<usize>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// The recent tranche of a server that listed `tags` boxes in the last hours.
+fn tranche(tags: usize) -> Vec<u8> {
+    let now = unix_now();
+    let mut body = b"NMC1".to_vec();
+    for number in [now, now - now % 3600 - 3600, now] {
+        body.extend_from_slice(&number.to_be_bytes());
+    }
+    body.extend_from_slice(&u32::try_from(tags).unwrap().to_be_bytes());
+    (0..tags).for_each(|_| body.extend_from_slice(&crate::crypto::random_bytes::<8>()));
+    body
+}
+
 /// A server with private boxes, the sink (unless `sink` is false) and no proof of work.
 async fn server(sink: bool) -> (TestServer, Arc<Seen>, Arc<Mutex<HashMap<String, Vec<u8>>>>) {
+    server_with(sink, Newer::default()).await
+}
+
+async fn server_with(sink: bool, newer: Newer) -> (TestServer, Arc<Seen>, Arc<Mutex<HashMap<String, Vec<u8>>>>) {
     let seen = Arc::new(Seen::default());
     let boxes: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
     let (log, stored) = (Arc::clone(&seen), Arc::clone(&boxes));
@@ -56,6 +85,13 @@ async fn server(sink: bool) -> (TestServer, Arc<Seen>, Arc<Mutex<HashMap<String,
         let target = request.target.as_str();
         if target == "/v1/pow" {
             return Reply::new(200).body(r#"{"pow":null}"#);
+        }
+        if target == "/v1/time" {
+            let round = newer.round.map_or(String::new(), |round| format!(r#","round":{round}"#));
+            return Reply::new(200).body(format!(r#"{{"time":{}{round}}}"#, unix_now()));
+        }
+        if let (Some(tags), true) = (newer.news, target == "/v1/boxes/news") {
+            return Reply::new(200).body(tranche(tags));
         }
         if target == format!("/v1/box/{SINK}/deliver") && sink {
             return Reply::new(200).body(r#"{"status":"delivered"}"#);
@@ -91,6 +127,7 @@ fn client(base: &BaseUrl) -> MailboxClient {
 /// A cover running against `base`, and the shaped client the loops would use.
 fn running(base: &BaseUrl, config: CoverConfig) -> (Arc<Cover>, MailboxClient, watch::Sender<bool>) {
     let cover = Arc::new(Cover::new(client(base), config, true));
+    cover.set_fakes(true);
     let (stop, stopped) = watch::channel(false);
     tokio::spawn(Arc::clone(&cover).run(stopped));
     (cover.clone(), client(base).with_cover(cover), stop)
@@ -297,20 +334,104 @@ fn cells(bytes: usize) -> usize {
     bytes.div_ceil(498) * 514
 }
 
-/// The data it costs: measured on the requests the server saw, with the defaults'
-/// rates. Run with `--nocapture` to read the numbers.
+#[tokio::test]
+async fn the_round_is_the_one_the_server_tells_within_bounds() {
+    let bounds = (Duration::from_millis(300), Duration::from_secs(2));
+    let quiet = CoverConfig { round_bounds: bounds, reads_per_round: 0, write_mean: Duration::from_secs(3600), ..QUICK };
+    for (told, expected) in [(Some(1), Duration::from_secs(1)), (Some(3600), bounds.1), (Some(0), bounds.0), (None, QUICK.round)] {
+        let (server, seen, _) = server_with(true, Newer { round: told, news: None }).await;
+        let (cover, _, stop) = running(&server.base, quiet);
+        assert_eq!(cover.round(), QUICK.round, "until the server says");
+        next_round(&cover).await;
+        assert_eq!(cover.round(), expected, "{told:?}");
+        // Asked once, not every round.
+        next_round(&cover).await;
+        assert_eq!(seen.all().iter().filter(|(_, r)| r.target == "/v1/time").count(), 1);
+        stop.send(true).unwrap();
+    }
+    // A server that does not answer leaves the round as it was.
+    let (server, _, _) = server(true).await;
+    let (cover, _, stop) = running(&server.base, quiet);
+    next_round(&cover).await;
+    assert_eq!(cover.round(), QUICK.round);
+    stop.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn with_the_news_a_round_has_no_fixed_reads_and_no_decoys_and_a_read_takes_a_moment_of_its_own() {
+    let (server, seen, boxes) = server_with(true, Newer { round: None, news: Some(16) }).await;
+    let (cover, shaped, stop) = running(&server.base, CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK });
+    let mut starts = Vec::new();
+    for _ in 0..4 {
+        next_round(&cover).await;
+        starts.push(Instant::now());
+    }
+    assert!(cover.with_news());
+    assert_eq!(seen.reads().len(), 0, "nothing is asked that nobody needs");
+    assert_eq!(cover.counts().decoy_reads, 0);
+    let downloads = seen.all().iter().filter(|(_, r)| r.target == "/v1/boxes/news").count();
+    assert!((4..=5).contains(&downloads), "one each round: {downloads}");
+    assert!(cover.coverage(0).await.is_some_and(|news| news.len() >= 16));
+
+    // Eight reads asked together: each waits by itself for a moment of what is left of the round.
+    boxes.lock().unwrap().insert(hex::encode([9u8; 32]), vec![7; RECORD_LENGTH]);
+    let ids: Vec<[u8; 32]> = (1..=8).map(|n| [n; 32]).chain([[9; 32]]).collect();
+    let answers = futures::future::join_all(ids.iter().map(|id| shaped.box_read(id))).await;
+    assert_eq!(answers.last().unwrap().as_ref().unwrap(), &BoxAnswer::Record(vec![7; RECORD_LENGTH]));
+    assert!(answers[..8].iter().all(|answer| answer.as_ref().unwrap() == &BoxAnswer::Absent));
+    let reads = seen.reads();
+    assert_eq!((reads.len(), cover.counts().real_reads), (9, 9));
+    let (first, last) = (reads.iter().map(|(at, _)| *at).min().unwrap(), reads.iter().map(|(at, _)| *at).max().unwrap());
+    assert!(last - first > Duration::from_millis(30), "not all at once: {:?}", last - first);
+    assert!(last - *starts.last().unwrap() < QUICK.round, "and within the round");
+    stop.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn the_fake_writes_go_only_with_their_setting_and_the_real_ones_keep_their_pace_without_it() {
+    let (server, seen, boxes) = server(true).await;
+    let cover = Arc::new(Cover::new(client(&server.base), CoverConfig { reads_per_round: 0, write_mean: Duration::from_millis(150), ..QUICK }, true));
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(Arc::clone(&cover).run(stopped));
+    let shaped = client(&server.base).with_cover(Arc::clone(&cover));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!cover.fakes());
+    assert_eq!((seen.sink_writes().len(), cover.counts().fake_writes), (0, 0), "off unless set");
+    // A real write still waits for a moment of the pace.
+    let sealed = WriteCap::generate().seal(&[3; 32], &crate::boxes::split(b"x")[0]).unwrap();
+    let started = Instant::now();
+    assert_eq!(shaped.box_write(&sealed.id, bytes::Bytes::from(sealed.record), None).await.unwrap().status, 200);
+    assert!(started.elapsed() >= Duration::from_millis(5), "{:?}", started.elapsed());
+    assert_eq!((boxes.lock().unwrap().len(), cover.counts().real_writes), (1, 1));
+    // Turned on, the moments nobody takes send a fake one.
+    cover.set_fakes(true);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(!seen.sink_writes().is_empty());
+    stop.send(true).unwrap();
+}
+
+/// The data it costs, measured on the requests the server saw and reckoned at the defaults' rates, for the three ways
+/// an installation with «Casilleros privados» on may run. Run with `--nocapture` to read the numbers (they are in the
+/// module's header and in the text of the setting).
 #[tokio::test]
 async fn what_the_cover_costs_in_data() {
+    let defaults = CoverConfig::default();
+    let rounds_a_day = 86_400 / defaults.round.as_secs() as usize;
+    let writes_a_day = 86_400 / defaults.write_mean.as_secs() as usize;
+    // Answers: about 150 bytes of head and a short JSON body (a 404 read or a write's answer), 1 cell each way.
+    let answer = 200;
+    let quick = CoverConfig { round: Duration::from_millis(300), reads_per_round: 6, write_mean: Duration::from_millis(30), ..QUICK };
+
+    // A server without the news (as before them), with the fake writes on: fixed reads, decoys and fakes.
     let (server, seen, _) = server(true).await;
-    let config = CoverConfig { round: Duration::from_millis(300), reads_per_round: 6, write_mean: Duration::from_millis(30), decoy_life: 1000 };
-    let (cover, _, stop) = running(&server.base, config);
+    let (cover, _, stop) = running(&server.base, quick);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     stop.send(true).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-
     let all: Vec<Request> = seen.all().into_iter().map(|(_, r)| r).collect();
     let fakes = seen.sink_writes();
-    let reads: Vec<&Request> = all.iter().filter(|r| r.method == "GET" && r.target.starts_with("/v1/boxes/")).collect();
+    let reads: Vec<&Request> =
+        all.iter().filter(|r| r.method == "GET" && r.target.starts_with("/v1/boxes/") && !r.target.starts_with("/v1/boxes/news")).collect();
     let pows: Vec<&Request> = all.iter().filter(|r| r.target == "/v1/pow").collect();
     assert!(!fakes.is_empty() && !reads.is_empty());
     let per_fake = (fakes.iter().map(request_bytes).sum::<usize>() + pows.iter().map(|r| request_bytes(r)).sum::<usize>()) / fakes.len();
@@ -318,26 +439,44 @@ async fn what_the_cover_costs_in_data() {
         + pows.iter().map(|r| cells(request_bytes(r))).sum::<usize>())
         / fakes.len();
     let per_read = reads.iter().map(|r| request_bytes(r)).sum::<usize>() / reads.len();
-    // Answers: about 150 bytes of head and a short JSON body (a 404 read or a write's answer), 1 cell each way.
-    let answer = 200;
-    let defaults = CoverConfig::default();
-    let writes_a_day = 86_400 / defaults.write_mean.as_secs() as usize;
-    let reads_a_day = 86_400 / defaults.round.as_secs() as usize * defaults.reads_per_round;
-    let up = writes_a_day * per_fake + reads_a_day * per_read;
-    let down = (writes_a_day + reads_a_day) * answer;
-    let tor = writes_a_day * (per_fake_tor + 514) + reads_a_day * (cells(per_read) + 514);
-    eprintln!(
-        "cover: a fake write {per_fake} B ({per_fake_tor} B in Tor cells), a read {per_read} B; \
-         a day with the defaults: {writes_a_day} writes, {reads_a_day} reads, {} KB up and {} KB down over HTTP, \
-         {} KB in Tor cells (without circuit building)",
-        up / 1000,
-        down / 1000,
-        tor / 1000
-    );
     // A fake write is the box (4158 bytes) and its headers, plus a stamp header now and then.
     assert!(per_fake > RECORD_LENGTH && per_fake < RECORD_LENGTH + DEFAULT_STAMP_HEADER + 1000);
     assert!(per_read < 300);
     assert!(cover.counts().decoy_reads > 0);
+    let reads_a_day = rounds_a_day * defaults.reads_per_round;
+    // (up, down, in Tor cells) a day.
+    let fake_writes = (writes_a_day * per_fake, writes_a_day * answer, writes_a_day * (per_fake_tor + 514));
+    let fixed_reads = (reads_a_day * per_read, reads_a_day * answer, reads_a_day * (cells(per_read) + 514));
+
+    // A server with the news, quiet (192 tags: 8 made-up ones a round for two hours) and at its cap (14,700 boxes a
+    // day: some 1,400 tags in two hours), with the fake writes off: the list each round and nothing else.
+    let mut listed = Vec::new();
+    for tags in [192, 1400] {
+        let (server, seen, _) = server_with(true, Newer { round: Some(300), news: Some(tags) }).await;
+        let bounds = (Duration::from_millis(300), Duration::from_millis(300));
+        let cover = Arc::new(Cover::new(client(&server.base), CoverConfig { round_bounds: bounds, ..quick }, true));
+        let (stop, stopped) = watch::channel(false);
+        tokio::spawn(Arc::clone(&cover).run(stopped));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        stop.send(true).unwrap();
+        let all: Vec<Request> = seen.all().into_iter().map(|(_, r)| r).collect();
+        let downloads: Vec<&Request> = all.iter().filter(|r| r.target == "/v1/boxes/news").collect();
+        assert!(downloads.len() >= 3 && all.iter().all(|r| r.target == "/v1/boxes/news" || r.target == "/v1/time"), "nothing else goes out");
+        assert_eq!((cover.counts().decoy_reads, cover.counts().fake_writes), (0, 0));
+        let per_download = downloads.iter().map(|r| request_bytes(r)).sum::<usize>() / downloads.len();
+        let body = 150 + tranche(tags).len();
+        listed.push((rounds_a_day * per_download, rounds_a_day * body, rounds_a_day * (cells(per_download) + cells(body))));
+    }
+    let kb = |(up, down, tor): (usize, usize, usize)| format!("{} KB up, {} KB down, {} KB in Tor cells", up / 1000, down / 1000, tor / 1000);
+    let sum = |a: (usize, usize, usize), b: (usize, usize, usize)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+    eprintln!("cover, a day with the defaults (HTTP bytes; Tor cells without circuit building):");
+    eprintln!("  a fake write {per_fake} B ({per_fake_tor} B in Tor cells), {writes_a_day} a day: {}", kb(fake_writes));
+    eprintln!("  a fixed read {per_read} B, {reads_a_day} a day: {}", kb(fixed_reads));
+    eprintln!("  the news, {rounds_a_day} downloads a day: quiet server {}; server at its cap {}", kb(listed[0]), kb(listed[1]));
+    eprintln!("  before the news (fixed reads + fake writes): {}", kb(sum(fixed_reads, fake_writes)));
+    eprintln!("  news, fake writes OFF: quiet {}; at the cap {}", kb(listed[0]), kb(listed[1]));
+    eprintln!("  news, fake writes ON:  quiet {}; at the cap {}", kb(sum(listed[0], fake_writes)), kb(sum(listed[1], fake_writes)));
+    eprintln!("  no news, fake writes OFF: {}; ON: {}", kb(fixed_reads), kb(sum(fixed_reads, fake_writes)));
 }
 
 struct Child(std::process::Child);
@@ -378,7 +517,7 @@ async fn against_the_real_server_a_box_waits_for_the_round_and_the_sink_takes_th
     .unwrap();
     let base = BaseUrl::parse(line.trim()).expect("the server's base URL");
 
-    let config = CoverConfig { round: Duration::from_secs(2), reads_per_round: 3, write_mean: Duration::from_millis(300), decoy_life: 1000 };
+    let config = CoverConfig { round: Duration::from_secs(2), reads_per_round: 3, write_mean: Duration::from_millis(300), decoy_life: 1000, ..QUICK };
     let (cover, shaped, stop) = running(&base, config);
     let raw = client(&base);
     let sealed = WriteCap::generate().seal(&[3; 32], &crate::boxes::split(b"hola")[0]).unwrap();

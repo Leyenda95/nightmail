@@ -40,7 +40,9 @@
 //! **The setting off** stops new conversations from moving to boxes, and our mail goes to public mailboxes again. The
 //! conversations already open are still read: their correspondents go on writing there.
 //!
-//! A mail too long for [`MAX_BOXES`] boxes goes to the public mailbox, as do sent copies and mail from outside (SMTP).
+//! A mail too long for [`MAX_BOXES`] boxes goes as a parcel ([`parcels`]): its pieces to a store of the server
+//! made for them and only a ticket through the boxes. Where the server has no such store it goes to the public mailbox
+//! as before, as do sent copies and mail from outside (SMTP).
 //!
 //! **The writer learns** that its mail is stored on a device of its recipient's by a receipt ([`receipts`]), or that
 //! it expired without one.
@@ -51,10 +53,19 @@
 //! may go ([`Channels::set_holding`]: every installation holds them, or a week has passed since the first one read
 //! them), they are collected, a few at each reading. A collected box reads as gone, and whoever reads the channel
 //! later goes past it. Anything this app could not store is never collected: its time on the server ends it.
+//!
+//! **Reading by the news of the boxes** ([`super::box_news`]; only while the cover traffic runs and the
+//! server has them). Each week of a conversation keeps the server's time at which it had nothing left to read. A week
+//! whose mark the news held reach back to asks nothing unless the tag of its next box is listed; then that box, and
+//! the ones after it that are listed too, are asked, each at a moment of its own. A week without a mark the news
+//! reach (a conversation just learned or restored, an installation back after longer than the server lists, a week
+//! nobody could write before the news held began excepted) is read box by box as before, once, and marked. The mark
+//! moves only when the week has been read to its end and stored.
 
+pub(crate) mod parcels;
 pub(crate) mod receipts;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
@@ -67,6 +78,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use super::box_news::Coverage;
 use super::client::{BoxAnswer, MailError, MailboxClient, local_now};
 use super::e2e::{self, SenderRecord};
 use super::inbox::{self, Arrival, SenderDirectory, Settled};
@@ -99,6 +111,12 @@ const READS_AT_ONCE: usize = 16;
 const PROBES: u32 = 8;
 /// Messages whose boxes are collected in one reading of the channels.
 const COLLECTS: u32 = 8;
+/// Goes of [`ChannelConfig::max_reads`] boxes a week takes in one reading when the news of the boxes announce them
+/// (they are asked at moments of their own, several at once).
+const NEWS_GOES: usize = 8;
+/// A week's boxes are written in the week the mail server says it is ([`Channels::writing_period`]): none is there
+/// before the week begins by the server's clock, give or take this.
+const WEEK_SLACK: u64 = 3600;
 /// A box's id and its collect secret, as kept of a message's boxes.
 const BOX_ENTRY: usize = 64;
 
@@ -199,6 +217,10 @@ pub struct ChannelConfig {
     pub receipt_late: (Duration, Duration),
     /// Waited for a receipt after the last moment it should have come at.
     pub receipt_margin: Duration,
+    /// Each piece of a parcel is asked for, or sent, after a random wait in this window ([`parcels`]).
+    pub parcel_gap: (Duration, Duration),
+    /// A parcel whose pieces could not all be had is asked for again after this long, doubled at each try.
+    pub parcel_again: Duration,
 }
 
 impl Default for ChannelConfig {
@@ -211,6 +233,8 @@ impl Default for ChannelConfig {
             receipt_alone: (Duration::from_secs(2 * 24 * 3600), Duration::from_secs(5 * 24 * 3600)),
             receipt_late: (Duration::from_secs(2 * 60), Duration::from_secs(30 * 60)),
             receipt_margin: Duration::from_secs(7 * 24 * 3600),
+            parcel_gap: (Duration::from_millis(300), Duration::from_secs(3)),
+            parcel_again: Duration::from_secs(60),
         }
     }
 }
@@ -221,6 +245,8 @@ pub struct Prepared {
     pub wrapped: Zeroizing<Vec<u8>>,
     /// It may go by the correspondent's channel: we were given one, and it is short enough.
     pub private: bool,
+    /// We were given a channel and it is too long for its boxes: it may go as a parcel, its ticket by the channel.
+    pub parcel: bool,
 }
 
 /// The next free box of a correspondent's channel.
@@ -322,7 +348,8 @@ impl Channels {
         let Some(rule) = holding().await else { return };
         let Ok(due) = self.store.with(move |s| s.held_due(BOXED, None, &rule, COLLECTS)).await else { return };
         for (unit, boxes) in due {
-            let mut gone = true;
+            // The pieces first: a box collected with its parcel still there would leave them to their time.
+            let mut gone = self.erase_parcel_of(&unit).await;
             for entry in boxes.chunks_exact(BOX_ENTRY) {
                 let (id, secret) = entry.split_at(32);
                 let (Ok(id), Ok(secret)) = (<[u8; 32]>::try_from(id), <[u8; 32]>::try_from(secret)) else { continue };
@@ -407,8 +434,9 @@ impl Channels {
         let now = self.now();
         let conversation = self.store.with(move |s| s.conversation_open(&from, &peer, now)).await?;
         let wrapped = wrap(auth_seed, (&from, &peer), Some(&*self.inbound(&from, &peer).offer()), mail);
-        let private = conversation.peer_offer.is_some() && boxes::boxes_for(wrapped.len()) <= MAX_BOXES;
-        Ok(Some(Prepared { wrapped, private }))
+        let short = boxes::boxes_for(wrapped.len()) <= MAX_BOXES;
+        let (private, parcel) = (conversation.peer_offer.is_some() && short, conversation.peer_offer.is_some() && !short);
+        Ok(Some(Prepared { wrapped, private, parcel }))
     }
 
     /// Takes a note that came with a verified mail from `peer` to our address `me`: its offer is the channel we write
@@ -545,12 +573,33 @@ impl Channels {
             .enumerate()
             .flat_map(|(i, (_, since))| (first_period(*since)..=last_period).map(move |period| (i, period)))
             .collect();
+        // The news of the boxes, taken before anything is asked: what is published from here on shows in the next
+        // tranche. Back to the oldest mark of the weeks to read, as far as the server's days go.
+        let marks: HashMap<([u8; 32], [u8; 32], u32), u64> = match self.store.with(|s| s.conversation_news()).await {
+            Ok(marks) => marks.into_iter().map(|(me, peer, period, until)| ((me, peer, period), until)).collect(),
+            Err(_) => HashMap::new(),
+        };
+        let mark = |i: usize, period: u32| {
+            let conversation: &Conversation = &conversations[i].0;
+            marks.get(&(conversation.addr_key, conversation.peer_key, period)).copied()
+        };
+        let need = weeks.iter().filter_map(|&(i, period)| mark(i, period)).min().unwrap_or(0);
+        let coverage = if weeks.is_empty() { None } else { self.client.box_coverage(need).await };
+        let coverage = coverage.as_deref();
+        // Whether the news answer for a week: its mark is in them, or nobody could write it before they began.
+        let announced = |i: usize, period: u32| {
+            coverage.is_some_and(|news| match mark(i, period) {
+                Some(clean) => news.covers(clean),
+                None => news.began_before(u64::from(period).saturating_mul(PERIOD.unsigned_abs()), WEEK_SLACK),
+            })
+        };
         // Several at once: with the cover traffic running each read takes a moment of its own in
         // the round, at random among the decoys, instead of one after the other.
         let mut reads = futures::stream::iter(weeks)
             .map(|(i, period)| {
                 let conversation = &conversations[i].0;
-                async move { (i, self.read_week(conversation, period, senders, server_now).await) }
+                let news = coverage.map(|news| (news, announced(i, period)));
+                async move { (i, self.read_week(conversation, period, senders, server_now, news).await) }
             })
             .buffer_unordered(READS_AT_ONCE);
         let mut stored = 0;
@@ -569,6 +618,9 @@ impl Channels {
             }
         }
         drop(reads);
+        // The parcels whose tickets were read, now or before: their mail is stored once every piece is here.
+        stored += self.fetch_parcels(senders, server_now).await;
+        self.erase_abandoned().await;
         if self.check_receipts(senders).await.is_err() {
             log::warn!("mail: the receipts read could not be checked; tried again later");
         }
@@ -585,6 +637,7 @@ impl Channels {
         if !self.pruned.swap(true, Ordering::SeqCst) {
             let _ = self.store.with(move |s| s.prune_receipts(now)).await;
             let _ = self.store.with(move |s| s.prune_held(until)).await;
+            let _ = self.store.with(move |s| s.prune_parcels(now)).await;
         }
         self.collect(server_now).await;
         stored
@@ -592,12 +645,18 @@ impl Channels {
 
     /// Reads one week of a conversation from where it was left, until a box is not there yet. Returns the new mails
     /// stored, and whether it got to the end.
+    ///
+    /// `news`: the news of the boxes held, and whether they answer for this week. If they do, a box is asked only
+    /// when its tag is listed (with the listed ones after it, each at a moment of its own), and the week ends at the
+    /// first box that is not. Either way a week read to its end is marked as clean at the news' last moment: they
+    /// were taken before anything was asked.
     async fn read_week(
         &self,
         conversation: &Conversation,
         period: u32,
         senders: &dyn SenderDirectory,
         server_now: Option<u64>,
+        news: Option<(&Coverage, bool)>,
     ) -> Result<(usize, bool), ()> {
         let (me, peer) = (conversation.addr_key, conversation.peer_key);
         let kept = self.store.with(move |s| s.conversation_reading(&me, &peer, period)).await.map_err(|_| ())?;
@@ -609,10 +668,39 @@ impl Channels {
         };
         let held = self.holds().await;
         let mut stored = 0;
-        for _ in 0..self.config.max_reads {
+        let go = self.config.max_reads.max(1);
+        let announced = news.and_then(|(news, answers)| answers.then_some(news));
+        let mut asked: VecDeque<Result<BoxAnswer, MailError>> = VecDeque::new();
+        let mut whole = false;
+        for _ in 0..if announced.is_some() { go * NEWS_GOES } else { self.config.max_reads } {
             let id = cap.box_id();
-            let message = match self.client.box_read(&id).await.map_err(|_| ())? {
-                BoxAnswer::Absent => return Ok((stored, true)),
+            let answer = match announced {
+                None => self.client.box_read(&id).await,
+                Some(news) => {
+                    if asked.is_empty() {
+                        // The boxes from here on whose tags are listed: asked together, each at its own moment.
+                        let mut ahead = cap.clone();
+                        let mut ids = Vec::new();
+                        while ids.len() < go && news.has(&ahead.box_id()) {
+                            ids.push(ahead.box_id());
+                            ahead.advance();
+                        }
+                        asked.extend(futures::future::join_all(ids.iter().map(|id| self.client.box_read(id))).await);
+                    }
+                    // None listed: nothing of this week has been published since its mark.
+                    let Some(answer) = asked.pop_front() else {
+                        whole = true;
+                        break;
+                    };
+                    answer
+                }
+            };
+            let message = match answer.map_err(|_| ())? {
+                // Not there yet. With its tag listed: expired meanwhile, or another box's tag (one chance in 2^64).
+                BoxAnswer::Absent => {
+                    whole = true;
+                    break;
+                }
                 // Deleted by its writer: whatever was begun cannot end.
                 BoxAnswer::Gone => {
                     partial = Partial::default();
@@ -643,14 +731,21 @@ impl Channels {
             // A box that brought nothing but a receipt: nothing to store but the receipt itself.
             let only_receipt = message.as_ref().is_some_and(|m| m.is_empty()) && tail.as_ref().is_some_and(|tail| receipts::is_receipt(tail));
             let whole = message.is_some();
+            // A ticket: its mail is elsewhere, in pieces ([`parcels`]). Noted before the channel moves past it, and
+            // nothing of it is held, nor any receipt owed, until the pieces have been had and opened.
+            let ticket = message.as_ref().is_some_and(|message| parcels::is_ticket(message));
             if let (Some(message), Some(first)) = (message, first) {
-                stored += usize::from(self.take_message(conversation, first, message, senders, server_now).await?);
+                if ticket {
+                    self.note_parcel(conversation, first, &message, &run, server_now).await.map_err(|_| ())?;
+                } else {
+                    stored += usize::from(self.take_message(conversation, first, message, senders, server_now).await?);
+                }
             }
             if let Some(tail) = tail {
                 self.keep_receipt(me, peer, &tail).await.map_err(|_| ())?;
             }
             // Held from here on, if it reads back as stored: after the mail and the receipt behind it are kept.
-            if let (true, true, Some(first)) = (held, whole, first) {
+            if let (true, true, false, Some(first)) = (held, whole, ticket, first) {
                 self.hold_boxes(me, first, &run, only_receipt, server_now).await.map_err(|_| ())?;
             }
             if partial.0.is_empty() {
@@ -665,7 +760,12 @@ impl Channels {
             };
             self.store.with(move |s| s.conversation_read_step(&me, &peer, period, &step)).await.map_err(|_| ())?;
         }
-        Ok((stored, false))
+        if let (true, Some((news, _))) = (whole, news) {
+            // Only now, with everything read stored: an app closed half way finds the old mark and reads again.
+            let (at, until) = (cap.to_bytes(), news.until);
+            let _ = self.store.with(move |s| s.conversation_news_until(&me, &peer, period, at.as_ref(), until)).await;
+        }
+        Ok((stored, whole))
     }
 
     /// Notes as held the message that began at box `first` and takes the boxes `run`, if the mail it brought reads

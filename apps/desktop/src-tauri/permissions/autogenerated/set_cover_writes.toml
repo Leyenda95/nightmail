@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-cover-writes"
+description = "Enables the set_cover_writes command without any pre-configured scope."
+commands.allow = ["set_cover_writes"]
+
+[[permission]]
+identifier = "deny-set-cover-writes"
+description = "Denies the set_cover_writes command without any pre-configured scope."
+commands.deny = ["set_cover_writes"]

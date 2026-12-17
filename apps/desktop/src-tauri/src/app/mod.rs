@@ -193,6 +193,23 @@ impl Drop for OpGuard<'_> {
     }
 }
 
+/// An operation in flight counted from the moment it is made until dropped, like [`OpGuard`], for a task that outlives
+/// its maker.
+struct OwnedOp(Arc<Session>, &'static str);
+
+impl OwnedOp {
+    fn new(session: &Arc<Session>, name: &'static str) -> Self {
+        lock_usage(&session.usage).active.push(name);
+        Self(Arc::clone(session), name)
+    }
+}
+
+impl Drop for OwnedOp {
+    fn drop(&mut self) {
+        drop(OpGuard { usage: &self.0.usage, name: self.1 });
+    }
+}
+
 /// A lock's read marks and sent copies still going up ([`Session::behind_lock`]), counted from the moment it is made
 /// until dropped (also when its task is aborted). Not an operation: it never makes the session busy (deleting the
 /// profile) nor keeps a profile switch or an exit waiting; only a lock that is left alone waits for it before closing.
@@ -886,6 +903,8 @@ impl App {
             self.config.cover,
             boxes_on,
         ));
+        // The fake writes are a setting of their own, off unless set.
+        cover.set_fakes(store.with(|s| s.cover_writes()).await?);
         let channels = Arc::new(crate::mail::channels::Channels::new(
             Arc::clone(&store),
             MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
@@ -1509,14 +1528,26 @@ const DELIVERIES_POLL: std::time::Duration = std::time::Duration::from_secs(60);
 /// The recipients of a mail to several wait for their moment (`mail::send`: each 5-60 s after the first) and go when
 /// it comes, one at a time. It starts with the session and again at each unlock (a lock stops it, and they wait);
 /// moments missed meanwhile are drawn again ahead first ([`Outbox::spread_overdue`]), so they never all go at once.
+///
+/// With «Casilleros privados» on, every mail waits here, also one to a single recipient, and goes at the pace of the
+/// cover traffic ([`paced_delivery`]). Turned off with some still waiting, they go as the moments missed do.
 async fn deliveries_loop(session: Arc<Session>) {
     let mut stop = session.stop.subscribe();
-    if session.outbox.spread_overdue(local_now()).await.is_err() {
-        log::warn!("mail: the moments of recipients still waiting could not be drawn again");
-    }
+    let mut spread = false;
     loop {
         if *stop.borrow() {
             return;
+        }
+        if session.outbox.paced() {
+            spread = false;
+            tokio::select! {
+                () = paced_delivery(&session) => {}
+                _ = stop.wait_for(|stopped| *stopped) => return,
+            }
+            continue;
+        }
+        if !std::mem::replace(&mut spread, true) && session.outbox.spread_overdue(local_now()).await.is_err() {
+            log::warn!("mail: the moments of recipients still waiting could not be drawn again");
         }
         let now = local_now();
         let wait = match session.outbox.due(now).await {
@@ -1543,6 +1574,70 @@ async fn deliveries_loop(session: Arc<Session>) {
             () = session.outbox.deliveries_changed() => {}
             _ = stop.wait_for(|stopped| *stopped) => return,
         }
+    }
+}
+
+/// How often the paced deliveries look again while the pace does not run yet or Tor is not ready.
+const PACE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One step of the deliveries at the pace of the cover traffic (`mail::send::paced`): waits until there is somebody to
+/// deliver to and a moment for it, and starts that delivery on a task of its own, so a large envelope going up holds
+/// back neither the next moment nor the lock. A lock drops the wait (whoever waited keeps its place) and lets the
+/// deliveries under way finish: they are the user's sends ([`Session::enter`]).
+async fn paced_delivery(session: &Arc<Session>) {
+    use crate::mail::send::paced::Waiting;
+    let outbox = &session.outbox;
+    let now = local_now();
+    let wait = match outbox.waiting(now).await {
+        Ok(Waiting::Now) if outbox.can_go().await => {
+            let turn = outbox.turn().await;
+            // The pace stopped while it waited (the setting was turned off): look again at how mail goes now.
+            if !turn.granted() {
+                return;
+            }
+            if let Ok(Some(claim)) = outbox.claim(turn).await {
+                let sending = Arc::clone(session);
+                session.spawn_kept(async move {
+                    // Locked just now: the claim is dropped, and it goes behind the lock screen or at the next opening.
+                    let Ok(_op) = sending.enter("deliver") else { return };
+                    sending.outbox.deliver_claimed(&*sending, claim).await;
+                    // Nothing new arrived: the lists only need drawing again.
+                    let report = SyncReport { stored: 1, ..SyncReport::default() };
+                    (sending.sink)(AppEvent::Synced { report: report.into() });
+                });
+            }
+            return;
+        }
+        Ok(Waiting::Now) => {
+            tokio::time::sleep(PACE_POLL).await;
+            return;
+        }
+        Ok(Waiting::Later(Some(at))) => {
+            std::time::Duration::from_secs(u64::try_from(at.saturating_sub(now)).unwrap_or(0)).min(DELIVERIES_POLL)
+        }
+        Ok(Waiting::Later(None)) | Err(_) => DELIVERIES_POLL,
+    };
+    let _ = tokio::time::timeout(wait, outbox.deliveries_changed()).await;
+}
+
+/// About how long the mail still waiting for its turn takes to go once the user locks ([`paced_at_lock`]): well within
+/// [`LOCK_CLOSE_CAP`].
+#[cfg(not(test))]
+const PACED_AT_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const PACED_AT_LOCK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A lock with mail waiting for its turn: it goes behind the lock screen, spread over about [`PACED_AT_LOCK`] (faster
+/// than the pace, which would keep the keys in memory for as long as the queue is). Counted as the user's work: the
+/// session waits for it up to [`LOCK_CLOSE_CAP`], and a profile switch leaves it finishing. What is left, or cut by an
+/// exit, keeps its place for the next opening.
+async fn paced_at_lock(session: Arc<Session>, opened: u64, _op: OwnedOp) {
+    let locked = || session.locked() && session.opened.load(std::sync::atomic::Ordering::SeqCst) == opened;
+    session.outbox.deliver_behind_lock(&*session, PACED_AT_LOCK, locked).await;
+    if !locked() {
+        // Unlocked meanwhile: the lists, and what could not go, may have been read before this ended.
+        let report = SyncReport { stored: 1, ..SyncReport::default() };
+        (session.sink)(AppEvent::Synced { report: report.into() });
     }
 }
 
@@ -1641,13 +1736,14 @@ async fn devices_loop(session: Arc<Session>) {
 }
 
 /// When the boxes' loops ask again: at the start of the cover traffic's next round while it runs
-/// (every box asked once a round, at moments of the round drawn for it), otherwise at a random moment of `window`.
+/// (every box asked once a round, at moments of the round drawn for it; with the news of the boxes, only
+/// the boxes they announce), otherwise at a random moment of `window`.
 async fn next_box_turn(session: &Session, (min, max): (std::time::Duration, std::time::Duration)) {
     if session.cover.active() {
         let mut rounds = session.cover.rounds();
         rounds.borrow_and_update();
         // Bounded: a cover that stops meanwhile sends no more rounds.
-        let _ = tokio::time::timeout(session.cover.config().round * 2, rounds.changed()).await;
+        let _ = tokio::time::timeout(session.cover.round() * 2, rounds.changed()).await;
     } else {
         tokio::time::sleep(crate::mail::random_between(min, max)).await;
     }
@@ -1990,6 +2086,11 @@ impl Session {
         }
         tasks.retain(|(t, _)| !t.is_finished());
         tasks.push((tokio::spawn(lock_work(Arc::clone(self), generation, held)), OnLock::Keep));
+        if self.outbox.paced() {
+            let opened = self.opened.load(std::sync::atomic::Ordering::SeqCst);
+            let op = OwnedOp::new(self, "deliver");
+            tasks.push((tokio::spawn(paced_at_lock(Arc::clone(self), opened, op)), OnLock::Keep));
+        }
     }
 
     /// The rest of a lock, in the background: once no operation is in flight and the wallet is not busy (what the user
@@ -2183,6 +2284,22 @@ impl Session {
         self.cover.set_enabled(on);
         // A pairing that was under way ends with it.
         self.copies.wake.notify_one();
+        Ok(())
+    }
+
+    /// Whether the fake writes of the cover traffic are on for this profile (experimental;
+    /// [`crate::mail::cover`]).
+    pub async fn cover_writes(&self) -> Result<bool> {
+        let _op = self.enter("cover_writes")?;
+        Ok(self.store.with(|s| s.cover_writes()).await?)
+    }
+
+    /// Turns them on or off. They only go while «Casilleros privados» are on; the real writes keep their pace
+    /// either way.
+    pub async fn set_cover_writes(&self, on: bool) -> Result<()> {
+        let _op = self.enter("set_cover_writes")?;
+        self.store.with(move |s| s.set_cover_writes(on)).await?;
+        self.cover.set_fakes(on);
         Ok(())
     }
 

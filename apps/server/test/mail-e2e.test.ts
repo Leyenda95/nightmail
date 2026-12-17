@@ -2,7 +2,7 @@
 // and the real API), demo-mailer as the client and an "app" that signs and decrypts.
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,8 +10,11 @@ import { simpleParser } from 'mailparser';
 import { canonicalHost, encodeAuthHeaders, type MailboxRequest, openMailbox, sealMailbox, signRequest } from '@nightmail/core-ts';
 import type { RegistryAddress, RegistryAt } from '@nightmail/midnight';
 import { run } from '../../../tools/demo-mailer/src/run.ts';
+import { BOX_RECORD_BYTES } from '../src/boxes/format.ts';
+import { boxNewsTag, NEWS_HEADER_BYTES } from '../src/boxes/news.ts';
 import { DEFAULT_STAMP_VERIFIER, STAMP_DEPLOY_FILE } from '../src/config.ts';
-import { type ChainAccess, type RunningMailServer, startMailServer } from '../src/mail-server.ts';
+import { pieceName } from '../src/boxes/parcels.ts';
+import { type ChainAccess, parcelFile, type RunningMailServer, startMailServer } from '../src/mail-server.ts';
 import type { ActionNotice } from '../src/registry/sync.ts';
 import { RegistryStore, WrongContract } from '../src/registry/store.ts';
 import { DatabaseInUse, openDatabase, snapshotFile } from '../src/storage/db.ts';
@@ -384,6 +387,92 @@ test('with NIGHTMAIL_DRAWER=on, mail nobody downloaded waits in the drawer after
   const from = logs.length;
   await (await run({})).close();
   assert.ok(logs.slice(from).some((l) => /NIGHTMAIL_DRAWER is off and there is mail in drawers/.test(l)));
+});
+
+test('with NIGHTMAIL_BOXES=on and NIGHTMAIL_ROUNDS=on: the news of the boxes and the round in /v1/time; a box that waited is listed after a restart', async () => {
+  const file = path.join(dir, 'news', `${REGISTRY}.sqlite`);
+  const run = (extra: object) => startMailServer({ ...options(), databaseFile: file, ...extra });
+  const get = (running: RunningMailServer, target: string) => fetch(`http://127.0.0.1:${running.apiPort}${target}`);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const id = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const unsigned = [randomBytes(64), randomBytes(BOX_RECORD_BYTES - 128)] as const;
+  const record = Buffer.concat([unsigned[0], sign(null, Buffer.concat([Buffer.from('nightmail/box/v1'), id, ...unsigned]), privateKey), unsigned[1]]);
+  const tag = boxNewsTag(id).toString('hex');
+  const tagsOf = async (res: Response) => {
+    const body = Buffer.from(await res.arrayBuffer());
+    return Array.from({ length: body.readUInt32BE(28) }, (_, i) => body.subarray(NEWS_HEADER_BYTES + 8 * i, NEWS_HEADER_BYTES + 8 * i + 8).toString('hex'));
+  };
+
+  const first = await run({ boxes: true, rounds: true, roundS: 3600 });
+  try {
+    assert.equal(((await (await get(first, '/v1/time')).json()) as { round?: number }).round, 3600);
+    const written = await fetch(`http://127.0.0.1:${first.apiPort}/v1/boxes/${id.toString('hex')}`, {
+      method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: record,
+    });
+    assert.equal(written.status, 200);
+    const before = await tagsOf(await get(first, '/v1/boxes/news'));
+    assert.deepEqual([before.length, before.includes(tag)], [8, false], 'the round at start listed its padding; the box waits for the next');
+  } finally {
+    await first.close();
+  }
+  const second = await run({ boxes: true, rounds: true, roundS: 3600 });
+  try {
+    const after = await tagsOf(await get(second, '/v1/boxes/news'));
+    assert.deepEqual([after.length, after.includes(tag)], [16, true], 'published and listed by the round at start');
+    assert.equal((await get(second, `/v1/boxes/${id.toString('hex')}`)).status, 200);
+  } finally {
+    await second.close();
+  }
+  // Without rounds the boxes are there, the news are not, and /v1/time is the one of develop.
+  const third = await run({ boxes: true });
+  try {
+    assert.equal((await get(third, '/v1/boxes/news')).status, 404);
+    assert.deepEqual(Object.keys((await (await get(third, '/v1/time')).json()) as object), ['time']);
+    assert.equal((await get(third, `/v1/boxes/${id.toString('hex')}`)).status, 200);
+  } finally {
+    await third.close();
+  }
+});
+
+test('with NIGHTMAIL_PARCELS=on (and the boxes): pieces in a file of their own that outlive a restart; without either switch, nothing', async () => {
+  const file = path.join(dir, 'parcels', `${REGISTRY}.sqlite`);
+  const run = (extra: object) => startMailServer({ ...options(), databaseFile: file, powLevels: { minLevel: 0, maxLevel: 0 }, ...extra });
+  const secret = randomBytes(32);
+  const target = `/v1/parcels/${pieceName(secret).toString('hex')}`;
+  const body = randomBytes(32_768);
+  const post = (running: RunningMailServer, to: string, bytes: Buffer) =>
+    fetch(`http://127.0.0.1:${running.apiPort}${to}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(bytes) });
+  const get = (running: RunningMailServer, to: string) => fetch(`http://127.0.0.1:${running.apiPort}${to}`);
+
+  const first = await run({ boxes: true, parcels: true });
+  try {
+    assert.deepEqual(await (await get(first, '/v1/parcels/pow')).json(), { pow: null });
+    assert.equal((await post(first, target, body)).status, 200);
+    assert.ok(existsSync(parcelFile(file)), 'beside the mail database');
+  } finally {
+    await first.close();
+  }
+  const second = await run({ boxes: true, parcels: true, parcelsMb: 64 });
+  try {
+    const read = await get(second, target);
+    assert.ok(read.status === 200 && Buffer.from(await read.arrayBuffer()).equals(body));
+    assert.equal((await post(second, `${target}/erase`, secret)).status, 200);
+    assert.equal((await get(second, target)).status, 410);
+  } finally {
+    await second.close();
+  }
+  // Off (the default), or on without the boxes: the paths of an unknown route, and the boxes as they were.
+  const from = logs.length;
+  for (const extra of [{ boxes: true }, { parcels: true }]) {
+    const off = await run(extra);
+    try {
+      assert.equal((await get(off, '/v1/parcels/pow')).status, 404);
+      assert.equal((await get(off, target)).status, 404);
+    } finally {
+      await off.close();
+    }
+  }
+  assert.ok(logs.slice(from).some((l) => /NIGHTMAIL_PARCELS is on without NIGHTMAIL_BOXES/.test(l)));
 });
 
 test('if there is no registry at the configured address, it does not start (and leaves nothing open)', async () => {

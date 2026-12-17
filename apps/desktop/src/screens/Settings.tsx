@@ -213,6 +213,12 @@ function PrivateBoxesCard() {
   return <SwitchCard name="casilleros" words={t().settings.privateBoxes} read={api.getPrivateBoxes} write={api.setPrivateBoxes} />;
 }
 
+/** "Relleno de escrituras" (experimental): fake box writes at a steady pace, with what
+ *  they cost in data (`get_cover_writes`, `set_cover_writes`). */
+function CoverWritesCard() {
+  return <SwitchCard name="relleno-escrituras" words={t().settings.coverWrites} read={api.getCoverWrites} write={api.setCoverWrites} />;
+}
+
 /** "Marcas solo entre tus equipos" (experimental): read marks stop going to the server
  *  (`get_local_marks`, `set_local_marks`). */
 function LocalMarksCard() {
@@ -449,6 +455,7 @@ export function Settings() {
       <ProfileNameCard />
       <PrivacyCard />
       <PrivateBoxesCard />
+      <CoverWritesCard />
       <LocalMarksCard />
       <DeleteWhenHeldCard />
       <DevicesCards />

@@ -35,6 +35,7 @@ mod network;
 #[allow(dead_code)]
 mod orchestrator;
 mod pack;
+mod parcel;
 mod pow;
 mod prover_guard;
 mod protocol;
@@ -496,6 +497,8 @@ pub fn run() {
             commands::set_privacy_mode,
             commands::get_private_boxes,
             commands::set_private_boxes,
+            commands::get_cover_writes,
+            commands::set_cover_writes,
             commands::get_local_marks,
             commands::set_local_marks,
             commands::get_delete_when_held,
@@ -526,6 +529,8 @@ pub fn run() {
             commands::abandon_slot,
             commands::forget_pending_bono,
             commands::list_pending_slots,
+            commands::list_queue_failures,
+            commands::dismiss_queue_failures,
             commands::list_lost_addresses,
             commands::dismiss_lost_addresses,
             commands::list_key_alarms,

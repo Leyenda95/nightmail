@@ -521,6 +521,17 @@ impl Transport {
         }
     }
 
+    /// Whether a request to `base` would go out now: Tor is ready, or is not needed. Sends nothing.
+    pub async fn reachable(&self, base: &BaseUrl) -> bool {
+        let Some(main) = base.main.as_ref() else { return false };
+        match &self.tor {
+            Some(paths) if main.place != Place::Loopback => {
+                paths.tor.wait_route(&paths.profile, Duration::ZERO).await.is_ok()
+            }
+            _ => true,
+        }
+    }
+
     /// A Tor circuit for one operation's requests only ([`Isolation::Own`]).
     pub fn own_path(&self) -> OwnPath {
         OwnPath::new()

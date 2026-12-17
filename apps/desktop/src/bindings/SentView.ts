@@ -27,4 +27,9 @@ failure: SentFailureView | null,
  * While the server asked to wait (`rateLimited`, `chainUnavailable`): Unix seconds before which a retry does not
  * go out. Kept only while the app is unlocked.
  */
-retryAt: number | null, };
+retryAt: number | null, 
+/**
+ * With «Casilleros privados» on: nothing is wrong, some recipient waits for its turn to go (`mail::send::paced`),
+ * and will without anybody retrying.
+ */
+waitingTurn: boolean, };

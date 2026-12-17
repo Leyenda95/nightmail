@@ -16,6 +16,7 @@ use crate::mail::directory::{DirectoryError, Recipient};
 use crate::mail::e2e::{Address as Declared, SenderRecord};
 use crate::mail::fake_mailbox::{FakeMailbox, TestBox};
 use crate::mail::inbox::{BoxFuture, SenderAnswer};
+use crate::mail::send::paced::Waiting;
 use crate::mail::send::{Outbox, SendContext};
 use crate::mail::sync::{MailSync, SyncConfig, SyncTarget};
 use crate::mail::test_server::{Reply, Request, TestServer};
@@ -42,6 +43,8 @@ const CONFIG: ChannelConfig = ChannelConfig {
     receipt_alone: (Duration::from_secs(2 * DAY as u64), Duration::from_secs(5 * DAY as u64)),
     receipt_late: (Duration::ZERO, Duration::ZERO),
     receipt_margin: Duration::from_secs(7 * DAY as u64),
+    parcel_gap: (Duration::ZERO, Duration::ZERO),
+    parcel_again: Duration::ZERO,
 };
 
 /// The seeds of both profiles' channels (`KeyManager::channels_seed`).
@@ -111,6 +114,158 @@ struct BoxServer {
     off: AtomicBool,
     /// The conversation lists, by id (`apps/server/src/boxes/lists.ts`).
     lists: Mutex<HashMap<String, Vec<u8>>>,
+    /// The news of the boxes (`apps/server/src/boxes/news.ts`).
+    desk: Mutex<Desk>,
+    /// The parcels of long mail (`apps/server/src/api/parcels.ts`).
+    parcels: Mutex<ParcelDesk>,
+}
+
+/// The parcels of the fake server: what the real one does with a piece (written once under a name, read by it, erased
+/// by the secret the name is the hash of), checked here with nothing of `crate::parcel`.
+#[derive(Default)]
+struct ParcelDesk {
+    /// A server with the store: without, its paths are `404` like any unknown one.
+    on: bool,
+    /// By name: the piece, or `None` once erased.
+    pieces: HashMap<[u8; 32], Option<Vec<u8>>>,
+    /// Bytes it still has room for; `None`: all it is given.
+    room: Option<usize>,
+    /// Pieces taken before every later write answers `503`; `None`: all of them.
+    writes_left: Option<u32>,
+    /// The next write never gets an answer, once.
+    hang_write: bool,
+    /// Pieces given before every later read answers `503`; `None`: all of them.
+    reads_left: Option<u32>,
+    /// Every request about a piece, as it came: the method and what follows `/v1/parcels/`.
+    asked: Vec<(String, String)>,
+}
+
+impl ParcelDesk {
+    fn serve(&mut self, request: &Request, rest: &str) -> Reply {
+        if !self.on {
+            return Reply::new(404);
+        }
+        if rest == "pow" {
+            return Reply::new(200).body(r#"{"pow":null}"#);
+        }
+        self.asked.push((request.method.clone(), rest.to_owned()));
+        let Some((name, what)) = rest.split_at_checked(64) else { return Reply::new(404) };
+        let Some(name) = hex::decode(name).ok().and_then(|name| <[u8; 32]>::try_from(name).ok()) else {
+            return Reply::new(404);
+        };
+        let body = &request.body;
+        let status = match (request.method.as_str(), what) {
+            ("GET", "") => match self.pieces.get(&name) {
+                Some(Some(_)) if self.reads_left == Some(0) => 503,
+                Some(Some(piece)) => {
+                    self.reads_left = self.reads_left.map(|left| left - 1);
+                    return Reply::new(200).body(piece.clone());
+                }
+                Some(None) => 410,
+                None => 404,
+            },
+            ("POST", "") if !crate::parcel::PIECE_SIZES.contains(&body.len()) => 400,
+            ("POST", "") if self.pieces.contains_key(&name) => return Reply::new(409).body(r#"{"error":"piece_exists"}"#),
+            ("POST", "") if self.room.is_some_and(|room| room < body.len()) => 507,
+            ("POST", "") if self.writes_left == Some(0) => 503,
+            ("POST", "") if std::mem::take(&mut self.hang_write) => return Reply::hang(),
+            ("POST", "") => {
+                self.room = self.room.map(|room| room - body.len());
+                self.writes_left = self.writes_left.map(|left| left - 1);
+                self.pieces.insert(name, Some(body.clone()));
+                200
+            }
+            ("POST", "/erase") => {
+                let ours = Sha256::new().chain_update(b"nightmail/parcel-name/v1").chain_update(body).finalize()[..] == name;
+                match self.pieces.get_mut(&name) {
+                    _ if !ours => 403,
+                    Some(piece) => {
+                        if let Some(piece) = piece.take() {
+                            self.room = self.room.map(|room| room + piece.len());
+                        }
+                        200
+                    }
+                    None => 404,
+                }
+            }
+            _ => 405,
+        };
+        Reply::new(status)
+    }
+
+    /// Pieces ever written, and those still held.
+    fn counts(&self) -> (usize, usize) {
+        (self.pieces.len(), self.pieces.values().filter(|piece| piece.is_some()).count())
+    }
+
+    /// How many requests of that method and kind (`""`: the piece itself, `"/erase"`) came.
+    fn asked(&self, method: &str, what: &str) -> usize {
+        self.asked.iter().filter(|(m, rest)| m == method && &rest[64.min(rest.len())..] == what).count()
+    }
+}
+
+/// The news of the boxes of the fake server: what the real one lists (every box written, by the hour it became
+/// readable; here a box is readable as soon as it is written), in its tranches.
+#[derive(Default)]
+struct Desk {
+    /// A server with the news: without, their paths are `404` like any unknown one.
+    on: bool,
+    /// Seconds the server's clock is ahead of this computer's: time goes by without waiting for it.
+    ahead: i64,
+    /// When each box became readable, and its tag.
+    listed: Vec<(u64, u64)>,
+    /// Hours before this moment are no longer listed (expired, or cut for size).
+    held_from: u64,
+    /// The news answer `500`.
+    down: bool,
+    /// Every box route answers `503`: the server is restarting.
+    stopped: bool,
+    /// Boxes whose next read answers `500`, once each.
+    failing: Vec<[u8; 32]>,
+}
+
+/// A box's tag, worked out as the server does.
+fn news_tag(id: &[u8; 32]) -> u64 {
+    let digest = Sha256::new().chain_update(b"nightmail/box-news/v1").chain_update(id).finalize();
+    u64::from_be_bytes(digest[..8].try_into().unwrap())
+}
+
+impl Desk {
+    fn now(&self) -> u64 {
+        u64::try_from(crate::mail::client::local_now() + self.ahead).unwrap()
+    }
+
+    /// `rest`: what follows `/v1/boxes/news` in the path.
+    fn serve(&self, rest: &str) -> Reply {
+        if !self.on {
+            return Reply::new(404);
+        }
+        if self.down {
+            return Reply::new(500);
+        }
+        let now = self.now();
+        let held_from = self.held_from - self.held_from % 3600;
+        let (from, end, until) = match rest.strip_prefix('/') {
+            None => (held_from.max(now - now % 3600 - 3600), u64::MAX, now),
+            Some(day) => {
+                let day: u64 = day.parse().unwrap();
+                let (from, end) = (held_from.max(day * 86_400), (day + 1) * 86_400);
+                if from >= end || day * 86_400 > now {
+                    return Reply::new(404);
+                }
+                (from, end, now.min(end))
+            }
+        };
+        let mut tags: Vec<u64> = self.listed.iter().filter(|(at, _)| *at >= from && *at < end).map(|(_, tag)| *tag).collect();
+        tags.sort_unstable();
+        let mut body = b"NMC1".to_vec();
+        for number in [now, from, until] {
+            body.extend_from_slice(&number.to_be_bytes());
+        }
+        body.extend_from_slice(&u32::try_from(tags.len()).unwrap().to_be_bytes());
+        tags.iter().for_each(|tag| body.extend_from_slice(&tag.to_be_bytes()));
+        Reply::new(200).body(body)
+    }
 }
 
 fn signed_by(id: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
@@ -134,12 +289,28 @@ impl BoxServer {
         if let Some(id) = request.target.strip_prefix("/v1/lists/") {
             return Some(self.list(id, request));
         }
+        if let Some(rest) = request.target.strip_prefix("/v1/parcels/") {
+            return Some(self.parcels.lock().unwrap().serve(request, rest));
+        }
         let rest = request.target.strip_prefix("/v1/boxes/")?;
         if self.off.load(Ordering::SeqCst) {
             return Some(Reply::new(404));
         }
+        if self.desk.lock().unwrap().stopped {
+            return Some(Reply::new(503));
+        }
+        if let Some(rest) = rest.strip_prefix("news") {
+            return Some(self.desk.lock().unwrap().serve(rest));
+        }
         let (id_hex, what) = rest.split_at_checked(64)?;
         let id: [u8; 32] = hex::decode(id_hex).ok()?.try_into().ok()?;
+        if request.method == "GET" {
+            let mut desk = self.desk.lock().unwrap();
+            if let Some(at) = desk.failing.iter().position(|failing| *failing == id) {
+                desk.failing.swap_remove(at);
+                return Some(Reply::new(500));
+            }
+        }
         let mut boxes = self.boxes.lock().unwrap();
         let body = &request.body;
         let status = match (request.method.as_str(), what) {
@@ -154,6 +325,9 @@ impl BoxServer {
                     && signed_by(&id, &[b"nightmail/box/v1", &id[..], &body[..64], &body[128..]].concat(), &body[64..128]);
                 if signed {
                     boxes.insert(id, Some(body.clone()));
+                    let mut desk = self.desk.lock().unwrap();
+                    let now = desk.now();
+                    desk.listed.push((now, news_tag(&id)));
                 }
                 if signed { 200 } else { 403 }
             }
@@ -235,7 +409,9 @@ impl SenderDirectory for Book {
 
 /// One profile: its address, its store and what the app runs over it.
 struct Peer {
-    _dir: TempDir,
+    _dir: Arc<TempDir>,
+    /// Its cover traffic, if it runs one, and what stops it.
+    cover: Option<(Arc<crate::mail::cover::Cover>, tokio::sync::watch::Sender<bool>)>,
     me: TestBox,
     address: &'static str,
     store: Arc<LocalStore>,
@@ -267,7 +443,7 @@ fn peer_with(
     on: bool,
     cover: Option<Arc<crate::mail::cover::Cover>>,
 ) -> Peer {
-    let dir = TempDir::new().unwrap();
+    let dir = Arc::new(TempDir::new().unwrap());
     let scope = StoreScope { network: "devnet".into(), contract: "c1".into() };
     let store = Arc::new(LocalStore::open(&dir.path().join("db"), &[5; 32], &scope).unwrap());
     let name = address.split('@').next().unwrap();
@@ -282,6 +458,18 @@ fn peer_with(
     };
     store.insert_address(&own).unwrap();
     store.set_boxes_enabled(on).unwrap();
+    over(base, me, address, config, (dir, store), cover)
+}
+
+/// What the app runs for the profile kept in `store`: a session of it.
+fn over(
+    base: &BaseUrl,
+    me: TestBox,
+    address: &'static str,
+    config: ChannelConfig,
+    (dir, store): (Arc<TempDir>, Arc<LocalStore>),
+    cover: Option<Arc<crate::mail::cover::Cover>>,
+) -> Peer {
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
     let client = || {
         let client = MailboxClient::new(transport.clone(), base.clone(), NO_PACE);
@@ -296,7 +484,7 @@ fn peer_with(
     let list = ConversationList::new(store.clone(), client(), &seed, ListConfig::default());
     let outbox = Outbox::new(client(), store.clone()).with_channels(channels.clone());
     let sync = MailSync::new(client(), store.clone(), SyncConfig::default(), DOMAIN).with_channels(channels.clone());
-    Peer { _dir: dir, me, address, store, outbox, sync, channels, list }
+    Peer { _dir: dir, cover: None, me, address, store, outbox, sync, channels, list }
 }
 
 fn entry(tb: &TestBox, address: &str) -> (Recipient, [u8; 32]) {
@@ -324,8 +512,21 @@ impl Peer {
     async fn send(&self, book: &Book, to: &Peer, subject: &str, body: &str) -> i64 {
         let body = Zeroizing::new(body.to_owned());
         let id = self.outbox.send(book, &self.me.addr_key, &[to.address.into()], subject, body, None).await.unwrap();
+        self.by_turns(book).await;
         assert_eq!(self.store.get_sent(id).unwrap().unwrap().summary.state, SentState::Sent);
         id
+    }
+
+    /// With its cover traffic running, what waits for a turn goes, one after the other, until nobody can take one (the
+    /// session's loop does it in the app). Without it nothing waits.
+    async fn by_turns(&self, ctx: &impl SendContext) {
+        while self.outbox.paced() && self.outbox.waiting(crate::mail::client::local_now()).await == Ok(Waiting::Now) {
+            let turn = self.outbox.turn().await;
+            assert!(turn.granted(), "the pace runs");
+            if let Some(claim) = self.outbox.claim(turn).await.unwrap() {
+                self.outbox.deliver_claimed(ctx, claim).await;
+            }
+        }
     }
 
     /// One round of the public mailbox; how many mails it stored.
@@ -691,6 +892,8 @@ async fn with_the_cover_traffic_the_conversation_goes_on_its_writes_paced_and_it
         reads_per_round: 6,
         write_mean: Duration::from_millis(40),
         decoy_life: 1000,
+        round_bounds: (Duration::from_millis(100), Duration::from_secs(3600)),
+        recheck: Duration::from_secs(3600),
     };
     let boxes = Arc::new(BoxServer::default());
     let front = boxes.clone();
@@ -700,7 +903,11 @@ async fn with_the_cover_traffic_the_conversation_goes_on_its_writes_paced_and_it
     fake.add_box(&b);
     let book = Book(vec![entry(&a, ALICE), entry(&b, BOB)]);
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
-    let cover = || Arc::new(Cover::new(MailboxClient::new(transport.clone(), server.base.clone(), NO_PACE), quick, true));
+    let cover = || {
+        let cover = Arc::new(Cover::new(MailboxClient::new(transport.clone(), server.base.clone(), NO_PACE), quick, true));
+        cover.set_fakes(true);
+        cover
+    };
     let (alice_cover, bob_cover) = (cover(), cover());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(alice_cover.clone().run(stopped.clone()));
@@ -714,7 +921,7 @@ async fn with_the_cover_traffic_the_conversation_goes_on_its_writes_paced_and_it
     // By the channel: Alice's box waits for a moment of her pace.
     alice.send(book, bob, "sigue", "por el canal").await;
     assert_eq!((fake.delivered_to(&bob.me), boxes.counts()), (1, (2, 2)));
-    assert_eq!(alice_cover.counts().real_writes, 1);
+    assert_eq!(alice_cover.counts().real_writes, 2, "her first envelope waited for one too");
     // Bob asks at the start of a round, as his loop does: the reads take moments of rounds.
     let mut rounds = bob_cover.rounds();
     rounds.borrow_and_update();
@@ -943,4 +1150,7 @@ async fn a_conversation_goes_through_the_real_server_boxes() {
 }
 
 mod held;
+mod news;
+mod paced;
+mod parcels;
 mod receipts;

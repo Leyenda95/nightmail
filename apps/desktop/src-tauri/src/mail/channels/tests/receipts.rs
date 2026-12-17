@@ -14,21 +14,21 @@ impl SenderDirectory for Down {
 }
 
 impl Peer {
-    fn delivery(&self, id: i64) -> Delivery {
+    pub(super) fn delivery(&self, id: i64) -> Delivery {
         self.store.sent_recipients(id).unwrap()[0].delivery
     }
 
     /// The server's time is `days` from now.
-    fn server_in(&self, days: i64) {
+    pub(super) fn server_in(&self, days: i64) {
         self.channels.server_at(local_now() + days * DAY);
     }
 
-    fn owed(&self, to: &Peer) -> usize {
+    pub(super) fn owed(&self, to: &Peer) -> usize {
         self.store.receipts_owed(&self.me.addr_key, &to.me.addr_key, 100).unwrap().len()
     }
 
     /// The app works for `days`, looking once a day.
-    async fn days_go_by(&self, book: &Book, days: i64) {
+    pub(super) async fn days_go_by(&self, book: &Book, days: i64) {
         for _ in 0..days {
             self.channels.skew(DAY);
             self.channels.poll(book).await;
