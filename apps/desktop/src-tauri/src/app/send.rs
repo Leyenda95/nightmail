@@ -65,6 +65,10 @@ pub enum SentFailureView {
     /// The server asks for a send stamp and this delivery had none: the day's quota of sends is spent (or no stamp
     /// could be made). Wait until `retryAt`.
     DailyLimit,
+    /// The mail server does not hand out the recipient's key, although the address exists: the mail was not sent.
+    KeyUnavailable,
+    /// The key the mail server hands out for the recipient is not the one the registry names: the mail was not sent.
+    KeyMismatch,
 }
 
 impl From<SendFailure> for SentFailureView {
@@ -79,6 +83,8 @@ impl From<SendFailure> for SentFailureView {
             SendFailure::ChainUnavailable => Self::ChainUnavailable,
             SendFailure::Failed => Self::Failed,
             SendFailure::DailyLimit => Self::DailyLimit,
+            SendFailure::KeyUnavailable => Self::KeyUnavailable,
+            SendFailure::KeyMismatch => Self::KeyMismatch,
         }
     }
 }
@@ -540,6 +546,27 @@ mod tests {
         assert_eq!(other.failure, Some(SentFailureView::RateLimited));
         let sent = SentView::new(&summary(SentState::Sent), &[recipient(SentState::Sent)], None);
         assert_eq!(sent.failure, None);
+    }
+
+    /// The two ways a recipient's key can be missing reach the UI as themselves, though the message's own column
+    /// says «recipient-key» for both.
+    #[test]
+    fn a_missing_key_and_a_key_that_does_not_match_are_told_apart() {
+        let recipient = |state| SentRecipient {
+            position: 0,
+            address: "bob@nightmail.local".into(),
+            addr_key: None,
+            state,
+            due_at: None,
+            reply_hidden: false,
+            delivery: Delivery::Unknown,
+        };
+        let stored = summary(SentState::Failed(SendFailure::RecipientKey));
+        for (reason, code) in [(SendFailure::KeyUnavailable, "keyUnavailable"), (SendFailure::KeyMismatch, "keyMismatch")] {
+            let view = SentView::new(&stored, &[recipient(SentState::Failed(reason))], None);
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!((json["failure"].as_str(), json["to"][0]["failure"].as_str()), (Some(code), Some(code)));
+        }
     }
 
     #[test]

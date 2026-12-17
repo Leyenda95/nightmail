@@ -28,6 +28,7 @@ mod devices;
 mod drawer;
 mod held;
 mod inbox;
+mod kem;
 mod messages;
 mod packs;
 mod parcels;
@@ -67,6 +68,7 @@ pub use deletions::*;
 #[allow(unused_imports)]
 pub use held::{BOXED, DeleteRule, MAIL, TRANCHE, Unit};
 pub use inbox::*;
+pub use kem::*;
 #[allow(unused_imports)]
 pub use messages::*;
 pub use packs::*;

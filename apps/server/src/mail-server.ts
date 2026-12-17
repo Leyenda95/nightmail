@@ -22,6 +22,7 @@ import type { StampConfig } from './config.ts';
 import type { DeliverLimits } from './api/deliver.ts';
 import { type BoxLimits, Boxes } from './api/boxes.ts';
 import { type ApiLimits, createApiServer } from './api/mailbox-api.ts';
+import { Kem, type KemLimits } from './api/kem.ts';
 import { Lists } from './api/lists.ts';
 import { Packs } from './api/packs.ts';
 import { type ParcelLimits, Parcels } from './api/parcels.ts';
@@ -39,6 +40,7 @@ import { DEFAULT_ROUND_S, HeldMailboxes, startRounds } from './mailbox/rounds.ts
 import { MailboxStore } from './mailbox/store.ts';
 import { Sink, type SinkLimits } from './api/sink.ts';
 import { AddressDirectory } from './registry/directory.ts';
+import { KemKeys } from './registry/kem-keys.ts';
 import { contractActionSource, httpGraphQL } from './registry/indexer.ts';
 import { RegistryStore } from './registry/store.ts';
 import { type ActionSource, RegistrySync, waitForHead } from './registry/sync.ts';
@@ -99,6 +101,8 @@ export type MailServerOptions = {
   apiLimits?: Partial<ApiLimits>;
   /** Limits of the anonymous delivery route of the API. */
   deliverLimits?: Partial<DeliverLimits>;
+  /** Limits of the routes of the addresses' X-Wing keys. */
+  kemLimits?: Partial<KemLimits>;
   /** The operator's proof-of-work levels (NIGHTMAIL_POW_*; default 0 and 4). */
   powLevels?: PowLevels;
   /** Tests only: a proof-of-work service of their own (cheap efforts), instead of one from `powLevels`. */
@@ -295,6 +299,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     const drawer = options.drawer ? new Drawer(db, options.drawerOptions) : undefined;
     if (!drawer && mailboxes.drawersLeft()) log.warn('drawer: NIGHTMAIL_DRAWER is off and there is mail in drawers: its owners cannot get it until it is on again');
     const directory = new AddressDirectory(loaded.index);
+    const kemKeys = new KemKeys(db);
     const sync = new RegistrySync({
       ...loaded, store: registry, source: chain.source, fetchAt: chain.fetchAt, log, now,
       ...given('backoff', options.syncBackoff), ...given('staleAfterMs', options.syncStaleAfterMs),
@@ -323,7 +328,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     const held = options.rounds ? new HeldMailboxes(db, mailboxes) : undefined;
     const intake = held ?? mailboxes;
     const smtp = createSmtpServer({
-      domain: options.mailDomain, directory, store: intake, log, now, directoryHealthy,
+      domain: options.mailDomain, directory, kemKeys, store: intake, log, now, directoryHealthy,
       ...given('limits', options.ingressLimits),
       ...given('tls', options.smtpTls),
     });
@@ -364,6 +369,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),
       pow, ...(held && { roundS }),
+      kem: new Kem({ keys: kemKeys, directory, log, now, ...given('limits', options.kemLimits) }),
       ...given('stamps', stamps), ...given('boxes', boxes), ...given('lists', lists), ...given('packs', packs), ...given('parcels', parcels), ...given('sink', sink), ...given('drawer', drawer),
     });
     servers.push(smtp, { close: (done) => { api.closeAllConnections(); api.close(done); } });
@@ -372,8 +378,11 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     const smtpPort = (smtp.server.address() as AddressInfo).port;
     const apiPort = (api.address() as AddressInfo).port;
     if (drawer) {
-      const encPkOf = (addrKey: Uint8Array) => directory.box(Buffer.from(addrKey).toString('hex'))?.encPk;
-      stopDrawer = startDrawer({ drawer, encPkOf, now, log });
+      const kemKeyOf = (addrKey: Uint8Array) => {
+        const box = directory.box(Buffer.from(addrKey).toString('hex'));
+        return box && kemKeys.keyOf(box);
+      };
+      stopDrawer = startDrawer({ drawer, kemKeyOf, now, log });
       log.info(`drawer: on (NIGHTMAIL_DRAWER=on), mail not downloaded in ${drawer.waitS / 86_400} days waits sealed; all mail, downloaded or not, is kept ${drawer.retentionS / 86_400} days`);
     }
     if (onion) stopOnion = onion.start(options.onionRefreshMs);

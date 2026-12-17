@@ -59,7 +59,7 @@ function AddressRow({ a, fresh, style, suffix, abandonBusy, onNamed, onAbandon }
   // Just created: the row lights up once and its tag springs in (app.css, `nm-filas--recien`).
   return (
     <li className={fresh ? 'nm-filas--recien' : undefined} style={style}>
-      <Luz mode={fresh ? 'destello' : named ? 'encendida' : 'apagada'} />
+      <Luz mode={fresh ? 'destello' : named && !a.outdated ? 'encendida' : 'apagada'} />
       <div className="nm-filas__principal">
         <div className={classes('nm-filas__dir', named && 'text-monospace')}>
           {shown}
@@ -73,6 +73,7 @@ function AddressRow({ a, fresh, style, suffix, abandonBusy, onNamed, onAbandon }
               {t().screensPlan.addresses.new}
             </Tag>
           )}
+          {a.outdated && <Tag tone="atencion">{t().screensPlan.addresses.outdated}</Tag>}
         </div>
       </div>
       <div className="nm-fila">
@@ -87,6 +88,11 @@ function AddressRow({ a, fresh, style, suffix, abandonBusy, onNamed, onAbandon }
           {abandonButton()}
         </button>
       </div>
+      {a.outdated && (
+        <div className="nm-filas__ancho nm-pila">
+          <p className="nm-suave">{t().screensPlan.addresses.outdatedNote}</p>
+        </div>
+      )}
       {!named && (
         <div className="nm-filas__ancho nm-pila">
           <p className="nm-suave">{t().screensPlan.nameNotRead}</p>

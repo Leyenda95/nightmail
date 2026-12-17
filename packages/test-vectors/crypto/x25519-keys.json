@@ -1,0 +1,21 @@
+{
+  "description": "X25519 public keys nothing may be sealed to: points of low order (the shared secret would be zero) and encodings that are not canonical. The X25519 half of an X-Wing key (kem-key.json) and the key of a send stamp are checked against them. Lowercase hex without 0x.",
+  "lowOrder": [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  ],
+  "nonCanonical": [
+    "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882bcf",
+    "0200000000000000000000000000000000000000000000000000000000000080",
+    "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  ]
+}

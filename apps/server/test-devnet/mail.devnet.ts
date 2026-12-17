@@ -15,8 +15,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { simpleParser } from 'mailparser';
 import {
-  canonicalHost, ed25519PublicKey, encodeAuthHeaders, generateSecretKey, type MailboxRequest, openMailbox, signRequest,
-  x25519PublicKey,
+  canonicalHost, ed25519PublicKey, encodeAuthHeaders, generateSecretKey, kemKeyHash, kemPublicKey, type MailboxRequest, openMailboxV2,
+  signRequest,
 } from '@nightmail/core-ts';
 import {
   addrKey, aliasAddrKey, aliasAddress, ctx as ctxOf, idK, Kind, leaf, nameBytes, Plan, slotNul, toHex,
@@ -53,7 +53,7 @@ let registry: ChainContract;
 let server: RunningMailServer;
 const bono: Bono = { s: rand(), k: 0n, plan: Plan.paid, validUntil: ISSUED_UNTIL };
 
-type Address = { localPart: string; addrKey: Uint8Array; encSecretKey: Uint8Array; authSecretKey: Uint8Array };
+type Address = { localPart: string; addrKey: Uint8Array; kemSeed: Uint8Array; authSecretKey: Uint8Array };
 /** All addresses created in this run (to check they never show up in the logs). */
 const created: Address[] = [];
 
@@ -96,15 +96,15 @@ const startServer = () => startMailServer({
 
 /** Fresh keys for an address, as the app would derive them. */
 function newKeys() {
-  const encSecretKey = generateSecretKey();
+  const kemSeed = generateSecretKey();
   const authSecretKey = generateSecretKey();
-  return { encSecretKey, authSecretKey, encPk: x25519PublicKey(encSecretKey), authPk: ed25519PublicKey(authSecretKey) };
+  return { kemSeed, authSecretKey, encPk: kemKeyHash(kemPublicKey(kemSeed)), authPk: ed25519PublicKey(authSecretKey) };
 }
 
 /** The alias those keys and the `bono` slot `j` will produce. */
-function aliasOf(keys: { encPk: Uint8Array; authPk: Uint8Array; encSecretKey: Uint8Array; authSecretKey: Uint8Array }, j: bigint): Address {
+function aliasOf(keys: { encPk: Uint8Array; authPk: Uint8Array; kemSeed: Uint8Array; authSecretKey: Uint8Array }, j: bigint): Address {
   const key = aliasAddrKey(keys.encPk, keys.authPk, slotNul(ctx, bono.s, Kind.alias, j, 0n));
-  const address = { localPart: aliasAddress(key), addrKey: key, encSecretKey: keys.encSecretKey, authSecretKey: keys.authSecretKey };
+  const address = { localPart: aliasAddress(key), addrKey: key, kemSeed: keys.kemSeed, authSecretKey: keys.authSecretKey };
   created.push(address);
   return address;
 }
@@ -122,6 +122,14 @@ async function waitUntilKnown(address: Address, seconds = 120): Promise<void> {
     await sleep(250);
   }
   assert.fail(`the server has not synced the address in ${seconds} s: ${JSON.stringify(server.sync.status)}`);
+}
+
+/** What the app does once its address is known: uploads the X-Wing key `encPk` is the hash of. */
+async function uploadKey(address: Address): Promise<void> {
+  const answer = await fetch(`http://127.0.0.1:${server.apiPort}/v1/kem/${toHex(address.addrKey)}`, {
+    method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(kemPublicKey(address.kemSeed)),
+  });
+  assert.equal(answer.status, 200);
 }
 
 const mail = (...args: string[]) => {
@@ -165,7 +173,7 @@ async function download(address: Address): Promise<{ raw: Buffer; size: number }
     assert.equal(response.status, 200);
     const envelope = new Uint8Array(await response.arrayBuffer());
     assert.equal(envelope.length, size + 62);
-    out.push({ raw: Buffer.from(openMailbox(address.encSecretKey, envelope)), size });
+    out.push({ raw: Buffer.from(openMailboxV2(address.kemSeed, address.addrKey, envelope)), size });
   }
   return out;
 }
@@ -193,6 +201,7 @@ after(async () => {
 test('an alias created while the server runs receives mail from the demo-mailer and is downloaded encrypted with a signed request', async () => {
   const nube = await createAlias(0n);
   await waitUntilKnown(nube);
+  await uploadKey(nube);
   const to = `${nube.localPart}@${DOMAIN}`;
   const { code, out } = await mail('--to', to, '--to', `${to}=long`, '--to', `no.existe@${DOMAIN}`, '--count', '2', '--size-kb', '300');
   assert.equal(code, 1, out.join('\n'));
@@ -225,9 +234,10 @@ test('a mailbox registered in one transaction (registerMailbox) receives mail by
   const keys = newKeys();
   const key = addrKey(name);
   await call('registerMailbox', 'registerMailbox', ps(0n), [nameBytes(name), keys.encPk, keys.authPk, new Uint8Array(randomBytes(104))]);
-  const box: Address = { localPart: name, addrKey: key, encSecretKey: keys.encSecretKey, authSecretKey: keys.authSecretKey };
+  const box: Address = { localPart: name, addrKey: key, kemSeed: keys.kemSeed, authSecretKey: keys.authSecretKey };
   created.push(box);
   await waitUntilKnown(box);
+  await uploadKey(box);
 
   const { code, out } = await mail('--to', `${name.toUpperCase()}@${DOMAIN}`, '--template', 'attachment', '--name', 'Juan');
   assert.equal(code, 0, out.join('\n'));
@@ -237,7 +247,7 @@ test('a mailbox registered in one transaction (registerMailbox) receives mail by
   assert.equal(parsed.attachments[0]!.filename, 'resumen-pedido.csv');
 });
 
-test('two aliases sent at once (same block if the node batches them) and one with unusable keys, created while the server is stopped', async () => {
+test('two aliases sent at once (same block if the node batches them) and one whose encPk is the hash of no key, created while the server is stopped', async () => {
   await server.close();
   const before = logs.length;
 
@@ -253,7 +263,7 @@ test('two aliases sent at once (same block if the node batches them) and one wit
   }
   const twins = pair.map(({ j, keys }) => aliasOf(keys, j));
 
-  // An alias with a low-order encryption key: the contract accepts it; the server does not deliver to it.
+  // An alias whose encPk is not the hash of any key: the contract accepts it; nobody can ever seal mail to it.
   const weak = { ...newKeys(), encPk: new Uint8Array(32) };
   await call('createAlias (bad key)', 'createAlias', ps(3n), [weak.encPk, weak.authPk]);
   const unusable = aliasOf(weak, 3n);
@@ -265,19 +275,19 @@ test('two aliases sent at once (same block if the node batches them) and one wit
   assert.ok(blocks.length >= 1 && blocks.length <= 3, `reads only the new blocks, not the whole chain:\n${blocks.join('\n')}`);
   console.log(`[mail.devnet] blocks read after restart:\n${blocks.join('\n')}`);
 
-  for (const twin of twins) assert.ok(server.directory.recipient(twin.localPart), 'both aliases are in the index');
-  assert.equal(server.directory.recipient(unusable.localPart), undefined);
+  for (const twin of twins) {
+    assert.ok(server.directory.recipient(twin.localPart), 'both aliases are in the index');
+    await uploadKey(twin);
+  }
 
   const { code, out } = await mail(
     '--to', `${twins[0]!.localPart}@${DOMAIN}`, '--to', `${twins[1]!.localPart}@${DOMAIN}`, '--to', `${unusable.localPart}@${DOMAIN}`,
-    '--template', 'personal',
+    '--template', 'personal', '--retry-for', '0',
   );
   assert.equal(code, 1, out.join('\n'));
   assert.deepEqual(out.map((line) => line.slice(0, 9)), ['ACCEPTED ', 'ACCEPTED ', 'REJECTED ', '1 failed ']);
-  assert.match(out[2]!, /: 550 5\.1\.1 No such mailbox here$/, 'the same response as for a nonexistent address');
+  assert.match(out[2]!, /: 451 4\.3\.0 Mailbox not ready yet, try again later$/);
   for (const twin of twins) assert.equal((await download(twin)).length, 1);
-  const target = `/v1/box/${toHex(unusable.addrKey)}/messages?since=0`;
-  assert.equal((await signedGet(unusable, target)).status, 401, 'nothing is served to it either');
 });
 
 test('the server logs carry no addresses or content', () => {

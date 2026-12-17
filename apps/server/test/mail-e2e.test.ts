@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { simpleParser } from 'mailparser';
-import { canonicalHost, encodeAuthHeaders, type MailboxRequest, openMailbox, sealMailbox, signRequest } from '@nightmail/core-ts';
+import { canonicalHost, encodeAuthHeaders, type MailboxRequest, signRequest } from '@nightmail/core-ts';
 import type { RegistryAddress, RegistryAt } from '@nightmail/midnight';
 import { run } from '../../../tools/demo-mailer/src/run.ts';
 import { BOX_RECORD_BYTES } from '../src/boxes/format.ts';
@@ -18,7 +18,7 @@ import { type ChainAccess, parcelFile, type RunningMailServer, startMailServer }
 import type { ActionNotice } from '../src/registry/sync.ts';
 import { RegistryStore, WrongContract } from '../src/registry/store.ts';
 import { DatabaseInUse, openDatabase, snapshotFile } from '../src/storage/db.ts';
-import { alias, blockHashOf as hashOf, mailbox, registryAt, type TestAddress } from './mail-fixtures.ts';
+import { alias, blockHashOf as hashOf, mailbox, openedBy, registryAt, sealTo, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 
 const REGISTRY = '0a'.repeat(32);
@@ -73,10 +73,20 @@ const options = () => ({
   databaseFile, chain: net.chain, log: capturingLogger(logs), syncBackoff: { initialMs: 5, maxMs: 20, giveUpMs: 3_600_000 },
 });
 
+/** What the owner's app does after creating the address. */
+async function uploadKey(to: RunningMailServer, address: TestAddress): Promise<void> {
+  const answer = await fetch(`http://127.0.0.1:${to.apiPort}/v1/kem/${address.entry.addrKey}`, {
+    method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(address.kemKey),
+  });
+  assert.deepEqual([answer.status, await answer.json()], [200, { status: 'stored' }]);
+}
+
 before(async () => {
   net.addBlock([juan], 'registerMailbox');
   net.addBlock([nube]);
   server = await startMailServer(options());
+  await uploadKey(server, juan);
+  await uploadKey(server, nube);
 });
 after(async () => {
   await server?.close();
@@ -110,7 +120,7 @@ async function download(address: TestAddress, since = 0): Promise<{ raw: Buffer;
     assert.equal(response.status, 200);
     const envelope = new Uint8Array(await response.arrayBuffer());
     assert.equal(envelope.length, size + 62, 'the announced size is the envelope bucket');
-    out.push({ raw: Buffer.from(openMailbox(address.encSecretKey, envelope)), size });
+    out.push({ raw: openedBy(address, envelope), size });
   }
   return out;
 }
@@ -127,7 +137,7 @@ test('the demo-mailer delivers the normal templates to a mailbox and the app dow
   const stored = server.mailboxes.list(juan.addrKey, 0, 100).messages;
   assert.equal(stored.length, 5);
   const parsed = await Promise.all(stored.map(async (m) =>
-    simpleParser(Buffer.from(openMailbox(juan.encSecretKey, server.mailboxes.get(juan.addrKey, m.id)!)))));
+    simpleParser(openedBy(juan, server.mailboxes.get(juan.addrKey, m.id)!))));
   assert.deepEqual(parsed.map((p) => p.subject), [
     '¡Bienvenido a Tienda Luna, Juan!',
     'Factura F-2026-48201 de Suministros Aurora',
@@ -158,7 +168,7 @@ test('the long template (8-bit, without BODY=8BITMIME) reaches an alias intact, 
 
   const stored = server.mailboxes.list(nube.addrKey, 0, 10).messages;
   assert.deepEqual(stored.map((m) => m.size), [524_288, 4096], 'buckets: 512 KiB for ~300 KiB and 4 KiB');
-  const long = Buffer.from(openMailbox(nube.encSecretKey, server.mailboxes.get(nube.addrKey, stored[0]!.id)!));
+  const long = openedBy(nube, server.mailboxes.get(nube.addrKey, stored[0]!.id)!);
   const parsed = await simpleParser(long);
   assert.equal(parsed.subject, 'Informe largo de prueba (300 KiB)');
   const lines = parsed.text!.trimEnd().split('\n');
@@ -172,13 +182,21 @@ test('the long template (8-bit, without BODY=8BITMIME) reaches an alias intact, 
   assert.match(long.toString('latin1'), /Content-Transfer-Encoding: 8bit/i);
 });
 
-test('an address created while the server runs starts receiving as soon as its block arrives', async () => {
+test('an address created while the server runs receives as soon as its block and its key arrive; mail that comes between the two waits at its sender', async () => {
   const nueva = mailbox('recien.llegada');
   const before = await mail('--to', `recien.llegada@${DOMAIN}`, '--template', 'welcome');
   assert.equal(before.code, 1);
   net.addBlock([nueva], 'registerMailbox');
   for (let i = 0; i < 100 && server.sync.status.addresses < 3; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  const afterwards = await mail('--to', `recien.llegada@${DOMAIN}`, '--template', 'welcome');
+  const refused = await mail('--to', `recien.llegada@${DOMAIN}`, '--template', 'welcome', '--retry-for', '0');
+  assert.equal(refused.code, 1);
+  assert.match(refused.out[0]!, /: 451 4\.3\.0 Mailbox not ready yet, try again later$/);
+  // A sender that keeps trying, as mail servers do: accepted once the app has uploaded the key.
+  const waiting = mail('--to', `recien.llegada@${DOMAIN}`, '--template', 'welcome');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(server.mailboxes.list(nueva.addrKey, 0, 10).messages.length, 0);
+  await uploadKey(server, nueva);
+  const afterwards = await waiting;
   assert.equal(afterwards.code, 0, afterwards.out.join('\n'));
   assert.equal(server.mailboxes.list(nueva.addrKey, 0, 10).messages.length, 1);
 });
@@ -322,7 +340,7 @@ test('an app delivers an envelope it sealed itself, the owner downloads and open
   shift = 61_000; // outside the nonce startup window
   const base = `http://127.0.0.1:${server.apiPort}`;
   const message = 'Subject: Cifrado en origen\r\n\r\nEste correo lo cifró la app del remitente.\r\n';
-  const envelope = new Uint8Array(sealMailbox(Buffer.from(juan.entry.encPk, 'hex'), Buffer.from(message)));
+  const envelope = new Uint8Array(sealTo(juan, message));
   const post = (addrKeyHex: string) => fetch(`${base}/v1/box/${addrKeyHex}/deliver`, {
     method: 'POST', headers: { 'content-type': 'application/octet-stream', 'user-agent': 'remitente-oculto/1.0' }, body: envelope,
   });
@@ -356,7 +374,7 @@ test('shortly after a relayed inclusion (settling), unknown recipients get tempo
   assert.match(out[1]!, /^ACCEPTED /);
   const post = () => fetch(`http://127.0.0.1:${server.apiPort}/v1/box/${'ab'.repeat(32)}/deliver`, {
     method: 'POST', headers: { 'content-type': 'application/octet-stream' },
-    body: new Uint8Array(sealMailbox(Buffer.from(juan.entry.encPk, 'hex'), Buffer.from('hola'))),
+    body: new Uint8Array(sealTo(juan, 'hola')),
   });
   const pending = await post();
   assert.equal(pending.status, 503, 'delivery: unavailable (retry), not 404');
@@ -370,12 +388,52 @@ test('shortly after a relayed inclusion (settling), unknown recipients get tempo
   server = await startMailServer(options());
 });
 
+test('a database from before the keys opens with its mail, and takes the keys from then on, also in its snapshot', async () => {
+  const file = path.join(dir, 'before-keys', `${REGISTRY}.sqlite`);
+  const start = () => startMailServer({ ...options(), databaseFile: file, drawer: true });
+  const to = (running: RunningMailServer) => {
+    const out: string[] = [];
+    return run(['--port', String(running.smtpPort), '--to', `juan.perez@${DOMAIN}`, '--template', 'welcome', '--retry-for', '0'], (line) => out.push(line))
+      .then((code) => ({ code, out: out.join('\n') }));
+  };
+  const first = await start();
+  first.mailboxes.deliver([{ addrKey: juan.addrKey, envelope: sealTo(juan, 'de antes') }], Math.floor(Date.now() / 1000));
+  const addresses = first.sync.status.addresses;
+  await first.close();
+  // `kem_key` is all that the schema gained: without it, the file is one of the previous version.
+  const old = openDatabase(file);
+  old.exec('DROP TABLE kem_key');
+  const tables = () => (old.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all() as { name: string }[]).map((t) => t.name);
+  assert.ok(!tables().includes('kem_key') && tables().includes('message') && tables().includes('registry_meta'));
+  old.close();
+
+  const second = await start();
+  try {
+    assert.equal(second.sync.status.addresses, addresses, 'the saved registry is kept');
+    const [kept] = second.mailboxes.list(juan.addrKey, 0, 10).messages;
+    assert.equal(openedBy(juan, second.mailboxes.get(juan.addrKey, kept!.id)!).toString(), 'de antes');
+    assert.match((await to(second)).out, /: 451 4\.3\.0 Mailbox not ready yet/);
+    await uploadKey(second, juan);
+    assert.equal((await to(second)).code, 0);
+    assert.equal(second.mailboxes.list(juan.addrKey, 0, 10).messages.length, 2);
+  } finally {
+    await second.close();
+  }
+  const third = await start(); // compacts and writes the snapshot
+  assert.equal((await to(third)).code, 0, 'the key is still there');
+  await third.close();
+  const snapshot = openDatabase(snapshotFile(file));
+  assert.equal((snapshot.prepare('SELECT count(*) AS n FROM kem_key WHERE addr_key = ? AND public_key = ?').get(juan.addrKey, juan.kemKey) as { n: number }).n, 1);
+  snapshot.close();
+});
+
 test('with NIGHTMAIL_DRAWER=on, mail nobody downloaded waits in the drawer after a week; off again, the log says it is there', async () => {
   const file = path.join(dir, 'drawer', `${REGISTRY}.sqlite`);
   const later = () => Date.now() + 9 * 86_400_000;
   const run = (extra: object) => startMailServer({ ...options(), databaseFile: file, ...extra });
   const first = await run({ drawer: true });
-  first.mailboxes.deliver([{ addrKey: juan.addrKey, envelope: sealMailbox(Buffer.from(juan.entry.encPk, 'hex'), Buffer.from('x')) }], Math.floor(Date.now() / 1000));
+  await uploadKey(first, juan);
+  first.mailboxes.deliver([{ addrKey: juan.addrKey, envelope: sealTo(juan, 'x') }], Math.floor(Date.now() / 1000));
   await first.close();
   const second = await run({ drawer: true, now: later });
   try {

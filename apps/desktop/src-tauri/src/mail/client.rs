@@ -22,7 +22,8 @@ use super::box_news::{self, Coverage, Tranche};
 use super::bulletin::{self, Bulletin, TagKey};
 use super::cover::{Cover, Turn};
 use super::random_between;
-use crate::crypto::{MAX_ENVELOPE_LENGTH, MailboxRequest, random_bytes, sign_request};
+use crate::crypto::{MailboxRequest, random_bytes, sign_request};
+use crate::envelope::{KEM_PUBLIC_KEY_LENGTH, MAX_ENVELOPE_LENGTH};
 use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
 use crate::stamp::Stamp;
 use crate::transport::{BaseUrl, HttpResponse, Isolation, OwnPath, Transport, TransportError};
@@ -360,6 +361,75 @@ pub enum PieceAnswer {
     Gone,
 }
 
+/// The X-Wing keys of the addresses (`super::kem`): one's own is handed in at `/v1/kem/<addrKey>`, a group is asked
+/// for at `/v1/kem?bits=<n>&prefix=<hex>`.
+const KEM_PATH: &str = "/v1/kem";
+/// One key of a group's answer: `addrKey` ‖ key.
+const KEM_ENTRY_LENGTH: usize = 32 + KEM_PUBLIC_KEY_LENGTH;
+/// What a group's answer begins with, before the count.
+const KEM_GROUP_MAGIC: &[u8; 4] = b"NMK1";
+/// Most keys read of one group's answer. The server keeps a group under 256 keys unless somebody registered many
+/// addresses side by side on purpose; past this the answer is not read at all.
+pub const MAX_KEM_GROUP: usize = 4096;
+const KEM_GROUP_BODY_LIMIT: usize = 8 + KEM_ENTRY_LENGTH * MAX_KEM_GROUP;
+
+/// What the server answered to a group of keys asked for.
+#[derive(Clone, PartialEq, Eq)]
+pub enum KemGroupAnswer {
+    /// The keys it has of the group, each with its address, as it sent them: nothing in them is checked yet.
+    Keys(Vec<([u8; 32], Vec<u8>)>),
+    /// It takes the group for too wide (`413`): the registry was read at different moments here and there.
+    TooLarge,
+    /// It knows nothing of keys (`404`): a server from before them.
+    NoService,
+}
+
+/// Leaves the addresses out of logs.
+impl fmt::Debug for KemGroupAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keys(keys) => write!(f, "Keys({})", keys.len()),
+            Self::TooLarge => f.write_str("TooLarge"),
+            Self::NoService => f.write_str("NoService"),
+        }
+    }
+}
+
+/// What the server answered to the key of one of our addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KemUpload {
+    /// It has the key, from now or from before.
+    Stored,
+    /// Its read of the registry does not have the address yet: the same goes again after this many seconds.
+    UnknownAddress { retry_after: u64 },
+    /// The key is not the one the registry names for the address. Asking again changes nothing.
+    Mismatch,
+    /// It is the registry's key, but nothing can be sealed to it. Asking again changes nothing.
+    Unusable,
+    /// It knows nothing of keys: a server from before them.
+    NoService,
+}
+
+/// `"NMK1"` ‖ count (4, big-endian) ‖ count × (`addrKey` ‖ key), and nothing else.
+fn parse_kem_group(body: &[u8]) -> Option<Vec<([u8; 32], Vec<u8>)>> {
+    let (magic, rest) = body.split_first_chunk::<4>()?;
+    let (count, entries) = rest.split_first_chunk::<4>()?;
+    let count = usize::try_from(u32::from_be_bytes(*count)).ok()?;
+    if magic != KEM_GROUP_MAGIC || count > MAX_KEM_GROUP || entries.len() != count * KEM_ENTRY_LENGTH {
+        return None;
+    }
+    let keys = entries.chunks_exact(KEM_ENTRY_LENGTH).map(|entry| {
+        let (addr_key, key) = entry.split_at(32);
+        (addr_key.try_into().expect("32 bytes"), key.to_vec())
+    });
+    Some(keys.collect())
+}
+
+/// The `error` of a short JSON answer (`{"error":"…"}`), if it is `code`.
+fn answer_says(response: &HttpResponse, code: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(|value| value["error"] == code)
+}
+
 pub(crate) fn deliver_path(addr_key: &[u8; 32]) -> String {
     format!("/v1/box/{}/deliver", hex::encode(addr_key))
 }
@@ -581,7 +651,40 @@ impl MailboxClient {
         }
     }
 
-    /// `POST /v1/box/<addrKey>/deliver`: hands an envelope already sealed to the recipient's `encPk` to its box.
+    /// `GET /v1/kem?<query>` (`KemGroup::query`), unsigned and with nothing that says who asks, on a Tor circuit of
+    /// its own: the X-Wing keys the server has of a group of addresses. A `429` or anything unexpected is an error,
+    /// to try again later.
+    pub(crate) async fn kem_group(&self, query: &str) -> Result<KemGroupAnswer, MailError> {
+        let path = format!("{KEM_PATH}?{query}");
+        let response = self.transport.get(&self.base, &path, &[], KEM_GROUP_BODY_LIMIT, Isolation::Fresh).await?;
+        match response.status {
+            200 => parse_kem_group(&response.body).map(KemGroupAnswer::Keys).ok_or(MailError::Protocol),
+            413 => Ok(KemGroupAnswer::TooLarge),
+            404 => Ok(KemGroupAnswer::NoService),
+            _ => into_body(response).and(Err(MailError::Protocol)),
+        }
+    }
+
+    /// `POST /v1/kem/<addrKey>`: hands in the X-Wing key of our address `addr_key`, unsigned (the registry already
+    /// names the key by its hash, so a signature would protect nothing), on a Tor circuit of its own: the keys of
+    /// two addresses never go on the same one.
+    pub(crate) async fn kem_upload(&self, addr_key: &[u8; 32], key: Vec<u8>) -> Result<KemUpload, MailError> {
+        let path = format!("{KEM_PATH}/{}", hex::encode(addr_key));
+        let response =
+            self.transport.post_octets(&self.base, &path, key, DELIVER_BODY_LIMIT, Isolation::Fresh).await?;
+        match response.status {
+            200 => Ok(KemUpload::Stored),
+            404 if answer_says(&response, "unknown_address") => {
+                Ok(KemUpload::UnknownAddress { retry_after: response.retry_after.unwrap_or(15) })
+            }
+            404 => Ok(KemUpload::NoService),
+            409 if answer_says(&response, "key_mismatch") => Ok(KemUpload::Mismatch),
+            400 if answer_says(&response, "key_unusable") => Ok(KemUpload::Unusable),
+            _ => into_body(response).and(Err(MailError::Protocol)),
+        }
+    }
+
+    /// `POST /v1/box/<addrKey>/deliver`: hands an envelope already sealed to the recipient's key to its box.
     /// Anonymous: no session, no signature and nothing else that says who sends ([`Transport::post_bytes`]), on a
     /// connection and a Tor circuit of its own. The answer is returned as is (`mail::send` reads it); a `429` is not
     /// waited out here.

@@ -35,7 +35,7 @@ fn usable(addr_key: [u8; 32], kind: AddressKind) -> AddressEntry {
 }
 
 /// Aliases 0xa1 (`nube.verde.k7m2q9xa4b3c`), 0xa2 and 0xa3 (both ending in `zzzzzzzzzzzz`); mailboxes 0xb1, 0xb2
-/// (unusable `encPk`) and 0xb3 (unusable `authPk`).
+/// (an `encPk` of zeros) and 0xb3 (unusable `authPk`).
 fn registry() -> Registry {
     let entries = [
         usable(key(0xa1), AddressKind::Alias),
@@ -133,7 +133,10 @@ fn a_mailbox_resolves_by_its_addr_key() {
 #[test]
 fn unusable_keys_cannot_be_written_to() {
     let r = registry();
-    assert_eq!(r.lookup(Target::Mailbox(&key(0xb2))), Err(DirectoryError::Unusable), "low-order encPk");
+    // `encPk` is the hash of the address's X-Wing key: any 32 bytes can be one, so nothing is refused for it here. The
+    // key itself is checked when the mail server hands it out (`mail::kem`).
+    let b2 = Found { addr_key: key(0xb2), enc_pk: [0; 32], auth_pk: auth_pk(0xb2) };
+    assert_eq!(r.lookup(Target::Mailbox(&key(0xb2))), Ok(b2), "encPk is only a hash");
     assert_eq!(r.lookup(Target::Mailbox(&key(0xb3))), Err(DirectoryError::Unusable), "low-order authPk");
 }
 
@@ -192,6 +195,7 @@ fn errors_and_lookups_keep_addresses_and_keys_out_of_logs() {
         addr_key: key(0xb1),
         enc_pk: enc_pk(0xb1),
         auth_pk: auth_pk(0xb1),
+        group: KemGroup::alone(key(0xb1), enc_pk(0xb1)),
     };
     let logged = format!(
         "{recipient:?} {:?} {r:?} {:?}",

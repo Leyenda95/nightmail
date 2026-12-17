@@ -1,17 +1,14 @@
-//! Sealing and opening mailbox envelopes, signing mailbox requests, and `nameCipher`.
+//! Signing mailbox requests, `nameCipher`, and what the mailbox envelope (`crate::envelope`) shares with the rest.
 //!
-//! The exact byte layout is specified in `packages/test-vectors/crypto/README.md` §1 (envelope), §2 (signature) and
-//! §3.4 (`nameCipher`); the tests replay the vectors in that directory.
+//! The exact byte layout is specified in `packages/test-vectors/crypto/README.md` §2 (signature) and §3.4
+//! (`nameCipher`); the tests replay the vectors in that directory.
 #![allow(dead_code)]
 
 use std::fmt;
 
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use hkdf::Hkdf;
-use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -44,85 +41,9 @@ macro_rules! opaque_error {
     };
 }
 
-// ---------- Mailbox envelope (README §1) ----------
+// ---------- What the mailbox envelope (`crate::envelope`) shares with the rest ----------
 
 opaque_error!(EnvelopeError, "invalid envelope");
-
-const MAILBOX_DOMAIN: &[u8] = b"nightmail:mailbox:v1";
-/// `version` ‖ `suite`; also the AAD.
-const ENVELOPE_HEADER: [u8; 2] = [0x01, 0x01];
-const ENVELOPE_PREFIX_LENGTH: usize = 62;
-const MIN_BUCKET: usize = 4096;
-const MAX_BUCKET: usize = 33_554_432;
-/// Largest message that fits in the last bucket, after its 4-byte length.
-pub const MAX_PLAINTEXT_LENGTH: usize = MAX_BUCKET - 4;
-/// Longest accepted envelope (62 bytes + 32 MiB). Checked before allocating; the transport must also check it
-/// before reading the whole body.
-pub const MAX_ENVELOPE_LENGTH: usize = ENVELOPE_PREFIX_LENGTH + MAX_BUCKET;
-
-/// `key` = HKDF-SHA256(shared, empty salt, "nightmail:mailbox:v1" ‖ ephemeral pk ‖ recipient pk, 32).
-fn mailbox_key(shared: &[u8; 32], ephemeral: &[u8; 32], recipient: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let info = [MAILBOX_DOMAIN, ephemeral, recipient].concat();
-    let mut key = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, shared).expand(&info, key.as_mut()).expect("32 bytes fit in HKDF-SHA256");
-    key
-}
-
-/// Fields of an envelope with a known header and a length within bounds.
-struct EnvelopeParts<'a> {
-    ephemeral: [u8; 32],
-    nonce: &'a [u8],
-    tag: &'a [u8],
-    ciphertext: &'a [u8],
-}
-
-impl<'a> EnvelopeParts<'a> {
-    fn parse(envelope: &'a [u8]) -> Option<Self> {
-        let length_ok = (ENVELOPE_PREFIX_LENGTH..=MAX_ENVELOPE_LENGTH).contains(&envelope.len());
-        if !length_ok || envelope[..2] != ENVELOPE_HEADER {
-            return None;
-        }
-        Some(Self {
-            ephemeral: envelope[2..34].try_into().ok()?,
-            nonce: &envelope[34..46],
-            tag: &envelope[46..62],
-            ciphertext: &envelope[ENVELOPE_PREFIX_LENGTH..],
-        })
-    }
-}
-
-/// `u32be(len) ‖ message ‖ padding`: padding is ignored and need not match a bucket size.
-fn unpad(padded: &[u8]) -> Option<&[u8]> {
-    let (prefix, rest) = padded.split_first_chunk::<4>()?;
-    let length = usize::try_from(u32::from_be_bytes(*prefix)).ok()?;
-    rest.get(..length)
-}
-
-/// Opens a mailbox envelope with the address's X25519 key (README §1.5). Every rejection is the same error. The
-/// decrypted padded buffer is wiped on return.
-pub fn open_envelope(recipient_secret: &[u8; 32], envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
-    let parts = EnvelopeParts::parse(envelope).ok_or(EnvelopeError)?;
-    let secret = StaticSecret::from(*recipient_secret);
-    let shared = secret.diffie_hellman(&PublicKey::from(parts.ephemeral));
-    if !shared.was_contributory() {
-        return Err(EnvelopeError);
-    }
-    let key = mailbox_key(shared.as_bytes(), &parts.ephemeral, PublicKey::from(&secret).as_bytes());
-    let mut padded = Zeroizing::new(parts.ciphertext.to_vec());
-    Aes256Gcm::new_from_slice(key.as_ref())
-        .expect("32-byte key")
-        .decrypt_in_place_detached(
-            Nonce::from_slice(parts.nonce),
-            &ENVELOPE_HEADER,
-            padded.as_mut_slice(),
-            Tag::from_slice(parts.tag),
-        )
-        .map_err(|_| EnvelopeError)?;
-    unpad(&padded).map(|message| Zeroizing::new(message.to_vec())).ok_or(EnvelopeError)
-}
-
-// ---------- Sealing (README §1.4) ----------
-
 opaque_error!(SealError, "cannot seal envelope");
 
 /// Do the low 255 bits encode a value below p = 2^255 − 19? Only p .. 2^255 − 1 do not: first byte ≥ 0xed, the next
@@ -131,116 +52,27 @@ fn is_canonical_field_element(bytes: &[u8; 32]) -> bool {
     !(bytes[0] >= 0xed && bytes[31] & 0x7f == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff))
 }
 
-/// Bit 255 clear and u < p (README §1.2). `info` carries the key bytes verbatim, so the key holder could not open an
-/// envelope sealed to a non-canonical encoding of their key.
+/// Bit 255 clear and u < p.
 fn is_canonical_x25519(public: &[u8; 32]) -> bool {
     public[31] & 0x80 == 0 && is_canonical_field_element(public)
 }
 
-/// Can mail be sealed to this X25519 key? Canonical and not low order: the server's `isUsableMailboxPublicKey`.
-pub fn is_usable_mailbox_public_key(public: &[u8; 32]) -> bool {
+/// Can a secret be agreed with this X25519 key? Canonical and not of low order. The X25519 half of an address's
+/// X-Wing key must pass it (`envelope::is_usable_kem_public_key`).
+pub fn is_usable_x25519_public_key(public: &[u8; 32]) -> bool {
     // Any secret detects a low-order point: with one, the shared secret is always zero.
     is_canonical_x25519(public)
         && StaticSecret::from([0x42; 32]).diffie_hellman(&PublicKey::from(*public)).was_contributory()
 }
 
-/// The smallest bucket (a power of 2 between 4 KiB and 32 MiB) holding the message and its 4-byte length.
-fn bucket_for(length: usize) -> usize {
-    (length + 4).next_power_of_two().max(MIN_BUCKET)
-}
-
-/// `u32be(len) ‖ message ‖ zeros up to the bucket` (README §1.3).
-fn pad(message: &[u8]) -> Result<Zeroizing<Vec<u8>>, SealError> {
-    if message.len() > MAX_PLAINTEXT_LENGTH {
-        return Err(SealError);
-    }
-    let length = u32::try_from(message.len()).map_err(|_| SealError)?;
-    let mut padded = Zeroizing::new(vec![0u8; bucket_for(message.len())]);
-    padded[..4].copy_from_slice(&length.to_be_bytes());
-    padded[4..4 + message.len()].copy_from_slice(message);
-    Ok(padded)
-}
-
-/// Seals an already padded buffer with the given ephemeral key and nonce, which must never repeat. Outside the vector
-/// tests, only [`seal_envelope`] and [`seal_envelope_stamped`] reach it, with fresh ones.
-fn seal_padded(
-    recipient: &[u8; 32],
-    mut padded: Zeroizing<Vec<u8>>,
-    ephemeral: &[u8; 32],
-    nonce: &[u8; 12],
-) -> Result<Vec<u8>, SealError> {
-    if !is_canonical_x25519(recipient) {
-        return Err(SealError);
-    }
-    let secret = StaticSecret::from(*ephemeral);
-    let ephemeral_public = PublicKey::from(&secret);
-    let shared = secret.diffie_hellman(&PublicKey::from(*recipient));
-    if !shared.was_contributory() {
-        return Err(SealError);
-    }
-    let key = mailbox_key(shared.as_bytes(), ephemeral_public.as_bytes(), recipient);
-    let tag = Aes256Gcm::new_from_slice(key.as_ref())
-        .map_err(|_| SealError)?
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), &ENVELOPE_HEADER, padded.as_mut_slice())
-        .map_err(|_| SealError)?;
-    let mut envelope = Vec::with_capacity(ENVELOPE_PREFIX_LENGTH + padded.len());
-    envelope.extend_from_slice(&ENVELOPE_HEADER);
-    envelope.extend_from_slice(ephemeral_public.as_bytes());
-    envelope.extend_from_slice(nonce);
-    envelope.extend_from_slice(&tag);
-    envelope.extend_from_slice(&padded);
-    Ok(envelope)
-}
-
-/// [`seal_envelope`] with a given ephemeral key and nonce, which must never repeat. Private: outside the tests only
-/// [`seal_envelope`] and [`seal_envelope_stamped`] call it, with fresh ones.
-fn seal_envelope_with(
-    recipient: &[u8; 32],
-    message: &[u8],
-    ephemeral: &[u8; 32],
-    nonce: &[u8; 12],
-) -> Result<Vec<u8>, SealError> {
-    seal_padded(recipient, pad(message)?, ephemeral, nonce)
-}
-
-/// [`seal_envelope_with`] for the tests that reproduce the vectors (`mail::e2e`); not built into the app.
-#[cfg(test)]
-pub(crate) fn seal_envelope_for_vectors(
-    recipient: &[u8; 32],
-    message: &[u8],
-    ephemeral: &[u8; 32],
-    nonce: &[u8; 12],
-) -> Result<Vec<u8>, SealError> {
-    seal_envelope_with(recipient, message, ephemeral, nonce)
-}
-
-/// Encrypts `message` to an address's X25519 public key with a fresh ephemeral key and nonce (README §1.4). Fails for a
-/// key [`is_usable_mailbox_public_key`] rejects and for a message over [`MAX_PLAINTEXT_LENGTH`] bytes.
-pub fn seal_envelope(recipient: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, SealError> {
-    let mut ephemeral = Zeroizing::new([0u8; 32]);
-    fill_random(ephemeral.as_mut());
-    seal_envelope_with(recipient, message, &ephemeral, &random_bytes())
-}
-
 /// A new ephemeral X25519 key for the envelope a send stamp goes with (`crate::stamp`): its secret and its public
 /// key. The stamp is proved for the public key before the envelope exists; the envelope is then sealed with the
-/// secret ([`seal_envelope_stamped`]).
+/// secret (`envelope::seal_envelope_stamped`).
 pub(crate) fn stamp_ephemeral() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
     let mut secret = Zeroizing::new([0u8; 32]);
     fill_random(secret.as_mut());
     let public = PublicKey::from(&StaticSecret::from(*secret)).to_bytes();
     (secret, public)
-}
-
-/// [`seal_envelope`] with the ephemeral key of a send stamp ([`stamp_ephemeral`]) and a fresh nonce: the envelope
-/// carries the public key the stamp was proved for. Only for that: a stamp goes with one envelope, so its key seals
-/// one message, once (the very same envelope may be handed to the server again; it is never sealed twice).
-pub(crate) fn seal_envelope_stamped(
-    recipient: &[u8; 32],
-    message: &[u8],
-    ephemeral: &[u8; 32],
-) -> Result<Vec<u8>, SealError> {
-    seal_envelope_with(recipient, message, ephemeral, &random_bytes())
 }
 
 // ---------- Mailbox request signing (README §2) ----------
@@ -482,219 +314,22 @@ pub(crate) mod test_vectors {
     }
 }
 
-// `pub(crate)` so the `mail` tests can seal real envelopes with `seal`.
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::test_vectors::{array, bytes, items, load, number, text};
     use super::*;
     use serde_json::Value;
-    use sha2::{Digest, Sha256};
 
-    // --- Sealing with a given ephemeral key and nonce, to reproduce `seal` (README §1.4) ---
-
-    pub(crate) struct Sealed {
-        pub(crate) envelope: Vec<u8>,
-        shared: [u8; 32],
-        key: [u8; 32],
-    }
-
-    /// The production sealing plus its intermediate values, which the vectors also carry.
-    fn seal_padded_with_secrets(
-        recipient: [u8; 32],
-        padded: Vec<u8>,
-        ephemeral: [u8; 32],
-        nonce: &[u8],
-    ) -> Option<Sealed> {
-        let envelope = seal_padded(&recipient, Zeroizing::new(padded), &ephemeral, nonce.try_into().ok()?).ok()?;
-        let secret = StaticSecret::from(ephemeral);
-        let shared = secret.diffie_hellman(&PublicKey::from(recipient));
-        let key = mailbox_key(shared.as_bytes(), PublicKey::from(&secret).as_bytes(), &recipient);
-        Some(Sealed { envelope, shared: *shared.as_bytes(), key: *key })
-    }
-
-    pub(crate) fn seal(recipient: [u8; 32], message: &[u8], ephemeral: [u8; 32], nonce: &[u8]) -> Option<Sealed> {
-        seal_padded_with_secrets(recipient, pad(message).ok()?.to_vec(), ephemeral, nonce)
-    }
-
-    fn open(secret: &Value, envelope: &[u8]) -> Option<Vec<u8>> {
-        open_envelope(&array(secret), envelope).ok().map(|m| m.to_vec())
-    }
-
-    /// `plaintext` in hex, or `plaintextLength` bytes where byte `i` is `i mod 251`.
-    fn seal_message(v: &Value) -> Vec<u8> {
-        match v.get("plaintext") {
-            Some(p) => bytes(p),
-            None => (0..number(&v["plaintextLength"])).map(|i| u8::try_from(i % 251).unwrap()).collect(),
+    #[test]
+    fn x25519_keys_nothing_can_be_agreed_with_are_refused() {
+        let vectors = load("x25519-keys.json");
+        for k in items(&vectors["lowOrder"]).iter().chain(items(&vectors["nonCanonical"])) {
+            assert!(!is_usable_x25519_public_key(&array(k)), "{k}");
         }
-    }
-
-    // --- mailbox.json ---
-
-    #[test]
-    fn mailbox_constants_match() {
-        let c = &load("mailbox.json")["constants"];
-        assert_eq!(number(&c["maxEnvelopeLength"]), MAX_ENVELOPE_LENGTH);
-        assert_eq!(number(&c["maxPlaintextLength"]), MAX_BUCKET - 4);
-        assert_eq!(number(&c["headerLength"]), ENVELOPE_PREFIX_LENGTH);
-        assert_eq!(text(&c["domain"]).as_bytes(), MAILBOX_DOMAIN);
-    }
-
-    #[test]
-    fn mailbox_kdf_vectors() {
-        for v in items(&load("mailbox.json")["kdf"]) {
-            let (eph, rcpt) = (array(&v["ephemeralPublicKey"]), array(&v["recipientPublicKey"]));
-            assert_eq!([MAILBOX_DOMAIN, &eph, &rcpt].concat(), bytes(&v["info"]));
-            assert_eq!(mailbox_key(&array(&v["sharedSecret"]), &eph, &rcpt).to_vec(), bytes(&v["key"]));
-        }
-    }
-
-    #[test]
-    fn mailbox_padding_vectors() {
-        for v in items(&load("mailbox.json")["padding"]) {
-            let bucket = bucket_for(number(&v["plaintextLength"]));
-            assert_eq!(bucket, number(&v["bucket"]));
-            assert_eq!(bucket + ENVELOPE_PREFIX_LENGTH, number(&v["envelopeLength"]));
-        }
-    }
-
-    fn check_seal_vector(v: &Value, recipient: &Value) {
-        let name = text(&v["name"]);
-        let message = seal_message(v);
-        let sealed =
-            seal(array(&recipient["publicKey"]), &message, array(&v["ephemeralSecretKey"]), &bytes(&v["nonce"]))
-                .unwrap_or_else(|| panic!("{name}: does not seal"));
-        let envelope = &sealed.envelope;
-        assert_eq!(sealed.shared.to_vec(), bytes(&v["sharedSecret"]), "{name}");
-        assert_eq!(sealed.key.to_vec(), bytes(&v["key"]), "{name}");
-        assert_eq!(envelope[2..34].to_vec(), bytes(&v["ephemeralPublicKey"]), "{name}");
-        assert_eq!(envelope.len(), number(&v["envelopeLength"]), "{name}");
-        assert_eq!(Sha256::digest(envelope).to_vec(), bytes(&v["envelopeSha256"]), "{name}");
-        if let Some(expected) = v.get("envelope") {
-            assert_eq!(*envelope, bytes(expected), "{name}");
-        }
-        assert_eq!(open(&recipient["secretKey"], envelope), Some(message), "{name}: open");
-    }
-
-    #[test]
-    fn mailbox_seal_vectors_and_open_them() {
-        let vectors = load("mailbox.json");
-        let recipient = &vectors["recipient"];
-        let secret = StaticSecret::from(array::<32>(&recipient["secretKey"]));
-        assert_eq!(PublicKey::from(&secret).as_bytes(), &array::<32>(&recipient["publicKey"]));
-        for v in items(&vectors["seal"]) {
-            check_seal_vector(v, recipient);
-        }
-    }
-
-    #[test]
-    fn mailbox_open_vectors() {
-        for v in items(&load("mailbox.json")["open"]) {
-            assert_eq!(
-                open(&v["recipientSecretKey"], &bytes(&v["envelope"])),
-                Some(bytes(&v["plaintext"])),
-                "{}",
-                v["name"]
-            );
-        }
-    }
-
-    #[test]
-    fn mailbox_open_failures_are_one_error() {
-        for v in items(&load("mailbox.json")["openFailures"]) {
-            let result = open_envelope(&array(&v["recipientSecretKey"]), &bytes(&v["envelope"]));
-            assert_eq!(result.err(), Some(EnvelopeError), "{}", v["name"]);
-        }
-    }
-
-    /// Low-order envelopes with a valid tag are only stopped by the shared-secret check: with the key derived from
-    /// an all-zero secret, the tag verifies.
-    #[test]
-    fn mailbox_low_order_with_valid_tag_is_rejected_by_the_zero_check() {
-        let vectors = load("mailbox.json");
-        let recipient = array(&vectors["recipient"]["publicKey"]);
-        let low_order: Vec<[u8; 32]> =
-            items(&vectors["sealFailures"]["lowOrderRecipientPublicKeys"]).iter().map(array).collect();
-        // Selected by content, not by name: low-order ephemeral key and a tag valid under the all-zero secret.
-        let tag_valid_with_zero_secret = |envelope: &[u8]| {
-            let Some(parts) = EnvelopeParts::parse(envelope) else { return false };
-            let key = mailbox_key(&[0; 32], &parts.ephemeral, &recipient);
-            let mut padded = parts.ciphertext.to_vec();
-            let cipher = Aes256Gcm::new_from_slice(key.as_ref()).unwrap();
-            let (nonce, tag) = (Nonce::from_slice(parts.nonce), Tag::from_slice(parts.tag));
-            low_order.contains(&parts.ephemeral)
-                && cipher.decrypt_in_place_detached(nonce, &ENVELOPE_HEADER, &mut padded, tag).is_ok()
-        };
-        let forged: Vec<_> = items(&vectors["openFailures"])
-            .iter()
-            .filter(|v| tag_valid_with_zero_secret(&bytes(&v["envelope"])))
-            .collect();
-        assert_eq!(forged.len(), low_order.len());
-        for v in forged {
-            assert_eq!(
-                open_envelope(&array(&v["recipientSecretKey"]), &bytes(&v["envelope"])).err(),
-                Some(EnvelopeError)
-            );
-        }
-    }
-
-    #[test]
-    fn mailbox_oversized_envelope_is_rejected_by_length() {
-        let vectors = load("mailbox.json");
-        let v = &vectors["openFailureOversized"];
-        let padded = vec![0u8; number(&v["paddedLength"])];
-        let recipient = array(&vectors["recipient"]["publicKey"]);
-        let sealed =
-            seal_padded_with_secrets(recipient, padded, array(&v["ephemeralSecretKey"]), &bytes(&v["nonce"])).unwrap();
-        assert_eq!(sealed.envelope.len(), MAX_ENVELOPE_LENGTH + 1);
-        assert_eq!(Sha256::digest(&sealed.envelope).to_vec(), bytes(&v["envelopeSha256"]));
-        assert_eq!(open(&v["recipientSecretKey"], &sealed.envelope), None);
-    }
-
-    #[test]
-    fn mailbox_seal_failures() {
-        let vectors = load("mailbox.json");
-        let failures = &vectors["sealFailures"];
-        let recipient = array(&vectors["recipient"]["publicKey"]);
-        let too_large = vec![0u8; number(&failures["plaintextLengthTooLarge"])];
-        assert!(seal(recipient, &too_large, [7; 32], &[0; 12]).is_none());
-        let keys = items(&failures["lowOrderRecipientPublicKeys"])
-            .iter()
-            .chain(items(&failures["nonCanonicalRecipientPublicKeys"]));
-        for k in keys {
-            assert!(seal(array(k), b"x", [7; 32], &[0; 12]).is_none(), "{k}");
-            assert_eq!(seal_envelope(&array(k), b"x"), Err(SealError), "{k}");
-            assert!(!is_usable_mailbox_public_key(&array(k)), "{k}");
-        }
-        assert!(is_usable_mailbox_public_key(&recipient));
-        assert_eq!(seal_envelope(&recipient, &too_large), Err(SealError));
-    }
-
-    #[test]
-    fn an_envelope_sealed_for_a_stamp_carries_the_stamps_key_and_opens() {
-        let recipient_secret = [7u8; 32];
-        let recipient = PublicKey::from(&StaticSecret::from(recipient_secret)).to_bytes();
-        let (secret, public) = stamp_ephemeral();
-        let (other, other_public) = stamp_ephemeral();
-        assert_ne!(*secret, *other);
-        assert_ne!(public, other_public);
-        let envelope = seal_envelope_stamped(&recipient, b"hello", &secret).unwrap();
-        assert_eq!(envelope[2..34], public, "the ephemeral public key the stamp was proved for");
-        assert_eq!(open_envelope(&recipient_secret, &envelope).unwrap().as_slice(), b"hello");
-        let again = seal_envelope_stamped(&recipient, b"hello", &secret).unwrap();
-        assert_ne!(envelope[34..46], again[34..46], "a nonce of its own each time");
-        assert!(seal_envelope_stamped(&[0xff; 32], b"hello", &secret).is_err());
-    }
-
-    #[test]
-    fn seal_envelope_uses_fresh_randomness_and_opens() {
-        let vectors = load("mailbox.json");
-        let recipient = &vectors["recipient"];
-        let public = array(&recipient["publicKey"]);
-        let (a, b) = (seal_envelope(&public, b"hola").unwrap(), seal_envelope(&public, b"hola").unwrap());
-        assert_ne!(a[2..46], b[2..46], "ephemeral key and nonce");
-        assert_eq!(a.len(), ENVELOPE_PREFIX_LENGTH + MIN_BUCKET);
-        assert_eq!(open(&recipient["secretKey"], &a), Some(b"hola".to_vec()));
-        assert_eq!(open(&recipient["secretKey"], &b), Some(b"hola".to_vec()));
+        let (_, public) = stamp_ephemeral();
+        assert!(is_usable_x25519_public_key(&public));
+        let (_, other) = stamp_ephemeral();
+        assert_ne!(public, other);
     }
 
     #[test]
@@ -713,22 +348,6 @@ pub(crate) mod tests {
             negative[31] |= 0x80;
             assert!(!is_usable_auth_public_key(&key) && !is_usable_auth_public_key(&negative));
         }
-    }
-
-    #[test]
-    fn mailbox_short_envelopes_are_rejected() {
-        let secret = [1u8; 32];
-        for length in [0, 1, 2, 61] {
-            assert_eq!(open_envelope(&secret, &vec![1u8; length]).err(), Some(EnvelopeError), "{length}");
-        }
-    }
-
-    #[test]
-    fn unpad_rejects_short_or_inconsistent_padding() {
-        assert_eq!(unpad(&[0, 0, 0]), None);
-        assert_eq!(unpad(&[0, 0, 0, 2, 9]), None);
-        assert_eq!(unpad(&[0, 0, 0, 1, 9, 0]), Some(&[9u8][..]));
-        assert_eq!(unpad(&[0, 0, 0, 0]), Some(&[][..]));
     }
 
     // --- request-auth.json ---

@@ -8,7 +8,9 @@
 //   record (BOX_RECORD_BYTES, always): bind (32) ‖ collect tag (32) ‖ signature (64) ‖ nonce (12) ‖ ciphertext ‖ tag (16)
 //     bind          the key of the send stamp the write was admitted with; random without a stamp.
 //     collect tag   SHA-256("nightmail/box-collect/v1" ‖ id ‖ secret): whoever shows `secret` (a reader of the
-//                   channel) has the box deleted once it has it ("collected").
+//                   channel) has the box deleted once it has it ("collected"). To the reader it is also the box's
+//                   key commitment: it opens a record only if this is the tag it works out itself. The server cannot
+//                   check that (it has no secret until one is shown), so a writer can store a box no reader opens.
 //     signature     Ed25519, by the blinded key (the id), over "nightmail/box/v1" ‖ id ‖ record without the signature.
 //                   Only the channel's writer can make it; the server checks it and learns nothing else.
 //   tombstone       Ed25519 by the same key over "nightmail/box-tombstone/v1" ‖ id: the writer deletes its box early.
@@ -18,8 +20,10 @@
 // any use. A box is not, so its write also brings `NightMail-Stamp-For`: a signature by that same key over
 // "nightmail/box-stamp/v1" ‖ id (`isStampFor`). Only whoever made the stamp can sign it, and only for this box.
 //
-// One size for every box: the smallest mailbox envelope (62-byte header + the 4 KiB padding bucket = 4158 bytes), so
-// a box write is as long as the commonest delivery, and what fits in it (4000 bytes of mail) is what that bucket holds.
+// One size for every box: the smallest mailbox envelope (4158 bytes: the 4 KiB padding bucket + 62), so a box write
+// is as long as the commonest delivery. They do not hold the same: a box carries 4002 bytes of its writer's (3997 of
+// mail and its wrapper in the first box of a message), that envelope 2984, because 1108 of its bytes are its
+// post-quantum key exchange and its commitment (packages/core-ts/src/mailbox-v2.ts).
 import { createHash, createPublicKey, verify } from 'node:crypto';
 
 export const BOX_ID_BYTES = 32;

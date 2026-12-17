@@ -1661,7 +1661,7 @@ async fn alias_suffix_taken() {
     let k = key(SlotKind::Alias, 0);
     let keys = h.orch.address_keys(k).unwrap();
     let nul = h.orch.slot_nul(k).await.unwrap();
-    let mine = alias_key(&hex::encode(keys.enc_public), &hex::encode(keys.auth_public), &nul);
+    let mine = alias_key(&hex::encode(keys.enc_pk), &hex::encode(keys.auth_public), &nul);
     let theirs = format!("{}{}", &mine[..12], "f".repeat(52));
     set(&h, |w| w.addresses.push(foreign(theirs, AddressKind::Alias, "55".repeat(32))));
     assert_eq!(h.orch.create_alias().await, Err(OrchError::AliasSuffixTaken));

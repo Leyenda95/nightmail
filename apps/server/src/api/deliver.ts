@@ -1,12 +1,12 @@
 // Anonymous delivery: `POST /v1/box/<addrKey>/deliver` stores an envelope already sealed by the sender's app
-// to the box's public encryption key.
+// to the box's X-Wing public key (version 2, core-ts mailbox-v2.ts; no other version is taken).
 //
 // The sender is neither authenticated nor recorded. Its IP is not read at all (through the onion service every
 // sender is tor itself), and no request header other than Content-Type, Content-Length, Transfer-Encoding,
 // NightMail-PoW (a proof of work, only asked under heavy use: pow.ts) and NightMail-Stamp (an anonymous send stamp:
 // stamp/stamps.ts) is read. The server cannot open the envelope and does not try: it only checks what is public, that its length is a bucket of
-// the table (62-byte header + 4 KiB..32 MiB, so the padding is already in it) and that it
-// starts with version and suite 0x01 0x01 (checked as soon as those two bytes arrive: a wrong one gets its 400
+// the table (62 bytes + 4 KiB..32 MiB, so the padding is already in it) and that it
+// starts with version and suite 0x02 0x01 (checked as soon as those two bytes arrive: a wrong one gets its 400
 // without waiting for the rest). It is then stored exactly like mail received by SMTP
 // (`MailboxStore.deliver`: own row, random id, date rounded to the minute, size), so the two cannot be told
 // apart afterwards.
@@ -49,7 +49,8 @@
 // hold connections longer. The API server also caps its open connections (`maxConnections`).
 import type { IncomingMessage } from 'node:http';
 import {
-  bucketOfEnvelope, ENVELOPE_HEADER_LENGTH, ENVELOPE_SUITE, ENVELOPE_VERSION, envelopeLengthFor, MAX_ENVELOPE_LENGTH,
+  bucketOfEnvelope, ENVELOPE_LENGTH_OVER_BUCKET, ENVELOPE_V2_STAMP_KEY_OFFSET, ENVELOPE_V2_SUITE, ENVELOPE_V2_VERSION,
+  envelopeLengthForV2, KEY_LENGTH, MAX_ENVELOPE_LENGTH,
 } from '@nightmail/core-ts';
 import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import type { Logger } from '../log.ts';
@@ -134,7 +135,7 @@ export const DEFAULT_DELIVER_LIMITS: DeliverLimits = {
   maxEnvelopeBytes: MAX_ENVELOPE_LENGTH,
   // Most mail is text: up to the 64 KiB bucket, many short uploads at once, so a few clients holding the
   // general slots do not stop ordinary mail.
-  smallEnvelopeBytes: ENVELOPE_HEADER_LENGTH + 64 * KIB,
+  smallEnvelopeBytes: ENVELOPE_LENGTH_OVER_BUCKET + 64 * KIB,
   smallSlots: 64,
   largeEnvelopeBytes: MIB,
   slots: 8,
@@ -154,7 +155,7 @@ const isPositiveInteger = (n: number) => Number.isSafeInteger(n) && n > 0;
 export function deliverLimitsOf(overrides: Partial<DeliverLimits> = {}): DeliverLimits {
   const limits = { ...DEFAULT_DELIVER_LIMITS, ...overrides };
   const { maxEnvelopeBytes, bytesGlobal, bytesPerBox, bytesPerBoxDay, smallEnvelopeBytes, largeEnvelopeBytes, slots, largeSlots } = limits;
-  if (!Number.isSafeInteger(maxEnvelopeBytes) || maxEnvelopeBytes < envelopeLengthFor(0) || maxEnvelopeBytes > MAX_ENVELOPE_LENGTH) {
+  if (!Number.isSafeInteger(maxEnvelopeBytes) || maxEnvelopeBytes < envelopeLengthForV2(0) || maxEnvelopeBytes > MAX_ENVELOPE_LENGTH) {
     throw new RangeError('maxEnvelopeBytes: outside the envelope sizes');
   }
   if (bytesGlobal.limit < maxEnvelopeBytes || bytesPerBox.limit < maxEnvelopeBytes || bytesPerBoxDay.limit < maxEnvelopeBytes) {
@@ -206,9 +207,9 @@ const stampRequired = (now: number) => json(429, { error: 'stamp_required' }, { 
 
 /** A valid stamp's nullifier, recorded with the envelope, and the ephemeral key of the one envelope it is for. */
 type StampClaim = { day: number; nul: string; eph: string };
-/** Where an envelope carries its ephemeral public key: after the version and the suite (core-ts mailbox.ts). */
-const ENVELOPE_EPH_START = 2;
-const ENVELOPE_EPH_END = ENVELOPE_EPH_START + 32;
+/** Where an envelope carries its ephemeral X25519 public key: after the ML-KEM ciphertext (core-ts mailbox-v2.ts). */
+const ENVELOPE_EPH_START = ENVELOPE_V2_STAMP_KEY_OFFSET;
+const ENVELOPE_EPH_END = ENVELOPE_EPH_START + KEY_LENGTH;
 /** Thrown inside the storing transaction when the stamp was used meanwhile: rolls the envelope back. */
 class StampUsed extends Error {}
 
@@ -263,7 +264,7 @@ export function untilDone(req: IncomingMessage, timeoutMs: number, onData: (chun
 
 /**
  * The whole body (exactly `length` bytes); `bad-header` as soon as its first two bytes are not version and suite
- * 0x01 0x01 (the rest is not waited for); null if it did not arrive in time or whole.
+ * 0x02 0x01 (the rest is not waited for); null if it did not arrive in time or whole.
  */
 async function readBody(req: IncomingMessage, length: number, timeoutMs: number): Promise<Buffer | 'bad-header' | null> {
   const body = Buffer.alloc(length);
@@ -273,7 +274,7 @@ async function readBody(req: IncomingMessage, length: number, timeoutMs: number)
     chunk.copy(body, received);
     const headerSeen = received >= 2;
     received += chunk.length;
-    if (!headerSeen && received >= 2 && (body[0] !== ENVELOPE_VERSION || body[1] !== ENVELOPE_SUITE)) return 'answer';
+    if (!headerSeen && received >= 2 && (body[0] !== ENVELOPE_V2_VERSION || body[1] !== ENVELOPE_V2_SUITE)) return 'answer';
     return 'more';
   });
   if (how === 'answer') return 'bad-header';

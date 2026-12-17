@@ -8,29 +8,35 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde_json::json;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use super::client::local_now;
 use super::test_server::{Reply, Request, TestServer};
-use crate::crypto::tests::seal;
 use crate::crypto::{MailboxRequest, encode_request, random_bytes};
+use crate::envelope::{KEM_PUBLIC_KEY_LENGTH, kem_key_hash, kem_public_key, seal_envelope};
 use crate::keys::AddressKeys;
 
 /// Keys of a test address; `addr_key` is `tag` repeated 32 times.
 pub struct TestBox {
     pub addr_key: [u8; 32],
-    pub enc_secret: [u8; 32],
+    /// The X-Wing seed.
+    pub kem_seed: [u8; 32],
     pub auth_seed: [u8; 32],
 }
 
 impl TestBox {
     pub fn new(tag: u8) -> Self {
-        Self { addr_key: [tag; 32], enc_secret: random_bytes(), auth_seed: random_bytes() }
+        Self { addr_key: [tag; 32], kem_seed: random_bytes(), auth_seed: random_bytes() }
     }
 
-    pub fn enc_public(&self) -> [u8; 32] {
-        PublicKey::from(&StaticSecret::from(self.enc_secret)).to_bytes()
+    /// The X-Wing public key mail is sealed to.
+    pub fn kem_public(&self) -> Vec<u8> {
+        kem_public_key(&self.kem_seed).to_vec()
+    }
+
+    /// What the registry holds as `encPk`: the hash of the X-Wing key.
+    pub fn enc_pk(&self) -> [u8; 32] {
+        kem_key_hash(&self.kem_public()).unwrap()
     }
 
     pub fn auth_public(&self) -> [u8; 32] {
@@ -38,13 +44,67 @@ impl TestBox {
     }
 
     pub fn keys(&self) -> AddressKeys {
-        AddressKeys {
-            enc_secret: Zeroizing::new(self.enc_secret),
-            enc_public: self.enc_public(),
-            auth_seed: Zeroizing::new(self.auth_seed),
-            auth_public: self.auth_public(),
+        AddressKeys::from_seeds(Zeroizing::new(self.kem_seed), Zeroizing::new(self.auth_seed))
+    }
+
+    /// `message` in an envelope sealed to this address.
+    pub fn seal(&self, message: &[u8]) -> Vec<u8> {
+        seal_envelope(&self.addr_key, &self.kem_public(), message).unwrap()
+    }
+
+    /// This address as a recipient found in the registry, in a group of its own.
+    pub fn recipient(&self, address: &str) -> crate::mail::directory::Recipient {
+        crate::mail::directory::Recipient {
+            address: address.into(),
+            addr_key: self.addr_key,
+            enc_pk: self.enc_pk(),
+            auth_pk: self.auth_public(),
+            group: crate::mail::directory::KemGroup::alone(self.addr_key, self.enc_pk()),
         }
     }
+}
+
+/// Hands in the X-Wing keys of `boxes` to the real server at `base`, as their owners' apps do after creating them
+/// (the tests against `apps/server/test/serve-mailbox-api.ts`): without them nobody can write to those addresses.
+pub async fn hand_in_keys(base: &crate::transport::BaseUrl, boxes: &[&TestBox]) {
+    use super::client::{ClientConfig, KemUpload, MailboxClient};
+    let transport = crate::transport::Transport::direct(&crate::transport::TransportConfig::default()).unwrap();
+    let client = MailboxClient::new(std::sync::Arc::new(transport), base.clone(), ClientConfig::default());
+    for tb in boxes {
+        assert_eq!(client.kem_upload(&tb.addr_key, tb.kem_public()).await.unwrap(), KemUpload::Stored);
+    }
+}
+
+/// The X-Wing keys a fake server holds, and its two routes for them (`apps/server/src/api/kem.ts`): `POST
+/// /v1/kem/<addrKey>` keeps a key of the right length, `GET /v1/kem?bits=<n>&prefix=<hex>` gives the keys of the
+/// addresses that begin with those bits, in order. `None`: the request is for something else.
+pub fn kem_reply(keys: &mut HashMap<[u8; 32], Vec<u8>>, request: &Request) -> Option<Reply> {
+    let rest = request.target.strip_prefix("/v1/kem")?;
+    if let Some(addr) = rest.strip_prefix('/') {
+        let addr_key: [u8; 32] = hex::decode(addr).ok()?.try_into().ok()?;
+        if request.method != "POST" || request.body.len() != KEM_PUBLIC_KEY_LENGTH {
+            return Some(Reply::new(400).body(r#"{"error":"bad_request"}"#));
+        }
+        keys.insert(addr_key, request.body.clone());
+        return Some(json_reply(json!({ "status": "stored" })));
+    }
+    let (bits, prefix) = rest.strip_prefix("?bits=")?.split_once("&prefix=")?;
+    let (bits, prefix): (usize, Vec<u8>) = (bits.parse().ok()?, hex::decode(prefix).ok()?);
+    if request.method != "GET" || bits > 256 || prefix.len() != bits.div_ceil(8) {
+        return Some(Reply::new(400).body(r#"{"error":"bad_request"}"#));
+    }
+    let within = |addr_key: &[u8; 32]| {
+        (0..bits).all(|bit| (addr_key[bit / 8] ^ prefix[bit / 8]) & (0x80 >> (bit % 8)) == 0)
+    };
+    let mut found: Vec<_> = keys.iter().filter(|(addr_key, _)| within(addr_key)).collect();
+    found.sort();
+    let mut body = b"NMK1".to_vec();
+    body.extend(u32::try_from(found.len()).unwrap().to_be_bytes());
+    for (addr_key, key) in found {
+        body.extend(addr_key);
+        body.extend(key);
+    }
+    Some(Reply::new(200).header("Content-Type", "application/octet-stream").body(body))
 }
 
 /// A tranche of a drawer: its id and its sealed bytes.
@@ -94,6 +154,11 @@ pub struct State {
     pub fail_taken: u32,
     /// Put at the end of the drawer right after its next tranches are read.
     pub drawer_arrival: Option<(String, Vec<u8>)>,
+    /// The X-Wing keys handed in ([`kem_reply`]); a box added with [`FakeMailbox::add_box`] has its own from the
+    /// start.
+    pub kem: HashMap<[u8; 32], Vec<u8>>,
+    /// `/v1/kem` answers 404, like a server from before the keys.
+    pub no_kem: bool,
     boxes: HashMap<String, (VerifyingKey, Vec<(String, i64)>)>,
     envelopes: HashMap<String, Vec<u8>>,
     nonces: HashSet<String>,
@@ -212,6 +277,8 @@ impl FakeMailbox {
             drawer_read: 15,
             fail_taken: 0,
             drawer_arrival: None,
+            kem: HashMap::new(),
+            no_kem: false,
             boxes: HashMap::new(),
             envelopes: HashMap::new(),
             nonces: HashSet::new(),
@@ -238,13 +305,15 @@ impl FakeMailbox {
 
     pub fn add_box(&self, tb: &TestBox) {
         let key = VerifyingKey::from_bytes(&tb.auth_public()).unwrap();
-        self.set(|s| drop(s.boxes.insert(hex::encode(tb.addr_key), (key, Vec::new()))));
+        self.set(|s| {
+            s.boxes.insert(hex::encode(tb.addr_key), (key, Vec::new()));
+            s.kem.insert(tb.addr_key, tb.kem_public());
+        });
     }
 
     /// Seals `message` for the address and delivers it; returns the id.
     pub fn deliver(&self, tb: &TestBox, message: &[u8]) -> String {
-        let sealed = seal(tb.enc_public(), message, random_bytes(), &random_bytes::<12>()).unwrap();
-        self.deliver_envelope(tb, sealed.envelope)
+        self.deliver_envelope(tb, tb.seal(message))
     }
 
     /// Moves these messages from the list to the drawer, in tranches of their own, as the server's daily sweep does.
@@ -267,8 +336,7 @@ impl FakeMailbox {
             state.deleted.insert(id.clone());
         }
         let sealed = super::drawer::tests::pack(&frames).into_iter().map(|plain| {
-            let sealed = seal(tb.enc_public(), &plain, random_bytes(), &random_bytes::<12>()).unwrap();
-            (hex::encode(random_bytes::<16>()), sealed.envelope)
+            (hex::encode(random_bytes::<16>()), tb.seal(&plain))
         });
         let sealed: Vec<_> = sealed.collect();
         let names = sealed.iter().map(|(id, _)| id.clone()).collect();
@@ -362,6 +430,11 @@ impl FakeMailbox {
                 return Reply::new(500);
             }
             return json_reply(json!({ "time": now + state.time_lie }));
+        }
+        if request.target.starts_with("/v1/kem") {
+            let state = &mut *state;
+            let reply = if state.no_kem { None } else { kem_reply(&mut state.kem, request) };
+            return reply.unwrap_or_else(|| Reply::new(404).body(r#"{"error":"not_found"}"#));
         }
         let Some((addr, rest)) = split_box(&request.target) else { return Reply::new(404) };
         if !self.authentic(&mut state, request, addr, now) || take(&mut state.reject_next) {

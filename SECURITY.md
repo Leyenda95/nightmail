@@ -42,6 +42,7 @@ NightMail is built so that the operator cannot join your addresses and cannot re
 
 - **Between NightMail addresses:** per mailbox, how many messages it holds, their size band, the minute each arrived, whether it was read, and when the mailbox is checked and when mail is deleted. It does not see the content (encrypted on your device) nor who wrote it.
 - **Which mailboxes are checked in the same sessions.** Each mailbox is checked on its own Tor circuit, but the app starts and stops checking all of them together. Over days, the server could notice that several mailboxes are always active at the same hours and infer that they belong to one person. This is a known limit and it is not fixed yet.
+- **That someone is about to write to one address of a group.** The first time the app writes to an address it asks the server for the encryption keys of at least 50 addresses at once, on a Tor circuit of its own and without a signature. While fewer than 50 addresses are registered, the group is all of them. The server can refuse to hand a key out, and then the message is not sent, but it cannot put another key in its place: the app checks it against the fingerprint on the chain.
 - **Sent copies.** The delivery to the recipient and, some minutes or hours later, your own copy of the sent mail arrive at the server. A server that looks at times could tie sender and recipient. The copy goes to your own address and is encrypted.
 - **Mail from outside NightMail** (SMTP) reaches the server in plain text before it is encrypted for you. We see and could copy it at that moment. Only end-to-end mail between NightMail addresses is protected from us.
 - **Your IP address**, only if you connect without Tor. With the built-in Tor, the server sees Tor, not you. The app has a "no Tor this time" button, and a free plan requested without Tor is rate limited by IP.
@@ -79,7 +80,8 @@ When each Tor circuit reads the chain, the indexer sees that something connects 
 ### Other limits
 
 - Chosen mailbox names can be tested against the chain with a dictionary, and the chain cannot be erased. Random aliases do not have this problem.
-- There is no forward secrecy and no post-quantum cryptography yet: someone who stored encrypted mail today and later breaks X25519 or gets your 24 words could read it.
+- There is no forward secrecy: someone who stored encrypted mail and later gets your 24 words could read it.
+- The encryption of mail between NightMail addresses is hybrid post-quantum (ML-KEM-768 and X25519). The signatures are not post-quantum (Ed25519), so a future quantum computer could forge them, though not read past mail with that. The libraries used for ML-KEM and X-Wing have not been independently audited, and neither has our own code around them.
 - The signature of a mail proves who wrote it to the recipient, who can show it to others.
 - The zk prover must run on your computer. A remote prover would see the secret of your plan and so could list your addresses.
 - No external audit has been done. Do not trust the word "private" more than this page.

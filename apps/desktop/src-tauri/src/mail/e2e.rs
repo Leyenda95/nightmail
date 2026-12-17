@@ -1,11 +1,11 @@
 //! End-to-end mail between NightMail addresses (`nightmail:e2e`, version `0x05`, with a list of up to
 //! [`MAX_RECIPIENTS`] recipients; versions `0x04` and `0x01`, with one, are still read). The payload is signed once with
 //! the sender address's auth key (Ed25519) and sealed whole, signature included, in a mailbox envelope of its own to
-//! each recipient's `encPk`: never the same envelope in two mailboxes, which would show the server who gets the same
+//! each recipient's X-Wing key (`crate::envelope`): never the same envelope in two mailboxes, which would show the server who gets the same
 //! mail. Byte layout in `packages/test-vectors/crypto/README.md` §4; the tests replay `e2e-mail.json`, which the
 //! TypeScript implementation (`packages/core-ts/src/mail.ts`) generates.
 //!
-//! Anyone can seal to a public `encPk`, the server included, so only the signature inside says who wrote the mail.
+//! Anyone can seal to an address's public key, the server included, so only the signature inside says who wrote the mail.
 //! It covers the recipients too: a mail signed for some addresses does not verify after being re-sealed to another.
 //!
 //! A sent copy (version `0x02`, §4.7) wraps a sent mail, whole, in a second signature and goes to the sender's own
@@ -16,7 +16,7 @@
 //! Receiving, with the sender looked up in the registry (asynchronous) between decrypting and verifying:
 //!
 //! ```text
-//! let plaintext = crypto::open_envelope(enc_secret, envelope)?;           // not `is_e2e_mail`: a MIME message
+//! let plaintext = envelope::open_envelope(kem_seed, addr_key, envelope)?;  // not `is_e2e_mail`: a MIME message
 //! let declared = e2e::declared_sender(&plaintext)?;                       // as written, not checked
 //! let answer = orchestrator.look_up_sender(&declared.addr_key, &declared.address).await;
 //! let resolver = directory::sender_resolver(&declared.addr_key, &declared.address, answer);
@@ -32,9 +32,8 @@ use std::fmt;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
-use crate::crypto::{
-    MAX_PLAINTEXT_LENGTH, is_usable_auth_public_key, is_usable_mailbox_public_key, open_envelope, seal_envelope,
-};
+use crate::crypto::is_usable_auth_public_key;
+use crate::envelope::{MAX_PLAINTEXT_LENGTH, is_usable_kem_public_key, open_envelope, seal_envelope};
 
 pub const MAGIC: &[u8; 13] = b"nightmail:e2e";
 /// The mail version written: a list of recipients (README §4.1). `0x02` and `0x03` are the sent copy and batch.
@@ -99,7 +98,7 @@ impl MailField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailBuildError {
     Field(MailField),
-    /// The recipient's `encPk` cannot receive mail (non-canonical or low order).
+    /// Nothing can be sealed to the recipient's key (not a well-formed X-Wing public key).
     RecipientKey,
 }
 
@@ -459,28 +458,27 @@ pub fn sign_mail(auth_seed: &[u8; 32], mail: &OutgoingMail<'_>) -> Result<Zeroiz
     Ok(buffer)
 }
 
-/// Signs the mail with the sender address's auth seed and seals it to one recipient's `encPk` with a fresh ephemeral
-/// key and nonce. For several recipients, [`sign_mail`] once and [`seal_signed`] for each.
+/// Signs the mail with the sender address's auth seed and seals it to one recipient: the address `recipient` (its
+/// `addrKey`), whose X-Wing public key is `recipient_key`, already checked against the hash the registry holds for it.
+/// For several recipients, [`sign_mail`] once and [`seal_signed`] for each.
 pub fn seal_mail(
     auth_seed: &[u8; 32],
-    recipient_enc_public: &[u8; 32],
+    recipient: &[u8; 32],
+    recipient_key: &[u8],
     mail: &OutgoingMail<'_>,
 ) -> Result<Vec<u8>, MailBuildError> {
     check(mail)?;
-    if !is_usable_mailbox_public_key(recipient_enc_public) {
+    if !is_usable_kem_public_key(recipient_key) {
         return Err(MailBuildError::RecipientKey);
     }
     let plaintext = sign_mail(auth_seed, mail)?;
-    seal_signed(recipient_enc_public, &plaintext)
+    seal_signed(recipient, recipient_key, &plaintext)
 }
 
-/// A mail already signed ([`sign_mail`]) sealed to one recipient's `encPk`, with a fresh ephemeral key and nonce: every
-/// recipient gets an envelope of its own, never the same bytes as another.
-pub fn seal_signed(recipient_enc_public: &[u8; 32], signed: &[u8]) -> Result<Vec<u8>, MailBuildError> {
-    if !is_usable_mailbox_public_key(recipient_enc_public) {
-        return Err(MailBuildError::RecipientKey);
-    }
-    seal_envelope(recipient_enc_public, signed).map_err(|_| MailBuildError::RecipientKey)
+/// A mail already signed ([`sign_mail`]) sealed to one recipient (its `addrKey` and its X-Wing public key), with
+/// fresh randomness: every recipient gets an envelope of its own, never the same bytes as another.
+pub fn seal_signed(recipient: &[u8; 32], recipient_key: &[u8], signed: &[u8]) -> Result<Vec<u8>, MailBuildError> {
+    seal_envelope(recipient, recipient_key, signed).map_err(|_| MailBuildError::RecipientKey)
 }
 
 /// Does this decrypted envelope hold an end-to-end mail (of any version) rather than a MIME message?
@@ -656,7 +654,7 @@ pub enum SentCopyError {
     /// It does not decode (or the mail inside does not). It never says which check failed.
     Invalid,
     /// It decodes, but it is not ours: the mail inside was not sent by this address, or a signature does not check out
-    /// against this address's own auth key. Anyone can seal to our `encPk`, so this is a forgery.
+    /// against this address's own auth key. Anyone can seal to our key, so this is a forgery.
     Forged,
 }
 
@@ -679,7 +677,7 @@ pub fn is_sent_copy(plaintext: &[u8]) -> bool {
 
 /// `"nightmail:e2e" ‖ 0x02 ‖ mail ‖ signature`: the mail exactly as [`sign_mail`] signs it for its recipient, and a
 /// signature by the same key over `"nightmail:sent-copy-sig:v1" ‖ "nightmail:e2e" ‖ 0x02 ‖ mail`. The plaintext of the
-/// envelope that goes to the sender's own `encPk`.
+/// envelope that goes to the sender's own address.
 pub fn sign_sent_copy(auth_seed: &[u8; 32], mail: &OutgoingMail<'_>) -> Result<Zeroizing<Vec<u8>>, MailBuildError> {
     let signed = sign_mail(auth_seed, mail)?;
     let mut buffer =
@@ -694,19 +692,17 @@ pub fn sign_sent_copy(auth_seed: &[u8; 32], mail: &OutgoingMail<'_>) -> Result<Z
     Ok(buffer)
 }
 
-/// [`sign_sent_copy`] sealed to the sender's own `encPk` with a fresh ephemeral key and nonce. The server sees one more
-/// envelope delivered to that address, like any mail.
+/// [`sign_sent_copy`] sealed to the sender's own address `me` (its `addrKey`), whose X-Wing public key is `own_key`,
+/// with fresh randomness. The server sees one more envelope delivered to that address, like any mail.
 pub fn seal_sent_copy(
     auth_seed: &[u8; 32],
-    own_enc_public: &[u8; 32],
+    me: &[u8; 32],
+    own_key: &[u8],
     mail: &OutgoingMail<'_>,
 ) -> Result<Vec<u8>, MailBuildError> {
     check(mail)?;
-    if !is_usable_mailbox_public_key(own_enc_public) {
-        return Err(MailBuildError::RecipientKey);
-    }
     let plaintext = sign_sent_copy(auth_seed, mail)?;
-    seal_envelope(own_enc_public, &plaintext).map_err(|_| MailBuildError::RecipientKey)
+    seal_envelope(me, own_key, &plaintext).map_err(|_| MailBuildError::RecipientKey)
 }
 
 /// Opens a sent copy ([`is_sent_copy`]) that arrived at our address `me` (its `addrKey`), whose own auth public key is
@@ -765,6 +761,13 @@ pub const SENT_BATCH_ENTRY_OVERHEAD: usize = 1 + 4;
 pub const MAX_SENT_BATCH_LENGTH: usize = MAX_PLAINTEXT_LENGTH;
 /// Most entries in one batch: what the count holds.
 pub const MAX_SENT_BATCH_ENTRIES: usize = u16::MAX as usize;
+// The largest mail that can be written still goes: alone in a batch of sent copies, as a copy on its own, and inside
+// the wrapper of a conversation (`mail::channels`). The envelope holds 1108 bytes less than the one before it did.
+const _: () = {
+    assert!(SENT_BATCH_OVERHEAD + SENT_BATCH_ENTRY_OVERHEAD + MAX_MAIL_LENGTH <= MAX_SENT_BATCH_LENGTH);
+    assert!(MAX_SENT_COPY_LENGTH <= MAX_PLAINTEXT_LENGTH);
+    assert!(MAX_MAIL_LENGTH + crate::mail::channels::WRAPPER_OVERHEAD <= MAX_PLAINTEXT_LENGTH);
+};
 
 /// A sent batch that cannot be built. It never names a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -775,7 +778,7 @@ pub enum SentBatchBuildError {
     /// An entry is not a mail of this address as [`sign_mail`] writes it with this key: written anyway, it would make
     /// the batch opaque to us, never repacked nor deleted.
     Entry,
-    /// Our own `encPk` cannot receive mail (non-canonical or low order).
+    /// Nothing can be sealed to our own key.
     OwnKey,
 }
 
@@ -816,7 +819,7 @@ pub fn sent_batch_length(mail_lengths: impl IntoIterator<Item = usize>) -> usize
 /// `"nightmail:e2e" ‖ 0x03 ‖ format ‖ count ‖ (0x01 ‖ length ‖ mail) × count ‖ signature`, the mails being what
 /// [`sign_mail`] produced for each recipient, in order, and the signature by the same key over
 /// `"nightmail:sent-batch-sig:v1"` and everything before it. The plaintext of the envelope that goes to the sender's
-/// own `encPk`. Every mail must have been sent from `me` and signed with `auth_seed`, as [`open_sent_batch`] checks.
+/// own address. Every mail must have been sent from `me` and signed with `auth_seed`, as [`open_sent_batch`] checks.
 /// Packing the mails into batches that fit ([`sent_batch_length`]) is the caller's.
 pub fn sign_sent_batch<M: AsRef<[u8]>>(
     auth_seed: &[u8; 32],
@@ -854,19 +857,19 @@ pub fn sign_sent_batch<M: AsRef<[u8]>>(
     Ok(buffer)
 }
 
-/// [`sign_sent_batch`] sealed to the sender's own `encPk` with a fresh ephemeral key and nonce, padded like any
-/// envelope.
+/// [`sign_sent_batch`] sealed to the sender's own address `me`, whose X-Wing public key is `own_key`, with fresh
+/// randomness, padded like any envelope.
 pub fn seal_sent_batch<M: AsRef<[u8]>>(
     auth_seed: &[u8; 32],
     me: &[u8; 32],
-    own_enc_public: &[u8; 32],
+    own_key: &[u8],
     mails: &[M],
 ) -> Result<Vec<u8>, SentBatchBuildError> {
-    if !is_usable_mailbox_public_key(own_enc_public) {
+    if !is_usable_kem_public_key(own_key) {
         return Err(SentBatchBuildError::OwnKey);
     }
     let plaintext = sign_sent_batch(auth_seed, me, mails)?;
-    seal_envelope(own_enc_public, &plaintext).map_err(|_| SentBatchBuildError::OwnKey)
+    seal_envelope(me, own_key, &plaintext).map_err(|_| SentBatchBuildError::OwnKey)
 }
 
 /// The entries of a batch's signed part (`kind`, `body`), if its layout is right: format 1, a count of at least one,
@@ -923,12 +926,12 @@ pub fn open_sent_batch(plaintext: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) 
 /// open is [`MailOpenError::Invalid`] too. With the registry lookup (asynchronous), decrypt first and use
 /// [`declared_sender`] (module documentation).
 pub fn open_mail_envelope(
-    enc_secret: &[u8; 32],
+    kem_seed: &[u8; 32],
     envelope: &[u8],
     me: &Party<'_>,
     resolve_sender: impl FnOnce(&[u8; 32], &str) -> SenderLookup,
 ) -> Result<ReceivedMail, MailOpenError> {
-    let plaintext = open_envelope(enc_secret, envelope).map_err(|_| MailOpenError::Invalid)?;
+    let plaintext = open_envelope(kem_seed, &me.addr_key, envelope).map_err(|_| MailOpenError::Invalid)?;
     open_mail(&plaintext, me, resolve_sender)
 }
 

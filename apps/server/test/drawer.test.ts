@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { encodeAuthHeaders, envelopeLengthFor, type MailboxRequest, MemoryNonceStore, openMailbox, sealMailbox, signRequest } from '@nightmail/core-ts';
+import { encodeAuthHeaders, envelopeLengthForV2, type MailboxRequest, MemoryNonceStore, signRequest } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { createApiServer, DRAWER_READ, parseRoute } from '../src/api/mailbox-api.ts';
 import { silentLogger } from '../src/log.ts';
@@ -13,7 +13,7 @@ import { HeldMailboxes } from '../src/mailbox/rounds.ts';
 import { MailboxStore, type Origin, QuotaExceeded } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { compact, type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
-import { alias, type TestAddress } from './mail-fixtures.ts';
+import { alias, kemKeysOf, openedBy, sealTo, type TestAddress } from './mail-fixtures.ts';
 import { tempDir } from './temp-dir.ts';
 import path from 'node:path';
 
@@ -22,8 +22,6 @@ const DAY = 86_400;
 const HOST = 'mail.nightmail.test';
 type Mail = { id: string; receivedAt: number; marks: number; text: string };
 
-const encPk = (a: TestAddress) => Buffer.from(a.entry.encPk, 'hex');
-const sealed = (a: TestAddress, text: string) => sealMailbox(encPk(a), Buffer.from(text));
 const rows = (db: Database, table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
 
 /** What the app does with a drawer whole: opens each tranche and cuts the messages out. */
@@ -31,7 +29,7 @@ function unpack(a: TestAddress, tranches: Uint8Array[]): Mail[] {
   const mails: Mail[] = [];
   const data = Buffer.concat(tranches.map((tranche) => {
     assert.equal(tranche.length, TRANCHE_BYTES);
-    const plain = Buffer.from(openMailbox(a.encSecretKey, tranche));
+    const plain = openedBy(a, tranche);
     assert.equal(plain[0], 1);
     return plain.subarray(9, 9 + plain.readUInt32BE(5));
   }));
@@ -40,28 +38,32 @@ function unpack(a: TestAddress, tranches: Uint8Array[]): Mail[] {
     const envelope = data.subarray(at + 29, at + 29 + length);
     mails.push({
       id: data.subarray(at, at + 16).toString('hex'), receivedAt: Number(data.readBigUInt64BE(at + 16)), marks: data[at + 24]!,
-      text: Buffer.from(openMailbox(a.encSecretKey, envelope)).toString(),
+      text: openedBy(a, envelope).toString(),
     });
     at += 29 + length;
   }
   return mails;
 }
 
-function setup(addresses: TestAddress[] = [alias()], db: Database = openDatabase(MEMORY), options = {}) {
+function setup(addresses: TestAddress[] = [alias()], db: Database = openDatabase(MEMORY), options = {}, withKey = addresses) {
   const store = new MailboxStore(db, { drawer: true, ...options });
   const drawer = new Drawer(db);
   const index = new ResolutionIndex();
   index.addBlock(1, addresses.map((a) => a.entry));
   const directory = new AddressDirectory(index);
-  const encPkOf = (key: Uint8Array) => directory.box(Buffer.from(key).toString('hex'))?.encPk;
-  const sweep = (seconds: number) => sweepDrawers({ drawer, encPkOf, now: () => seconds * 1000, log: silentLogger });
-  const put = (a: TestAddress, text: string, at: number, origin?: Origin) => store.deliver([{ addrKey: a.addrKey, envelope: sealed(a, text), ...(origin && { origin }) }], at);
+  const kemKeys = kemKeysOf(db, withKey);
+  const kemKeyOf = (key: Uint8Array) => {
+    const box = directory.box(Buffer.from(key).toString('hex'));
+    return box && kemKeys.keyOf(box);
+  };
+  const sweep = (seconds: number) => sweepDrawers({ drawer, kemKeyOf, now: () => seconds * 1000, log: silentLogger });
+  const put = (a: TestAddress, text: string, at: number, origin?: Origin) => store.deliver([{ addrKey: a.addrKey, envelope: sealTo(a, text), ...(origin && { origin }) }], at);
   const all = (a: TestAddress, at: number) => {
     const out: Uint8Array[] = [];
     for (const id of drawer.list(a.addrKey, at)) out.push(drawer.read(a.addrKey, id, 1, at)[0]!.sealed);
     return unpack(a, out);
   };
-  return { db, store, drawer, directory, sweep, put, all, a: addresses[0]! };
+  return { db, store, drawer, directory, kemKeys, kemKeyOf, sweep, put, all, a: addresses[0]! };
 }
 
 test('mail nobody downloaded goes whole to the drawer a week later, with its id, date and marks only inside', async () => {
@@ -85,7 +87,7 @@ test('mail nobody downloaded goes whole to the drawer a week later, with its id,
   const kept = db.prepare('SELECT * FROM drawer_tranche').all() as Record<string, unknown>[];
   assert.deepEqual(kept.map((row) => [Object.keys(row), row['position'], row['week']]), [[['addr_key', 'position', 'id', 'week', 'sealed'], 1, Math.floor((T0 + 8 * DAY) / (7 * DAY))]]);
   for (const { id } of listed) assert.ok(!Buffer.from(kept[0]!['sealed'] as Uint8Array).includes(Buffer.from(id, 'hex')));
-  assert.equal(store.usedBytes(a.addrKey), envelopeLengthFor(1) + TRANCHE_BYTES, 'the quota counts the drawer');
+  assert.equal(store.usedBytes(a.addrKey), envelopeLengthForV2(1) + TRANCHE_BYTES, 'the quota counts the drawer');
   assert.equal(drawer.newest(alias().addrKey, T0 + 8 * DAY), undefined);
 });
 
@@ -133,7 +135,7 @@ test('a move that fails half way leaves the mail in the list; cut at any point, 
   assert.deepEqual([rows(before.db, 'message'), rows(before.db, 'drawer_tranche'), rows(before.db, 'undownloaded')], [40, 0, 40]);
   before.db.exec('DROP TRIGGER fail');
   // Moved a few at a time, the server stops in the middle of it.
-  assert.ok(before.drawer.move(a.addrKey, encPk(a), T0 + 8 * DAY, 1) === 1);
+  assert.ok(before.drawer.move(a.addrKey, a.kemKey, T0 + 8 * DAY, 1) === 1);
   before.db.close();
   const after = setup([a], openDatabase(file));
   t.after(() => after.db.close());
@@ -165,7 +167,7 @@ test('mail from before the switch, or while it was off, is never moved; served o
   const db = openDatabase(MEMORY);
   const a = alias();
   const off = new MailboxStore(db);
-  const put = (store: MailboxStore, text: string) => store.deliver([{ addrKey: a.addrKey, envelope: sealed(a, text) }], T0);
+  const put = (store: MailboxStore, text: string) => store.deliver([{ addrKey: a.addrKey, envelope: sealTo(a, text) }], T0);
   put(off, 'old');
   assert.equal((db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('undownloaded', 'drawer_tranche')").get() as { n: number }).n, 0, 'off: not even its tables');
   const on = setup([a], db);
@@ -208,10 +210,33 @@ test('the sweep goes by small turns, skips a mailbox whose key is not known and 
   assert.equal(mails[0]!.text, large);
 });
 
+test('without the key of its mailbox, mail stays in the list as it came and goes to the drawer once the key is there', async () => {
+  const a = alias();
+  const b = alias();
+  const { db, store, drawer, directory, kemKeys, sweep, put, all } = setup([a, b], openDatabase(MEMORY), {}, [b]);
+  put(a, 'waits', T0);
+  put(b, 'moves', T0);
+  const [listed] = store.list(a.addrKey, 0, 10).messages;
+  await sweep(T0 + 8 * DAY);
+  assert.deepEqual(store.list(a.addrKey, 0, 10).messages, [listed], 'the same row');
+  assert.deepEqual([drawer.newest(a.addrKey, T0 + 8 * DAY), rows(db, 'undownloaded')], [undefined, 1]);
+  assert.deepEqual(all(b, T0 + 8 * DAY).map((m) => m.text), ['moves'], 'one without a key does not stop the others');
+  assert.equal(kemKeys.put(directory.box(a.entry.addrKey)!, a.kemKey), 'stored');
+  await sweep(T0 + 8 * DAY + 3600);
+  assert.equal(store.list(a.addrKey, 0, 10).messages.length, 0);
+  assert.deepEqual(all(a, T0 + 8 * DAY + 3600).map((m) => [m.id, m.text]), [[listed!.id, 'waits']]);
+});
+
+test('a tranche fills the 64 KiB envelope exactly', () => {
+  assert.equal(TRANCHE_BYTES, 62 + 65_536);
+  assert.equal(TRANCHE_DATA_BYTES, 64_415, '1108 bytes fewer than with version 1');
+  assert.equal(envelopeLengthForV2(TRANCHE_DATA_BYTES + 9 + 1), 62 + 131_072, 'one byte more would not fit');
+});
+
 test('with rounds, held mail is followed from its round on', async () => {
   const { db, store, sweep, all, a } = setup();
   const held = new HeldMailboxes(db, store);
-  held.deliver([{ addrKey: a.addrKey, envelope: sealed(a, 'held') }], T0);
+  held.deliver([{ addrKey: a.addrKey, envelope: sealTo(a, 'held') }], T0);
   assert.equal(rows(db, 'undownloaded'), 0);
   held.flush(T0 + 300);
   await sweep(T0 + 8 * DAY);
@@ -228,10 +253,10 @@ test('a full drawer refuses new mail like a full mailbox', async () => {
 });
 
 test('startDrawer sweeps at once and again, and stops', async () => {
-  const { drawer, directory, put, a } = setup();
+  const { drawer, kemKeyOf, put, a } = setup();
   put(a, 'x', T0);
   let ms = T0 * 1000;
-  const stop = startDrawer({ drawer, encPkOf: (key) => directory.box(Buffer.from(key).toString('hex'))?.encPk, now: () => ms, log: silentLogger, everyMs: 5 });
+  const stop = startDrawer({ drawer, kemKeyOf, now: () => ms, log: silentLogger, everyMs: 5 });
   ms += 8 * DAY * 1000;
   for (let n = 0; n < 200 && !drawer.newest(a.addrKey, T0 + 8 * DAY); n++) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(drawer.newest(a.addrKey, T0 + 8 * DAY));
@@ -246,7 +271,7 @@ async function daily(sweep: (seconds: number) => Promise<void>, from: number, to
   await sweep(to);
 }
 const texts = (s: ReturnType<typeof setup>) =>
-  s.store.list(s.a.addrKey, 0, 100).messages.map(({ id }) => Buffer.from(openMailbox(s.a.encSecretKey, s.store.get(s.a.addrKey, id)!)).toString());
+  s.store.list(s.a.addrKey, 0, 100).messages.map(({ id }) => openedBy(s.a, s.store.get(s.a.addrKey, id)!).toString());
 
 test('mail of the list goes 60 days after it arrived, downloaded or not, and not a second before; nothing of it is left', async () => {
   const s = setup([alias()]);
@@ -281,7 +306,7 @@ test('mail from before the switch has 60 days from the moment it was on, across 
   const a = alias();
   let db = openDatabase(file);
   const off = new MailboxStore(db);
-  off.deliver([{ addrKey: a.addrKey, envelope: sealed(a, 'old') }], T0 - 400 * DAY);
+  off.deliver([{ addrKey: a.addrKey, envelope: sealTo(a, 'old') }], T0 - 400 * DAY);
   const on = T0 + 1234;
   for (let day = 0; day < 60; day += 1) { // a restart every day
     db.close();
@@ -353,8 +378,8 @@ test('a clock that jumps ahead deletes nothing, in the list or the drawer, and s
 test('a lot of mail expires by small turns, and a stop in the middle leaves the rest for the next sweep', async () => {
   const s = setup();
   await daily(s.sweep, T0 - 60 * DAY, T0);
-  const envelope = sealed(s.a, 'x');
-  const large = sealed(s.a, randomBytes(1_000_000).toString('hex'));
+  const envelope = sealTo(s.a, 'x');
+  const large = sealTo(s.a, randomBytes(1_000_000).toString('hex'));
   s.store.deliver((function* () {
     for (let box = 0; box < 400; box++) {
       const addrKey = randomBytes(32);
@@ -371,7 +396,7 @@ test('a lot of mail expires by small turns, and a stop in the middle leaves the 
   assert.equal(s.drawer.expire(at, { ...any, ms: 0 }), 1);
   const left = rows(s.db, 'message');
   let asked = 0;
-  await sweepDrawers({ drawer: s.drawer, encPkOf: () => undefined, now: () => at * 1000, log: silentLogger }, () => (asked += 1) > 10);
+  await sweepDrawers({ drawer: s.drawer, kemKeyOf: () => undefined, now: () => at * 1000, log: silentLogger }, () => (asked += 1) > 10);
   assert.ok(rows(s.db, 'message') > 0 && rows(s.db, 'message') < left);
   let turns = 0;
   let done = false;

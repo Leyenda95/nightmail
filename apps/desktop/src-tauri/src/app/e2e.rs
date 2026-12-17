@@ -5,7 +5,7 @@
 //!
 //! Needs the devnet, the payer and the server running with `NIGHTMAIL_NETWORK=undeployed` (like
 //! `apps/server/test-e2e/flow.e2e.ts`), `node` on the PATH (nvm) and `NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:…` (printed
-//! by the server). Run: `cargo test app::e2e -- --ignored --nocapture`.
+//! by the server, started with `NIGHTMAIL_STAMP_GROUP_CLOSE_MIN=1`: [`create_mailbox_when_ready`]). Run: `cargo test app::e2e -- --ignored --nocapture`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,14 +21,21 @@ use crate::transport::TransportConfig;
 pub(super) const PASSWORD: &str = "contraseña de la demo";
 /// Deadline for mail to reach each profile.
 const MAIL_WAIT: Duration = Duration::from_secs(180);
+/// Deadline for a new plan to create its first address.
+const PLAN_WAIT: Duration = Duration::from_secs(40 * 60);
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
 pub(super) fn real_app(profile: &std::path::Path) -> App {
+    real_app_with(profile, |name| std::env::var(name).ok())
+}
+
+/// [`real_app`], its settings read from `env` instead of the environment.
+pub(super) fn real_app_with(profile: &std::path::Path, env: impl Fn(&str) -> Option<String>) -> App {
     let deployment = std::fs::read_to_string(repo().join(".data/operator/undeployed/contracts.json")).ok();
-    let (local, env) = (Network::Undeployed, |name: &str| std::env::var(name).ok());
+    let local = Network::Undeployed;
     let config = AppConfig::new(local, profile.to_path_buf(), env, deployment.as_deref()).expect("config");
     let sidecar = Arc::new(SidecarSupervisor::new(Ok(SidecarConfig::dev()), InitializeParams::new(local, true)));
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
@@ -47,6 +54,23 @@ pub(super) fn fresh_name() -> String {
     let mut bytes = [0u8; 4];
     getrandom::fill(&mut bytes).unwrap();
     format!("juan{}", hex::encode(bytes))
+}
+
+/// [`Session::create_mailbox`], waiting as the app does in the background: for the plan's group of 16 leaves to be
+/// complete ([`crate::orchestrator::Pacing`]; on a quiet devnet the server completes it: start it with
+/// `NIGHTMAIL_STAMP_GROUP_CLOSE_MIN=1`) and the plan's own random wait after that, and for the relayer, which spaces
+/// out the addresses created from one IP.
+pub(super) async fn create_mailbox_when_ready(session: &Session, name: &str) -> Result<AddressView> {
+    let start = Instant::now();
+    loop {
+        let wait = match session.create_mailbox(name.into(), 2).await {
+            Err(AppError::Orch(OrchError::BonoNotReady)) => 5,
+            Err(AppError::Orch(OrchError::RateLimited { retry_after_s })) => retry_after_s.min(600) + 1,
+            other => return other,
+        };
+        assert!(start.elapsed() < PLAN_WAIT, "the plan never becomes usable (NIGHTMAIL_STAMP_GROUP_CLOSE_MIN=1?)");
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
 }
 
 /// Sends with `tools/demo-mailer` (the server's SMTP, 127.0.0.1:2525). Addresses just created are shown as ready
@@ -150,7 +174,7 @@ async fn create_receive_and_restore_on_devnet() {
     eprintln!("bono {} ready ({:?})", bono.n, started.elapsed());
     let name = fresh_name();
     assert!(session.check_name(name.clone()).await.unwrap().available);
-    let mailbox = session.create_mailbox(name.clone(), 2).await.expect("mailbox");
+    let mailbox = create_mailbox_when_ready(&session, &name).await.expect("mailbox");
     assert_eq!(mailbox.name.as_deref(), Some(name.as_str()));
     assert!(mailbox.display.starts_with(&format!("{name}@")));
     let alias1 = session.create_alias(3).await.expect("alias 1");

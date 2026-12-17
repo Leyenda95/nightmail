@@ -781,6 +781,65 @@ CREATE TABLE parcel_piece (
 ) STRICT;
 ";
 
+/// v28 (the only mailbox envelope is the post-quantum one, `crate::envelope`; the registry's `encPk` is the hash of
+/// an address's X-Wing key):
+/// - `kem_keys`: the X-Wing keys the mail server handed out, each already checked against the `encPk` the registry
+///   holds for its address (`mail::kem`). Whole groups are kept, not only the address written to, and no row carries
+///   a date or an order: the table does not say who was written to, nor when.
+/// - `kem_published`: for each of our own addresses, whether the mail server said it has its key and when to look
+///   again (local Unix seconds).
+/// - `addresses.outdated`: an address registered while `encPk` was an X25519 key. Nobody can write to it any more and
+///   it cannot be changed (the registry only inserts): it stays here with its mail, and says so. Every address
+///   present when this migration runs is one of those.
+/// - `sent_recipients.failure` also knows `key-unavailable` (the mail server does not hand out the recipient's key
+///   although the address exists) and `key-mismatch` (the key it hands out is not the one the registry names). The
+///   `CHECK` cannot be altered, so the table is rebuilt with its rows; no table references it. The two triggers of
+///   v14 that write to it are dropped first and created again. The message's own `sent_messages.failure` (v3) does
+///   not know them: it is `recipient-key` there (`store::sent::settle`), and the views read the recipients'.
+const MIGRATION_V28: &str = "
+CREATE TABLE kem_keys (
+  addr_key BLOB PRIMARY KEY CHECK(length(addr_key) = 32),
+  public_key BLOB NOT NULL CHECK(length(public_key) = 1216)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE kem_published (
+  addr_key BLOB PRIMARY KEY CHECK(length(addr_key) = 32),
+  confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0, 1)),
+  check_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+ALTER TABLE addresses ADD COLUMN outdated INTEGER NOT NULL DEFAULT 0 CHECK(outdated IN (0, 1));
+UPDATE addresses SET outdated = 1;
+DROP TRIGGER sent_messages_first_recipient;
+DROP TRIGGER sent_messages_first_recipient_key;
+CREATE TABLE sent_recipients_v28 (
+  sent_id INTEGER NOT NULL REFERENCES sent_messages(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 9),
+  address TEXT NOT NULL CHECK(length(CAST(address AS BLOB)) BETWEEN 1 AND 255),
+  addr_key BLOB CHECK(addr_key IS NULL OR length(addr_key) = 32),
+  status TEXT NOT NULL CHECK(status IN ('queued','sent','failed')),
+  failure TEXT CHECK(failure IS NULL OR failure IN
+    ('no-recipient','recipient-key','mailbox-full','rate-limited','too-large','network','chain-unavailable','failed',
+     'daily-limit','key-unavailable','key-mismatch')),
+  due_at INTEGER CHECK(due_at IS NULL OR status = 'queued'),
+  reply_hidden INTEGER NOT NULL DEFAULT 0 CHECK(reply_hidden IN (0, 1)),
+  CHECK((status = 'failed') = (failure IS NOT NULL)),
+  PRIMARY KEY(sent_id, position)
+) STRICT;
+INSERT INTO sent_recipients_v28 (sent_id, position, address, addr_key, status, failure, due_at, reply_hidden)
+  SELECT sent_id, position, address, addr_key, status, failure, due_at, reply_hidden FROM sent_recipients;
+DROP TABLE sent_recipients;
+ALTER TABLE sent_recipients_v28 RENAME TO sent_recipients;
+CREATE UNIQUE INDEX sent_recipients_by_address ON sent_recipients(sent_id, address);
+CREATE INDEX sent_recipients_by_key ON sent_recipients(addr_key) WHERE addr_key IS NOT NULL;
+CREATE INDEX sent_recipients_due ON sent_recipients(due_at) WHERE due_at IS NOT NULL;
+CREATE TRIGGER sent_messages_first_recipient AFTER INSERT ON sent_messages BEGIN
+  INSERT INTO sent_recipients (sent_id, position, address, addr_key, status, failure)
+    VALUES (NEW.id, 0, NEW.to_addr, NEW.to_addr_key, NEW.status, NEW.failure);
+END;
+CREATE TRIGGER sent_messages_first_recipient_key AFTER UPDATE OF to_addr_key ON sent_messages BEGIN
+  UPDATE sent_recipients SET addr_key = NEW.to_addr_key WHERE sent_id = NEW.id AND position = 0;
+END;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -809,6 +868,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V25,
     MIGRATION_V26,
     MIGRATION_V27,
+    MIGRATION_V28,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

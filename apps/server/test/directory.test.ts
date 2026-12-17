@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { toHex } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { AddressDirectory } from '../src/registry/directory.ts';
-import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, sameSuffixKey } from './mail-fixtures.ts';
+import { alias, LOW_ORDER_AUTH_PK, mailbox, sameSuffixKey } from './mail-fixtures.ts';
 
 function directoryWith(...blocks: ReturnType<typeof alias>[][]) {
   const index = new ResolutionIndex();
@@ -34,17 +34,15 @@ test('box: by addrKey in hex, mailbox or alias, unknown or malformed does not ex
   assert.equal(directory.box(''), undefined);
 });
 
-test('an address with an unusable encryption key does not exist: it neither receives nor is served', () => {
-  const bad = mailbox('clave.mala', { encPk: LOW_ORDER_ENC_PK });
-  const badAlias = alias(undefined, { encPk: 'ff'.repeat(32) }); // not canonical
-  const { directory } = directoryWith([bad, badAlias]);
-  assert.equal(directory.recipient('clave.mala'), undefined);
-  assert.equal(directory.box(bad.entry.addrKey), undefined);
-  assert.equal(directory.recipient(badAlias.localPart), undefined);
-  assert.equal(directory.box(badAlias.entry.addrKey), undefined);
+test('encPk is a hash: any 32 bytes are one, also those that are no X25519 key', () => {
+  const zeros = mailbox('todo.ceros', { encPk: '00'.repeat(32) });
+  const ones = alias(undefined, { encPk: 'ff'.repeat(32) });
+  const { directory } = directoryWith([zeros, ones]);
+  assert.equal(toHex(directory.recipient('todo.ceros')!.encPk), '00'.repeat(32));
+  assert.equal(toHex(directory.box(ones.entry.addrKey)!.encPk), 'ff'.repeat(32));
 });
 
-test('an address with a low-order signing key does not exist either', () => {
+test('an address with a low-order signing key does not exist: it neither receives nor is served', () => {
   const bad = mailbox('firma.mala', { authPk: LOW_ORDER_AUTH_PK });
   const { directory } = directoryWith([bad]);
   assert.equal(directory.recipient('firma.mala'), undefined);
@@ -63,7 +61,7 @@ test('the §4.2 rules hold: a mailbox with alias text does not receive, nor do r
 });
 
 test('the suffix belongs to the first one even if its keys are unusable: the second does not inherit it', () => {
-  const first = alias(undefined, { encPk: LOW_ORDER_ENC_PK });
+  const first = alias(undefined, { authPk: LOW_ORDER_AUTH_PK });
   const second = alias(sameSuffixKey(first.addrKey));
   const { directory } = directoryWith([first], [second]);
   assert.equal(directory.recipient(first.localPart), undefined);

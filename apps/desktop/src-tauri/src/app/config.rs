@@ -77,6 +77,8 @@ pub struct AppConfig {
     pub cover: crate::mail::cover::CoverConfig,
     /// When each mailbox goes at a «Subir todo ahora» ([`super::backup`]): 10 seconds to 1 minute after the press.
     pub upload_all: super::backup::UploadWindow,
+    /// When the keys of our addresses are handed in to the mail server and looked for again ([`super::kem`]).
+    pub kem: crate::mail::kem::PublishTimes,
     /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
     /// `None` means no faucet.
     pub test_token: Option<TestToken>,
@@ -213,6 +215,7 @@ impl AppConfig {
             packs: crate::mail::packs::PacksConfig::default(),
             cover: crate::mail::cover::CoverConfig::default(),
             upload_all: super::backup::UploadWindow::DEFAULT,
+            kem: crate::mail::kem::PublishTimes::default(),
             test_token,
         })
     }

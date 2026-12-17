@@ -8,18 +8,21 @@
 //   stored with the switch on, gone once the message is served. Mail without a row (downloaded once, or older than the
 //   switch) is never moved: it stays in the list as before.
 // - **Tranches.** The block is a run of sealed tranches, all `TRANCHE_BYTES` long, filled up with zeros before sealing.
-//   Each one is sealed by this server to the mailbox's public key (`sealMailbox`, what it does with SMTP mail), so
+//   Each one is sealed by this server to the mailbox's X-Wing key (`sealMailboxV2`, what it does with SMTP mail), so
 //   nobody who reads the database, this server included, can tell afterwards how many messages it holds, their dates,
 //   ids or marks: those travel inside, for the app, which shows the mail as if it had come by the list. The envelopes
 //   go in as they are: the server cannot open them.
 //
-//       tranche = sealMailbox(encPk, version (1) = 1 ‖ first (4) ‖ used (4) ‖ data, zeros to TRANCHE_DATA_BYTES)
+//       tranche = sealMailboxV2(addrKey, its key, version (1) = 1 ‖ first (4) ‖ used (4) ‖ data, zeros to TRANCHE_DATA_BYTES)
 //       data    = a piece of: id (16) ‖ received_at (8) ‖ marks (1) ‖ length (4) ‖ envelope, one after another
 //
 //   Numbers are big-endian. `first`: where in `data` the first message that begins in this tranche starts
 //   (0xffffffff: none), so a damaged tranche only costs the messages it has a piece of. `marks`: 1 it came by SMTP, 2
 //   its owner set a read mark, 4 that mark is "read". Every move begins a tranche of its own, so a message is never
 //   split over two moves.
+// - **No key, no drawer.** Mail of a mailbox whose X-Wing key is not here yet (registry/kem-keys.ts) stays in the list,
+//   where it already is sealed by its senders, and each sweep tries again: nothing is sealed any other way. What is lost
+//   meanwhile is only what the drawer hides. Its 60 days count the same.
 // - **All or nothing.** A move puts the tranches and takes the messages out of the list in one transaction.
 // - **Moved once a day**: what arrived before the UTC day that began `waitS` ago, so mail of one day shares its
 //   tranches and the moment of a move says nothing of when a message came.
@@ -38,7 +41,7 @@
 //   that much longer.
 // - Moving and expiring go in small turns (`startDrawer`): nothing holds the server for long.
 import { randomBytes } from 'node:crypto';
-import { envelopeLengthFor, sealMailbox } from '@nightmail/core-ts';
+import { ENVELOPE_LENGTH_OVER_BUCKET, ENVELOPE_V2_OVERHEAD, envelopeLengthForV2, sealMailboxV2 } from '@nightmail/core-ts';
 import { errorKind, type Logger } from '../log.ts';
 import { type Database, inTransaction } from '../storage/db.ts';
 
@@ -56,10 +59,10 @@ const HEADER_BYTES = 9;
 const FRAME_HEADER_BYTES = 29;
 const NO_FIRST = 0xffff_ffff;
 const VERSION = 1;
-/** What fits in a tranche: a 64 KiB bucket less its length (padding.ts) and the header. */
-export const TRANCHE_DATA_BYTES = 65_536 - 4 - HEADER_BYTES;
+/** What fits in a tranche: an envelope of the 64 KiB bucket less what the envelope takes, its length and the header. */
+export const TRANCHE_DATA_BYTES = ENVELOPE_LENGTH_OVER_BUCKET + 65_536 - ENVELOPE_V2_OVERHEAD - 4 - HEADER_BYTES;
 /** A sealed tranche. */
-export const TRANCHE_BYTES = envelopeLengthFor(HEADER_BYTES + TRANCHE_DATA_BYTES);
+export const TRANCHE_BYTES = envelopeLengthForV2(HEADER_BYTES + TRANCHE_DATA_BYTES);
 /** Most tranches one request confirms: with them the signed path stays within its 2048 characters. */
 export const MAX_TAKEN = 60;
 
@@ -270,7 +273,7 @@ export class Drawer {
    * Moves mail of `addrKey` that is due to its drawer, up to `bytes` of it but at least one message, all in one
    * transaction. Returns how many messages.
    */
-  move(addrKey: Uint8Array, encPk: Uint8Array, nowSeconds: number, bytes = MOVE_BYTES): number {
+  move(addrKey: Uint8Array, kemKey: Uint8Array, nowSeconds: number, bytes = MOVE_BYTES): number {
     return inTransaction(this.db, () => {
       const waiting = this.db
         .prepare(`SELECT m.id, m.size FROM undownloaded u JOIN message m ON m.id = u.id AND m.addr_key = u.addr_key
@@ -290,7 +293,7 @@ export class Drawer {
       const { last } = this.db.prepare('SELECT coalesce(max(position), 0) AS last FROM drawer_tranche WHERE addr_key = ?').get(addrKey) as { last: number };
       const insert = this.db.prepare('INSERT INTO drawer_tranche (addr_key, position, id, week, sealed) VALUES (?, ?, ?, ?, ?)');
       packTranches(mails).forEach((tranche, n) => {
-        insert.run(addrKey, last + 1 + n, randomBytes(ID_BYTES), Math.floor(nowSeconds / WEEK_S), sealMailbox(encPk, tranche));
+        insert.run(addrKey, last + 1 + n, randomBytes(ID_BYTES), Math.floor(nowSeconds / WEEK_S), sealMailboxV2(addrKey, kemKey, tranche));
       });
       const unlist = this.db.prepare('DELETE FROM message WHERE id = ? AND addr_key = ?');
       const unwait = this.db.prepare('DELETE FROM undownloaded WHERE id = ? AND addr_key = ?');
@@ -305,15 +308,15 @@ export class Drawer {
 
 export type DrawerSweepOptions = {
   drawer: Drawer;
-  /** The public key mail for this mailbox is sealed to; undefined: not known now, its mail stays in the list. */
-  encPkOf: (addrKey: Uint8Array) => Uint8Array | undefined;
+  /** The X-Wing key of this mailbox; undefined: not here yet, its mail stays in the list. */
+  kemKeyOf: (addrKey: Uint8Array) => Uint8Array | undefined;
   now: () => number;
   log: Logger;
   everyMs?: number;
 };
 
 /** Expires and moves what is due, a little per turn of the event loop. A failure leaves the rest for the next sweep. */
-export async function sweepDrawers({ drawer, encPkOf, now, log }: DrawerSweepOptions, stopped: () => boolean = () => false): Promise<void> {
+export async function sweepDrawers({ drawer, kemKeyOf, now, log }: DrawerSweepOptions, stopped: () => boolean = () => false): Promise<void> {
   const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
   const seconds = Math.floor(now() / 1000);
   let mails = 0;
@@ -334,8 +337,8 @@ export async function sweepDrawers({ drawer, encPkOf, now, log }: DrawerSweepOpt
     while (!stopped()) {
       const addrKey = drawer.due(seconds, after);
       if (!addrKey) break;
-      const encPk = encPkOf(addrKey);
-      const moved = encPk ? drawer.move(addrKey, encPk, seconds) : 0;
+      const kemKey = kemKeyOf(addrKey);
+      const moved = kemKey ? drawer.move(addrKey, kemKey, seconds) : 0;
       mails += moved;
       if (moved === 0) after = addrKey;
       await turn();

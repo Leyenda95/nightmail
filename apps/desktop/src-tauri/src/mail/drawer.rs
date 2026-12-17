@@ -9,7 +9,7 @@
 //! this app could not read, is never confirmed: it stays on the server until its time is over.
 
 use super::client::ListedMessage;
-use crate::crypto::MAX_ENVELOPE_LENGTH;
+use crate::envelope::MAX_ENVELOPE_LENGTH;
 
 const VERSION: u8 = 1;
 const HEADER_LENGTH: usize = 9;
@@ -170,7 +170,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::crypto::random_bytes;
 
-    pub(crate) const DATA_LENGTH: usize = 65_536 - 4 - HEADER_LENGTH;
+    /// What a tranche carries: a 64 KiB bucket less what the envelope takes of it, the length and the header.
+    pub(crate) const DATA_LENGTH: usize = crate::envelope::MAX_PLAINTEXT_LENGTH - (33_554_432 - 65_536) - HEADER_LENGTH;
 
     pub(crate) fn frame(listed: &ListedMessage, envelope: &[u8]) -> Vec<u8> {
         let mut out = hex::decode(&listed.id).unwrap();

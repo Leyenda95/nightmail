@@ -51,6 +51,7 @@ const addr = (addrKey: string, display: string, kind: 'mailbox' | 'alias' = 'ali
   display,
   name: null,
   createdAt: 0,
+  outdated: false,
 });
 const BUZON = addr('aa', 'juan.perez2@nightmail.local', 'mailbox');
 const ALIAS = addr('bb', 'around.rubber@nightmail.local');

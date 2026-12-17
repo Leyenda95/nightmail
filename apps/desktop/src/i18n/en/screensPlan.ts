@@ -64,6 +64,10 @@ export default {
     createdOn: (day: string): string => `Created on ${day}`,
     createdBold: 'Address created.',
     createdRest: ' It can now receive mail. No one can link it to your other addresses.',
+    outdated: 'no longer works',
+    outdatedNote:
+      'This address was created with the previous encryption and can no longer receive or send mail. The messages you had stored ' +
+      'can still be read here. To keep using NightMail, create a new address and give it to your contacts.',
   },
   // PendingSection.tsx
   pending: {

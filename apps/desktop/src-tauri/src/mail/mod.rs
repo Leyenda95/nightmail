@@ -21,6 +21,7 @@ pub mod directory;
 pub mod drawer;
 pub mod e2e;
 pub mod inbox;
+pub mod kem;
 pub mod packs;
 pub mod parser;
 pub mod privacy;

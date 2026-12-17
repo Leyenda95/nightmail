@@ -17,6 +17,9 @@ pub mod config;
 mod confirm;
 #[cfg(test)]
 mod e2e;
+mod kem;
+#[cfg(test)]
+mod e2e_kem;
 #[cfg(test)]
 mod e2e_send;
 pub mod packs;
@@ -284,6 +287,8 @@ pub struct Session {
     stop: watch::Sender<bool>,
     /// Wakes the mail loop: the addresses changed, or the user asked to refresh (`refresh`, set first).
     wake: Notify,
+    /// Wakes the loop that hands in the keys of our addresses ([`kem`]): the addresses changed.
+    kem_wake: Notify,
     refresh: std::sync::atomic::AtomicBool,
     /// Tests: mail loops alive ([`MailLoopCount`]).
     #[cfg(test)]
@@ -985,6 +990,7 @@ impl App {
             usage: Default::default(),
             stop,
             wake: Notify::new(),
+            kem_wake: Notify::new(),
             refresh: Default::default(),
             #[cfg(test)]
             mail_loops: Default::default(),
@@ -2163,6 +2169,7 @@ impl Session {
         self.spawn(cover_loop(Arc::clone(self)));
         self.spawn(stamps::registry_loop(Arc::clone(self)));
         self.spawn(stamps::stamps_loop(Arc::clone(self)));
+        self.spawn(kem::kem_loop(Arc::clone(self)));
         if resume {
             self.spawn(resume_in_background(Arc::clone(self)));
         }
@@ -2225,9 +2232,12 @@ impl Session {
         })
     }
 
+    /// Our addresses that mail can reach. One created with the encryption used before (`outdated`) is not among
+    /// them: nothing can be sealed to it any more, and what the server may still hold for it does not open.
     async fn targets(&self) -> Result<Vec<SyncTarget>> {
-        let addresses = self.store.with(|s| s.list_addresses()).await?;
-        Ok(addresses.iter().filter_map(|a| sync_target(&self.keys, a).ok()).collect())
+        let (addresses, outdated) = self.store.with(|s| Ok((s.list_addresses()?, s.outdated_addresses()?))).await?;
+        let usable = addresses.iter().filter(|a| !outdated.contains(&a.addr_key));
+        Ok(usable.filter_map(|a| sync_target(&self.keys, a).ok()).collect())
     }
 
     /// Whether this profile was restored here with its 24 words (not created here): its sent mail from other devices
@@ -2353,6 +2363,7 @@ impl Session {
     /// gets its own first moment. Nothing is brought forward.
     fn addresses_changed(&self) {
         self.wake.notify_one();
+        self.kem_wake.notify_one();
     }
 
     /// Closes the session for good: sync stopped (capped), every task aborted, and the orchestrator shut down (the
@@ -2479,8 +2490,9 @@ impl Session {
 
     pub async fn addresses(&self) -> Result<Vec<AddressView>> {
         let _op = self.enter("addresses")?;
-        let addresses = self.store.with(|s| s.list_addresses()).await?;
-        Ok(addresses.iter().map(AddressView::from).collect())
+        let (addresses, outdated) = self.store.with(|s| Ok((s.list_addresses()?, s.outdated_addresses()?))).await?;
+        let view = |a: &crate::store::Address| AddressView { outdated: outdated.contains(&a.addr_key), ..AddressView::from(a) };
+        Ok(addresses.iter().map(view).collect())
     }
 
     /// Abandons one of our addresses (`addr_key` in hex, as in [`AddressView`]): only a local mark, the chain and

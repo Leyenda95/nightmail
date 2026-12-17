@@ -282,7 +282,7 @@ export function Compose({ events, state, addresses, domain, hidden, onChange, on
                 </button>
               }
             >
-              <p>{words.noAddress}</p>
+              <p>{(addresses ?? []).some((a) => a.outdated) ? words.noAddressOutdated : words.noAddress}</p>
             </Aviso>
           </div>
         ) : (

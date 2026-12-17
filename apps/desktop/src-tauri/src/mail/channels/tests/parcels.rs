@@ -695,7 +695,7 @@ async fn real_server(alice: &TestBox, bob: &TestBox, env: &[(&str, &str)]) -> (C
     let listed = |tb: &TestBox| {
         serde_json::json!({
             "addrKey": hex::encode(tb.addr_key),
-            "encPk": hex::encode(tb.enc_public()),
+            "encPk": hex::encode(tb.enc_pk()),
             "authPk": hex::encode(tb.auth_public()),
         })
     };
@@ -718,7 +718,9 @@ async fn real_server(alice: &TestBox, bob: &TestBox, env: &[(&str, &str)]) -> (C
     .await
     .unwrap()
     .unwrap();
-    (child, BaseUrl::parse(line.trim()).expect("the server's base URL"))
+    let base = BaseUrl::parse(line.trim()).expect("the server's base URL");
+    crate::mail::fake_mailbox::hand_in_keys(&base, &[alice, bob]).await;
+    (child, base)
 }
 
 /// The first mail and its answer: from then on the two write to each other by boxes.

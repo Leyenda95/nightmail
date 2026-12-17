@@ -9,7 +9,9 @@
 //!   `H(name)`, since the contract accepts a mailbox named like someone's alias;
 //! - any other local part is a mailbox: `addrKey = H(name)`, and only if that record is a mailbox; reserved names
 //!   never resolve (the sidecar refuses to hash them);
-//! - an address whose `encPk` or `authPk` is unusable cannot be written to, and its signatures are never accepted.
+//! - an address whose `authPk` is unusable cannot be written to, and its signatures are never accepted. Its `encPk`
+//!   is the hash of its X-Wing key (`envelope::kem_key_hash`), 32 bytes with nothing to check in them: the key the
+//!   mail server hands out is checked against it when a mail is sent (`mail::kem`).
 //!
 //! One difference: the server gives a suffix to the first alias in chain order, but the snapshot is not in chain
 //! order, so a suffix held by two aliases resolves to neither here (fail closed). The app refuses to create such an
@@ -20,7 +22,7 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::crypto::{is_usable_auth_public_key, is_usable_mailbox_public_key};
+use crate::crypto::is_usable_auth_public_key;
 pub use crate::mail::e2e::SenderRecord;
 use crate::mail::e2e::{SenderLookup, SenderUnavailable};
 use crate::orchestrator::addresses::alias_form;
@@ -126,7 +128,7 @@ pub enum Target<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Found {
     pub addr_key: [u8; 32],
-    /// To seal mail to it.
+    /// The hash of the X-Wing key mail to it is sealed to.
     pub enc_pk: [u8; 32],
     /// To check what it signs.
     pub auth_pk: [u8; 32],
@@ -246,10 +248,15 @@ impl Registry {
         if record.kind != wanted {
             return Err(DirectoryError::NotFound);
         }
-        if !is_usable_mailbox_public_key(&record.enc_pk) || !is_usable_auth_public_key(&record.auth_pk) {
+        if !is_usable_auth_public_key(&record.auth_pk) {
             return Err(DirectoryError::Unusable);
         }
         Ok(Found { addr_key, enc_pk: record.enc_pk, auth_pk: record.auth_pk })
+    }
+
+    /// The group `addr_key`'s X-Wing key is asked for with ([`KemGroup::of`]), among every address of this read.
+    pub fn kem_group(&self, addr_key: &[u8; 32]) -> KemGroup {
+        KemGroup::of(addr_key, self.records.iter().map(|(key, record)| (*key, record.enc_pk)))
     }
 }
 
@@ -258,14 +265,94 @@ impl Registry {
 pub struct Recipient {
     pub address: String,
     pub addr_key: [u8; 32],
+    /// The hash of its X-Wing key, as the registry holds it.
     pub enc_pk: [u8; 32],
     pub auth_pk: [u8; 32],
+    /// The group of addresses its X-Wing key is asked the mail server for with, from the same registry read.
+    pub group: std::sync::Arc<KemGroup>,
 }
 
 /// Leaves the address and keys out of logs.
 impl fmt::Debug for Recipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Recipient(..)")
+    }
+}
+
+/// Fewest addresses a key is asked for together with ([`Registry::kem_group`]).
+pub const KEM_GROUP_MIN: usize = 50;
+
+/// The addresses whose X-Wing keys are asked the mail server for in one request, so that the server does not learn
+/// which of them is being written to: every registered address whose `addrKey` begins with the same `bits` bits.
+/// Fixed by the registry alone: asking again for the same address asks for the same group, never for random company.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KemGroup {
+    /// How many leading bits of the `addrKey` the group shares (0: every address).
+    pub bits: u16,
+    /// Those bits, in `ceil(bits / 8)` bytes, the spare bits of the last one at 0.
+    pub prefix: Vec<u8>,
+    /// Each address of the group and the hash of its key (its `encPk`), by `addrKey`.
+    pub members: Vec<([u8; 32], [u8; 32])>,
+}
+
+/// Leaves the addresses out of logs.
+impl fmt::Debug for KemGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KemGroup").field("bits", &self.bits).field("members", &self.members.len()).finish()
+    }
+}
+
+/// Whether `addr_key` and `other` share their first `bits` bits.
+fn shares_prefix(addr_key: &[u8; 32], other: &[u8; 32], bits: u16) -> bool {
+    let (whole, spare) = (usize::from(bits / 8), bits % 8);
+    if addr_key[..whole.min(32)] != other[..whole.min(32)] {
+        return false;
+    }
+    spare == 0 || whole >= 32 || (addr_key[whole] ^ other[whole]) >> (8 - spare) == 0
+}
+
+#[cfg(test)]
+pub(crate) fn shares_prefix_for_tests(addr_key: &[u8; 32], other: &[u8; 32], bits: u16) -> bool {
+    // Written apart from `shares_prefix`, bit by bit, so that one checks the other.
+    (0..usize::from(bits)).all(|bit| bit < 256 && (addr_key[bit / 8] ^ other[bit / 8]) & (0x80 >> (bit % 8)) == 0)
+}
+
+impl KemGroup {
+    /// The group of `addr_key` among `records` (each address and its `encPk`): the longest prefix of `addr_key` that
+    /// at least [`KEM_GROUP_MIN`] of them share; with fewer than that in all, every one (the empty prefix).
+    pub fn of(addr_key: &[u8; 32], records: impl Iterator<Item = ([u8; 32], [u8; 32])> + Clone) -> Self {
+        let count = |bits: u16| records.clone().filter(|(other, _)| shares_prefix(addr_key, other, bits)).count();
+        // The count only falls as the prefix grows: the longest one that still has enough, by halving.
+        let (mut bits, mut over) = (0u16, 257u16);
+        while over - bits > 1 {
+            let middle = bits + (over - bits) / 2;
+            if count(middle) >= KEM_GROUP_MIN { bits = middle } else { over = middle }
+        }
+        let bytes = usize::from(bits.div_ceil(8));
+        let mut prefix = addr_key[..bytes].to_vec();
+        if let (Some(last), spare @ 1..) = (prefix.last_mut(), bits % 8) {
+            *last &= 0xff << (8 - spare);
+        }
+        let mut members: Vec<_> = records.filter(|(other, _)| shares_prefix(addr_key, other, bits)).collect();
+        members.sort_unstable();
+        Self { bits, prefix, members }
+    }
+
+    /// A group of one address alone, for the tests that build a [`Recipient`] by hand.
+    #[cfg(test)]
+    pub fn alone(addr_key: [u8; 32], enc_pk: [u8; 32]) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { bits: 0, prefix: Vec::new(), members: vec![(addr_key, enc_pk)] })
+    }
+
+    /// The `encPk` the registry holds for `addr_key`, if it is in the group.
+    pub fn enc_pk(&self, addr_key: &[u8; 32]) -> Option<&[u8; 32]> {
+        let at = self.members.binary_search_by(|(member, _)| member.cmp(addr_key)).ok()?;
+        Some(&self.members[at].1)
+    }
+
+    /// `bits=<n>&prefix=<hex>`: the query of `GET /v1/kem`.
+    pub fn query(&self) -> String {
+        format!("bits={}&prefix={}", self.bits, hex::encode(&self.prefix))
     }
 }
 

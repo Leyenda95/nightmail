@@ -6,7 +6,7 @@
 //! - **Write capability** ([`WriteCap`]): the channel's root secret `a` (an Ed25519 scalar) and the ratchet state
 //!   `H`. **Read capability** ([`ReadCap`]): the root public key `P = a·B` and the same state. The read capability
 //!   is what travels to the other party; nobody can write with it.
-//! - **Each box** takes its values from the state with HKDF-SHA256 (`info` = `"nightmail/box/v1/" ‖ label ‖ P`): a
+//! - **Each box** takes its values from the state with HKDF-SHA256 (`info` = `"nightmail/box/v2/" ‖ label ‖ P`): a
 //!   blinding factor `k`, an encryption key, a nonce key, a collect secret, and the next state. Its **id** is the
 //!   blinded public key `k·P`. The state then moves on: an old state cannot be worked out from a newer one.
 //! - Without the state, `k` is unknown and uniformly random, so `k·P` is a random point: the server (or anyone)
@@ -20,7 +20,12 @@
 //!   same box sealed twice gives the same bytes; two different contents never share a nonce). Always
 //!   [`BOX_PLAINTEXT`] bytes: every box is [`RECORD_LENGTH`] bytes, the smallest mailbox envelope.
 //! - **Collect secret:** the record carries `SHA-256("nightmail/box-collect/v1" ‖ id ‖ secret)`; a reader shows the
-//!   secret to have the box deleted once it has it (the server takes it; the app does not do it yet). **Tombstone:** the writer's signature that deletes it early.
+//!   secret to have the box deleted once it has it. **Tombstone:** the writer's signature that deletes it early.
+//! - **Key commitment:** that same collect tag is what ties a record to one key. The collect secret and the
+//!   encryption key come from the same state and root by HKDF, and the id from them too, so a tag that is the one the
+//!   reader works out says the record was made for this state, hence for this key: ChaCha20-Poly1305 alone would let
+//!   one ciphertext open under two keys. A reader compares it in constant time before it decrypts anything
+//!   ([`ReadCap::open`]); every writer has always written it ([`WriteCap::seal`]). The record gains no byte.
 //! - **Send stamp:** a box written with one names the stamp's key in the record and brings that key's signature
 //!   over the box's id ([`stamp_for`]): the stamp is good for that box only.
 //!
@@ -32,9 +37,10 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::{Scalar, clamp_integer};
 use curve25519_dalek::traits::IsIdentity;
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
@@ -55,7 +61,9 @@ pub const BOX_PLAINTEXT: usize = RECORD_LENGTH - CIPHERTEXT_START - TAG_LENGTH;
 /// Bytes of a read capability: root public key and state.
 pub const READ_CAP_LENGTH: usize = 64;
 
-const KDF_DOMAIN: &[u8] = b"nightmail/box/v1/";
+/// What a box's values are derived under. `v2`: channels that only ever travelled inside the post-quantum envelope
+/// (`crate::envelope`) or another box; the records and what the server checks are as before ([`RECORD_DOMAIN`]).
+const KDF_DOMAIN: &[u8] = b"nightmail/box/v2/";
 const RECORD_DOMAIN: &[u8] = b"nightmail/box/v1";
 const TOMBSTONE_DOMAIN: &[u8] = b"nightmail/box-tombstone/v1";
 const COLLECT_DOMAIN: &[u8] = b"nightmail/box-collect/v1";
@@ -172,16 +180,31 @@ impl ReadCap {
         self.state = next;
     }
 
-    /// Opens the record the server gave for the current position: signed by the box's key, and its content.
+    /// Whether `record` is, byte for byte, what the writer of the box at the current position signed. One that is and
+    /// still does not open ([`Self::open`]) will never open: its writer made it so, nobody changed it on the way.
+    ///
+    /// Not the strict verification of [`Self::open`] but the ordinary one, the same the server does before it keeps a
+    /// box (OpenSSL's: `S` canonical, `R` compared byte for byte, no cofactor). A writer can sign with an `R` of low
+    /// order, which the server keeps and the strict one refuses: by that one the box would look changed on the way
+    /// and the channel would stop at it.
+    pub fn signed(&self, record: &[u8]) -> bool {
+        record.len() == RECORD_LENGTH
+            && signature_in(&self.position().id, record)
+                .is_some_and(|(key, signature, message)| key.verify(&message, &signature).is_ok())
+    }
+
+    /// Opens the record the server gave for the current position: committed to this position's key (its collect tag
+    /// is the one worked out here, compared in constant time before anything is decrypted), signed by the box's key,
+    /// and its content.
     pub fn open(&self, record: &[u8]) -> Result<OpenedBox, BoxError> {
         if record.len() != RECORD_LENGTH {
             return Err(BoxError);
         }
         let at = self.position();
-        let key = VerifyingKey::from_bytes(&at.id).map_err(|_| BoxError)?;
-        let signature = Signature::from_slice(&record[SIGNATURE_START..NONCE_START]).map_err(|_| BoxError)?;
-        let message = [RECORD_DOMAIN, &at.id, &record[..SIGNATURE_START], &record[NONCE_START..]].concat();
-        key.verify_strict(&message, &signature).map_err(|_| BoxError)?;
+        let committed = collect_tag(&at.id, &at.collect).ct_eq(&record[BIND_LENGTH..SIGNATURE_START]);
+        if !bool::from(committed) || !signed_by(&at.id, record) {
+            return Err(BoxError);
+        }
         let mut plaintext = Zeroizing::new(record[CIPHERTEXT_START..RECORD_LENGTH - TAG_LENGTH].to_vec());
         let nonce = Nonce::from_slice(&record[NONCE_START..CIPHERTEXT_START]);
         let tag = Tag::from_slice(&record[RECORD_LENGTH - TAG_LENGTH..]);
@@ -191,6 +214,18 @@ impl ReadCap {
             .map_err(|_| BoxError)?;
         Ok(OpenedBox { plaintext, collect_secret: at.collect })
     }
+}
+
+/// The key `id`, the signature in `record` (of [`RECORD_LENGTH`] bytes) and what it is over: the rest of the record.
+fn signature_in(id: &[u8; 32], record: &[u8]) -> Option<(VerifyingKey, Signature, Vec<u8>)> {
+    let key = VerifyingKey::from_bytes(id).ok()?;
+    let signature = Signature::from_slice(&record[SIGNATURE_START..NONCE_START]).ok()?;
+    Some((key, signature, [RECORD_DOMAIN, id, &record[..SIGNATURE_START], &record[NONCE_START..]].concat()))
+}
+
+/// Whether the signature in `record` is by the key `id`, verified strictly.
+fn signed_by(id: &[u8; 32], record: &[u8]) -> bool {
+    signature_in(id, record).is_some_and(|(key, signature, message)| key.verify_strict(&message, &signature).is_ok())
 }
 
 /// The capability to write a channel: its only writer keeps it.
@@ -357,13 +392,31 @@ impl WriteCap {
     /// to `bind` (the key of the send stamp the write goes with, [`stamp_for`], or random bytes without one). The position
     /// does not move: [`Self::advance`] once the server has the box.
     pub fn seal(&self, bind: &[u8; 32], plaintext: &[u8]) -> Result<SealedBox, BoxError> {
+        let at = self.read.position();
+        let tag = collect_tag(&at.id, &at.collect);
+        self.seal_tagged(&at, bind, &tag, plaintext)
+    }
+
+    /// Tests: [`Self::seal`] with another collect tag, as no writer of this app does: signed and encrypted like any
+    /// box, so only the tag tells it apart.
+    #[cfg(test)]
+    pub fn seal_with_tag(&self, bind: &[u8; 32], tag: &[u8; 32], plaintext: &[u8]) -> Result<SealedBox, BoxError> {
+        self.seal_tagged(&self.read.position(), bind, tag, plaintext)
+    }
+
+    fn seal_tagged(
+        &self,
+        at: &Position,
+        bind: &[u8; 32],
+        collect: &[u8; 32],
+        plaintext: &[u8],
+    ) -> Result<SealedBox, BoxError> {
         if plaintext.len() != BOX_PLAINTEXT {
             return Err(BoxError);
         }
-        let at = self.read.position();
         let mut record = Vec::with_capacity(RECORD_LENGTH);
         record.extend_from_slice(bind);
-        record.extend_from_slice(&collect_tag(&at.id, &at.collect));
+        record.extend_from_slice(collect);
         record.extend_from_slice(&[0; SIGNATURE_LENGTH]);
         let nonce: [u8; 32] = Sha256::new().chain_update(at.nonce_key.as_ref()).chain_update(plaintext).finalize().into();
         record.extend_from_slice(&nonce[..NONCE_LENGTH]);
@@ -374,9 +427,9 @@ impl WriteCap {
             .map_err(|_| BoxError)?;
         record.extend_from_slice(&tag);
         let message = [RECORD_DOMAIN, &at.id, &record[..SIGNATURE_START], &record[NONCE_START..]].concat();
-        let signature = self.sign(&at, &message);
+        let signature = self.sign(at, &message);
         record[SIGNATURE_START..NONCE_START].copy_from_slice(&signature);
-        let tombstone = self.sign(&at, &[TOMBSTONE_DOMAIN, &at.id[..]].concat());
+        let tombstone = self.sign(at, &[TOMBSTONE_DOMAIN, &at.id[..]].concat());
         Ok(SealedBox { id: at.id, record, tombstone })
     }
 }

@@ -7,7 +7,7 @@ import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import {
-  encodeAuthHeaders, envelopeLengthFor, type MailboxRequest, MAX_ENVELOPE_LENGTH, MemoryNonceStore, openMailbox, sealMailbox, signRequest,
+  encodeAuthHeaders, envelopeLengthForV2, type MailboxRequest, MAX_ENVELOPE_LENGTH, MemoryNonceStore, signRequest,
 } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { bodyDeadlineMs, DEFAULT_DELIVER_LIMITS, type DeliverLimits, deliverLimitsOf } from '../src/api/deliver.ts';
@@ -15,7 +15,7 @@ import { type ApiDeps, createApiServer, parseRoute } from '../src/api/mailbox-ap
 import { DEFAULT_MAILBOX_QUOTA_BYTES, MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
-import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, type TestAddress } from './mail-fixtures.ts';
+import { alias, LOW_ORDER_AUTH_PK, mailbox, openedBy, sealTo, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 import { intakeOf } from './rounds-helpers.ts';
 import { cheapPow, powHeader } from './pow-helpers.ts';
@@ -62,7 +62,7 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
 }
 
 const deliverPath = (address: TestAddress) => `/v1/box/${address.entry.addrKey}/deliver`;
-const envelopeFor = (address: TestAddress, text: string) => Buffer.from(sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from(text)));
+const envelopeFor = (address: TestAddress, text: string) => sealTo(address, text);
 
 type Request = { path: string; method?: string; headers?: Record<string, string>; body?: Uint8Array; localAddress?: string };
 
@@ -151,7 +151,7 @@ async function downloadAll(api: Api, address: TestAddress): Promise<Buffer[]> {
   return out;
 }
 
-const SMALL = envelopeLengthFor(0); // 62 + 4096
+const SMALL = envelopeLengthForV2(0); // 62 + 4096
 const BAD_REQUEST = '{"error":"bad_request"}';
 const RATE_LIMITED = '{"error":"rate_limited"}';
 const stored = (api: Api, address: TestAddress) => api.store.list(address.addrKey, 0, 100).messages.length;
@@ -185,7 +185,7 @@ test('an envelope sealed by the sender is stored like SMTP mail, and the owner d
   assert.equal(summary!.origin, undefined, 'an envelope posted here is never marked as SMTP mail');
   const [downloaded] = await downloadAll(api, juan);
   assert.ok(downloaded!.equals(envelope), 'stored byte for byte, nothing added');
-  assert.equal(Buffer.from(openMailbox(juan.encSecretKey, downloaded!)).toString(), 'Hola Juan, esto lo cifró mi app.');
+  assert.equal(openedBy(juan, downloaded!).toString(), 'Hola Juan, esto lo cifró mi app.');
 
   assert.equal((await deliver(api, nube, envelopeFor(nube, 'para el alias'))).status, 200, 'an alias is a box like any other');
   assert.equal(stored(api, nube), 1);
@@ -215,15 +215,15 @@ test('nothing about the sender is stored or logged: no IP, no request headers', 
   assert.deepEqual(api.logs, ['debug api: envelope delivered', 'debug api: envelope delivered', 'debug api: delivery rejected (unknown-box)']);
 });
 
-test('a box that does not exist (or has unusable keys) gets the same 404 as the rest of the API; past the global cap those get 429, other boxes do not', async () => {
+test('a box that does not exist (or has an unusable signing key) gets the same 404 as the rest of the API; past the global cap those get 429, other boxes do not', async () => {
   const juan = mailbox('juan.perez');
-  const badEnc = mailbox('cifrado.malo', { encPk: LOW_ORDER_ENC_PK });
+  const another = mailbox('tampoco.registrado');
   const badAuth = mailbox('firma.mala', { authPk: LOW_ORDER_AUTH_PK });
   const stranger = mailbox('no.registrado');
-  const api = await apiWith([juan, badEnc, badAuth], { limits: { unknownBoxes: { limit: 3, windowMs: 60_000 } } });
+  const api = await apiWith([juan, badAuth], { limits: { unknownBoxes: { limit: 3, windowMs: 60_000 } } });
   const notFound = await request(api, { path: '/v1/nada', method: 'GET' });
   const answers: Answer[] = [];
-  for (const box of [stranger, badEnc, badAuth]) {
+  for (const box of [stranger, another, badAuth]) {
     const answer = await deliver(api, box, envelopeFor(juan, 'hola'));
     assert.equal(answer.status, 404, box.localPart);
     assert.equal(answer.body, notFound.body);
@@ -268,7 +268,7 @@ test('malformed requests get one fixed 400 (oversized ones 413) before any body 
     ['header only', octets(62)],
     ['the bucket without the header', octets(4096)],
     ['not a bucket', octets(SMALL + 1)],
-    ['between two buckets', octets(envelopeLengthFor(5000) - 100)],
+    ['between two buckets', octets(envelopeLengthForV2(5000) - 100)],
   ];
   for (const [why, headers] of cases) {
     const answer = await headOnly(api, path, headers);
@@ -287,22 +287,22 @@ test('malformed requests get one fixed 400 (oversized ones 413) before any body 
 
 test('a configured maximum below the largest bucket is 413 above it', async () => {
   const juan = mailbox('juan.perez');
-  const api = await apiWith([juan], { limits: { maxEnvelopeBytes: envelopeLengthFor(5000) } });
-  assert.equal((await headOnly(api, deliverPath(juan), octets(envelopeLengthFor(10_000)))).status, 413);
+  const api = await apiWith([juan], { limits: { maxEnvelopeBytes: envelopeLengthForV2(5000) } });
+  assert.equal((await headOnly(api, deliverPath(juan), octets(envelopeLengthForV2(10_000)))).status, 413);
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'x'.repeat(5000)))).status, 200, 'right at the maximum');
 });
 
-test('an envelope whose public header is not version 1 / suite 1 is 400 and not stored', async () => {
+test('an envelope whose public header is not version 2 / suite 1 is 400 and not stored, version 1 among them', async () => {
   const juan = mailbox('juan.perez');
   const api = await apiWith([juan]);
-  for (const header of [[0x02, 0x01], [0x01, 0x02], [0x00, 0x00]]) {
+  for (const header of [[0x01, 0x01], [0x02, 0x02], [0x03, 0x01], [0x00, 0x00]]) {
     const envelope = envelopeFor(juan, 'hola');
     envelope.set(header);
     const answer = await deliver(api, juan, envelope);
     assert.equal(answer.status, 400, String(header));
     assert.equal(answer.body, BAD_REQUEST);
   }
-  assert.equal((await deliver(api, juan, new Uint8Array(SMALL).fill(0x01))).status, 200, 'the rest is opaque: not inspected');
+  assert.equal((await deliver(api, juan, new Uint8Array(SMALL).fill(0x01).fill(0x02, 0, 1))).status, 200, 'the rest is opaque: not inspected');
   assert.equal(stored(api, juan), 1);
 });
 
@@ -311,18 +311,18 @@ test('a wrong version or suite is refused as soon as its two bytes arrive, witho
   const api = await apiWith([juan], { limits: { smallSlots: 1 } });
   const path = deliverPath(juan);
   const started = performance.now();
-  const early = await rawSocket(api, head(path, octets(SMALL)) + '\x02\x01');
+  const early = await rawSocket(api, head(path, octets(SMALL)) + '\x01\x01');
   const answer = await early.answer;
   assert.equal(answer.status, 400);
   assert.equal(answer.body, BAD_REQUEST);
   assert.ok(performance.now() - started < 2000, 'not after the body deadline (about 5 s)');
 
-  const split = await rawSocket(api, head(path, octets(SMALL)) + '\x01');
+  const split = await rawSocket(api, head(path, octets(SMALL)) + '\x02');
   await delay(50);
   split.socket.write('\x07');
   assert.equal((await split.answer).status, 400, 'one byte at a time: refused on the second');
 
-  const good = await rawSocket(api, head(path, octets(SMALL)) + '\x01\x01');
+  const good = await rawSocket(api, head(path, octets(SMALL)) + '\x02\x01');
   await delay(100);
   assert.equal(good.socket.destroyed, false, 'a right header keeps the upload open');
   good.socket.destroy();
@@ -352,7 +352,7 @@ test('another method on the delivery route is 405 (Allow: POST), POST elsewhere 
 test('global caps: attempts and bytes from everyone, the same whichever client; one alarm per cap and window', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
-  const max = envelopeLengthFor(10_000); // 62 + 16 KiB
+  const max = envelopeLengthForV2(10_000); // 62 + 16 KiB
   const api = await apiWith([juan, ana], {
     limits: { global: { limit: 3, windowMs: 60_000 }, bytesGlobal: { limit: max, windowMs: 60_000 }, maxEnvelopeBytes: max },
   });
@@ -408,7 +408,7 @@ test('per-box limits: count only stored envelopes, whatever the IP; over them th
 
 test('per-box byte limit: the same 200, nothing stored', async () => {
   const juan = mailbox('juan.perez');
-  const max = envelopeLengthFor(10_000);
+  const max = envelopeLengthForV2(10_000);
   const api = await apiWith([juan], { limits: { bytesPerBox: { limit: max, windowMs: 60_000 }, maxEnvelopeBytes: max } });
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'g'.repeat(10_000)))).status, 200);
   const over = await deliver(api, juan, envelopeFor(juan, 'más'), OTHER_IP);
@@ -423,7 +423,7 @@ test('per-box byte limit: the same 200, nothing stored', async () => {
 test('per-box byte limit over a day: past it the box stores no more, whoever sends, until the day goes by', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
-  const max = envelopeLengthFor(10_000);
+  const max = envelopeLengthForV2(10_000);
   const day = 86_400_000;
   const api = await apiWith([juan, ana], { limits: { bytesPerBoxDay: { limit: 2 * max, windowMs: day }, bytesPerBox: { limit: max, windowMs: 60_000 }, maxEnvelopeBytes: max } });
   assert.equal((await deliver(api, juan, envelopeFor(juan, 'g'.repeat(10_000)))).status, 200);
@@ -536,7 +536,7 @@ test('the global byte cap counts only stored bodies: empty, cut, unknown box, ov
     await delay(20);
     cut.socket.destroy();
     assert.equal((await deliver(api, nobody, envelopeFor(nobody, 'a nadie'))).status, 404, 'unknown box');
-    assert.equal((await headOnly(api, deliverPath(juan), octets(envelopeLengthFor(5000)))).status, 413, 'over the size limit');
+    assert.equal((await headOnly(api, deliverPath(juan), octets(envelopeLengthForV2(5000)))).status, 413, 'over the size limit');
     assert.equal((await deliver(api, ana, envelopeFor(ana, 'no cabe'))).body, DELIVERED_BODY, 'full box (dropped)');
     const bad = envelopeFor(juan, 'malo');
     bad[0] = 0x07;
@@ -568,7 +568,7 @@ test('small, general and large slots: each size takes its own; each box has its 
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
   const eva = mailbox('eva.ruiz');
-  const medium = envelopeLengthFor(5000); // 62 + 8 KiB
+  const medium = envelopeLengthForV2(5000); // 62 + 8 KiB
   const api = await apiWith([juan, ana, eva], { limits: { smallEnvelopeBytes: SMALL, largeEnvelopeBytes: medium, slots: 2, largeSlots: 1, inFlightPerBox: 1 } });
   const large = envelopeFor(ana, 'g'.repeat(10_000)); // 62 + 16 KiB: above the large threshold
   const stall = (box: TestAddress, envelope: Buffer) =>
@@ -647,7 +647,7 @@ test('404 discards the body holding a discard slot, under the upload deadline; w
 
 test('bodyDeadlineMs: grace plus the declared length at the slowest rate, capped', () => {
   assert.equal(bodyDeadlineMs(DEFAULT_DELIVER_LIMITS, SMALL), 5000 + Math.ceil((SMALL * 1000) / 65_536));
-  assert.equal(bodyDeadlineMs(DEFAULT_DELIVER_LIMITS, envelopeLengthFor(1024 * 1024 - 4)), 5000 + Math.ceil(((62 + 1024 * 1024) * 1000) / 65_536));
+  assert.equal(bodyDeadlineMs(DEFAULT_DELIVER_LIMITS, 62 + 1024 * 1024), 5000 + Math.ceil(((62 + 1024 * 1024) * 1000) / 65_536));
   assert.equal(bodyDeadlineMs(DEFAULT_DELIVER_LIMITS, MAX_ENVELOPE_LENGTH), 120_000, 'the cap');
 });
 
@@ -709,12 +709,12 @@ test('the default delivery limits, and inconsistent ones are refused', () => {
     minUploadBytesPerSecond: 64 * 1024,
     bodyTimeoutMs: 120_000,
   });
-  assert.equal(DEFAULT_DELIVER_LIMITS.maxEnvelopeBytes, envelopeLengthFor(25 * 1024 * 1024), 'a 25 MiB message fits, as through SMTP');
+  assert.equal(DEFAULT_DELIVER_LIMITS.maxEnvelopeBytes, envelopeLengthForV2(25 * 1024 * 1024), 'a 25 MiB message fits, as through SMTP');
   const { bytesPerBox } = DEFAULT_DELIVER_LIMITS;
-  assert.ok(bytesPerBox.limit >= envelopeLengthFor(25 * 1024 * 1024), 'a box can still get a 25 MiB message every hour');
+  assert.ok(bytesPerBox.limit >= envelopeLengthForV2(25 * 1024 * 1024), 'a box can still get a 25 MiB message every hour');
   assert.ok(DEFAULT_MAILBOX_QUOTA_BYTES / bytesPerBox.limit >= 7, 'filling an empty box quota takes at least 7 hours');
   const { bytesPerBoxDay } = DEFAULT_DELIVER_LIMITS;
-  assert.ok(bytesPerBoxDay.limit >= 3 * envelopeLengthFor(25 * 1024 * 1024), 'a box can still get three 25 MiB messages a day');
+  assert.ok(bytesPerBoxDay.limit >= 3 * envelopeLengthForV2(25 * 1024 * 1024), 'a box can still get three 25 MiB messages a day');
   assert.ok(DEFAULT_MAILBOX_QUOTA_BYTES / bytesPerBoxDay.limit >= 3, 'filling an empty box quota takes at least three days');
   const { smallSlots, smallEnvelopeBytes, slots, largeSlots, largeEnvelopeBytes, maxEnvelopeBytes } = DEFAULT_DELIVER_LIMITS;
   const uploadMemory = smallSlots * smallEnvelopeBytes + (slots - largeSlots) * largeEnvelopeBytes + largeSlots * maxEnvelopeBytes;

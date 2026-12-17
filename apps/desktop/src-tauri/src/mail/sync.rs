@@ -86,7 +86,7 @@ use super::parser::{self, Breaker};
 use super::read_marks::mark_set_now;
 use super::privacy::Privacy;
 use super::sent_copies::copy_mark_delay;
-use crate::crypto::open_envelope;
+use crate::envelope::open_envelope;
 use crate::keys::AddressKeys;
 use crate::store::{
     CopyEntry, DeleteRule, E2eInsert, EnvelopeInsert, LocalStore, NewMessage, NewSentMessage, PendingE2e, ReadMark,
@@ -429,7 +429,7 @@ fn keep_envelope(
     envelope: Vec<u8>,
     relink: bool,
 ) -> crate::store::Result<Kept> {
-    let opened = open_envelope(secret, &envelope);
+    let opened = open_envelope(secret, &addr_key, &envelope);
     drop(envelope);
     if relink {
         return relink_envelope(store, (addr_key, auth_public), listed, opened.ok(), (now, copies));
@@ -1236,8 +1236,8 @@ impl MailSync {
                     continue;
                 }
                 let after_whole = left.pop_front().is_some_and(|(_, after_whole)| after_whole);
-                let secret = Zeroizing::new(*pass.target.keys.enc_secret);
-                let opened = tokio::task::spawn_blocking(move || open_envelope(&secret, &sealed).ok());
+                let (secret, addr_key) = (Zeroizing::new(*pass.target.keys.kem_seed), pass.addr_key());
+                let opened = tokio::task::spawn_blocking(move || open_envelope(&secret, &addr_key, &sealed).ok());
                 let plain = opened.await.map_err(|_| Halt::Error(MailError::Store))?;
                 if plain.is_none() {
                     log::warn!("mail: a piece of the drawer does not open; it stays on the server");
@@ -1526,7 +1526,7 @@ impl MailSync {
         relink: bool,
     ) -> Result<Outcome, Halt> {
         let (addr_key, entry) = (pass.addr_key(), listed.clone());
-        let (secret, auth_public) = (Zeroizing::new(*pass.target.keys.enc_secret), pass.target.keys.auth_public);
+        let (secret, auth_public) = (Zeroizing::new(*pass.target.keys.kem_seed), pass.target.keys.auth_public);
         let (domain, now) = (Arc::clone(&self.mail_domain), self.now());
         let timings = self.privacy.timings();
         let copies = CopyMoments {

@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { encodeAuthHeaders, type MailboxRequest, MemoryNonceStore, sealMailbox, signRequest } from '@nightmail/core-ts';
+import { encodeAuthHeaders, type MailboxRequest, MemoryNonceStore, signRequest } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { type ApiLimits, createApiServer, DEFAULT_API_LIMITS, parseRoute } from '../src/api/mailbox-api.ts';
 import { Bulletin, BULLETIN_HEADER_BYTES, bulletinTag, DEFAULT_BULLETIN, type BulletinOptions } from '../src/mailbox/bulletin.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
-import { mailbox, type TestAddress } from './mail-fixtures.ts';
+import { mailbox, sealTo, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 
 const HOST = 'mail.nightmail.test';
@@ -27,7 +27,7 @@ function parse(body: Buffer): Parsed {
   return { id: body.subarray(4, 12).toString('hex'), now: Number(body.readBigUInt64BE(12)), from: Number(body.readBigUInt64BE(20)), tags };
 }
 
-const envelopeFor = (address: TestAddress) => sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from('hello'));
+const envelopeFor = (address: TestAddress) => sealTo(address, 'hello');
 /** The tag the owner of `address` works out for `minute` from the key its listing gave it. */
 const tagOf = (bulletin: Bulletin, address: TestAddress, minute: number) =>
   bulletinTag(Buffer.from(bulletin.keyOf(address.addrKey), 'hex'), minute).toString('hex');

@@ -1,17 +1,14 @@
-// Known-answer vectors for mailbox encryption, request signing and end-to-end mail. This package's
-// tests check them and the Rust core must reproduce them.
-//   node scripts/vectors.ts   → writes packages/test-vectors/crypto/{mailbox,request-auth,e2e-mail,sent-copy,sent-batch}.json
+// Known-answer vectors for request signing and end-to-end mail. This package's tests check them and the
+// Rust core must reproduce them. They hold no envelope: its ML-KEM randomness cannot be fixed here, and
+// the mailbox encryption has its own vectors (mailbox-v2.json, vectors-v2.ts).
+//   node scripts/vectors.ts   → writes packages/test-vectors/crypto/{request-auth,e2e-mail,sent-copy,sent-batch}.json
 //   (changing the format requires deliberately regenerating them; the spec is in that folder's README)
-import { createCipheriv, createHash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { concatBytes, fromHex, toHex, uintBE } from '../src/bytes.ts';
-import { ed25519PublicKey, x25519PublicKey } from '../src/keys.ts';
-import {
-  ENVELOPE_HEADER_LENGTH, ENVELOPE_SUITE, ENVELOPE_VERSION, MAILBOX_DOMAIN, MAX_ENVELOPE_LENGTH, NONCE_LENGTH, TAG_LENGTH,
-  deriveMailboxKey, envelopeLengthFor, sealMailboxDeterministic, sealPadded,
-} from '../src/mailbox.ts';
-import { BUCKETS, LENGTH_PREFIX_BYTES, MAX_BUCKET, MAX_PLAINTEXT_LENGTH, bucketFor } from '../src/padding.ts';
+import { ed25519PublicKey } from '../src/keys.ts';
+import { envelopeLengthForV2 } from '../src/mailbox-v2.ts';
 import {
   ADDR_KEY_LENGTH, MAILBOX_API_VERSION, MAX_CLOCK_SKEW_SECONDS, REQUEST_AUTH_DOMAIN, REQUEST_NONCE_LENGTH,
   SIGNATURE_LENGTH, ed25519Sign, encodeRequest, signRequest,
@@ -21,22 +18,19 @@ import {
   MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAIL_VERSION_1, MAIL_VERSION_4, MAX_MAIL_DATE,
   MAX_MAIL_LENGTH, MAX_RECIPIENTS, MAX_SUBJECT_LENGTH, RECIPIENT_PADDING_UNIT, RECIPIENT_TIERS, mailLength, recipientPadding,
   MESSAGE_ID_LENGTH, MAX_SENT_COPY_LENGTH, SENT_COPY_MARK, SENT_COPY_OVERHEAD, SENT_COPY_SIGNATURE_DOMAIN,
-  encodeMailPayload, sealMailDeterministic, sealSentCopyDeterministic, signMail, signSentCopy,
+  encodeMailPayload, signMail, signSentCopy,
   MAX_SENT_BATCH_ENTRIES, MAX_SENT_BATCH_LENGTH, SENT_BATCH_ENTRY_OVERHEAD, SENT_BATCH_FORMAT, SENT_BATCH_MAIL,
-  SENT_BATCH_MARK, SENT_BATCH_OVERHEAD, SENT_BATCH_SIGNATURE_DOMAIN, sealSentBatchDeterministic, signSentBatch,
+  SENT_BATCH_MARK, SENT_BATCH_OVERHEAD, SENT_BATCH_SIGNATURE_DOMAIN, signSentBatch,
 } from '../src/mail.ts';
 import type { OutgoingMail } from '../src/mail.ts';
 import { NONCE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, canonicalHost, encodeAuthHeaders } from '../src/transport.ts';
-import {
-  ED25519_LOW_ORDER, TRIVIAL_SIGNATURE, X25519_LOW_ORDER, X25519_NON_CANONICAL, sealWithHeader, x25519,
-} from '../test/fixtures.ts';
+import { ED25519_LOW_ORDER, TRIVIAL_SIGNATURE } from '../test/fixtures.ts';
 import {
   ED_BASE, ED_IDENTITY_POINT, L_ED25519, challenge, ed25519Scalar, edAdd, edDecode, edEncode, edMul, littleEndian,
   littleEndianBytes, opensslAcceptsTrivialForgery, opensslVerify, plainVerify,
 } from '../test/ed25519-reference.ts';
 
 const VECTORS_DIR = new URL('../../test-vectors/crypto/', import.meta.url);
-export const MAILBOX_VECTORS_FILE = fileURLToPath(new URL('mailbox.json', VECTORS_DIR));
 export const REQUEST_AUTH_VECTORS_FILE = fileURLToPath(new URL('request-auth.json', VECTORS_DIR));
 export const MAIL_VECTORS_FILE = fileURLToPath(new URL('e2e-mail.json', VECTORS_DIR));
 export const SENT_COPY_VECTORS_FILE = fileURLToPath(new URL('sent-copy.json', VECTORS_DIR));
@@ -47,250 +41,6 @@ const sha256 = (bytes: Uint8Array) => Uint8Array.from(createHash('sha256').updat
 
 /** Fixed "random" values for the vectors: SHA-256("nightmail:test-vectors:" ‖ label). */
 export const seed = (label: string) => sha256(utf8(`nightmail:test-vectors:${label}`));
-
-const PATTERN_PERIOD = 251;
-const PATTERN_BLOCK = Uint8Array.from({ length: PATTERN_PERIOD }, (_, i) => i);
-
-/** Filler message for the large vectors: byte `i` is `i mod 251`. */
-export function patternBytes(length: number): Uint8Array {
-  return length === 0 ? new Uint8Array(0) : Uint8Array.from(Buffer.alloc(length, PATTERN_BLOCK));
-}
-
-const SMALL_MAIL = [
-  'From: tienda@example.com',
-  'To: nube.verde.k7m2q9xa4b3c@nightmail.local',
-  'Subject: =?UTF-8?Q?Tu_pedido_ha_salido_=F0=9F=93=A6?=',
-  'Date: Tue, 17 Nov 2026 10:00:00 +0000',
-  'Content-Type: text/plain; charset=utf-8',
-  '',
-  'Hola: tu pedido nº 1234 ya está en camino. ¡Gracias!',
-  '',
-].join('\r\n');
-
-// ---------- Mailbox encryption ----------
-
-const recipientSecretKey = seed('mailbox:recipient');
-const recipientPublicKey = x25519PublicKey(recipientSecretKey);
-
-// The labels passed here are seed data, not names: several keep their original Spanish wording
-// because changing a label changes the stored vectors.
-const randomnessFor = (label: string) => ({
-  ephemeralSecretKey: seed(`mailbox:eph:${label}`),
-  nonce: seed(`mailbox:nonce:${label}`).subarray(0, NONCE_LENGTH),
-});
-
-type SealVector = {
-  name: string;
-  plaintextLength: number;
-  /** The message in hex, or `plaintextPattern` if it is the `i mod 251` pattern. */
-  plaintext?: string;
-  plaintextPattern?: string;
-  ephemeralSecretKey: string;
-  ephemeralPublicKey: string;
-  nonce: string;
-  sharedSecret: string;
-  key: string;
-  bucket: number;
-  envelopeLength: number;
-  envelopeSha256: string;
-  /** Only in the small vectors; the others carry just `envelopeSha256`. */
-  envelope?: string;
-};
-
-/** A full sealing with intermediate values. The whole envelope is included only if `inline`. */
-function sealVector(name: string, label: string, plaintext: Uint8Array, inline: boolean): SealVector {
-  const { ephemeralSecretKey, nonce } = randomnessFor(label);
-  const ephemeralPublicKey = x25519PublicKey(ephemeralSecretKey);
-  const sharedSecret = x25519(ephemeralSecretKey, recipientPublicKey);
-  const envelope = sealMailboxDeterministic(recipientPublicKey, plaintext, { ephemeralSecretKey, nonce });
-  return {
-    name,
-    plaintextLength: plaintext.length,
-    ...(inline ? { plaintext: toHex(plaintext) } : { plaintextPattern: 'i mod 251' }),
-    ephemeralSecretKey: toHex(ephemeralSecretKey),
-    ephemeralPublicKey: toHex(ephemeralPublicKey),
-    nonce: toHex(nonce),
-    sharedSecret: toHex(sharedSecret),
-    key: toHex(deriveMailboxKey(sharedSecret, ephemeralPublicKey, recipientPublicKey)),
-    bucket: bucketFor(plaintext.length),
-    envelopeLength: envelope.length,
-    envelopeSha256: toHex(sha256(envelope)),
-    ...(inline ? { envelope: toHex(envelope) } : {}),
-  };
-}
-
-function sealVectors() {
-  const inline = [
-    sealVector('empty', 'vacío', new Uint8Array(0), true),
-    sealVector('short text', 'texto corto', utf8('Hola, NightMail'), true),
-    sealVector('small mail', 'correo pequeño', utf8(SMALL_MAIL), true),
-  ];
-  const edges = BUCKETS.flatMap((bucket) => {
-    const largest = bucket - LENGTH_PREFIX_BYTES;
-    const fits = sealVector(
-      `bucket ${bucket}: the largest message that fits (${largest} bytes)`,
-      `tramo ${bucket}: el mayor mensaje que cabe (${largest} bytes)`, patternBytes(largest), false,
-    );
-    if (bucket === MAX_BUCKET) return [fits];
-    return [fits, sealVector(
-      `bucket ${bucket * 2}: the smallest message that no longer fits in ${bucket} (${largest + 1} bytes)`,
-      `tramo ${bucket * 2}: el menor mensaje que ya no cabe en ${bucket} (${largest + 1} bytes)`, patternBytes(largest + 1), false,
-    )];
-  });
-  return [...inline, ...edges];
-}
-
-/** Lengths at the edges of each bucket, without encrypting anything. */
-function paddingVectors() {
-  const lengths = [0, 1, ...BUCKETS.flatMap((b) => [b - 5, b - 4, b - 3])].filter((n) => n <= MAX_PLAINTEXT_LENGTH);
-  return lengths.map((plaintextLength) => ({
-    plaintextLength, bucket: bucketFor(plaintextLength), envelopeLength: envelopeLengthFor(plaintextLength),
-  }));
-}
-
-function kdfVectors() {
-  const cases = [
-    { sharedSecret: seed('kdf:shared:1'), ephemeralPublicKey: seed('kdf:eph:1'), recipient: seed('kdf:recipient:1') },
-    { sharedSecret: new Uint8Array(32).fill(0xff), ephemeralPublicKey: new Uint8Array(32).fill(0x01), recipient: new Uint8Array(32).fill(0x02) },
-  ];
-  return cases.map(({ sharedSecret, ephemeralPublicKey, recipient }) => ({
-    sharedSecret: toHex(sharedSecret),
-    ephemeralPublicKey: toHex(ephemeralPublicKey),
-    recipientPublicKey: toHex(recipient),
-    info: toHex(concatBytes(utf8(MAILBOX_DOMAIN), ephemeralPublicKey, recipient)),
-    key: toHex(deriveMailboxKey(sharedSecret, ephemeralPublicKey, recipient)),
-  }));
-}
-
-/** Small envelope with custom padding (outside the bucket table; readers accept it). */
-function sealRaw(name: string, paddedHex: string): Uint8Array {
-  return sealPadded(recipientPublicKey, fromHex(paddedHex), randomnessFor(name));
-}
-
-const HOLA_PADDED = `00000004${toHex(utf8('hola'))}0000000000000000`;
-
-function openVectors() {
-  // [name, seed label, padded, plaintext]
-  const cases: [string, string, string, string][] = [
-    ['padding outside the bucket table', 'relleno fuera de la tabla de tramos', HOLA_PADDED, 'hola'],
-    ['padding with non-zero bytes (the reader ignores them)', 'relleno con bytes no nulos (el lector los ignora)', `00000002${toHex(utf8('ho'))}ffff`, 'ho'],
-    ['empty message without padding', 'mensaje vacío sin relleno', '00000000', ''],
-  ];
-  return cases.map(([name, label, padded, text]) => ({
-    name, recipientSecretKey: toHex(recipientSecretKey), envelope: toHex(sealRaw(label, padded)), plaintext: toHex(utf8(text)),
-  }));
-}
-
-/**
- * Envelope with a valid tag for a low-order ephemeral key: the key comes from HKDF over an all-zero
- * shared secret. Only an implementation that checks for a non-zero shared secret rejects it
- * (README §1.5, step 2).
- */
-function sealWithZeroSharedSecret(ephemeralPublicKey: Uint8Array, nonce: Uint8Array): Uint8Array {
-  const header = Uint8Array.of(ENVELOPE_VERSION, ENVELOPE_SUITE);
-  const key = deriveMailboxKey(new Uint8Array(32), ephemeralPublicKey, recipientPublicKey);
-  const cipher = createCipheriv('aes-256-gcm', key, nonce);
-  cipher.setAAD(header);
-  const ciphertext = cipher.update(fromHex(HOLA_PADDED));
-  cipher.final();
-  return concatBytes(header, ephemeralPublicKey, nonce, cipher.getAuthTag(), ciphertext);
-}
-
-function openFailureVectors() {
-  const good = sealRaw('fallos', HOLA_PADDED);
-  const altered = (offset: number, change: (byte: number) => number) => {
-    const copy = Uint8Array.from(good);
-    copy[offset] = change(copy[offset]!);
-    return copy;
-  };
-  const flip = (offset: number) => altered(offset, (byte) => byte ^ 0x01);
-  const forged = (name: string, header: number[]) =>
-    sealWithHeader(Uint8Array.from(header), recipientPublicKey, fromHex(HOLA_PADDED), randomnessFor(name));
-  const tagStart = ENVELOPE_HEADER_LENGTH - TAG_LENGTH;
-  const cases: [string, Uint8Array, Uint8Array?][] = [
-    ['tag altered', flip(tagStart)],
-    ['tag altered (last byte)', flip(ENVELOPE_HEADER_LENGTH - 1)],
-    ['ciphertext altered', flip(ENVELOPE_HEADER_LENGTH)],
-    ['nonce altered', flip(tagStart - 1)],
-    ['ephemeral key altered', flip(2)],
-    ['ephemeral key with bit 255 flipped (same shared secret, different info)', altered(2 + 31, (byte) => byte ^ 0x80)],
-    ['unknown version (0x02)', altered(0, () => 0x02)],
-    ['version 0x00', altered(0, () => 0x00)],
-    ['unknown suite (0x02)', altered(1, () => 0x02)],
-    ['version 0x02 with a tag valid for that header (AAD = 02 01)', forged('versión forjada', [0x02, 0x01])],
-    ['suite 0x02 with a tag valid for that header (AAD = 01 02)', forged('suite forjada', [0x01, 0x02])],
-    ['extra byte at the end', concatBytes(good, new Uint8Array(1))],
-    ['last byte missing', good.subarray(0, good.length - 1)],
-    ['header only', good.subarray(0, ENVELOPE_HEADER_LENGTH)],
-    ['incomplete header', good.subarray(0, ENVELOPE_HEADER_LENGTH - 1)],
-    ['empty envelope', new Uint8Array(0)],
-    ['another recipient key', good, seed('mailbox:other-recipient')],
-    ['valid tag, declared length larger than the content', sealRaw('longitud excesiva', `00000005${toHex(utf8('hola'))}`)],
-    ['valid tag, padding shorter than the length prefix', sealRaw('relleno corto', '000000')],
-    ...X25519_LOW_ORDER.map((point): [string, Uint8Array] => [
-      `low-order ephemeral key ${point.slice(0, 8)}…${point.slice(-2)}`,
-      concatBytes(good.subarray(0, 2), fromHex(point), good.subarray(2 + 32)),
-    ]),
-    ...X25519_LOW_ORDER.map((point): [string, Uint8Array] => [
-      `low-order ephemeral key ${point.slice(0, 8)}…${point.slice(-2)} with a valid tag (shared secret = 0)`,
-      sealWithZeroSharedSecret(fromHex(point), randomnessFor(`orden bajo con etiqueta válida ${point}`).nonce),
-    ]),
-  ];
-  return cases.map(([name, envelope, secretKey = recipientSecretKey]) => ({
-    name, recipientSecretKey: toHex(secretKey), envelope: toHex(envelope),
-  }));
-}
-
-/**
- * Envelope with a valid tag but larger than the maximum: it must be rejected by length, before
- * allocating memory. Not stored in full; its padding is `paddedLength` zero bytes.
- */
-function oversizedVector() {
-  const randomness = randomnessFor('sobre mayor que el máximo');
-  const paddedLength = MAX_BUCKET + 1;
-  const envelope = sealPadded(recipientPublicKey, new Uint8Array(paddedLength), randomness);
-  return {
-    name: 'valid tag, but the envelope exceeds the maximum (zero padding: empty message)',
-    recipientSecretKey: toHex(recipientSecretKey),
-    ephemeralSecretKey: toHex(randomness.ephemeralSecretKey),
-    nonce: toHex(randomness.nonce),
-    paddedLength,
-    envelopeLength: envelope.length,
-    envelopeSha256: toHex(sha256(envelope)),
-  };
-}
-
-export function computeMailboxVectors() {
-  return {
-    note: 'NightMail mailbox encryption. Generated by packages/core-ts (npm run vectors); the specification '
-      + 'is in README.md. Lowercase hex without 0x. The opener (the Rust core) must reproduce `seal` with the '
-      + 'given ephemeral key and nonce, open `open` and reject `openFailures`.',
-    constants: {
-      domain: MAILBOX_DOMAIN,
-      version: ENVELOPE_VERSION,
-      suite: ENVELOPE_SUITE,
-      headerLength: ENVELOPE_HEADER_LENGTH,
-      nonceLength: NONCE_LENGTH,
-      tagLength: TAG_LENGTH,
-      lengthPrefixBytes: LENGTH_PREFIX_BYTES,
-      buckets: [...BUCKETS],
-      maxPlaintextLength: MAX_PLAINTEXT_LENGTH,
-      maxEnvelopeLength: MAX_ENVELOPE_LENGTH,
-    },
-    recipient: { secretKey: toHex(recipientSecretKey), publicKey: toHex(recipientPublicKey) },
-    kdf: kdfVectors(),
-    padding: paddingVectors(),
-    seal: sealVectors(),
-    open: openVectors(),
-    openFailures: openFailureVectors(),
-    openFailureOversized: oversizedVector(),
-    sealFailures: {
-      plaintextLengthTooLarge: MAX_PLAINTEXT_LENGTH + 1,
-      lowOrderRecipientPublicKeys: [...X25519_LOW_ORDER],
-      nonCanonicalRecipientPublicKeys: [...X25519_NON_CANONICAL],
-    },
-  };
-}
 
 // ---------- Request signing ----------
 
@@ -538,8 +288,8 @@ const mailSender = vectorAddress('sender', 'nube.verde.k7m2q9xa4b3c@nightmail.lo
 const mailOther = vectorAddress('other', 'ana@nightmail.local');
 // Same auth key as the sender: the directory only has to map each addrKey and text to a key.
 const mailLongSender = { ...vectorAddress('long-sender', `${'a'.repeat(64)}@${'b'.repeat(190)}`), authSecretKey: mailSender.authSecretKey };
-const mailRecipient = { ...vectorAddress('recipient', 'juan@nightmail.local'), encSecretKey: seed('mail:recipient:enc') };
-const mailLongRecipient = { ...vectorAddress('long-recipient', `${'c'.repeat(64)}@${'d'.repeat(190)}`), encSecretKey: mailRecipient.encSecretKey };
+const mailRecipient = vectorAddress('recipient', 'juan@nightmail.local');
+const mailLongRecipient = vectorAddress('long-recipient', `${'c'.repeat(64)}@${'d'.repeat(190)}`);
 const lowOrderSender = { addrKey: seed('mail:low-order:addr-key'), address: 'cero@nightmail.local', authPublicKey: ED25519_IDENTITY };
 /** Other recipients of the mails to several: only their addrKey and text matter (nobody opens as them). */
 const mailFriends = Array.from({ length: MAX_RECIPIENTS - 1 }, (_, i) => vectorAddress(`friend-${i}`, `amigo${i}@nightmail.local`));
@@ -651,11 +401,6 @@ const signedRaw = (change: Partial<PayloadParts>, mail = baseMail) => {
 /** The id of the mail `baseMail` answers in the reply vectors. */
 const replyId = seed('mail:in-reply-to').subarray(0, MESSAGE_ID_LENGTH);
 
-const mailRandomness = (label: string) => ({
-  ephemeralSecretKey: seed(`mail:eph:${label}`),
-  nonce: seed(`mail:nonce:${label}`).subarray(0, NONCE_LENGTH),
-});
-
 function mailValidVectors() {
   const longest = { ...baseMail, body: '' };
   const largest = { ...longest, body: mailBodyPattern(bodyLengthFor(longest, MAX_MAIL_LENGTH)) };
@@ -701,9 +446,7 @@ function mailValidVectors() {
     const inline = mail !== largest;
     const payload = encodeMailPayload(mail);
     const signature = signPayload(authSecretKey, payload);
-    const randomness = mailRandomness(name);
-    const envelope = sealMailDeterministic(authSecretKey, x25519PublicKey(mailRecipient.encSecretKey), mail, randomness);
-    // The recipient that opens it: the one with the recipient's encryption key, in every list.
+    // The recipient that opens it, in every list.
     const me = mail.recipients.find(r => r.addrKey === mailRecipient.addrKey || r.addrKey === mailLongRecipient.addrKey);
     if (!me) throw new Error(`${name}: the recipient is not in the list`);
     return {
@@ -714,11 +457,7 @@ function mailValidVectors() {
       payloadSha256: toHex(sha256(payload)),
       ...(inline ? { payload: toHex(payload) } : {}),
       signature: toHex(signature),
-      ephemeralSecretKey: toHex(randomness.ephemeralSecretKey),
-      nonce: toHex(randomness.nonce),
-      envelopeLength: envelope.length,
-      envelopeSha256: toHex(sha256(envelope)),
-      ...(inline ? { envelope: toHex(envelope) } : {}),
+      envelopeLength: envelopeLengthForV2(payload.length + signature.length),
     };
   });
 }
@@ -1064,7 +803,7 @@ export function computeMailVectors() {
   return {
     note: 'NightMail end-to-end mail (nightmail:e2e, version 0x05; 0x04 and 0x01 still read). Generated by '
       + 'packages/core-ts (npm run vectors); the specification is in README.md §4. Lowercase hex without 0x. The Rust '
-      + 'core must reproduce payload, signature and envelope of every `valid` entry, open and verify them and every '
+      + 'core must reproduce payload and signature of every `valid` entry (the envelope has its own vectors, §5: only its length is here), open and verify them and every '
       + '`version4` and `version1` entry, as `recipient` (which is in every list), return senderVerified = false for '
       + '`unverified` and the stored senderVerified for `mixedOrderKey`, reject `openFailures` and '
       + '`openFailureOversized`, and refuse to build `encodeFailures`.',
@@ -1092,9 +831,7 @@ export function computeMailVectors() {
       ],
     },
     sender: { authSecretKey: toHex(mailSender.authSecretKey), authPublicKey: toHex(ed25519PublicKey(mailSender.authSecretKey)), ...partyJson(mailSender) },
-    recipient: {
-      encSecretKey: toHex(mailRecipient.encSecretKey), encPublicKey: toHex(x25519PublicKey(mailRecipient.encSecretKey)), ...partyJson(mailRecipient),
-    },
+    recipient: partyJson(mailRecipient),
     directory: [
       directoryEntry(mailSender, ed25519PublicKey(mailSender.authSecretKey)),
       directoryEntry(mailOther, ed25519PublicKey(mailOther.authSecretKey)),
@@ -1117,8 +854,6 @@ export function computeMailVectors() {
 // ---------- Sent copies ----------
 
 const SENT_COPY_DOMAIN_BYTES = utf8(SENT_COPY_SIGNATURE_DOMAIN);
-/** The sender's own encryption key: a sent copy is sealed to it. */
-const senderEncSecretKey = seed('mail:sender:enc');
 
 /** `magic ‖ 0x02 ‖ mail ‖ Ed25519(key, domain ‖ magic ‖ 0x02 ‖ mail)`, with any mail bytes, key and domain. */
 const rawSentCopy = (mailBytes: Uint8Array, secretKey = mailSender.authSecretKey, domain = SENT_COPY_DOMAIN_BYTES) => {
@@ -1141,12 +876,9 @@ function sentCopyValidVectors() {
     ['largest mail (25 MiB): the copy is 78 bytes more, in the same bucket', largest, mailSender.authSecretKey],
     ['a mail that answers another (inReplyTo)', { ...baseMail, inReplyTo: replyId }, mailSender.authSecretKey],
   ];
-  const ownEncPublicKey = x25519PublicKey(senderEncSecretKey);
   return cases.map(([name, mail, authSecretKey]) => {
     const inline = mail !== largest;
     const plaintext = signSentCopy(authSecretKey, mail);
-    const randomness = mailRandomness(`sent-copy:${name}`);
-    const envelope = sealSentCopyDeterministic(authSecretKey, ownEncPublicKey, mail, randomness);
     return {
       name,
       me: toHex(mail.sender.addrKey),
@@ -1154,11 +886,7 @@ function sentCopyValidVectors() {
       plaintextLength: plaintext.length,
       plaintextSha256: toHex(sha256(plaintext)),
       ...(inline ? { plaintext: toHex(plaintext) } : {}),
-      ephemeralSecretKey: toHex(randomness.ephemeralSecretKey),
-      nonce: toHex(randomness.nonce),
-      envelopeLength: envelope.length,
-      envelopeSha256: toHex(sha256(envelope)),
-      ...(inline ? { envelope: toHex(envelope) } : {}),
+      envelopeLength: envelopeLengthForV2(plaintext.length),
     };
   });
 }
@@ -1211,7 +939,7 @@ export function computeSentCopyVectors() {
   return {
     note: 'NightMail sent copy: a sender\'s own copy of a mail it sent, delivered to its own address. Generated by '
       + 'packages/core-ts (npm run vectors); the specification is in README.md §4.7. Lowercase hex without 0x. The '
-      + 'Rust core must reproduce plaintext and envelope of every `valid` entry and open them at `me`, refuse '
+      + 'Rust core must reproduce the plaintext of every `valid` entry (the envelope has its own vectors, §5) and open them at `me`, refuse '
       + '`forged` as forged and `invalid` as invalid. `me` is the addrKey of the address the copy arrived at.',
     constants: {
       magic: MAIL_MAGIC,
@@ -1223,8 +951,6 @@ export function computeSentCopyVectors() {
     sender: {
       authSecretKey: toHex(mailSender.authSecretKey),
       authPublicKey: toHex(ed25519PublicKey(mailSender.authSecretKey)),
-      encSecretKey: toHex(senderEncSecretKey),
-      encPublicKey: toHex(x25519PublicKey(senderEncSecretKey)),
       ...partyJson(mailSender),
     },
     valid: sentCopyValidVectors(),
@@ -1286,12 +1012,9 @@ function sentBatchValidVectors() {
     }], mailLongSender.authSecretKey],
     ['largest mail (25 MiB) alone: the batch is 86 bytes more, in the same bucket', [largest], mailSender.authSecretKey],
   ];
-  const ownEncPublicKey = x25519PublicKey(senderEncSecretKey);
   return cases.map(([name, mails, authSecretKey]) => {
     const inline = !mails.includes(largest);
     const plaintext = signSentBatch(authSecretKey, mails);
-    const randomness = mailRandomness(`sent-batch:${name}`);
-    const envelope = sealSentBatchDeterministic(authSecretKey, ownEncPublicKey, mails, randomness);
     return {
       name,
       me: toHex(mails[0]!.sender.addrKey),
@@ -1299,11 +1022,7 @@ function sentBatchValidVectors() {
       plaintextLength: plaintext.length,
       plaintextSha256: toHex(sha256(plaintext)),
       ...(inline ? { plaintext: toHex(plaintext) } : {}),
-      ephemeralSecretKey: toHex(randomness.ephemeralSecretKey),
-      nonce: toHex(randomness.nonce),
-      envelopeLength: envelope.length,
-      envelopeSha256: toHex(sha256(envelope)),
-      ...(inline ? { envelope: toHex(envelope) } : {}),
+      envelopeLength: envelopeLengthForV2(plaintext.length),
     };
   });
 }
@@ -1387,7 +1106,7 @@ export function computeSentBatchVectors() {
   return {
     note: 'NightMail sent batch: many sent mails of one address in one envelope to its own address, under one '
       + 'signature. Generated by packages/core-ts (npm run vectors); the specification is in README.md §4.8. Lowercase '
-      + 'hex without 0x. The Rust core must reproduce plaintext and envelope of every `valid` entry and open them at '
+      + 'hex without 0x. The Rust core must reproduce the plaintext of every `valid` entry (the envelope has its own vectors, §5) and open them at '
       + '`me` with every mail and opaque = false, open every `partial` one with exactly the mails of `taken` (their '
       + 'messageIds, in order) and opaque = true, refuse `forged` as forged and `invalid` as invalid.',
     constants: {
@@ -1404,8 +1123,6 @@ export function computeSentBatchVectors() {
     sender: {
       authSecretKey: toHex(mailSender.authSecretKey),
       authPublicKey: toHex(ed25519PublicKey(mailSender.authSecretKey)),
-      encSecretKey: toHex(senderEncSecretKey),
-      encPublicKey: toHex(x25519PublicKey(senderEncSecretKey)),
       ...partyJson(mailSender),
     },
     valid: sentBatchValidVectors(),
@@ -1418,7 +1135,6 @@ export function computeSentBatchVectors() {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   mkdirSync(fileURLToPath(VECTORS_DIR), { recursive: true });
   const files: [string, object][] = [
-    [MAILBOX_VECTORS_FILE, computeMailboxVectors()],
     [REQUEST_AUTH_VECTORS_FILE, computeRequestAuthVectors()],
     [MAIL_VECTORS_FILE, computeMailVectors()],
     [SENT_COPY_VECTORS_FILE, computeSentCopyVectors()],

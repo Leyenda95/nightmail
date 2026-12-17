@@ -17,6 +17,8 @@
 //                                                 about nor when each one's owner is connected. A server without it
 //                                                 answers 404 and the app asks each mailbox as before. 429 past
 //                                                 `limits.bulletin` (from everyone).
+//   POST /v1/kem/<addrKey>                        the X-Wing public keys mail is sealed to (kem.ts): uploading an address's
+//   GET /v1/kem?bits=<n>&prefix=<hex>             own, and reading them by groups of addresses. Both unsigned.
 //   GET /v1/box/<addrKey>/messages[?since=<n>]    ids, size buckets, dates and read marks (once set) after cursor `since`.
 //                                                 With the bulletin on, also `bulletin: {id, key}`: this mailbox's tag
 //                                                 key (64 hex digits) and the id of the secret it comes from, for its
@@ -110,6 +112,7 @@ import { type Lists, parseListRoute } from './lists.ts';
 import { type Packs, parsePackRoute } from './packs.ts';
 import { type Parcels, parseParcelRoute } from './parcels.ts';
 import { SINK_HEX, type Sink } from './sink.ts';
+import { type Kem, parseKemRoute } from './kem.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
 import type { PowService } from '../pow.ts';
 import type { StampService } from '../stamp/stamps.ts';
@@ -209,6 +212,8 @@ export type ApiDeps = {
   bulletin?: Pick<Bulletin, 'serve' | 'keyOf' | 'id'>;
   /** The drawers of mail nobody downloaded (NIGHTMAIL_DRAWER=on; default: none, and their paths answer 404). */
   drawer?: Pick<Drawer, 'list' | 'newest' | 'read' | 'taken'>;
+  /** The addresses' X-Wing public keys (api/kem.ts; default: none, and their paths answer 404). */
+  kem?: Pick<Kem, 'handle'>;
   /** The private boxes (NIGHTMAIL_BOXES=on; default: none, and their paths answer 404 like any unknown one). */
   boxes?: Pick<Boxes, 'handle'>;
   /** The conversation lists (with the private boxes; default: none, and their paths answer 404). */
@@ -498,6 +503,8 @@ class MailboxApi {
     const route = parseRoute(req.url);
     const { sink } = this.deps;
     if (!route) {
+      const kem = this.deps.kem && parseKemRoute(req.url);
+      if (kem) return this.deps.kem!.handle(req, kem, time);
       const list = this.deps.lists && parseListRoute(req.url);
       if (list) return this.deps.lists!.handle(req, list, time);
       const pack = this.deps.packs && parsePackRoute(req.url);

@@ -5,7 +5,7 @@
 // a box write like any other, of the same size and with the same headers, sent on a Tor circuit of their own, to a
 // reserved name nobody's mailbox or box can have:
 //
-//   POST /v1/box/<SINK>/deliver    an envelope (version and suite 0x01 0x01, a length of the table up to the small
+//   POST /v1/box/<SINK>/deliver    an envelope (version and suite 0x02 0x01, a length of the table up to the small
 //                                  uploads' size): 200 `{"status":"delivered"}`, as a stored delivery.
 //   POST /v1/boxes/<SINK>          a box record (exactly BOX_RECORD_BYTES; only with NIGHTMAIL_BOXES=on): 200
 //                                  `{"status":"stored"}`, as a stored box.
@@ -18,7 +18,7 @@
 // stamp header is ignored, never checked: it costs no proof check). The body is read whole under the deadline an
 // upload of its length has, and dropped; a cap from everyone bounds the work (past it, the same 429 as a delivery).
 import type { IncomingMessage } from 'node:http';
-import { ENVELOPE_HEADER_LENGTH, ENVELOPE_SUITE, ENVELOPE_VERSION } from '@nightmail/core-ts';
+import { ENVELOPE_LENGTH_OVER_BUCKET, ENVELOPE_V2_SUITE, ENVELOPE_V2_VERSION } from '@nightmail/core-ts';
 import { BOX_RECORD_BYTES } from '../boxes/format.ts';
 import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
@@ -38,7 +38,7 @@ export type SinkLimits = {
 export const DEFAULT_SINK_LIMITS: SinkLimits = {
   // A thousand apps at one a minute, with room to spare. Provisional.
   writes: { limit: 120_000, windowMs: 3_600_000 },
-  maxEnvelopeBytes: ENVELOPE_HEADER_LENGTH + 64 * 1024,
+  maxEnvelopeBytes: ENVELOPE_LENGTH_OVER_BUCKET + 64 * 1024,
 };
 
 // The answers of a stored delivery and a stored box (deliver.ts, boxes.ts), byte for byte.
@@ -91,7 +91,7 @@ export class Sink {
     const length = declared(req);
     if (length === undefined || length > this.limits.maxEnvelopeBytes || !isEnvelopeLength(length)) return BAD_REQUEST;
     if (!this.writes.hit(time)) return rateLimited(this.limits.writes);
-    return this.swallow(req, length, DELIVERED, (a, b) => a === ENVELOPE_VERSION && b === ENVELOPE_SUITE);
+    return this.swallow(req, length, DELIVERED, (a, b) => a === ENVELOPE_V2_VERSION && b === ENVELOPE_V2_SUITE);
   }
 
   /** `POST /v1/boxes/<SINK>`. */

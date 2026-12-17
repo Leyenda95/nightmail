@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { envelopeLengthFor, MAX_PLAINTEXT_LENGTH, openMailbox } from '@nightmail/core-ts';
+import { envelopeLengthForV2, MAX_PLAINTEXT_LENGTH_V2 } from '@nightmail/core-ts';
 import { sendMail, SmtpError } from '../../../tools/demo-mailer/src/smtp-client.ts';
 import { silentLogger } from '../src/log.ts';
 import { createSmtpServer, DEFAULT_INGRESS_LIMITS, loadSmtpTls, localPartOf } from '../src/smtp/ingress.ts';
-import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, type TestAddress } from './mail-fixtures.ts';
+import { alias, LOW_ORDER_AUTH_PK, mailbox, openedBy, type TestAddress } from './mail-fixtures.ts';
 import { deliverRaw, DOMAIN, SmtpDialog, startIngress, type TestIngress, type TestIngressOptions } from './smtp-helpers.ts';
 import { ROUNDS } from './rounds-helpers.ts';
 
@@ -26,7 +26,7 @@ const at = (address: TestAddress) => `${address.localPart}@${DOMAIN}`;
 /** A mailbox's messages, opened with its key. */
 function inbox(ingress: TestIngress, address: TestAddress): string[] {
   return ingress.store.list(address.addrKey, 0, 100).messages
-    .map((m) => Buffer.from(openMailbox(address.encSecretKey, ingress.store.get(address.addrKey, m.id)!)).toString('latin1'));
+    .map((m) => openedBy(address, ingress.store.get(address.addrKey, m.id)!).toString('latin1'));
 }
 
 const NO_SUCH = '550 5.1.1 No such mailbox here';
@@ -48,7 +48,7 @@ test('a mail for a registered mailbox and alias is stored sealed for each of the
   assert.equal(forJuan!.size, 4096);
   assert.equal(forJuan!.origin, 'smtp', 'the listing says it came in by SMTP');
   assert.notDeepEqual(ingress.store.get(juan.addrKey, forJuan!.id), ingress.store.get(nube.addrKey, forNube!.id), 'a different envelope for each one');
-  assert.throws(() => openMailbox(nube.encSecretKey, ingress.store.get(juan.addrKey, forJuan!.id)!), 'each envelope opens only for its owner');
+  assert.throws(() => openedBy(nube, ingress.store.get(juan.addrKey, forJuan!.id)!), 'each envelope opens only for its owner');
 });
 
 test('8-bit content arrives byte for byte, without announcing or requiring BODY=8BITMIME', async () => {
@@ -64,9 +64,8 @@ test('8-bit content arrives byte for byte, without announcing or requiring BODY=
 test('RCPT TO: the same 550 for nonexistent, reserved, alias shape, bad key and another domain', async () => {
   const juan = mailbox('juan.perez');
   const nube = alias();
-  const badEnc = mailbox('cifrado.malo', { encPk: LOW_ORDER_ENC_PK });
   const badAuth = mailbox('firma.mala', { authPk: LOW_ORDER_AUTH_PK });
-  const ingress = await ingressWith({ addresses: [juan, nube, badEnc, badAuth], limits: { unknownRecipients: { limit: 100, windowMs: 60_000 } } });
+  const ingress = await ingressWith({ addresses: [juan, nube, badAuth], limits: { unknownRecipients: { limit: 100, windowMs: 60_000 } } });
   const { dialog } = await SmtpDialog.open(ingress.port);
   await dialog.send('MAIL FROM:<a@ejemplo.test>');
   const rejected = [
@@ -75,7 +74,6 @@ test('RCPT TO: the same 550 for nonexistent, reserved, alias shape, bad key and 
     `admin@${DOMAIN}`,
     `otra.cosa.${nube.localPart.slice(-12)}@${DOMAIN}`, // a real alias's suffix with other words
     `x${nube.localPart}@${DOMAIN}`,
-    at(badEnc),
     at(badAuth),
     'juan.perez@otro.dominio',
     `juan.perez@sub.${DOMAIN}`,
@@ -88,6 +86,39 @@ test('RCPT TO: the same 550 for nonexistent, reserved, alias shape, bad key and 
     assert.equal(await dialog.send(`RCPT TO:<${address}>`), '250 2.1.5 Accepted', address);
   }
   await dialog.quit();
+});
+
+test('an address whose key is not here yet gets 451 and only it: the rest of the recipients get their mail, and it too once the key comes', async () => {
+  const juan = mailbox('juan.perez');
+  const nueva = mailbox('recien.creada');
+  const ingress = await ingressWith({ addresses: [juan, nueva], withoutKey: [nueva], limits: { unknownRecipients: { limit: 1, windowMs: 60_000 } } });
+  const secret = 'texto que no debe quedar';
+  const both = await deliverRaw(ingress.port, [at(nueva), at(nueva), at(juan)], secret);
+  const notReady = '451 4.3.0 Mailbox not ready yet, try again later';
+  assert.deepEqual(both.rcpt, [notReady, notReady, '250 2.1.5 Accepted'], 'and it does not count as an unknown recipient');
+  assert.match(both.final, /^250 /);
+  assert.deepEqual([inbox(ingress, juan).length, inbox(ingress, nueva).length], [1, 0]);
+  const alone = await deliverRaw(ingress.port, [at(nueva)], secret);
+  assert.deepEqual(alone, { rcpt: [notReady], final: '' }, 'its text is not even received');
+  assert.ok(!ingress.logs.some((line) => line.includes('recien.creada') || line.includes(nueva.entry.addrKey)));
+
+  ingress.kemKeys.put(ingress.directory.box(nueva.entry.addrKey)!, nueva.kemKey);
+  assert.match((await deliverRaw(ingress.port, [at(nueva)], secret)).final, /^250 /);
+  assert.deepEqual(inbox(ingress, nueva), [`${secret}\r\n`]);
+});
+
+test('a key gone between RCPT TO and the message: 451 for the whole message, nothing stored', async () => {
+  const juan = mailbox('juan.perez');
+  const ingress = await ingressWith({ addresses: [juan] });
+  const { dialog } = await SmtpDialog.open(ingress.port);
+  await dialog.send('MAIL FROM:<a@ejemplo.test>');
+  assert.equal(await dialog.send(`RCPT TO:<${at(juan)}>`), '250 2.1.5 Accepted');
+  ingress.db.exec('DELETE FROM kem_key');
+  await dialog.send('DATA');
+  dialog.write('hola');
+  assert.match(await dialog.send('\r\n.'), /^451 4\.3\.0 /);
+  await dialog.quit();
+  assert.equal(inbox(ingress, juan).length, 0);
 });
 
 test('localPartOf: only addresses of our domain, with a local part', () => {
@@ -218,7 +249,7 @@ test('a slot is released only once even if the message is rejected and then fini
 test('box quota by envelope size: a recipient without room is accepted like the others and its copy dropped', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
-  const small = envelopeLengthFor(0);
+  const small = envelopeLengthForV2(0);
   const ingress = await ingressWith({ addresses: [juan, ana], store: { quotaBytes: 2 * small } });
   // A 9000-byte message needs the 16 KiB tier, which does not fit in a quota of two small envelopes.
   const tooBigForQuota = await deliverRaw(ingress.port, [at(juan), at(ana)], 'q'.repeat(9000));
@@ -352,8 +383,8 @@ test('the demo-mailer sendMail sees per-recipient rejections and the final error
 
 test('rejects a message maximum that does not fit in an envelope, the largest that fits is accepted', async () => {
   await assert.rejects(startIngress({ limits: { maxMessageBytes: 32 * 1024 * 1024 } }), RangeError);
-  await assert.rejects(startIngress({ limits: { maxMessageBytes: MAX_PLAINTEXT_LENGTH + 1 } }), RangeError);
-  await ingressWith({ limits: { maxMessageBytes: MAX_PLAINTEXT_LENGTH } });
+  await assert.rejects(startIngress({ limits: { maxMessageBytes: MAX_PLAINTEXT_LENGTH_V2 + 1 } }), RangeError);
+  await ingressWith({ limits: { maxMessageBytes: MAX_PLAINTEXT_LENGTH_V2 } });
 });
 
 test('the stored received date is the server time rounded to the minute', async () => {
@@ -379,7 +410,7 @@ test('the plaintext message is wiped from memory once sealed', async (t) => {
 
 test('no reverse IP lookup (it would leak the connection to a DNS) and no built-in smtp-server logging', () => {
   const server = createSmtpServer({
-    domain: DOMAIN, directory: { recipient: () => undefined }, store: { deliver: () => {}, hasRoomFor: () => true }, log: silentLogger,
+    domain: DOMAIN, directory: { recipient: () => undefined }, kemKeys: { keyOf: () => undefined }, store: { deliver: () => {}, hasRoomFor: () => true }, log: silentLogger,
   });
   assert.equal(server.options.disableReverseLookup, true);
   assert.equal(server.options.logger, false);
@@ -424,7 +455,7 @@ test('VRFY, EXPN and AUTH are refused and STARTTLS is not offered without a cert
 
 test('a box over its hourly bytes gets the mail answered 250 and silently dropped', async () => {
   const juan = mailbox('juan.perez');
-  const ingress = await ingressWith({ addresses: [juan], limits: { bytesPerBox: { limit: envelopeLengthFor(100) + 10, windowMs: 3_600_000 } } });
+  const ingress = await ingressWith({ addresses: [juan], limits: { bytesPerBox: { limit: envelopeLengthForV2(100) + 10, windowMs: 3_600_000 } } });
   assert.match((await deliverRaw(ingress.port, [at(juan)], 'Subject: 1\r\n\r\nuno')).final, /^250 /);
   assert.match((await deliverRaw(ingress.port, [at(juan)], 'Subject: 2\r\n\r\ndos')).final, /^250 /);
   assert.equal(inbox(ingress, juan).length, 1);

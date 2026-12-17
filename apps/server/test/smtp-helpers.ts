@@ -5,9 +5,10 @@ import { ResolutionIndex } from '@nightmail/midnight';
 import type { Logger } from '../src/log.ts';
 import { MailboxStore, type MailboxStoreOptions } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
+import type { KemKeys } from '../src/registry/kem-keys.ts';
 import { createSmtpServer, type IngressDeps, type IngressLimits } from '../src/smtp/ingress.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
-import type { TestAddress } from './mail-fixtures.ts';
+import { kemKeysOf, type TestAddress } from './mail-fixtures.ts';
 import { intakeOf } from './rounds-helpers.ts';
 
 export const DOMAIN = 'nightmail.local';
@@ -17,6 +18,7 @@ export type TestIngress = {
   store: MailboxStore;
   index: ResolutionIndex;
   directory: AddressDirectory;
+  kemKeys: KemKeys;
   db: Database;
   /** Lines the server wrote to its log (with debug level enabled). */
   logs: string[];
@@ -26,6 +28,8 @@ export type TestIngress = {
 
 export type TestIngressOptions = {
   addresses?: TestAddress[];
+  /** Addresses of those whose X-Wing key is not here. */
+  withoutKey?: TestAddress[];
   limits?: Partial<IngressLimits>;
   store?: MailboxStoreOptions;
   databaseFile?: string;
@@ -43,11 +47,12 @@ export async function startIngress(options: TestIngressOptions = {}): Promise<Te
   const index = new ResolutionIndex();
   index.addBlock(1, (options.addresses ?? []).map((a) => a.entry));
   const directory = new AddressDirectory(index);
+  const kemKeys = kemKeysOf(db, (options.addresses ?? []).filter((a) => !options.withoutKey?.includes(a)));
   const logs: string[] = [];
   const clock = { now: 1_794_873_600_000 };
   const { intake, view } = intakeOf(db, store, () => clock.now);
   const deps: IngressDeps = {
-    domain: DOMAIN, directory, store: intake, log: capturingLogger(logs), now: () => clock.now,
+    domain: DOMAIN, directory, kemKeys, store: intake, log: capturingLogger(logs), now: () => clock.now,
     ...(options.limits && { limits: options.limits }),
   };
   const server = createSmtpServer(options.override ? options.override(deps) : deps);
@@ -59,7 +64,7 @@ export async function startIngress(options: TestIngressOptions = {}): Promise<Te
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.server.address() as AddressInfo).port;
   return {
-    port, store: view, index, directory, db, logs, clock,
+    port, store: view, index, directory, kemKeys, db, logs, clock,
     // Cut any remaining connections (a test that fails halfway leaves them open).
     close: () => new Promise<void>((resolve) => {
       server.close(() => resolve());

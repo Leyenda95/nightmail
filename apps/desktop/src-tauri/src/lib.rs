@@ -16,6 +16,8 @@ mod clipboard_wipe;
 mod commands;
 mod crypto;
 mod deadlines;
+// The post-quantum mailbox envelope: the only one the app seals and opens.
+mod envelope;
 // Some helpers are only used by tests.
 #[allow(dead_code)]
 mod fsutil;

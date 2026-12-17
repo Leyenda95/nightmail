@@ -8,7 +8,7 @@ use ed25519_dalek::SigningKey;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::super::fakes::*;
-use crate::crypto::open_envelope;
+use crate::envelope::{kem_public_key, open_envelope, seal_envelope};
 use crate::crypto::test_vectors::{array, bytes, items, load, text};
 use crate::mail::directory::{DirectoryError, Recipient, SenderRecord, sender_resolver};
 use crate::mail::e2e::{MailOpenError, Party, ReceivedMail, declared_sender, open_mail, open_mail_envelope};
@@ -70,12 +70,13 @@ fn walks(h: &Harness) -> usize {
 async fn a_mailbox_and_an_alias_are_found_with_their_keys() {
     let h = setup().await;
     let juan = mailbox_key(&h, "juan").await;
-    let expected = Recipient {
-        address: "juan@nightmail.local".into(),
-        addr_key: crate::orchestrator::bytes32(&juan).unwrap(),
-        enc_pk: enc_pk(1),
-        auth_pk: auth_pk(1),
-    };
+    let addr_key = crate::orchestrator::bytes32(&juan).unwrap();
+    // Few addresses in the registry: its group is all of them, asked for with no prefix.
+    let group = h.orch.kem_group(&addr_key).await.unwrap();
+    assert_eq!((group.bits, group.query().as_str()), (0, "bits=0&prefix="));
+    assert_eq!((group.enc_pk(&addr_key), group.enc_pk(&[0xa1; 32])), (Some(&enc_pk(1)), Some(&enc_pk(2))));
+    let expected =
+        Recipient { address: "juan@nightmail.local".into(), addr_key, enc_pk: enc_pk(1), auth_pk: auth_pk(1), group };
     assert_eq!(h.orch.resolve_recipient("juan@nightmail.local").await, Ok(expected.clone()));
     assert_eq!(h.orch.resolve_recipient("  Juan@NightMail.Local\n").await, Ok(expected), "case and spaces");
     let alias = h.orch.resolve_recipient(&ALIAS.to_uppercase()).await.unwrap();
@@ -111,8 +112,13 @@ async fn addresses_that_are_not_registered_or_not_nightmail_are_refused() {
 async fn an_address_with_an_unusable_key_cannot_be_written_to() {
     let h = setup().await;
     let eva = mailbox_key(&h, "eva").await;
-    set(&h, |w| w.addresses.push(AddressEntry { enc_pk: "00".repeat(32), ..entry(&eva, AddressKind::Mailbox, 3) }));
+    set(&h, |w| w.addresses.push(AddressEntry { auth_pk: "00".repeat(32), ..entry(&eva, AddressKind::Mailbox, 3) }));
     assert_eq!(h.orch.resolve_recipient("eva@nightmail.local").await, Err(DirectoryError::Unusable));
+    // `encPk` is the hash of a key, not a key: nothing can be said of it until the key itself is asked for.
+    let ana = mailbox_key(&h, "ana").await;
+    set(&h, |w| w.addresses.push(AddressEntry { enc_pk: "00".repeat(32), ..entry(&ana, AddressKind::Mailbox, 4) }));
+    advance(&h, 31);
+    assert_eq!(h.orch.resolve_recipient("ana@nightmail.local").await.map(|r| r.enc_pk), Ok([0; 32]));
 }
 
 #[tokio::test]
@@ -282,7 +288,7 @@ async fn only_a_sender_that_may_still_be_registered_as_declared_is_worth_looking
     }
     // An unusable key is final too.
     let eva = mailbox_key(&h, "eva").await;
-    set(&h, |w| w.addresses.push(AddressEntry { enc_pk: "00".repeat(32), ..entry(&eva, AddressKind::Mailbox, 3) }));
+    set(&h, |w| w.addresses.push(AddressEntry { auth_pk: "00".repeat(32), ..entry(&eva, AddressKind::Mailbox, 3) }));
     advance(&h, 31);
     let eva = crate::orchestrator::bytes32(&eva).unwrap();
     assert_eq!(look(eva, "eva@nightmail.local").await, Ok(SenderRecord::Refused));
@@ -323,10 +329,12 @@ async fn the_resolved_sender_verifies_the_vector_mail() {
     });
     let recipient = &vectors["recipient"];
     let me = Party { addr_key: array(&recipient["addrKey"]), address: text(&recipient["address"]) };
-    let enc_secret = array(&recipient["encSecretKey"]);
+    let enc_secret = [0x5e; 32];
 
-    let envelope = bytes(&vectors["valid"][0]["envelope"]);
-    let plaintext = open_envelope(&enc_secret, &envelope).unwrap();
+    let first = &vectors["valid"][0];
+    let signed = [bytes(&first["payload"]), bytes(&first["signature"])].concat();
+    let envelope = seal_envelope(&me.addr_key, &kem_public_key(&enc_secret)[..], &signed).unwrap();
+    let plaintext = open_envelope(&enc_secret, &me.addr_key, &envelope).unwrap();
     let declared = declared_sender(&plaintext).unwrap();
     let key = h.orch.look_up_sender(&declared.addr_key, &declared.address).await;
     assert_eq!(key, Ok(SenderRecord::Key(array(&vectors["sender"]["authPublicKey"]))));

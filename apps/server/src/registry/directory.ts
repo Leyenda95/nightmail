@@ -1,20 +1,24 @@
 // What the SMTP ingress and the Mailbox API know about addresses: a view over the resolution index
 // (maintained by RegistrySync) that also drops addresses with unusable keys.
 //
-// An address whose encryption key cannot be sealed to (non-canonical or low order), or whose signing key
-// would let anyone forge valid signatures (low order), does not exist for the server: it receives no mail
-// and nothing is served to it. It still occupies its slot in the index (its suffix stays taken, as on
-// chain); it is only filtered out at lookup time.
-import { isUsableAuthPublicKey, isUsableMailboxPublicKey } from '@nightmail/core-ts';
+// An address whose signing key would let anyone forge valid signatures (low order) does not exist for the
+// server: it receives no mail and nothing is served to it. It still occupies its slot in the index (its suffix
+// stays taken, as on chain); it is only filtered out at lookup time. `encPk` is not checked: it is the hash of the
+// address's encryption key, 32 bytes of which any value can be one; the key itself is in kem-keys.ts.
+import { isUsableAuthPublicKey } from '@nightmail/core-ts';
 import { fromHex, type RegistryAddress, type ResolutionIndex } from '@nightmail/midnight';
 
-export type DirectoryEntry = { addrKey: Uint8Array; encPk: Uint8Array; authPk: Uint8Array };
+export type DirectoryEntry = {
+  addrKey: Uint8Array;
+  /** The hash of its X-Wing public key (core-ts `kemKeyHash`). */
+  encPk: Uint8Array;
+  authPk: Uint8Array;
+};
 
 function usable(entry: RegistryAddress): DirectoryEntry | null {
-  const encPk = fromHex(entry.encPk, 32, 'encPk');
   const authPk = fromHex(entry.authPk, 32, 'authPk');
-  if (!isUsableMailboxPublicKey(encPk) || !isUsableAuthPublicKey(authPk)) return null;
-  return { addrKey: fromHex(entry.addrKey, 32, 'addrKey'), encPk, authPk };
+  if (!isUsableAuthPublicKey(authPk)) return null;
+  return { addrKey: fromHex(entry.addrKey, 32, 'addrKey'), encPk: fromHex(entry.encPk, 32, 'encPk'), authPk };
 }
 
 export class AddressDirectory {

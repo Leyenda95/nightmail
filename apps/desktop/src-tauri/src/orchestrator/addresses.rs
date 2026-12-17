@@ -426,7 +426,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         let keys = self.address_keys(slot.key)?;
         let args = RegisterMailboxArgs {
             name: name.clone(),
-            enc_pk: hex::encode(keys.enc_public),
+            enc_pk: hex::encode(keys.enc_pk),
             auth_pk: hex::encode(keys.auth_public),
             name_cipher: self.sealed_name(&slot.slot_nul, &name)?,
         };
@@ -482,7 +482,12 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         };
         let since = self.inclusion_time().await;
         let (key, now, stored) = (slot.key, self.now(), address.clone());
-        self.db(move |s| s.complete_slot_unconfirmed(key, &stored, since, now)).await?;
+        // Its X-Wing key is still to be handed in to the mail server (`mail::kem`): noted with the address.
+        self.db(move |s| {
+            s.complete_slot_unconfirmed(key, &stored, since, now)?;
+            s.set_kem_published(&stored.addr_key, false, now)
+        })
+        .await?;
         self.emit(super::Progress::AddressReady);
         Ok(address)
     }
@@ -520,7 +525,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
         }
         self.check_cap(slot)?;
         let keys = self.address_keys(slot.key)?;
-        let (enc_pk, auth_pk) = (hex::encode(keys.enc_public), hex::encode(keys.auth_public));
+        let (enc_pk, auth_pk) = (hex::encode(keys.enc_pk), hex::encode(keys.auth_public));
         let op = HashOp::AliasAddrKey {
             enc_pk: enc_pk.clone(),
             auth_pk: auth_pk.clone(),

@@ -5,7 +5,6 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::crypto::random_bytes;
-use crate::crypto::tests::seal;
 use crate::mail::client::ClientConfig;
 use crate::mail::fake_mailbox::{FakeMailbox, TestBox};
 use crate::mail::inbox::tests::NoRegistry;
@@ -1117,7 +1116,7 @@ fn to_bob<'a>(tb: &TestBox, sender: &'a str, id: u8, subject: &'a str) -> crate:
 fn sent_copy((tb, signer, to): (&TestBox, &TestBox, &TestBox), id: u8, subject: &str) -> Vec<u8> {
     let sender = address(tb).display;
     let mail = to_bob(tb, &sender, id, subject);
-    crate::mail::e2e::seal_sent_copy(&signer.auth_seed, &to.enc_public(), &mail).unwrap()
+    to.seal(&crate::mail::e2e::sign_sent_copy(&signer.auth_seed, &mail).unwrap())
 }
 
 /// Mails `ids` from `tb` to Bob (subject «Enviado <id>»), as a batch signed with `signer`'s key and sealed to `to`.
@@ -1128,7 +1127,7 @@ fn sent_batch((tb, signer, to): (&TestBox, &TestBox, &TestBox), ids: &[u8]) -> V
         crate::mail::e2e::sign_mail(&signer.auth_seed, &to_bob(tb, &sender, id, &subject)).unwrap()
     };
     let mails: Vec<_> = ids.iter().map(sign).collect();
-    crate::mail::e2e::seal_sent_batch(&signer.auth_seed, &tb.addr_key, &to.enc_public(), &mails).unwrap()
+    to.seal(&crate::mail::e2e::sign_sent_batch(&signer.auth_seed, &tb.addr_key, &mails).unwrap())
 }
 
 fn sent_subjects(f: &Fixture) -> Vec<(String, String, crate::store::SentState)> {
@@ -1322,7 +1321,7 @@ async fn a_batch_not_signed_by_our_own_key_is_dropped_unseen() {
     let mail = crate::mail::e2e::sign_mail(&mine.auth_seed, &to_bob(mine, &sender, 4, "Corto")).unwrap();
     let mut cut = crate::mail::e2e::sign_sent_batch(&mine.auth_seed, &mine.addr_key, &[mail]).unwrap();
     cut.pop();
-    let invalid = f.fake.deliver_envelope(mine, crate::crypto::seal_envelope(&mine.enc_public(), &cut).unwrap());
+    let invalid = f.fake.deliver_envelope(mine, mine.seal(&cut));
     assert_eq!(f.run().await.skipped, 3);
     assert_eq!(f.skip_reason(mine, &forged), Some(SkipReason::ForgedSender));
     assert_eq!(f.skip_reason(mine, &foreign), Some(SkipReason::ForgedSender));
@@ -1337,7 +1336,7 @@ async fn vector_fixture(vectors: &serde_json::Value) -> (Fixture, TestBox, SyncT
     let sender = &vectors["sender"];
     let vb = TestBox {
         addr_key: array(&sender["addrKey"]),
-        enc_secret: array(&sender["encSecretKey"]),
+        kem_seed: random_bytes(),
         auth_seed: array(&sender["authSecretKey"]),
     };
     let f = fixture(0, QUICK).await;
@@ -1355,7 +1354,7 @@ fn sent_message_ids(f: &Fixture) -> Vec<String> {
     ids
 }
 
-/// The batch vectors through a round: the batch envelopes TypeScript sealed put their mails back in «Sent».
+/// The batch vectors through a round: the batches TypeScript signed, sealed here, put their mails back in «Sent».
 #[tokio::test]
 async fn the_batches_typescript_sealed_restore_their_mails() {
     use crate::crypto::test_vectors::{bytes, items, load, text};
@@ -1364,8 +1363,9 @@ async fn the_batches_typescript_sealed_restore_their_mails() {
     let me = text(&vectors["sender"]["addrKey"]);
     let mut mails = Vec::new();
     for v in items(&vectors["valid"]).iter().filter(|v| text(&v["me"]) == me) {
-        let Some(envelope) = v.get("envelope") else { continue };
-        f.fake.deliver_envelope(&vb, bytes(envelope));
+        // The largest one carries only its length.
+        let Some(plaintext) = v.get("plaintext") else { continue };
+        f.fake.deliver_envelope(&vb, vb.seal(&bytes(plaintext)));
         mails.extend(items(&v["mails"]).iter().map(|m| text(&m["messageId"]).to_owned()));
     }
     mails.sort();
@@ -1385,7 +1385,7 @@ async fn a_batch_with_entries_this_app_cannot_read_keeps_the_rest_and_is_left_as
     let vectors = load("sent-batch.json");
     let (f, vb, target) = vector_fixture(&vectors).await;
     let deliver = |v: &serde_json::Value| {
-        let envelope = crate::crypto::seal_envelope(&vb.enc_public(), &bytes(&v["plaintext"])).unwrap();
+        let envelope = vb.seal(&bytes(&v["plaintext"]));
         f.fake.deliver_envelope(&vb, envelope)
     };
     let (mut partial, mut taken) = (Vec::new(), Vec::new());
@@ -1575,7 +1575,7 @@ async fn mail_the_server_sealed_with_another_key_raises_an_alarm() {
     let tb = &f.boxes[0];
     // Sealed for another key. Handed in by anyone: only rubbish, skipped as before.
     let other = TestBox::new(9);
-    let sealed = |text: &str| seal(other.enc_public(), plain(text, "x").as_bytes(), random_bytes(), &random_bytes::<12>()).unwrap().envelope;
+    let sealed = |text: &str| other.seal(plain(text, "x").as_bytes());
     let anyone = f.fake.deliver_envelope(tb, sealed("de cualquiera"));
     assert_eq!(f.run().await, report(0, 1, 0, 0));
     assert_eq!(f.skip_reason(tb, &anyone), Some(SkipReason::Undecryptable));

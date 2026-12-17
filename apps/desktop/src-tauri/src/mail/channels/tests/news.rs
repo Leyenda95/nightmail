@@ -471,7 +471,7 @@ async fn a_conversation_through_the_real_server_with_rounds(news: bool) {
     let listed = |tb: &TestBox| {
         serde_json::json!({
             "addrKey": hex::encode(tb.addr_key),
-            "encPk": hex::encode(tb.enc_public()),
+            "encPk": hex::encode(tb.enc_pk()),
             "authPk": hex::encode(tb.auth_public()),
         })
     };
@@ -497,6 +497,7 @@ async fn a_conversation_through_the_real_server_with_rounds(news: bool) {
     .unwrap()
     .unwrap();
     let base = BaseUrl::parse(line.trim()).expect("the server's base URL");
+    crate::mail::fake_mailbox::hand_in_keys(&base, &[&a, &b]).await;
 
     let book = Book(vec![entry(&a, ALICE), entry(&b, BOB)]);
     // The app's rounds follow the server's within its bounds: here at most a second, so as not to wait for each.

@@ -529,7 +529,8 @@ pub(super) fn set_recipient_in(tx: &rusqlite::Transaction<'_>, id: i64, position
 }
 
 /// The message's state from its recipients': `queued` while one is, else `failed` (the first failed one's reason)
-/// while one is, else `sent`. `daily-limit` is `rate-limited` here: `sent_messages.failure` (v3) does not know it.
+/// while one is, else `sent`. `daily-limit` is `rate-limited` here, and the two failures about the recipient's key
+/// (v28) are `recipient-key`: `sent_messages.failure` (v3) does not know them.
 pub(super) fn settle(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
     let sql = "UPDATE sent_messages SET
                  status = CASE
@@ -538,7 +539,9 @@ pub(super) fn settle(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
                    ELSE 'sent' END,
                  failure = CASE
                    WHEN EXISTS(SELECT 1 FROM sent_recipients WHERE sent_id = ?1 AND status = 'queued') THEN NULL
-                   ELSE (SELECT CASE failure WHEN 'daily-limit' THEN 'rate-limited' ELSE failure END
+                   ELSE (SELECT CASE failure WHEN 'daily-limit' THEN 'rate-limited'
+                                           WHEN 'key-unavailable' THEN 'recipient-key'
+                                           WHEN 'key-mismatch' THEN 'recipient-key' ELSE failure END
                          FROM sent_recipients WHERE sent_id = ?1 AND status = 'failed'
                          ORDER BY position LIMIT 1) END
                WHERE id = ?1";

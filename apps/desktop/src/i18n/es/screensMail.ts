@@ -203,6 +203,8 @@ export default {
     discard: 'Descartar',
     shortcut: 'Ctrl+Intro para enviar',
     noAddress: 'Para enviar correo necesitas una dirección propia.',
+    /** Every address of the profile was created with the encryption before this one. */
+    noAddressOutdated: 'Tus direcciones se crearon con el cifrado anterior y ya no funcionan. Para enviar correo, crea una dirección nueva.',
     goToAddresses: 'Ir a Direcciones',
     discardTitle: '¿Descartar este mensaje?',
     discardText: 'Lo que has escrito no se guarda.',
@@ -267,6 +269,12 @@ export default {
       chainUnavailable: 'El servidor no puede atender este envío ahora: no ha podido comprobar la dirección de destino o guardar el mensaje.',
       failed: 'El servidor de NightMail no ha aceptado el mensaje.',
       dailyLimit: 'Límite diario de envíos alcanzado.',
+      keyUnavailable:
+        'La dirección de destino existe, pero el servidor de NightMail no ha entregado lo necesario para cifrarle el mensaje. ' +
+        'Un mensaje nunca sale sin cifrar. Puede que su titular aún no haya abierto NightMail desde que creó la dirección.',
+      keyMismatch:
+        'El servidor de NightMail ha entregado, para cifrar el mensaje, un dato que no corresponde a la dirección de destino. ' +
+        'El mensaje no se ha enviado.',
     },
     retryLater: 'Puedes volver a intentarlo con el botón Reintentar.',
     retryAtTime: (time: string): string => `Podrás reintentarlo a partir de las ${time}.`,

@@ -10,7 +10,8 @@
     "verbatimModuleSyntax": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": { "@nightmail/icons": ["../../design/icons/icons.ts"] }
   },
   "include": ["src", "test"]
 }

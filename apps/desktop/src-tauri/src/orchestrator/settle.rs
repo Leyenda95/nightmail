@@ -96,7 +96,7 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
     /// Whether the on-chain record carries the slot's keys (and, for an alias, the `addrKey` they derive).
     pub(crate) async fn keys_match(&self, key: SlotKey, entry: &AddressEntry) -> Result<bool> {
         let keys = self.address_keys(key)?;
-        let (enc_pk, auth_pk) = (hex::encode(keys.enc_public), hex::encode(keys.auth_public));
+        let (enc_pk, auth_pk) = (hex::encode(keys.enc_pk), hex::encode(keys.auth_public));
         if entry.enc_pk != enc_pk || entry.auth_pk != auth_pk || entry.kind != to_protocol_kind(key.kind) {
             return Ok(false);
         }

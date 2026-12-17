@@ -223,7 +223,7 @@ async fn a_damaged_envelope_or_tranche_stops_nothing_else_and_is_never_confirmed
     let f = fixture(1, QUICK).await;
     let a = &f.boxes[0];
     // An envelope that does not open, between two good ones; a forged one; and, apart, a damaged tranche.
-    let mut broken = crate::crypto::seal_envelope(&a.enc_public(), b"x").unwrap();
+    let mut broken = a.seal(b"x");
     broken[100] ^= 1;
     let first = f.fake.deliver(a, &large("m00"));
     let bad = f.fake.deliver_envelope(a, broken);
@@ -296,7 +296,7 @@ async fn the_drawer_of_the_real_server_is_emptied() {
     let a = &f.boxes[0];
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/test/serve-mailbox-api.ts");
     let key = |bytes: [u8; 32]| hex::encode(bytes);
-    let boxes = serde_json::json!([{ "addrKey": key(a.addr_key), "encPk": key(a.enc_public()), "authPk": key(a.auth_public()) }]);
+    let boxes = serde_json::json!([{ "addrKey": key(a.addr_key), "encPk": key(a.enc_pk()), "authPk": key(a.auth_public()) }]);
     let mut child = std::process::Command::new("node")
         .arg(script)
         .arg(boxes.to_string())
@@ -312,8 +312,10 @@ async fn the_drawer_of_the_real_server_is_emptied() {
     let base = crate::transport::BaseUrl::parse(line.trim()).expect("the server's base URL");
     let transport = crate::transport::Transport::direct(&crate::transport::TransportConfig::default()).unwrap();
     let client = MailboxClient::new(Arc::new(transport), base.clone(), super::tests::NO_PACE);
+    // Without the owner's key the server cannot seal anything into the drawer: the mail would stay in the list.
+    crate::mail::fake_mailbox::hand_in_keys(&base, &[a]).await;
     for (subject, size) in [("m00", 10), ("m01", 1_500_000), ("m02", 60_000)] {
-        let sealed = crate::crypto::seal_envelope(&a.enc_public(), plain(subject, &"x".repeat(size)).as_bytes()).unwrap();
+        let sealed = a.seal(plain(subject, &"x".repeat(size)).as_bytes());
         assert_eq!(client.deliver(&a.addr_key, sealed).await.unwrap().status, 200);
     }
     let keys = a.keys();

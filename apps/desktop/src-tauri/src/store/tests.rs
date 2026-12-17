@@ -1829,8 +1829,14 @@ fn every_send_failure_and_status_is_accepted_by_the_schema() {
         let id = s.insert_sent(&sent(1, i as u8, 1)).unwrap().id();
         s.set_sent_state(id, SentState::Failed(*reason)).unwrap();
         assert_eq!(s.sent_recipients(id).unwrap()[0].state, SentState::Failed(*reason));
-        // The message's own column (v3) does not know the daily limit: it says «rate-limited» (`sent::settle`).
-        let message = if *reason == SendFailure::DailyLimit { SendFailure::RateLimited } else { *reason };
+        // The message's own column (v3) does not know the daily limit, which it says as «rate-limited», nor the two
+        // ways a recipient's key can be missing, which it says as «recipient-key» (`sent::settle`). What is shown is
+        // the recipient's own reason.
+        let message = match *reason {
+            SendFailure::DailyLimit => SendFailure::RateLimited,
+            SendFailure::KeyUnavailable | SendFailure::KeyMismatch => SendFailure::RecipientKey,
+            other => other,
+        };
         assert_eq!(s.get_sent(id).unwrap().unwrap().summary.state, SentState::Failed(message));
     }
     let conn = s.conn();

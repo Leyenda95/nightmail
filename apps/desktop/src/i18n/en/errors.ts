@@ -244,6 +244,11 @@ export default {
     browserFailed: parts("The browser couldn't be opened.", null, null),
     // --- Sending mail
     senderUnavailable: parts("The address chosen in “From” can't send mail right now.", null, 'Choose another address.'),
+    senderOutdated: parts(
+      'The address chosen in “From” was created with the previous encryption and no longer works.',
+      'No one could reply to it. Your stored messages are still there.',
+      'Choose another address or create a new one.',
+    ),
     subjectInvalid: parts(
       "The subject is too long or has hidden characters that can't be sent.",
       null,

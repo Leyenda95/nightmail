@@ -1,30 +1,52 @@
 // Mail server test data: addresses as the registry provides them, with their keys.
 import { randomBytes } from 'node:crypto';
-import { ed25519PublicKey, generateSecretKey, toHex, x25519PublicKey } from '@nightmail/core-ts';
+import { ed25519PublicKey, generateSecretKey, kemKeyHash, kemPublicKey, openMailboxV2, sealMailboxV2, toHex } from '@nightmail/core-ts';
 import { addrKey, aliasAddress, Kind, type RegistryAddress, type RegistryAt, type RegistrySnapshot } from '@nightmail/midnight';
+import { KemKeys } from '../src/registry/kem-keys.ts';
+import type { Database } from '../src/storage/db.ts';
 
 export type TestAddress = {
   entry: RegistryAddress;
   /** Local part mail is sent to. */
   localPart: string;
   addrKey: Uint8Array;
-  encSecretKey: Uint8Array;
+  /** The seed of its X-Wing key, and the public key whose hash is `entry.encPk`. */
+  kemSeed: Uint8Array;
+  kemKey: Uint8Array;
   authSecretKey: Uint8Array;
 };
 
 function withKeys(key: Uint8Array, kind: Kind, localPart: string, overrides: Partial<RegistryAddress>): TestAddress {
-  const encSecretKey = generateSecretKey();
+  const kemSeed = generateSecretKey();
+  const kemKey = kemPublicKey(kemSeed);
   const authSecretKey = generateSecretKey();
   const entry: RegistryAddress = {
     addrKey: toHex(key),
-    encPk: toHex(x25519PublicKey(encSecretKey)),
+    encPk: toHex(kemKeyHash(kemKey)),
     authPk: toHex(ed25519PublicKey(authSecretKey)),
     kind,
     nameCipher: '00'.repeat(104),
     slotNul: toHex(randomBytes(32)),
     ...overrides,
   };
-  return { entry, localPart, addrKey: key, encSecretKey, authSecretKey };
+  return { entry, localPart, addrKey: key, kemSeed, kemKey, authSecretKey };
+}
+
+/** What a sender's app does: an envelope for that address. */
+export const sealTo = (address: TestAddress, message: string | Uint8Array): Buffer =>
+  Buffer.from(sealMailboxV2(address.addrKey, address.kemKey, typeof message === 'string' ? Buffer.from(message) : message));
+
+/** What its owner's app does: the message in an envelope. */
+export const openedBy = (address: TestAddress, envelope: Uint8Array): Buffer =>
+  Buffer.from(openMailboxV2(address.kemSeed, address.addrKey, envelope));
+
+/** The keys of those addresses in that database, as if their apps had uploaded them. */
+export function kemKeysOf(db: Database, addresses: readonly TestAddress[]): KemKeys {
+  const keys = new KemKeys(db);
+  for (const { addrKey, entry, authSecretKey, kemKey } of addresses) {
+    keys.put({ addrKey, encPk: Buffer.from(entry.encPk, 'hex'), authPk: ed25519PublicKey(authSecretKey) }, kemKey);
+  }
+  return keys;
 }
 
 /** A mailbox with that name (its addrKey comes from the contract's pure circuit). */
@@ -69,7 +91,5 @@ export function registryAt(height: number, addresses: RegistryAddress[]): Regist
   };
 }
 
-/** Low-order X25519 key (u = 0): nothing can be encrypted to it. */
-export const LOW_ORDER_ENC_PK = '00'.repeat(32);
 /** Low-order Ed25519 key (y = 1, the identity): anyone could forge valid signatures. */
 export const LOW_ORDER_AUTH_PK = '01' + '00'.repeat(31);

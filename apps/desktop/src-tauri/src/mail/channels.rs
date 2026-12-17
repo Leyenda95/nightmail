@@ -30,6 +30,15 @@
 //! **Two installations of the writer** may write to the same channel: the server takes each box once, and whoever
 //! finds one taken starts its mail again at the next free one, so a message's boxes are always together.
 //!
+//! **A box that does not open** (`boxes::ReadCap::open`: its collect tag, which is its key commitment, its signature
+//! or its content). If it is not what its writer signed, the server or the network changed it: nothing moves and it
+//! is asked again. If it is, its writer made it so and it will never open: it is passed over like a box taken back,
+//! the message it was part of is dropped, and the boxes after it are read. No writer of this app makes one.
+//!
+//! **Where an offer travels.** Only inside the envelope of `crate::envelope` (the first mail) or inside a box (every
+//! mail after it, and the profile's own channel); the sealed list and the backpack carry the correspondents' offers
+//! under keys that come from the 24 words. `tests::v2` fails if one is named anywhere else.
+//!
 //! **Wrapper** (the plaintext of an envelope, or of a message split over boxes):
 //! `"nightmail:e2e" ‖ 0x06 ‖ flags (1) ‖ offer (64) ‖ signature (64) ‖ mail`, the mail exactly as `e2e::sign_mail`
 //! writes it (so the stored mail, its copies and its retries are untouched). `flags`: bit 0, an offer is there;
@@ -93,7 +102,10 @@ const SIGNATURE_LENGTH: usize = 64;
 /// Bytes a wrapper adds to the mail it carries.
 pub const WRAPPER_OVERHEAD: usize = e2e::MAGIC.len() + 1 + NOTE_LENGTH + SIGNATURE_LENGTH;
 const NOTE_DOMAIN: &[u8] = b"nightmail:channel-note-sig:v2";
-const INBOUND_DOMAIN: &[u8] = b"nightmail/channel/inbound/v1";
+/// What the channel one of our addresses reads from a correspondent is derived under ([`Channels::inbound`]). `v2`:
+/// its offer only ever travels inside the post-quantum envelope (`crate::envelope`) or inside a box; a channel made
+/// under the label before it may have travelled in an envelope that will not last, and nothing reads or writes it.
+const INBOUND_DOMAIN: &[u8] = b"nightmail/channel/inbound/v2";
 const HAS_OFFER: u8 = 1;
 
 /// Most boxes one mail takes in a channel (16 000 bytes of wrapper and mail): each box needs a send stamp or its
@@ -707,19 +719,31 @@ impl Channels {
                     run.clear();
                     None
                 }
-                BoxAnswer::Record(record) => {
-                    // Not what its writer wrote (the server, or the network, changed it): nothing moves.
-                    let opened = cap.open(&record).map_err(|_| ())?;
-                    if opened.plaintext.first() == Some(&boxes::FIRST) {
-                        first_box = Some(id);
+                BoxAnswer::Record(record) => match cap.open(&record) {
+                    Ok(opened) => {
+                        if opened.plaintext.first() == Some(&boxes::FIRST) {
+                            first_box = Some(id);
+                            run.clear();
+                        }
+                        if held && run.len() < MAX_BOXES * BOX_ENTRY {
+                            run.extend_from_slice(&id);
+                            run.extend_from_slice(&opened.collect_secret);
+                        }
+                        partial.push_with_tail(&opened.plaintext, boxes::room_in(MAX_BOXES))
+                    }
+                    // What its writer signed, and it does not open (its collect tag is not this box's, or its
+                    // content is no box's): asking again would bring the same bytes for as long as the server holds
+                    // them, and the boxes after it would expire unread behind it. Like one its writer took back: the
+                    // message it was part of cannot end, nothing of it is held, and the channel goes on.
+                    Err(_) if cap.signed(&record) => {
+                        log::warn!("mail: a box of a conversation does not open; skipped");
+                        partial = Partial::default();
                         run.clear();
+                        None
                     }
-                    if held && run.len() < MAX_BOXES * BOX_ENTRY {
-                        run.extend_from_slice(&id);
-                        run.extend_from_slice(&opened.collect_secret);
-                    }
-                    partial.push_with_tail(&opened.plaintext, boxes::room_in(MAX_BOXES))
-                }
+                    // Not what its writer wrote (the server, or the network, changed it): nothing moves.
+                    Err(_) => return Err(()),
+                },
             };
             let (message, tail) = message.unzip();
             // The first box of the message this box ends, if it ends one; nothing is left begun then.

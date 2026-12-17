@@ -1,14 +1,13 @@
 // Send stamp pieces: days, header form, nullifiers in the database, the bonos roots cache.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { sealMailbox } from '@nightmail/core-ts';
 import { MailboxStore, QuotaExceeded } from '../src/mailbox/store.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 import { StampNullifiers } from '../src/stamp/nullifiers.ts';
 import { BonoRoots, rootHex } from '../src/stamp/roots.ts';
 import { acceptedDays, DAY_MS, dayOf, MAX_STAMP_HEADER_LENGTH, secondsToNextDay, stampHeader, StampService } from '../src/stamp/stamps.ts';
 import type { StampVerifier } from '../src/stamp/verifier.ts';
-import { mailbox } from './mail-fixtures.ts';
+import { mailbox, sealTo } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 
 const DAY = 20_774;
@@ -49,7 +48,7 @@ test('a nullifier claimed in the delivery transaction is undone with it, and a c
   const db = openDatabase(MEMORY);
   const juan = mailbox('juan.perez');
   const addrKey = Buffer.from(juan.entry.addrKey, 'hex');
-  const envelope = Buffer.from(sealMailbox(Buffer.from(juan.entry.encPk, 'hex'), Buffer.from('hola')));
+  const envelope = sealTo(juan, 'hola');
   const store = new MailboxStore(db, { quotaBytes: envelope.length });
   const nullifiers = new StampNullifiers(db);
   const nul = 'ab'.repeat(32);

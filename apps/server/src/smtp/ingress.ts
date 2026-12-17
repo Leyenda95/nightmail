@@ -4,6 +4,8 @@
 // `451` for everything, so it cannot probe which addresses exist; while chain sync is unhealthy,
 // unknown addresses get `451` instead of a permanent `550`. Per IP here, unlike the HTTP services: SMTP comes from
 // other mail servers, straight and never through Tor, so their addresses do tell them apart.
+// An address whose X-Wing key is not here yet (registry/kem-keys.ts) gets `451`, only for that recipient: there is no
+// other encryption to fall back to, so nothing of its mail is taken, and the sender's server keeps it and tries again.
 // DATA: kept in memory only, byte-counted as it arrives (SIZE alone is not trusted). Large messages take
 // one of a few slots, since sealing 25 MiB needs about 96 MiB transiently. Sealed per recipient and
 // stored all or nothing; the received chunks and the assembled plaintext are zeroed, and they are never logged or
@@ -21,11 +23,12 @@
 import { readFileSync } from 'node:fs';
 import type { Socket } from 'node:net';
 import { SMTPServer, type SMTPServerAddress, type SMTPServerDataStream, type SMTPServerSession } from 'smtp-server';
-import { envelopeLengthFor, MAX_PLAINTEXT_LENGTH, sealMailbox } from '@nightmail/core-ts';
+import { envelopeLengthForV2, MAX_PLAINTEXT_LENGTH_V2, sealMailboxV2 } from '@nightmail/core-ts';
 import { GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import { errorKind, type Logger } from '../log.ts';
 import { type Delivery, type MailboxStore, QuotaExceeded } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
+import type { KemKeys } from '../registry/kem-keys.ts';
 
 /** SMTP ingress limits. The defaults are provisional. */
 export type IngressLimits = {
@@ -77,6 +80,8 @@ export type IngressDeps = {
   /** Mail domain, lowercase (`nightmail.local`). */
   domain: string;
   directory: Pick<AddressDirectory, 'recipient'>;
+  /** The X-Wing keys mail is sealed to. */
+  kemKeys: Pick<KemKeys, 'keyOf'>;
   store: Pick<MailboxStore, 'deliver' | 'hasRoomFor'>;
   log: Logger;
   limits?: Partial<IngressLimits>;
@@ -97,6 +102,7 @@ const reply = (responseCode: number, text: string): SmtpReply => Object.assign(n
 // whether a box is full.
 const NO_SUCH_MAILBOX = () => reply(550, 'No such mailbox here');
 const DIRECTORY_STALE = () => reply(451, 'Recipient not verifiable now, try again later');
+const NO_KEY_YET = () => reply(451, 'Mailbox not ready yet, try again later');
 const TOO_MANY_UNKNOWN = () => reply(451, 'Too many unknown recipients, try again later');
 const TOO_BIG = () => reply(552, 'Message too big');
 const BUSY = () => reply(451, 'Server busy, try again later');
@@ -172,8 +178,11 @@ type DataCallback = (error?: Error | null, message?: string) => void;
 
 const REJECTIONS: Record<Exclude<Verdict, 'ok'>, () => SmtpReply> = { 'too-big': TOO_BIG, busy: BUSY };
 
-function* sealedFor(boxes: DirectoryEntry[], message: Uint8Array): Generator<Delivery> {
-  for (const box of boxes) yield { addrKey: box.addrKey, envelope: sealMailbox(box.encPk, message), origin: 'smtp' };
+/** A recipient's mailbox and the X-Wing key its mail is sealed to. */
+type Recipient = { addrKey: Uint8Array; kemKey: Uint8Array };
+
+function* sealedFor(boxes: Recipient[], message: Uint8Array): Generator<Delivery> {
+  for (const { addrKey, kemKey } of boxes) yield { addrKey, envelope: sealMailboxV2(addrKey, kemKey, message), origin: 'smtp' };
 }
 
 /** `RCPT TO` and `DATA` handlers (kept apart from the server so they can be mounted anywhere). */
@@ -194,7 +203,7 @@ export class Ingress {
 
   constructor(deps: IngressDeps) {
     this.limits = { ...DEFAULT_INGRESS_LIMITS, ...deps.limits };
-    if (this.limits.maxMessageBytes > MAX_PLAINTEXT_LENGTH) throw new RangeError('maxMessageBytes: larger than a mailbox envelope can hold');
+    if (this.limits.maxMessageBytes > MAX_PLAINTEXT_LENGTH_V2) throw new RangeError('maxMessageBytes: larger than a mailbox envelope can hold');
     this.deps = deps;
     this.now = deps.now ?? Date.now;
     this.directoryHealthy = deps.directoryHealthy ?? (() => true);
@@ -227,13 +236,14 @@ export class Ingress {
     return localPart === undefined ? undefined : this.deps.directory.recipient(localPart);
   }
 
-  /** Mailboxes of the accepted recipients, deduplicated (two spellings of the same address). */
-  private boxesOf(session: SMTPServerSession): DirectoryEntry[] | undefined {
-    const boxes = new Map<string, DirectoryEntry>();
+  /** Mailboxes of the accepted recipients, deduplicated (two spellings of the same address), with their keys. */
+  private boxesOf(session: SMTPServerSession): Recipient[] | undefined {
+    const boxes = new Map<string, Recipient>();
     for (const { address } of session.envelope.rcptTo) {
       const box = this.recipientOf(address);
-      if (!box) return undefined;
-      boxes.set(Buffer.from(box.addrKey).toString('hex'), box);
+      const kemKey = box && this.deps.kemKeys.keyOf(box);
+      if (!kemKey) return undefined; // both were there at RCPT TO, and neither ever goes
+      boxes.set(Buffer.from(box.addrKey).toString('hex'), { addrKey: box.addrKey, kemKey });
     }
     return [...boxes.values()];
   }
@@ -248,9 +258,9 @@ export class Ingress {
     try {
       const all = this.boxesOf(session);
       if (!all) return LOCAL_ERROR();
-      const length = envelopeLengthFor(message.length);
+      const length = envelopeLengthForV2(message.length);
       const time = this.now();
-      const hex = (box: DirectoryEntry) => Buffer.from(box.addrKey).toString('hex');
+      const hex = (box: Recipient) => Buffer.from(box.addrKey).toString('hex');
       const boxes = all.filter((box) => store.hasRoomFor(box.addrKey, length) && this.bytesPerBox.allows(hex(box), time, length));
       if (boxes.length < all.length) log.debug(`smtp: ${all.length - boxes.length} mailbox(es) full or over their hourly bytes, dropped`);
       if (boxes.length > 0) {
@@ -289,6 +299,10 @@ export class Ingress {
     if (!box) {
       this.unknownRecipients.hit(ip, time);
       return callback(this.directoryHealthy() ? NO_SUCH_MAILBOX() : DIRECTORY_STALE());
+    }
+    if (!this.deps.kemKeys.keyOf(box)) {
+      this.deps.log.debug('smtp: recipient without its encryption key yet, deferred');
+      return callback(NO_KEY_YET());
     }
     callback();
   }

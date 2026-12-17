@@ -27,10 +27,10 @@ use hkdf::Hkdf;
 use serde::Deserialize;
 use sha2::Sha256;
 use unicode_normalization::UnicodeNormalization;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{fill_random, random_bytes};
+use crate::envelope::{KEM_PUBLIC_KEY_LENGTH, kem_key_hash, kem_public_key};
 use crate::fsutil;
 use crate::protocol::AddressKind;
 
@@ -112,8 +112,8 @@ fn write_error(error: io::Error) -> KeyError {
 /// `derive` labels (README §3.2). n = bono, j = slot.
 enum Label {
     Bono(u32),
-    AddressEnc(u32, AddressKind, u8),
     AddressAuth(u32, AddressKind, u8),
+    AddressKem(u32, AddressKind, u8),
     Names,
     Wallet,
     WalletState,
@@ -135,8 +135,8 @@ impl Label {
     fn text(&self) -> String {
         match self {
             Self::Bono(n) => format!("bono/{n}"),
-            Self::AddressEnc(n, kind, j) => format!("addr/{n}/{}/{j}/enc", kind_text(*kind)),
             Self::AddressAuth(n, kind, j) => format!("addr/{n}/{}/{j}/auth", kind_text(*kind)),
+            Self::AddressKem(n, kind, j) => format!("addr/{n}/{}/{j}/kem", kind_text(*kind)),
             Self::Names => "names".into(),
             Self::Wallet => "wallet".into(),
             Self::WalletState => "wallet-state".into(),
@@ -149,18 +149,32 @@ impl Label {
     }
 }
 
-/// Keys of the address in slot (n, kind, j): X25519 for the mailbox and Ed25519 for signing requests.
+/// Keys of the address in slot (n, kind, j): X-Wing for the mailbox and Ed25519 for signing requests.
 pub struct AddressKeys {
-    pub enc_secret: Zeroizing<[u8; 32]>,
-    pub enc_public: [u8; 32],
+    /// The X-Wing seed (its 32-byte private key): what opens the envelopes sent to the address (`crate::envelope`).
+    pub kem_seed: Zeroizing<[u8; 32]>,
+    /// The X-Wing public key mail is sealed to. The mail server hands it to whoever writes to the address.
+    pub kem_public: Box<[u8; KEM_PUBLIC_KEY_LENGTH]>,
+    /// What the registry holds as `encPk`: the hash of [`Self::kem_public`] (`envelope::kem_key_hash`).
+    pub enc_pk: [u8; 32],
     pub auth_seed: Zeroizing<[u8; 32]>,
     pub auth_public: [u8; 32],
+}
+
+impl AddressKeys {
+    /// The keys of an address from its two seeds.
+    pub fn from_seeds(kem_seed: Zeroizing<[u8; 32]>, auth_seed: Zeroizing<[u8; 32]>) -> Self {
+        let kem_public = kem_public_key(&kem_seed);
+        let enc_pk = kem_key_hash(kem_public.as_slice()).expect("an X-Wing public key is 1216 bytes");
+        let auth_public = SigningKey::from_bytes(&auth_seed).verifying_key().to_bytes();
+        Self { kem_seed, kem_public, enc_pk, auth_seed, auth_public }
+    }
 }
 
 impl fmt::Debug for AddressKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AddressKeys")
-            .field("enc_public", &hex::encode(self.enc_public))
+            .field("enc_pk", &hex::encode(self.enc_pk))
             .field("auth_public", &hex::encode(self.auth_public))
             .finish_non_exhaustive()
     }
@@ -202,11 +216,13 @@ impl KeyManager {
     }
 
     pub fn address_keys(&self, n: u32, kind: AddressKind, j: u8) -> AddressKeys {
-        let enc_secret = self.derive(&Label::AddressEnc(n, kind, j));
-        let auth_seed = self.derive(&Label::AddressAuth(n, kind, j));
-        let enc_public = PublicKey::from(&StaticSecret::from(*enc_secret)).to_bytes();
-        let auth_public = SigningKey::from_bytes(&auth_seed).verifying_key().to_bytes();
-        AddressKeys { enc_secret, enc_public, auth_seed, auth_public }
+        AddressKeys::from_seeds(self.kem_seed(n, kind, j), self.derive(&Label::AddressAuth(n, kind, j)))
+    }
+
+    /// The X-Wing seed (its 32-byte private key) of the address in slot (n, kind, j): what opens its envelopes
+    /// (`crate::envelope`). Its own label.
+    pub fn kem_seed(&self, n: u32, kind: AddressKind, j: u8) -> Zeroizing<[u8; 32]> {
+        self.derive(&Label::AddressKem(n, kind, j))
     }
 
     /// XChaCha20-Poly1305 key for `nameCipher`.
@@ -1079,11 +1095,103 @@ mod tests {
         for v in items(&d["addresses"]) {
             let (n, kind, j) = (u32_of(&v["n"]), kind_from(&v["kind"]), u8_of(&v["j"]));
             let address = keys.address_keys(n, kind, j);
-            assert_output(&address.enc_secret, &Label::AddressEnc(n, kind, j), &v["enc"]);
             assert_output(&address.auth_seed, &Label::AddressAuth(n, kind, j), &v["auth"]);
-            assert_eq!(address.enc_public, array::<32>(&v["enc"]["publicKey"]));
             assert_eq!(address.auth_public, array::<32>(&v["auth"]["publicKey"]));
         }
+    }
+
+    // --- kem-key.json: written here, checked by packages/core-ts ---
+
+    /// `key` with the bytes at `at` replaced.
+    fn patched(key: &[u8], at: usize, with: &[u8]) -> Vec<u8> {
+        let mut changed = key.to_vec();
+        changed[at..at + with.len()].copy_from_slice(with);
+        changed
+    }
+
+    fn compute_kem_vectors() -> Value {
+        use crate::envelope::{KEM_PUBLIC_KEY_LENGTH, KEY_HASH_DOMAIN, SUITE, kem_key_hash, kem_public_key};
+        use serde_json::json;
+        let d = &vectors("keys.json")["derivation"];
+        let keys = manager_for(text(&d["phrase"]));
+        let mut addresses = Vec::new();
+        for v in items(&d["addresses"]) {
+            let (n, kind, j) = (u32_of(&v["n"]), kind_from(&v["kind"]), u8_of(&v["j"]));
+            let label = Label::AddressKem(n, kind, j).text();
+            let seed = keys.kem_seed(n, kind, j);
+            let public = kem_public_key(&seed);
+            addresses.push(json!({
+                "n": n,
+                "kind": v["kind"],
+                "j": j,
+                "kem": {
+                    "label": label,
+                    "info": hex::encode(format!("{LABEL_PREFIX}{label}")),
+                    "okm": hex::encode(seed.as_ref()),
+                    "publicKey": hex::encode(public.as_slice()),
+                    "keyHash": hex::encode(kem_key_hash(public.as_slice()).unwrap()),
+                },
+            }));
+        }
+
+        // Keys nobody may seal to, all made from the first address's key.
+        let good = hex::decode(addresses[0]["kem"]["publicKey"].as_str().unwrap()).unwrap();
+        let mut rejected = vec![
+            json!({ "name": "empty", "publicKey": "" }),
+            json!({ "name": "an X25519 key alone", "publicKey": hex::encode(&good[1184..]) }),
+            json!({ "name": "the ML-KEM half alone", "publicKey": hex::encode(&good[..1184]) }),
+            json!({ "name": "one byte short", "publicKey": hex::encode(&good[..1215]) }),
+            json!({ "name": "one byte long", "publicKey": hex::encode([good.as_slice(), &[0]].concat()) }),
+            // ML-KEM coefficients are 12 bits, little-endian, and must be below q = 3329 (FIPS 203 §7.2).
+            json!({ "name": "first ML-KEM coefficient is q", "publicKey": hex::encode(patched(&good, 0, &[0x01, (good[1] & 0xf0) | 0x0d])) }),
+            json!({ "name": "first ML-KEM coefficient is 4095", "publicKey": hex::encode(patched(&good, 0, &[0xff, good[1] | 0x0f])) }),
+            json!({ "name": "second ML-KEM coefficient is q", "publicKey": hex::encode(patched(&good, 1, &[(good[1] & 0x0f) | 0x10, 0xd0])) }),
+            json!({ "name": "last ML-KEM coefficient is 4095", "publicKey": hex::encode(patched(&good, 1150, &[good[1150] | 0xf0, 0xff])) }),
+        ];
+        let x25519 = vectors("x25519-keys.json");
+        for (why, list) in [("low-order", "lowOrder"), ("non-canonical", "nonCanonical")] {
+            for key in items(&x25519[list]) {
+                rejected.push(json!({
+                    "name": format!("{why} X25519 half {}", text(key)),
+                    "publicKey": hex::encode(patched(&good, 1184, &bytes(key))),
+                }));
+            }
+        }
+
+        json!({
+            "description": "NightMail X-Wing key of an address: derivation from `master` (label `addr/<n>/<kind>/<j>/kem`), public key, the hash published as `encPk`, and public keys that must be refused. Generated by apps/desktop/src-tauri/src/keys.rs (NIGHTMAIL_WRITE_VECTORS=1) from the phrase of keys.json; the specification is in README.md §5.2. Lowercase hex without 0x.",
+            "constants": {
+                "labelPrefix": LABEL_PREFIX,
+                "keyHashDomain": std::str::from_utf8(KEY_HASH_DOMAIN).unwrap(),
+                "suite": SUITE,
+                "publicKeyLength": KEM_PUBLIC_KEY_LENGTH,
+            },
+            "phrase": d["phrase"],
+            "master": d["master"],
+            "addresses": addresses,
+            "rejected": rejected,
+        })
+    }
+
+    #[test]
+    fn kem_key_vectors_are_the_ones_the_server_checks() {
+        let computed = compute_kem_vectors();
+        let path = format!("{}/../../../packages/test-vectors/crypto/kem-key.json", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os("NIGHTMAIL_WRITE_VECTORS").is_some() {
+            std::fs::write(&path, serde_json::to_string_pretty(&computed).unwrap() + "\n").unwrap();
+        }
+        assert_eq!(vectors("kem-key.json"), computed, "run again with NIGHTMAIL_WRITE_VECTORS=1 if the format changed on purpose");
+        // The seed is the label's own output, not the signing seed.
+        let keys = manager_for(text(&computed["phrase"]));
+        let address = keys.address_keys(0, AddressKind::Mailbox, 0);
+        let seed = keys.kem_seed(0, AddressKind::Mailbox, 0);
+        assert_eq!(*seed, *address.kem_seed);
+        assert_eq!(hex::encode(address.kem_public.as_slice()), text(&computed["addresses"][0]["kem"]["publicKey"]));
+        assert_eq!(hex::encode(address.enc_pk), text(&computed["addresses"][0]["kem"]["keyHash"]));
+        assert_ne!(*seed, *address.auth_seed);
+        assert_ne!(*seed, *keys.kem_seed(0, AddressKind::Alias, 0));
+        assert_ne!(*seed, *keys.kem_seed(0, AddressKind::Mailbox, 1));
+        assert_ne!(*seed, *keys.kem_seed(1, AddressKind::Mailbox, 0));
     }
 
     fn write_private(path: &Path, contents: &[u8]) {
@@ -1634,9 +1742,9 @@ mod tests {
         assert_eq!(format!("{keys:?}"), "KeyManager(<redacted>)");
         let address = keys.address_keys(0, AddressKind::Alias, 1);
         let shown = format!("{address:?}");
-        assert!(shown.contains(&hex::encode(address.enc_public)));
+        assert!(shown.contains(&hex::encode(address.enc_pk)));
         assert!(
-            !shown.contains(&hex::encode(*address.enc_secret)) && !shown.contains(&hex::encode(*address.auth_seed))
+            !shown.contains(&hex::encode(*address.kem_seed)) && !shown.contains(&hex::encode(*address.auth_seed))
         );
     }
 
@@ -1946,7 +2054,7 @@ mod tests {
         let keys = manager_for(text(&vectors("keys.json")["phrases"][0]["phrase"]));
         let a = keys.address_keys(0, AddressKind::Mailbox, 0);
         let b = keys.address_keys(0, AddressKind::Alias, 0);
-        assert_ne!(a.enc_public, b.enc_public);
+        assert_ne!(a.enc_pk, b.enc_pk);
         assert_ne!(*keys.bono_secret(0), *keys.names_key());
     }
 }

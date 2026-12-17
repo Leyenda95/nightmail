@@ -4,6 +4,7 @@
 //
 //   node apps/server/test/serve-mailbox-api.ts '[{"addrKey":"<hex>","encPk":"<hex>","authPk":"<hex>"}]'
 //
+// `encPk` is the hash of the address's X-Wing key; the key itself is uploaded (POST /v1/kem/<addrKey>), as in a real server.
 // Prints its base URL on the first line of stdout and serves until stdin closes.
 import { randomBytes } from 'node:crypto';
 import net from 'node:net';
@@ -12,6 +13,7 @@ import { canonicalHost, MemoryNonceStore } from '@nightmail/core-ts';
 import { Kind, type RegistryAddress, ResolutionIndex } from '@nightmail/midnight';
 import { Boxes } from '../src/api/boxes.ts';
 import { createApiServer } from '../src/api/mailbox-api.ts';
+import { Kem } from '../src/api/kem.ts';
 import { Lists } from '../src/api/lists.ts';
 import { Packs } from '../src/api/packs.ts';
 import { Parcels } from '../src/api/parcels.ts';
@@ -27,6 +29,7 @@ import { Drawer, startDrawer } from '../src/mailbox/drawer.ts';
 import { HeldMailboxes, startRounds } from '../src/mailbox/rounds.ts';
 import { Sink } from '../src/api/sink.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
+import { KemKeys } from '../src/registry/kem-keys.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 
 type Box = { addrKey: string; encPk: string; authPk: string };
@@ -78,9 +81,14 @@ const stopRounds = held
   }, Date.now, silentLogger)
   : () => {};
 const directory = new AddressDirectory(index);
+const kemKeys = new KemKeys(db);
 const stopDrawer = drawer
   ? startDrawer({
-    drawer, encPkOf: (addrKey) => directory.box(Buffer.from(addrKey).toString('hex'))?.encPk,
+    drawer,
+    kemKeyOf: (addrKey) => {
+      const box = directory.box(Buffer.from(addrKey).toString('hex'));
+      return box && kemKeys.keyOf(box);
+    },
     now: () => Date.now() + 8 * 86_400_000, log: silentLogger, everyMs: 50,
   })
   : () => {};
@@ -88,6 +96,7 @@ const server = createApiServer({
   hosts: () => [canonicalHost(base)],
   directory,
   store: held ?? mailboxes,
+  kem: new Kem({ keys: kemKeys, directory, log: silentLogger, now: Date.now }),
   ...(boxStore && { boxes: new Boxes({ store: boxStore, ...(boxNews && { news: boxNews }), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
   ...(held && { roundS }),
   ...(withBoxes && { packs: new Packs({ store: new PackStore(db), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),

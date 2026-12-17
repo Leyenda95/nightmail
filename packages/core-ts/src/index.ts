@@ -1,15 +1,17 @@
-// Public API of @nightmail/core-ts. The deterministic sealing variant (for test vectors) is
+// Public API of @nightmail/core-ts. Sealing with given randomness (for tests and vectors) is
 // deliberately not exported here; import it from `@nightmail/core-ts/testing`.
 export { concatBytes, fromHex, toHex } from './bytes.ts';
 export {
-  KEY_LENGTH, ed25519PublicKey, generateSecretKey, isLowOrderEd25519PublicKey, isUsableAuthPublicKey, x25519PublicKey,
+  KEY_LENGTH, ed25519PublicKey, generateSecretKey, isLowOrderEd25519PublicKey, isUsableAuthPublicKey,
 } from './keys.ts';
-export { BUCKETS, MAX_BUCKET, MAX_PLAINTEXT_LENGTH, MIN_BUCKET, bucketFor } from './padding.ts';
+export { BUCKETS, MAX_BUCKET, MIN_BUCKET } from './padding.ts';
 export {
-  ENVELOPE_HEADER_LENGTH, ENVELOPE_SUITE, ENVELOPE_VERSION, MAILBOX_DOMAIN, MAX_ENVELOPE_LENGTH, MailboxCryptoError,
-  bucketOfEnvelope, envelopeLengthFor, isUsableMailboxPublicKey, openMailbox, sealMailbox,
-} from './mailbox.ts';
-export type { MailboxErrorCode } from './mailbox.ts';
+  ENVELOPE_LENGTH_OVER_BUCKET, ENVELOPE_V2_OVERHEAD, ENVELOPE_V2_STAMP_KEY_OFFSET, ENVELOPE_V2_SUITE, ENVELOPE_V2_VERSION,
+  KEM_KEY_HASH_DOMAIN, KEM_KEY_HASH_LENGTH, KEM_PUBLIC_KEY_LENGTH, KEM_SEED_LENGTH, MAILBOX_V2_DOMAIN, MAX_ENVELOPE_LENGTH,
+  MAX_PLAINTEXT_LENGTH_V2, MailboxCryptoError, bucketForV2, bucketOfEnvelope, envelopeLengthForV2, isEnvelopeV2,
+  isUsableKemPublicKey, kemKeyHash, kemPublicKey, openMailboxV2, sealMailboxV2, stampKeyOfEnvelopeV2,
+} from './mailbox-v2.ts';
+export type { MailboxErrorCode } from './mailbox-v2.ts';
 export {
   MAIL_FIXED_LENGTH, MAIL_MAGIC, MAIL_SIGNATURE_DOMAIN, MAIL_VERSION, MAIL_VERSION_1, MAIL_VERSION_4, MAX_MAIL_DATE,
   MAX_MAIL_LENGTH, MAX_RECIPIENTS, MAX_SUBJECT_LENGTH, RECIPIENT_PADDING_UNIT, RECIPIENT_TIERS, mailLength,

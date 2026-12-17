@@ -251,3 +251,134 @@ fn migration_v14_gives_every_older_message_its_one_recipient() {
     s.set_sent_state(failed, SentState::Queued).unwrap();
     assert_eq!(states(&s, failed), [SentState::Queued]);
 }
+
+// ---------- v28: the X-Wing keys, the addresses from before them and the two new reasons ----------
+
+/// Everything `sqlite_master` says of `sent_recipients` (its indexes and the triggers that write to it), by name.
+fn recipients_schema(s: &LocalStore) -> Vec<(String, String)> {
+    let conn = s.conn();
+    let sql = "SELECT name, sql FROM sqlite_master WHERE (tbl_name = 'sent_recipients' OR name LIKE
+               'sent_messages_first_recipient%') AND sql IS NOT NULL AND type != 'table' ORDER BY name";
+    let mut statement = conn.prepare(sql).unwrap();
+    let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}
+
+/// A row of `sent_recipients`, column by column.
+type RecipientRow = (i64, i64, String, Option<Vec<u8>>, String, Option<String>, Option<i64>, i64);
+
+fn recipient_rows(s: &LocalStore) -> Vec<RecipientRow> {
+    let conn = s.conn();
+    let sql = "SELECT sent_id, position, address, addr_key, status, failure, due_at, reply_hidden FROM sent_recipients
+               ORDER BY sent_id, position";
+    let mut statement = conn.prepare(sql).unwrap();
+    let rows = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+        .unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}
+
+#[test]
+fn migration_v28_keeps_every_mail_and_recipient_and_marks_the_addresses_from_before() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let (rows_before, schema_before, three_id, one_id);
+    {
+        let s = LocalStore::open_with_migrations(&path, &KEY, &scope(), &schema::MIGRATIONS[..27]).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 27);
+        s.insert_address(&address(A)).unwrap();
+        s.insert_address(&address(2)).unwrap();
+        s.conn().execute("UPDATE addresses SET abandoned_at = 5 WHERE addr_key = ?1", [[2u8; 32]]).unwrap();
+        // Received mail, and sent mail in every state: delivered, failed, waiting for its moment, hidden reply.
+        s.conn()
+            .execute(
+                "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw) VALUES (?1, 'm1', 7, 4096, x'aabb')",
+                [[A; 32]],
+            )
+            .unwrap();
+        three_id = three(&s);
+        s.set_recipient_state(three_id, 0, SentState::Sent).unwrap();
+        s.set_recipient_state(three_id, 1, SentState::Failed(SendFailure::Network)).unwrap();
+        s.conn().execute("UPDATE sent_recipients SET reply_hidden = 1 WHERE position = 2", []).unwrap();
+        let list = [recipient(0xe0, None)];
+        one_id = s.insert_sent_many(&message(2, &list[0]), &list).unwrap().id();
+        s.set_recipient_state(one_id, 0, SentState::Failed(SendFailure::RecipientKey)).unwrap();
+        rows_before = recipient_rows(&s);
+        schema_before = recipients_schema(&s);
+        assert_eq!((rows_before.len(), schema_before.len()), (4, 5), "three indexes and two triggers");
+    }
+    let s = LocalStore::open(&path, &KEY, &scope()).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 28);
+    // Nothing was lost or changed, row by row, and the table has its indexes and triggers as before.
+    assert_eq!(recipient_rows(&s), rows_before);
+    assert_eq!(recipients_schema(&s), schema_before);
+    assert_eq!(states(&s, three_id), [SentState::Sent, SentState::Failed(SendFailure::Network), SentState::Queued]);
+    assert_eq!(s.sent_recipients(three_id).unwrap()[2].due_at, Some(70));
+    assert_eq!(state(&s, one_id), SentState::Failed(SendFailure::RecipientKey));
+    assert_eq!(s.get_sent(one_id).unwrap().unwrap().body.as_str(), "x");
+    let mail: (i64, Vec<u8>) =
+        s.conn().query_row("SELECT count(*), max(raw) FROM messages", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(mail, (1, vec![0xaa, 0xbb]));
+    let broken: i64 = s.conn().query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(broken, 0);
+    // The addresses of before are still there, marked: they were registered with a key nobody can seal to any more.
+    assert_eq!(s.list_addresses().unwrap().len(), 1, "the one in use is listed as before");
+    assert!(s.is_address_outdated(&[A; 32]).unwrap() && s.is_address_outdated(&[2; 32]).unwrap());
+    let mut outdated = s.outdated_addresses().unwrap();
+    outdated.sort_unstable();
+    assert_eq!(outdated, [[A; 32], [2; 32]]);
+    // One created from now on is not.
+    s.insert_address(&address(3)).unwrap();
+    assert!(!s.is_address_outdated(&[3; 32]).unwrap() && !s.is_address_outdated(&[9; 32]).unwrap());
+    assert_eq!(s.outdated_addresses().unwrap().len(), 2);
+    // No key yet, of anybody's.
+    assert_eq!((s.kem_key_count().unwrap(), s.kem_published(&[A; 32]).unwrap()), (0, None));
+
+    // The table works as before: the trigger gives a new message its first recipient, the two new reasons are
+    // taken, a bad one is still refused, and deleting a message takes its recipients along.
+    let list = [recipient(0xb0, None), recipient(0xc0, Some(50))];
+    let id = s.insert_sent_many(&message(3, &list[0]), &list).unwrap().id();
+    assert_eq!(states(&s, id), [SentState::Queued; 2]);
+    s.set_recipient_state(id, 0, SentState::Failed(SendFailure::KeyUnavailable)).unwrap();
+    s.set_recipient_state(id, 1, SentState::Failed(SendFailure::KeyMismatch)).unwrap();
+    assert_eq!(states(&s, id), [SentState::Failed(SendFailure::KeyUnavailable), SentState::Failed(SendFailure::KeyMismatch)]);
+    assert_eq!(state(&s, id), SentState::Failed(SendFailure::RecipientKey), "the message's own column");
+    let bad = s.conn().execute("UPDATE sent_recipients SET failure = 'no-such-reason' WHERE sent_id = ?1", [id]);
+    assert!(bad.is_err());
+    s.conn().execute("UPDATE sent_messages SET to_addr_key = ?1 WHERE id = ?2", params![[0xb1u8; 32], id]).unwrap();
+    assert_eq!(s.sent_recipients(id).unwrap()[0].addr_key, Some([0xb1; 32]), "the second trigger");
+    s.conn().execute("DELETE FROM sent_messages WHERE id = ?1", [three_id]).unwrap();
+    assert_eq!(recipient_rows(&s).iter().filter(|row| row.0 == three_id).count(), 0);
+    // Opening again migrates nothing.
+    drop(s);
+    let s = LocalStore::open(&path, &KEY, &scope()).unwrap();
+    assert_eq!((s.schema_version().unwrap(), s.outdated_addresses().unwrap().len()), (28, 2));
+}
+
+#[test]
+fn a_stored_key_is_never_replaced_and_what_the_server_has_of_ours_is_remembered() {
+    let (_d, s) = fresh();
+    let (first, other) = (vec![1u8; 1216], vec![2u8; 1216]);
+    s.keep_kem_keys(&[([0xb0; 32], first.clone()), ([0xc0; 32], other.clone())]).unwrap();
+    // The key of an address never changes: a second one for it is not taken.
+    s.keep_kem_keys(&[([0xb0; 32], other.clone())]).unwrap();
+    assert_eq!(s.kem_key(&[0xb0; 32]).unwrap(), Some(first));
+    assert_eq!((s.kem_key(&[0xd0; 32]).unwrap(), s.kem_key_count().unwrap()), (None, 2));
+    // Only keys of the right length, and nothing that says when or in what order they came.
+    assert!(s.keep_kem_keys(&[([0xd0; 32], vec![1u8; 32])]).is_err());
+    assert_eq!(s.kem_key_count().unwrap(), 2, "one transaction");
+    let columns: Vec<String> = {
+        let conn = s.conn();
+        let mut statement = conn.prepare("SELECT name FROM pragma_table_info('kem_keys')").unwrap();
+        statement.query_map([], |r| r.get(0)).unwrap().map(|name| name.unwrap()).collect()
+    };
+    assert_eq!(columns, ["addr_key", "public_key"]);
+    let rowid = s.conn().query_row("SELECT rowid FROM kem_keys LIMIT 1", [], |r| r.get::<_, i64>(0));
+    assert!(rowid.is_err(), "no rowid: no order of arrival");
+
+    assert_eq!(s.kem_published(&[A; 32]).unwrap(), None);
+    s.set_kem_published(&[A; 32], false, 100).unwrap();
+    assert_eq!(s.kem_published(&[A; 32]).unwrap(), Some(crate::store::KemPublished { confirmed: false, check_at: 100 }));
+    s.set_kem_published(&[A; 32], true, 900).unwrap();
+    assert_eq!(s.kem_published(&[A; 32]).unwrap(), Some(crate::store::KemPublished { confirmed: true, check_at: 900 }));
+}

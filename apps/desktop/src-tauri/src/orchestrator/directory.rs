@@ -58,16 +58,21 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             None => Target::Alias(&local),
         };
         let registry = self.registry(CACHE_TTL_S).await?;
-        let found = match registry.lookup(target) {
-            Err(DirectoryError::NotFound) => self.registry(RECHECK_AFTER_S).await?.lookup(target),
-            other => other,
-        }?;
+        let (registry, found) = match registry.lookup(target) {
+            Err(DirectoryError::NotFound) => {
+                let again = self.registry(RECHECK_AFTER_S).await?;
+                let found = again.lookup(target)?;
+                (again, found)
+            }
+            other => (registry, other?),
+        };
         self.note_correspondent(found.addr_key, &format!("{local}@{domain}")).await;
         Ok(Recipient {
             address: format!("{local}@{domain}"),
             addr_key: found.addr_key,
             enc_pk: found.enc_pk,
             auth_pk: found.auth_pk,
+            group: Arc::new(registry.kem_group(&found.addr_key)),
         })
     }
 
@@ -161,6 +166,12 @@ impl<C: Chain, I: Issuer, R: Relayer> Orchestrator<C, I, R> {
             Err(OrchError::NameRejected { .. }) => Err(DirectoryError::NotFound),
             Err(error) => Err(registry_error(error)),
         }
+    }
+
+    /// The group the X-Wing key of one of our own addresses is asked for with, as anybody writing to it would ask
+    /// (`mail::kem`): from the registry read, never from the mail server.
+    pub async fn kem_group(&self, addr_key: &[u8; 32]) -> Result<Arc<crate::mail::directory::KemGroup>, DirectoryError> {
+        Ok(Arc::new(self.registry(CACHE_TTL_S).await?.kem_group(addr_key)))
     }
 
     /// The cached registry if it was read at most `max_age_s` seconds ago and is still recent; otherwise a new read.

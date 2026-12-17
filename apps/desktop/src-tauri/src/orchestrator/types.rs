@@ -285,6 +285,9 @@ pub struct AddressView {
     pub name: Option<String>,
     #[ts(type = "number")]
     pub created_at: i64,
+    /// Created with the encryption used before: it can no longer send or receive mail, and cannot be changed. Its
+    /// stored mail stays; another address has to be created.
+    pub outdated: bool,
 }
 
 /// `Debug` omits the address and name (personal data).
@@ -302,6 +305,7 @@ impl From<&Address> for AddressView {
             display: a.display.clone(),
             name: a.name.clone(),
             created_at: a.created_at,
+            outdated: false,
         }
     }
 }

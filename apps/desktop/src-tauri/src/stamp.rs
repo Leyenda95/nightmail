@@ -102,7 +102,7 @@ impl Stamp {
     }
 
     /// The ephemeral X25519 secret the envelope this stamp goes with must be sealed with
-    /// (`crypto::seal_envelope_stamped`): the stamp was proved for its public key. For one envelope only.
+    /// (`envelope::seal_envelope_stamped`): the stamp was proved for its public key. For one envelope only.
     pub fn ephemeral(&self) -> &[u8; 32] {
         &self.ephemeral
     }

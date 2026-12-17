@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use super::e2e::{PASSWORD, fresh_name, real_app};
+use super::e2e::{PASSWORD, create_mailbox_when_ready, fresh_name, real_app};
 use super::send::{SentQuery, SentStatusView};
 use super::tests::private_tempdir;
+use super::views::RecipientError;
 use super::*;
 use crate::mail::client::{ClientConfig, MailboxClient};
 use crate::mail::e2e::{self as mail_e2e, MAX_MAIL_LENGTH, OutgoingMail, Party};
@@ -88,18 +89,7 @@ async fn profile(label: &str) -> (Profile, Option<Duration>) {
         }
     }
     let name = fresh_name();
-    let mut attempts = 0;
-    let mailbox = loop {
-        match session.create_mailbox(name.clone(), 2).await {
-            // The relayer spaces out the addresses created from one IP: both profiles share it.
-            Err(AppError::Orch(OrchError::RateLimited { retry_after_s })) if attempts < 5 => {
-                attempts += 1;
-                eprintln!("{label}: the relayer asks to wait {retry_after_s} s");
-                tokio::time::sleep(Duration::from_secs(retry_after_s.min(600) + 1)).await;
-            }
-            other => break other.unwrap_or_else(|e| panic!("{label}: mailbox: {e:?}")),
-        }
-    };
+    let mailbox = create_mailbox_when_ready(&session, &name).await.unwrap_or_else(|e| panic!("{label}: mailbox: {e:?}"));
     let took = started.elapsed();
     eprintln!("{label}: mailbox {} ready in {took:.1?}", mailbox.display);
     (Profile { _dir: dir, app, session, mailbox }, Some(took))
@@ -250,7 +240,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
         .send_mail(a.mailbox.addr_key.clone(), vec![nobody], "Hola".into(), Secret(Zeroizing::new("x".into())), None, 0)
         .await
         .unwrap_err();
-    assert_eq!(error, AppError::Send(SendError::RecipientNotFound));
+    assert_eq!(error, AppError::Recipient(RecipientError { position: 0, error: SendError::RecipientNotFound }));
     // A mail over 25 MiB: refused the same way.
     let huge = "a".repeat(MAX_MAIL_LENGTH + 1);
     let error = a
@@ -272,9 +262,9 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     //    the largest one.
     let client = mailbox_client(&a.app);
     let b_key: [u8; 32] = hex::decode(&b.mailbox.addr_key).unwrap().try_into().unwrap();
-    let stray = crate::crypto::seal_envelope(&[0x42; 32], b"x").unwrap();
     let mut unknown = [0u8; 32];
     getrandom::fill(&mut unknown).unwrap();
+    let stray = crate::envelope::seal_envelope(&unknown, &crate::envelope::kem_public_key(&[0x42; 32])[..], b"x").unwrap();
     // For a minute after a relayed transaction is included, the server cannot tell yet whether a box exists
     // (apps/server/src/registry/settling.ts): `503`, and `404` once that minute is over.
     let mut state = outcome(client.deliver(&unknown, stray.clone()).await).0;
@@ -312,7 +302,8 @@ async fn two_addresses_write_to_each_other_on_devnet() {
         subject: &stored.summary.subject,
         body: &stored.body,
     };
-    let envelope = mail_e2e::seal_mail(&auth_seed, &recipient.enc_pk, &again).unwrap();
+    let key = crate::mail::kem::recipient_key(&client, &a.session.store, &recipient).await.unwrap();
+    let envelope = mail_e2e::seal_mail(&auth_seed, &recipient.addr_key, &key, &again).unwrap();
     assert_eq!(outcome(client.deliver(&recipient.addr_key, envelope).await).0, SentState::Sent, "the server takes it");
     // A retry of a message already sent sends nothing.
     assert_eq!(a.session.retry_sent(first.id).await.unwrap().status, SentStatusView::Sent);

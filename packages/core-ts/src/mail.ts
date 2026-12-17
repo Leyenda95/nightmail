@@ -11,25 +11,25 @@
 //   still read and never written.
 //   signature = Ed25519(sender auth key, "nightmail:mail-sig:v1" ‖ payload)
 //   mail      = payload ‖ signature (64), signed once and sealed whole in a mailbox envelope of its
-//               own to each recipient's encPk (never the same envelope in two mailboxes)
+//               own (mailbox-v2.ts) to each recipient's addrKey and X-Wing public key (never the same
+//               envelope in two mailboxes)
 //
-// Anyone can encrypt to a public encPk (the server included), so only the signature inside the
-// envelope says who wrote the mail. It covers the recipients too: a mail signed for some addresses
+// The registry's encPk is the hash of that X-Wing key (`kemKeyHash`): who seals has already checked
+// the key against it. Anyone can encrypt to a public key (the server included), so only the signature
+// inside the envelope says who wrote the mail. It covers the recipients too: a mail signed for some addresses
 // does not verify when someone re-seals it to another.
 //
 // Receiving, with the sender looked up in the registry (asynchronous) between decrypting and verifying:
 //
-//   const plaintext = openMailbox(encSecretKey, envelope);   // not isE2eMail: a MIME message
+//   const plaintext = openMailboxV2(kemSeed, me.addrKey, envelope);   // not isE2eMail: a MIME message
 //   const declared = declaredSender(plaintext);              // as written, not checked
 //   const answer = await lookUpSender(declared);             // Uint8Array | null | SENDER_UNAVAILABLE
 //   const mail = openMail(plaintext, me, senderResolverFor(declared, answer));
 //   // MailOpenError with code 'sender-unavailable': keep the envelope and open it again later.
-import { randomBytes, verify } from 'node:crypto';
+import { verify } from 'node:crypto';
 import { concatBytes, uintBE, withWiped } from './bytes.ts';
 import { KEY_LENGTH, isLowOrderEd25519PublicKey, isUsableAuthPublicKey, publicKeyObject } from './keys.ts';
-import { NONCE_LENGTH, openMailbox, sealMailboxDeterministic } from './mailbox.ts';
-import { MAX_PLAINTEXT_LENGTH } from './padding.ts';
-import type { SealRandomness } from './mailbox.ts';
+import { MAX_PLAINTEXT_LENGTH_V2, openMailboxV2, sealMailboxV2 } from './mailbox-v2.ts';
 import { ADDR_KEY_LENGTH, SIGNATURE_LENGTH, ed25519Sign } from './request-auth.ts';
 
 export const MAIL_MAGIC = 'nightmail:e2e';
@@ -281,32 +281,24 @@ export function signMail(authSecretKey: Uint8Array, mail: OutgoingMail): Uint8Ar
 }
 
 /**
- * A mail already signed (`signMail`) sealed to one recipient's encPk with fresh randomness: every
- * recipient gets an envelope of its own.
+ * A mail already signed (`signMail`) sealed to one recipient, its addrKey and X-Wing public key, with
+ * fresh randomness: every recipient gets an envelope of its own.
  */
-export function sealSigned(recipientEncPublicKey: Uint8Array, signed: Uint8Array): Uint8Array {
-  const randomness = { ephemeralSecretKey: randomBytes(KEY_LENGTH), nonce: randomBytes(NONCE_LENGTH) };
-  return withWiped(randomness.ephemeralSecretKey, () => sealMailboxDeterministic(recipientEncPublicKey, signed, randomness));
-}
-
-/** Deterministic variant of `sealMail` for test vectors. Not the default API. */
-export function sealMailDeterministic(
-  authSecretKey: Uint8Array, recipientEncPublicKey: Uint8Array, mail: OutgoingMail, randomness: SealRandomness,
-): Uint8Array {
-  const signed = signMail(authSecretKey, mail);
-  return withWiped(signed, () => sealMailboxDeterministic(recipientEncPublicKey, signed, randomness));
+export function sealSigned(recipientAddrKey: Uint8Array, recipientKemPublicKey: Uint8Array, signed: Uint8Array): Uint8Array {
+  return sealMailboxV2(recipientAddrKey, recipientKemPublicKey, signed);
 }
 
 /**
- * Signs the mail with the sender address's auth key and seals it to the recipient's encPk. Throws
- * `MailEncodingError` for a field that breaks the rules and `MailboxCryptoError` (`invalid-key`)
- * for an encPk that cannot receive mail.
+ * Signs the mail with the sender address's auth key and seals it to one recipient, its addrKey and
+ * X-Wing public key (already checked against its encPk, the key's hash). Throws `MailEncodingError`
+ * for a field that breaks the rules, `MailboxCryptoError` (`invalid-key`) for a key that cannot
+ * receive mail and `TypeError` for an addrKey that is not 32 bytes.
  */
-export function sealMail(authSecretKey: Uint8Array, recipientEncPublicKey: Uint8Array, mail: OutgoingMail): Uint8Array {
-  const randomness = { ephemeralSecretKey: randomBytes(KEY_LENGTH), nonce: randomBytes(NONCE_LENGTH) };
-  return withWiped(
-    randomness.ephemeralSecretKey, () => sealMailDeterministic(authSecretKey, recipientEncPublicKey, mail, randomness),
-  );
+export function sealMail(
+  authSecretKey: Uint8Array, recipientAddrKey: Uint8Array, recipientKemPublicKey: Uint8Array, mail: OutgoingMail,
+): Uint8Array {
+  const signed = signMail(authSecretKey, mail);
+  return withWiped(signed, () => sealSigned(recipientAddrKey, recipientKemPublicKey, signed));
 }
 
 /** Does this decrypted envelope hold an end-to-end mail (of any version) rather than a MIME message? */
@@ -454,16 +446,16 @@ export function openMail(plaintext: Uint8Array, me: MailParty, resolveSender: Se
 }
 
 /**
- * `openMailbox` followed by `openMail`, for a resolver that can answer right away. Any envelope
- * failure throws `MailOpenError` (`invalid`) too. With an asynchronous registry lookup, open the
+ * `openMailboxV2` with the X-Wing seed of `me` followed by `openMail`, for a resolver that can answer
+ * right away. Any envelope failure throws `MailOpenError` (`invalid`) too. With an asynchronous registry lookup, open the
  * envelope first and use `declaredSender` (see the top of this file).
  */
 export function openMailEnvelope(
-  recipientEncSecretKey: Uint8Array, envelope: Uint8Array, me: MailParty, resolveSender: SenderResolver,
+  recipientKemSeed: Uint8Array, envelope: Uint8Array, me: MailParty, resolveSender: SenderResolver,
 ): ReceivedMail {
   let plaintext: Uint8Array;
   try {
-    plaintext = openMailbox(recipientEncSecretKey, envelope);
+    plaintext = openMailboxV2(recipientKemSeed, me.addrKey, envelope);
   } catch {
     throw new MailOpenError();
   }
@@ -476,7 +468,7 @@ export function openMailEnvelope(
 //   mail      = a mail (payload ‖ signature, version 0x01, 0x04 or 0x05) exactly as signed for its recipient
 //   signature = Ed25519(sender auth key, "nightmail:sent-copy-sig:v1" ‖ "nightmail:e2e" ‖ 0x02 ‖ mail)
 //
-// Sealed to the sender's own encPk and delivered to its own address, so that a restore with the 24
+// Sealed to the sender's own X-Wing key and delivered to its own address, so that a restore with the 24
 // words brings «Sent» back. The byte after the magic is where a mail has its version: readers of
 // mail alone refuse a copy as a mail of an unknown version.
 
@@ -522,20 +514,12 @@ export function signSentCopy(authSecretKey: Uint8Array, mail: OutgoingMail): Uin
   return concatBytes(signed, ed25519Sign(authSecretKey, concatBytes(SENT_COPY_DOMAIN_BYTES, signed)));
 }
 
-/** Deterministic variant of `sealSentCopy` for test vectors. Not the default API. */
-export function sealSentCopyDeterministic(
-  authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mail: OutgoingMail, randomness: SealRandomness,
+/** A sent copy of `mail`, sealed to the sender's own addrKey and X-Wing public key. Throws like `sealMail`. */
+export function sealSentCopy(
+  authSecretKey: Uint8Array, ownAddrKey: Uint8Array, ownKemPublicKey: Uint8Array, mail: OutgoingMail,
 ): Uint8Array {
   const copy = signSentCopy(authSecretKey, mail);
-  return withWiped(copy, () => sealMailboxDeterministic(ownEncPublicKey, copy, randomness));
-}
-
-/** A sent copy of `mail`, sealed to the sender's own encPk. Throws like `sealMail`. */
-export function sealSentCopy(authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mail: OutgoingMail): Uint8Array {
-  const randomness = { ephemeralSecretKey: randomBytes(KEY_LENGTH), nonce: randomBytes(NONCE_LENGTH) };
-  return withWiped(
-    randomness.ephemeralSecretKey, () => sealSentCopyDeterministic(authSecretKey, ownEncPublicKey, mail, randomness),
-  );
+  return withWiped(copy, () => sealMailboxV2(ownAddrKey, ownKemPublicKey, copy));
 }
 
 /**
@@ -588,7 +572,7 @@ export const SENT_BATCH_OVERHEAD = MAGIC_BYTES.length + 1 + 1 + 2 + SIGNATURE_LE
 /** Kind and length before each entry body. */
 export const SENT_BATCH_ENTRY_OVERHEAD = 1 + 4;
 /** Largest batch: what one envelope holds. */
-export const MAX_SENT_BATCH_LENGTH = MAX_PLAINTEXT_LENGTH;
+export const MAX_SENT_BATCH_LENGTH = MAX_PLAINTEXT_LENGTH_V2;
 /** Most entries in one batch: what the count holds. */
 export const MAX_SENT_BATCH_ENTRIES = 0xffff;
 
@@ -623,20 +607,15 @@ export function signSentBatch(authSecretKey: Uint8Array, mails: OutgoingMail[]):
   return concatBytes(body, ed25519Sign(authSecretKey, concatBytes(SENT_BATCH_DOMAIN_BYTES, body)));
 }
 
-/** Deterministic variant of `sealSentBatch` for test vectors. Not the default API. */
-export function sealSentBatchDeterministic(
-  authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mails: OutgoingMail[], randomness: SealRandomness,
+/**
+ * A sent batch of `mails`, sealed to the sender's own addrKey and X-Wing public key. Throws like
+ * `signSentBatch` and `sealMail`.
+ */
+export function sealSentBatch(
+  authSecretKey: Uint8Array, ownAddrKey: Uint8Array, ownKemPublicKey: Uint8Array, mails: OutgoingMail[],
 ): Uint8Array {
   const batch = signSentBatch(authSecretKey, mails);
-  return withWiped(batch, () => sealMailboxDeterministic(ownEncPublicKey, batch, randomness));
-}
-
-/** A sent batch of `mails`, sealed to the sender's own encPk. Throws like `signSentBatch` and `sealMail`. */
-export function sealSentBatch(authSecretKey: Uint8Array, ownEncPublicKey: Uint8Array, mails: OutgoingMail[]): Uint8Array {
-  const randomness = { ephemeralSecretKey: randomBytes(KEY_LENGTH), nonce: randomBytes(NONCE_LENGTH) };
-  return withWiped(
-    randomness.ephemeralSecretKey, () => sealSentBatchDeterministic(authSecretKey, ownEncPublicKey, mails, randomness),
-  );
+  return withWiped(batch, () => sealMailboxV2(ownAddrKey, ownKemPublicKey, batch));
 }
 
 /** The entries (kind, body) of a batch's signed part, or `null` if its layout is not right. */

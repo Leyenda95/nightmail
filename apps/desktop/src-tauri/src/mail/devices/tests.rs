@@ -160,7 +160,7 @@ struct Device {
 const PROFILE_SEED: [u8; 32] = [0x5e; 32];
 
 fn device(base: &BaseUrl, keys: &TestBox, address: &'static str, seed: [u8; 32], on: bool) -> Device {
-    let me = TestBox { addr_key: keys.addr_key, enc_secret: keys.enc_secret, auth_seed: keys.auth_seed };
+    let me = TestBox { addr_key: keys.addr_key, kem_seed: keys.kem_seed, auth_seed: keys.auth_seed };
     let dir = TempDir::new().unwrap();
     let scope = StoreScope { network: "devnet".into(), contract: "c1".into() };
     let store = Arc::new(LocalStore::open(&dir.path().join("db"), &[5; 32], &scope).unwrap());
@@ -210,7 +210,7 @@ struct World {
 
 fn entry(tb: &TestBox, address: &str) -> (Recipient, [u8; 32]) {
     let recipient =
-        Recipient { address: address.into(), addr_key: tb.addr_key, enc_pk: tb.enc_public(), auth_pk: tb.auth_public() };
+        tb.recipient(address);
     (recipient, tb.auth_seed)
 }
 

@@ -11,7 +11,7 @@ import { type Admission, AdmissionSpent, type Ticket } from '../src/api/admissio
 import { type BoxLimits, Boxes, parseBoxRoute } from '../src/api/boxes.ts';
 import { createApiServer } from '../src/api/mailbox-api.ts';
 import { json } from '../src/api/reply.ts';
-import { BOX_RECORD_BYTES, collectTagFor, isSignedRecord, isStampFor, isTombstone } from '../src/boxes/format.ts';
+import { BOX_RECORD_BYTES, collectTagFor, collectTagOf, isSignedRecord, isStampFor, isTombstone } from '../src/boxes/format.ts';
 import { BoxStore } from '../src/boxes/store.ts';
 import { StampNullifiers } from '../src/stamp/nullifiers.ts';
 import { type StampMode, StampService } from '../src/stamp/stamps.ts';
@@ -277,6 +277,8 @@ test('writes have a cap from everyone, and past half of it the proof of work is 
 type Vectors = {
   stampKey: string;
   boxes: { id: string; record: string; collectSecret: string; tombstone: string; stampFor: string }[];
+  /** Records for the first box that the app's reader refuses by their collect tag; `signed`: by the box's key. */
+  refused: { name: string; record: string; signed: boolean }[];
 };
 const VECTORS = JSON.parse(readFileSync(new URL('../../../packages/test-vectors/crypto/box.json', import.meta.url), 'utf8')) as Vectors;
 
@@ -392,6 +394,30 @@ test('the vectors the app writes (packages/test-vectors/crypto/box.json) pass th
   }
   assert.equal(new Set(vectors.boxes.map((box) => box.id)).size, vectors.boxes.length);
   db.close();
+});
+
+test('a box with another collect tag: the server takes what its writer signed, and the reader\'s secret does not collect it', () => {
+  const first = VECTORS.boxes[0]!;
+  const [id, secret, good] = [Buffer.from(first.id, 'hex'), Buffer.from(first.collectSecret, 'hex'), Buffer.from(first.record, 'hex')];
+  assert.deepEqual(VECTORS.refused.map((refused) => refused.signed), [true, true, true, false, false]);
+  for (const refused of VECTORS.refused) {
+    const record = Buffer.from(refused.record, 'hex');
+    assert.equal(record.length, BOX_RECORD_BYTES, refused.name);
+    // The tag is not the one the reader's secret gives: what the app compares before it opens anything.
+    assert.ok(!collectTagFor(id, secret).equals(collectTagOf(record)), refused.name);
+    assert.ok(collectTagFor(id, secret).equals(collectTagOf(good)));
+    // Nothing else of the record's own differs from the good box's: bind, nonce, ciphertext and tag.
+    assert.ok(record.subarray(0, 32).equals(good.subarray(0, 32)) && record.subarray(128).equals(good.subarray(128)), refused.name);
+    // The signature covers the tag: one changed on the way is not a box, one its writer signed is.
+    assert.equal(isSignedRecord(id, record), refused.signed, refused.name);
+    if (!refused.signed) continue;
+    const db = openDatabase(MEMORY);
+    const store = new BoxStore(db);
+    assert.equal(store.write(id, record, T0), 'stored');
+    assert.equal(store.collect(id, secret), 'refused', refused.name);
+    assert.deepEqual(store.read(id).kind, 'record');
+    db.close();
+  }
 });
 
 test('store: the cap counts what is there, also after a prune by turns, a refused admission and a new start', () => {

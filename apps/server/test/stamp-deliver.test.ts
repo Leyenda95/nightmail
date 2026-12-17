@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
-import { MemoryNonceStore, sealMailbox } from '@nightmail/core-ts';
+import { MemoryNonceStore, stampKeyOfEnvelopeV2, toHex } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { type ApiDeps, createApiServer } from '../src/api/mailbox-api.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
@@ -16,7 +16,7 @@ import { StampNullifiers } from '../src/stamp/nullifiers.ts';
 import type { RootCheck } from '../src/stamp/roots.ts';
 import { DAY_MS, serverIdOf, type StampMode, StampService } from '../src/stamp/stamps.ts';
 import { type StampAnswer, type StampVerifier, VerifierBusy } from '../src/stamp/verifier.ts';
-import { mailbox, type TestAddress } from './mail-fixtures.ts';
+import { mailbox, sealTo, type TestAddress } from './mail-fixtures.ts';
 import type { DeliverLimits } from '../src/api/deliver.ts';
 import { cheapPow, powHeader } from './pow-helpers.ts';
 import { capturingLogger } from './smtp-helpers.ts';
@@ -140,13 +140,14 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
 const sealed = new Map<string, Buffer>();
 function envelopeFor(address: TestAddress, text: string): Buffer {
   const key = `${address.entry.addrKey} ${text}`;
-  const envelope = sealed.get(key) ?? Buffer.from(sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from(text)));
+  const envelope = sealed.get(key) ?? sealTo(address, text);
   sealed.set(key, envelope);
   return envelope;
 }
 
 function deliver(api: Api, address: TestAddress, body: Uint8Array, stampHeader?: string, pow?: string): Promise<Answer> {
-  if (stampHeader !== undefined && body.length >= 34) api.verifier.bind(stampHeader, Buffer.from(body.subarray(2, 34)).toString('hex'));
+  const key = stampKeyOfEnvelopeV2(body);
+  if (stampHeader !== undefined && key) api.verifier.bind(stampHeader, toHex(key));
   return new Promise((resolve, reject) => {
     const headers = {
       'content-type': 'application/octet-stream', 'content-length': String(body.length), ...(stampHeader !== undefined && { 'NightMail-Stamp': stampHeader }),
@@ -435,7 +436,7 @@ test('a stamp is for one envelope: with another one it is 400 stamp_invalid, not
   const limits = { stampFailures: { limit: 4, windowMs: HOUR_MS } };
   const api = await apiWith([juan, ana], { stamps: [good], deliverLimits: limits });
   const envelope = envelopeFor(juan, 'para juan');
-  api.verifier.bind(good.header, envelope.subarray(2, 34).toString('hex'));
+  api.verifier.bind(good.header, toHex(stampKeyOfEnvelopeV2(envelope)!));
   // Whoever saw the stamp on its way puts it on an envelope of its own, to the same box or to another.
   for (const [box, other] of [[juan, envelopeFor(juan, 'otro sobre')], [ana, envelopeFor(ana, 'otro sobre')]] as const) {
     const answer = await deliver(api, box, other, good.header);
@@ -453,6 +454,24 @@ test('a stamp is for one envelope: with another one it is 400 stamp_invalid, not
   assert.equal(paid.status, 200);
   assert.equal(stored(api, juan), 1);
   assert.equal(api.nullifiers.count(), 1);
+});
+
+test('a stamp is compared with the X25519 key of the envelope (bytes 1090 to 1122), not with the place it had in version 1', async () => {
+  const juan = mailbox('juan.perez');
+  const good = stamp('AAAA');
+  const api = await apiWith([juan], { stamps: [good] });
+  const envelope = envelopeFor(juan, 'hola');
+  const key = envelope.subarray(1090, 1122).toString('hex');
+  api.verifier.bind(good.header, key);
+  const oldPlace = Buffer.from(envelopeFor(juan, 'otro'));
+  oldPlace.set(Buffer.from(key, 'hex'), 2);
+  assert.equal(error(await deliver(api, juan, oldPlace, good.header)), 'stamp_invalid');
+  const old = Buffer.from(envelope);
+  old[0] = 0x01;
+  assert.equal(error(await deliver(api, juan, old, good.header)), 'bad_request', 'a version 1 header, whatever the stamp');
+  assert.deepEqual([stored(api, juan), api.nullifiers.count()], [0, 0]);
+  assert.equal((await deliver(api, juan, envelope, good.header)).status, 200);
+  assert.deepEqual([stored(api, juan), api.nullifiers.count()], [1, 1]);
 });
 
 test('a stamp made for another mail server is 400 stamp_invalid before its proof is checked', async () => {

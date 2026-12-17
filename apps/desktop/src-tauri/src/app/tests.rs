@@ -47,13 +47,18 @@ fn build_app(dir: &std::path::Path, sink: EventSink) -> App {
 }
 
 fn build_app_on(dir: &std::path::Path, sink: EventSink, server: &str) -> App {
+    app_with(config_on(dir, server), sink)
+}
+
+/// The settings of a test app whose NightMail server (mail, relayer and Issuer) is at `server`.
+pub(crate) fn config_on(dir: &std::path::Path, server: &str) -> AppConfig {
     let env = |name: &str| match name {
         "NIGHTMAIL_REGISTRY_ADDRESS" => Some(R.to_string()),
         "NIGHTMAIL_ISSUER_RECEIPT_KEY" => Some(KEY.to_string()),
         "NIGHTMAIL_API_URL" | "NIGHTMAIL_RELAYER_URL" | "NIGHTMAIL_ISSUER_URL" => Some(server.to_string()),
         _ => None,
     };
-    app_with(AppConfig::new(Network::Undeployed, dir.to_path_buf(), env, None).unwrap(), sink)
+    AppConfig::new(Network::Undeployed, dir.to_path_buf(), env, None).unwrap()
 }
 
 /// App with these settings, on their network, with the sidecar unavailable.

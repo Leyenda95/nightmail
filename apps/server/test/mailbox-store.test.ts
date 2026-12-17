@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { envelopeLengthFor } from '@nightmail/core-ts';
+import { envelopeLengthForV2 } from '@nightmail/core-ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
 import {
   DEFAULT_MAILBOX_QUOTA_BYTES, MAX_DELETES, MAX_READ_MARKS, MailboxStore, QuotaExceeded, RECEIVED_AT_GRANULARITY_SECONDS,
 } from '../src/mailbox/store.ts';
 
-const SMALL = envelopeLengthFor(10); // 62 + 4096
+const SMALL = envelopeLengthForV2(10); // 62 + 4096
 const key = (byte: number) => new Uint8Array(32).fill(byte);
 const envelope = (length = SMALL, fill = 1) => new Uint8Array(length).fill(fill);
 const NOW = 1_794_873_600; // multiple of 3600
@@ -46,7 +46,7 @@ test('envelopeSize: the envelope length without reading it, only in its box', ()
 
 test('the list gives a random 16-byte id, bucketed size and rounded date, never the envelope', () => {
   const store = storeWith();
-  store.deliver([{ addrKey: key(1), envelope: envelope(envelopeLengthFor(5000)) }], NOW + 59);
+  store.deliver([{ addrKey: key(1), envelope: envelope(envelopeLengthForV2(5000)) }], NOW + 59);
   const { messages, next } = store.list(key(1), 0, 10);
   assert.equal(next, 1);
   assert.equal(messages.length, 1);
@@ -176,7 +176,7 @@ test('on disk: file 0600 in directory 0700, and a 32 MiB envelope survives close
   const dir = mkdtempSync(path.join(tmpdir(), 'nightmail-store-'));
   try {
     const file = path.join(dir, 'server', 'mail.sqlite');
-    const big = envelope(envelopeLengthFor(25 * 1024 * 1024), 3);
+    const big = envelope(envelopeLengthForV2(25 * 1024 * 1024), 3);
     let db = openDatabase(file);
     new MailboxStore(db).deliver([{ addrKey: key(1), envelope: big }], NOW);
     db.close();
@@ -356,7 +356,7 @@ test('on disk: a deleted envelope is gone from the file after a checkpoint, with
     const file = path.join(dir, 'mail.sqlite');
     const db = openDatabase(file);
     const store = new MailboxStore(db);
-    store.deliver([{ addrKey: key(1), envelope: envelope(envelopeLengthFor(20_000), 0xa7) }], NOW);
+    store.deliver([{ addrKey: key(1), envelope: envelope(envelopeLengthForV2(20_000), 0xa7) }], NOW);
     store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW); // keeps the file from shrinking to nothing
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     const marker = Buffer.alloc(256, 0xa7);

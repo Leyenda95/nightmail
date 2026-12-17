@@ -97,12 +97,6 @@
         "n": 0,
         "kind": "mailbox",
         "j": 0,
-        "enc": {
-          "label": "addr/0/mailbox/0/enc",
-          "info": "6e696768746d61696c2f76312f616464722f302f6d61696c626f782f302f656e63",
-          "okm": "52f44c254f637e5a30c9fd29812bafa5918201b3caae83a3b71ec3992d9fc938",
-          "publicKey": "c336cbafa9dce087e2eb396516a69e94bdad5dd529722d66bb301f644571e947"
-        },
         "auth": {
           "label": "addr/0/mailbox/0/auth",
           "info": "6e696768746d61696c2f76312f616464722f302f6d61696c626f782f302f61757468",
@@ -114,12 +108,6 @@
         "n": 2,
         "kind": "alias",
         "j": 19,
-        "enc": {
-          "label": "addr/2/alias/19/enc",
-          "info": "6e696768746d61696c2f76312f616464722f322f616c6961732f31392f656e63",
-          "okm": "449f4469972af10873ab7af55abbb0b317ee267fb6134a1b75ae9519018f0d85",
-          "publicKey": "4c17fd7fe398e89d1fd3b746eff3d966db2e4d32e2469f71f4a410ebea74fd01"
-        },
         "auth": {
           "label": "addr/2/alias/19/auth",
           "info": "6e696768746d61696c2f76312f616464722f322f616c6961732f31392f61757468",
@@ -131,12 +119,6 @@
         "n": 7,
         "kind": "mailbox",
         "j": 255,
-        "enc": {
-          "label": "addr/7/mailbox/255/enc",
-          "info": "6e696768746d61696c2f76312f616464722f372f6d61696c626f782f3235352f656e63",
-          "okm": "517d67c02b9a51a92be1aac22a9b6c7cd4d64ae33b616ab8ff61f704574ceeee",
-          "publicKey": "f03c9c9c50b83d8f31c0cbf57e68de911bda613de5ad00eb33445bacb99fed0d"
-        },
         "auth": {
           "label": "addr/7/mailbox/255/auth",
           "info": "6e696768746d61696c2f76312f616464722f372f6d61696c626f782f3235352f61757468",

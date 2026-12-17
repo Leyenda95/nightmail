@@ -113,13 +113,11 @@ const derivation = {
     [2, "alias", 19],
     [7, "mailbox", 255],
   ].map(([n, kind, j]) => {
-    const enc = out(`addr/${n}/${kind}/${j}/enc`);
     const auth = out(`addr/${n}/${kind}/${j}/auth`);
     return {
       n,
       kind,
       j,
-      enc: { ...enc, publicKey: hex(publicKey("x25519", fromHex(enc.okm))) },
       auth: { ...auth, publicKey: hex(publicKey("ed25519", fromHex(auth.okm))) },
     };
   }),

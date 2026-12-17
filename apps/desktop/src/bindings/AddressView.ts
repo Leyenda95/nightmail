@@ -8,4 +8,9 @@ export type AddressView = { addrKey: string, slot: SlotId,
 /**
  * Full address; empty for a restored mailbox without a name (show "unknown name").
  */
-display: string, name: string | null, createdAt: number, };
+display: string, name: string | null, createdAt: number, 
+/**
+ * Created with the encryption used before: it can no longer send or receive mail, and cannot be changed. Its
+ * stored mail stays; another address has to be created.
+ */
+outdated: boolean, };

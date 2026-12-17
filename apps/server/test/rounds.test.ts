@@ -5,7 +5,7 @@ import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:cry
 import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { MemoryNonceStore, sealMailbox } from '@nightmail/core-ts';
+import { MemoryNonceStore } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { type ApiDeps, createApiServer } from '../src/api/mailbox-api.ts';
 import { Boxes } from '../src/api/boxes.ts';
@@ -18,7 +18,7 @@ import { MailboxStore, QuotaExceeded } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
 import { silentLogger } from '../src/log.ts';
-import { mailbox, type TestAddress } from './mail-fixtures.ts';
+import { mailbox, sealTo, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 import { cheapPow } from './pow-helpers.ts';
 import { tempDir } from './temp-dir.ts';
@@ -26,7 +26,7 @@ import { tempDir } from './temp-dir.ts';
 const HOST = 'mail.nightmail.test';
 const T0 = 1_794_873_600; // seconds, a whole hour (and a whole round of 5 minutes)
 
-const envelopeFor = (address: TestAddress, text: string) => Buffer.from(sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from(text)));
+const envelopeFor = (address: TestAddress, text: string) => sealTo(address, text);
 const count = (db: Database, table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
 
 /** The tags of a bulletin, as numbers. */
@@ -230,7 +230,7 @@ function post(api: Api, path: string, body: Uint8Array, headers: Record<string, 
 /** A fake envelope as the app's cover sends it: the smallest envelope's length, version and suite, random bytes. */
 function coverEnvelope(): Buffer {
   const body = randomBytes(4158);
-  body[0] = 0x01;
+  body[0] = 0x02;
   body[1] = 0x01;
   return body;
 }
@@ -269,10 +269,12 @@ test('sink: a fake envelope or box gets the answer of a stored one, byte for byt
 });
 
 test('sink: malformed fakes are refused like malformed writes, and a cap from everyone bounds it', async () => {
-  const api = await apiWith([], { sinkLimit: 3 }); // the bad first bytes count: they are only seen once the body comes
+  const api = await apiWith([], { sinkLimit: 4 }); // the bad first bytes count: they are only seen once the body comes
   const notEnvelope = coverEnvelope();
-  notEnvelope[0] = 0x07;
-  assert.equal((await post(api, `/v1/box/${SINK_HEX}/deliver`, notEnvelope)).status, 400);
+  for (const version of [0x07, 0x01]) {
+    notEnvelope[0] = version;
+    assert.equal((await post(api, `/v1/box/${SINK_HEX}/deliver`, notEnvelope)).status, 400, `version ${version}`);
+  }
   assert.equal((await post(api, `/v1/box/${SINK_HEX}/deliver`, randomBytes(1000))).status, 400, 'not an envelope length');
   assert.equal((await post(api, `/v1/boxes/${SINK_HEX}`, randomBytes(100))).status, 400);
   assert.equal((await post(api, `/v1/box/${SINK_HEX}/deliver`, coverEnvelope())).status, 200);

@@ -69,6 +69,11 @@ export default {
     createdOn: (day: string): string => `Creado el ${day}`,
     createdBold: 'Dirección creada.',
     createdRest: ' Ya puede recibir correo. Nadie puede relacionarla con tus otras direcciones.',
+    /** An address registered before the current encryption: it neither receives nor sends any more. */
+    outdated: 'ya no funciona',
+    outdatedNote:
+      'Esta dirección se creó con el cifrado anterior y ya no puede recibir ni enviar correo. Los mensajes que tenías guardados ' +
+      'se pueden seguir leyendo aquí. Para seguir usando NightMail, crea una dirección nueva y comunícala a tus contactos.',
   },
   // PendingSection.tsx
   pending: {

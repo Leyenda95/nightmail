@@ -11,7 +11,10 @@
 //!    request that names nobody (a bulletin download), or `GET /v1/time` on a circuit of its own
 //!    (`MailboxClient::unlinked_time`). Without it nothing is sent.
 //! 4. The mail, with the whole list, is signed with the sending address's auth key (`e2e` `0x05`, a random
-//!    Message-ID) and sealed to each recipient's `encPk` in an envelope of its own.
+//!    Message-ID) and sealed to each recipient's X-Wing key in an envelope of its own (`crate::envelope`). The key
+//!    is the one stored for the recipient, or is asked the mail server for with its group when the envelope goes
+//!    ([`super::kem`]), and is used only if its hash is the `encPk` the registry holds: with no key that checks
+//!    out the mail does not go to that recipient, and it is never sealed to anything else ([`Outbox::no_key`]).
 //! 5. It is saved as `queued` before anything goes out for delivery, each recipient with its own state.
 //! 6. Delivery is anonymous (`MailboxClient::deliver`): no signature, no header that says who sends, the app's only
 //!    HTTP path (`Transport`: fixed `User-Agent`, no cookies, no redirects, deadlines, one connection per request).
@@ -60,8 +63,9 @@ use super::e2e::{
     self, MAX_DATE, MAX_MAIL_LENGTH, MESSAGE_ID_LENGTH, MailBuildError, MailField, OutgoingMail, Party,
 };
 use crate::boxes::{self, SealedBox};
+use super::kem::{self, KeyError};
 use crate::crypto::random_bytes;
-use crate::crypto::{is_usable_mailbox_public_key, seal_envelope, seal_envelope_stamped};
+use crate::envelope::{seal_envelope, seal_envelope_stamped};
 use crate::stamp::{STAMP_NEEDED_WAIT, STAMP_WAIT, Stamp, StampReserve};
 use crate::store::{
     Address, Delivery, LocalStore, NewRecipient, NewSentMessage, PendingCopy, SendFailure, SentInsert, SentMessage,
@@ -77,6 +81,9 @@ pub enum SendError {
     /// The sending address is not one of ours, has been abandoned, or has no full address yet (a restored mailbox
     /// still without its name).
     SenderUnavailable,
+    /// The sending address was created with the encryption used before: nobody can answer it, so nothing is sent
+    /// from it. Another address has to be created.
+    SenderOutdated,
     /// The subject is too long or has a character a subject cannot have (a line break, a hidden character).
     SubjectInvalid,
     /// The body has a character a body cannot have (a control or hidden character).
@@ -340,6 +347,9 @@ pub struct Outbox {
     /// only: the sent store has no column for it, so it does not outlive the session.
     /// By message and recipient position: a `Retry-After` is about the one it was delivered to.
     retry_at: Mutex<HashMap<(i64, u8), i64>>,
+    /// How many times a recipient's key was asked for and not had ([`Outbox::no_key`]), by message and position. In
+    /// memory only: a new session starts the count again.
+    key_tries: Mutex<HashMap<(i64, u8), u8>>,
     /// The profile's privacy mode: when the copies of sent mail go ([`super::sent_copies`]), read at every draw.
     privacy: Arc<Privacy>,
     /// One batch of sent copies per mailbox at a time ([`Outbox::deliver_batch`]).
@@ -418,6 +428,7 @@ impl Outbox {
             store,
             in_flight,
             retry_at: Mutex::default(),
+            key_tries: Mutex::default(),
             privacy,
             batches,
             piece_limits,
@@ -559,10 +570,7 @@ impl Outbox {
         let first = &recipients[0];
         let first_mail = OutgoingMail { in_reply_to: in_reply_to.filter(|_| had_it(first)), ..mail };
         let signed = e2e::sign_mail(&auth_seed, &first_mail).map_err(|error| build_error(error, &mail))?;
-        // Sealed when it goes, with its stamp's key; a key nothing can be sealed to is known now.
-        if !is_usable_mailbox_public_key(&first.enc_pk) {
-            return Err(OutboxError::Recipient { position: 0, error: SendError::RecipientUnusable });
-        }
+        // Sealed when it goes, with its stamp's key and the recipient's, asked for then if it is not stored.
 
         let _delivering = self.in_flight.lock(message_id).await;
         let now = local_now();
@@ -769,11 +777,15 @@ impl Outbox {
         let address = self
             .store
             .with(move |s| match s.get_address(&key)? {
-                Some(address) if !s.is_address_abandoned(&key)? => Ok(Some(address)),
+                Some(address) if !s.is_address_abandoned(&key)? => Ok(Some((address, s.is_address_outdated(&key)?))),
                 _ => Ok(None),
             })
             .await?
             .ok_or(SendError::SenderUnavailable)?;
+        let (address, outdated) = address;
+        if outdated {
+            return Err(SendError::SenderOutdated.into());
+        }
         let auth_seed = ctx.auth_seed(&address).ok_or(SendError::SenderUnavailable)?;
         Ok((address, auth_seed))
     }
@@ -845,10 +857,7 @@ impl Outbox {
             Some(channels) => {
                 self.deliver_wrapped(channels, (id, position), to, &signed, (from, auth_seed), &mut way.turn).await
             }
-            None => {
-                let answer = self.deliver_stamped(recipient, &to.enc_pk, &signed, &mut way.turn).await;
-                answer.map(|answer| Handed { answer, boxed_at: None })
-            }
+            None => self.deliver_to_mailbox(to, &signed, &mut way.turn).await,
         };
         if way.keeps_place && matches!(&handed, Ok(Handed { answer: Err(TransportError::NoTor), .. })) {
             // Nothing was sent.
@@ -856,8 +865,11 @@ impl Outbox {
         }
         let ((state, retry_after), boxed_at) = match handed {
             Ok(Handed { answer, boxed_at }) => (outcome(answer), boxed_at),
-            Err(Unsealable) => ((SentState::Failed(SendFailure::RecipientKey), None), None),
+            Err(NotHanded::Unsealable) => ((SentState::Failed(SendFailure::RecipientKey), None), None),
+            // Nothing was sent: there is no key to seal it with.
+            Err(NotHanded::Key(error)) => return self.no_key(id, position, error, way).await,
         };
+        self.key_tries().remove(&(id, position));
         drop(signed);
         if state == SentState::Sent {
             // Drawn and stored under the mode's guard: a switch never falls in between.
@@ -899,8 +911,25 @@ struct Way {
     keeps_place: bool,
 }
 
-/// The envelope cannot be sealed to the recipient's key.
-struct Unsealable;
+/// Why nothing was handed to the server.
+enum NotHanded {
+    /// The envelope cannot be sealed to the recipient's key.
+    Unsealable,
+    /// There is no key to seal it to ([`Outbox::no_key`]).
+    Key(KeyError),
+}
+use NotHanded::Unsealable;
+
+/// How long a recipient whose key the server did not hand out waits before it is asked for again: an address created
+/// a moment ago takes a little to hand its key in, and the server reads the registry every 30 s.
+pub const KEY_WAIT: (std::time::Duration, std::time::Duration) =
+    (std::time::Duration::from_secs(20), std::time::Duration::from_secs(40));
+/// How many times in all the key of one recipient of one message is asked for before the user is told that the server
+/// does not hand it out (some two minutes).
+pub const KEY_MISSING_TRIES: u8 = 4;
+/// The same when the server could not be asked (no network, a busy server): then the recipient stays `failed`
+/// `network`, to retry by hand.
+pub const KEY_NETWORK_TRIES: u8 = 6;
 
 /// Where something goes through the server's anonymous way in.
 #[derive(Clone, Copy)]
@@ -950,12 +979,11 @@ impl Outbox {
         signed: &[u8],
         (from, auth_seed): (&[u8; 32], &[u8; 32]),
         turn: &mut Turn,
-    ) -> std::result::Result<Handed, Unsealable> {
-        let public = |answer| Handed { answer, boxed_at: None };
+    ) -> std::result::Result<Handed, NotHanded> {
         let prepared = match channels.prepare(*from, auth_seed, to.addr_key, signed).await {
             Ok(Some(prepared)) => prepared,
             // To itself, or the store did not answer: as without the setting.
-            Ok(None) | Err(_) => return self.deliver_stamped(&to.addr_key, &to.enc_pk, signed, turn).await.map(public),
+            Ok(None) | Err(_) => return self.deliver_to_mailbox(to, signed, turn).await,
         };
         let boxed = if prepared.private {
             self.write_boxes(channels, (from, &to.addr_key), auth_seed, &prepared.wrapped, turn).await
@@ -970,7 +998,63 @@ impl Outbox {
             let boxed_at = taken.map(|answer| answer.date.and_then(|at| i64::try_from(at).ok()).unwrap_or_else(local_now));
             return Ok(Handed { answer, boxed_at });
         }
-        self.deliver_stamped(&to.addr_key, &to.enc_pk, &prepared.wrapped, turn).await.map(public)
+        self.deliver_to_mailbox(to, &prepared.wrapped, turn).await
+    }
+
+    /// `plaintext` sealed to the mailbox of `to` and delivered ([`Self::deliver_stamped`]), with the recipient's
+    /// X-Wing key: the stored one, or the one the server hands out now, checked against the registry
+    /// ([`kem::recipient_key`]). Without one nothing is sealed and nothing goes.
+    async fn deliver_to_mailbox(
+        &self,
+        to: &Recipient,
+        plaintext: &[u8],
+        turn: &mut Turn,
+    ) -> std::result::Result<Handed, NotHanded> {
+        let key = kem::recipient_key(&self.client, &self.store, to).await.map_err(NotHanded::Key)?;
+        let answer = self.deliver_stamped(&to.addr_key, &key, plaintext, turn).await?;
+        Ok(Handed { answer, boxed_at: None })
+    }
+
+    fn key_tries(&self) -> std::sync::MutexGuard<'_, HashMap<(i64, u8), u8>> {
+        self.key_tries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Recipient `position` of message `id` has no key to seal its envelope to, so nothing went out, and nothing ever
+    /// goes sealed to anything else.
+    ///
+    /// - The server did not hand the key out ([`KeyError::Missing`]): the recipient may have created its address a
+    ///   moment ago. It keeps waiting and is asked for again after [`KEY_WAIT`], [`KEY_MISSING_TRIES`] times in all;
+    ///   then `failed` `key-unavailable`.
+    /// - The server could not be asked ([`KeyError::Later`]): the same, [`KEY_NETWORK_TRIES`] times; then `failed`
+    ///   `network`.
+    /// - The key it gave is not the registry's ([`KeyError::Mismatch`]): `failed` `key-mismatch` at once.
+    ///
+    /// Only this recipient: the others of the message go at their own moments.
+    async fn no_key(&self, id: i64, position: u8, error: KeyError, way: &Way) -> Result<()> {
+        let (limit, reason) = match error {
+            KeyError::Missing => (KEY_MISSING_TRIES, SendFailure::KeyUnavailable),
+            KeyError::Later => (KEY_NETWORK_TRIES, SendFailure::Network),
+            KeyError::Mismatch => (0, SendFailure::KeyMismatch),
+            KeyError::Store => return Err(OutboxError::Store),
+        };
+        let tries = {
+            let mut map = self.key_tries();
+            let tries = map.entry((id, position)).or_insert(0);
+            *tries = tries.saturating_add(1);
+            *tries
+        };
+        if tries >= limit {
+            self.key_tries().remove(&(id, position));
+            if error == KeyError::Mismatch {
+                log::error!("mail: the server gave a key that is not the recipient's; nothing was sent");
+            }
+            return self.refused(id, position, reason, way).await;
+        }
+        let after = super::random_between(KEY_WAIT.0, KEY_WAIT.1).as_secs();
+        let at = local_now().saturating_add(i64::try_from(after).unwrap_or(i64::MAX));
+        self.store.with(move |s| s.queue_recipient(id, position, at)).await?;
+        self.deliveries.changed.notify_one();
+        Ok(())
     }
 
     /// The receipts that go on their own now (`super::channels::receipts`): the ones no mail has taken in days, each in
@@ -1038,7 +1122,7 @@ impl Outbox {
             let answer = match self.deliver_with(Target::Box(&id), seal, turn).await {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(error)) => return Some(Err(error)),
-                Err(Unsealable) => return None,
+                Err(_) => return None,
             };
             let exists = answer.status == 409
                 && serde_json::from_slice::<serde_json::Value>(&answer.body).is_ok_and(|v| v["error"] == BOX_EXISTS);
@@ -1094,7 +1178,7 @@ impl Outbox {
         }
     }
 
-    /// Seals `plaintext` to the box `recipient` (its `encPk` is `enc_pk`) and delivers it, with a send stamp if there
+    /// Seals `plaintext` to the box `recipient` (its X-Wing key is `key`) and delivers it, with a send stamp if there
     /// is one ([`Self::stamp`]). Every envelope comes here: mail to its recipients and the batches of copies to our
     /// own box alike (the server cannot tell them apart, so both spend the day's quota).
     ///
@@ -1115,14 +1199,14 @@ impl Outbox {
     async fn deliver_stamped(
         &self,
         recipient: &[u8; 32],
-        enc_pk: &[u8; 32],
+        key: &[u8],
         plaintext: &[u8],
         turn: &mut Turn,
-    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
+    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, NotHanded> {
         let seal = |stamp: Option<&Stamp>| {
             let sealed = match stamp {
-                Some(stamp) => seal_envelope_stamped(enc_pk, plaintext, stamp.ephemeral()),
-                None => seal_envelope(enc_pk, plaintext),
+                Some(stamp) => seal_envelope_stamped(recipient, key, plaintext, stamp.ephemeral()),
+                None => seal_envelope(recipient, key, plaintext),
             };
             sealed.map(bytes::Bytes::from).map_err(|_| Unsealable)
         };
@@ -1136,9 +1220,9 @@ impl Outbox {
     async fn deliver_with(
         &self,
         target: Target<'_>,
-        seal: impl Fn(Option<&Stamp>) -> std::result::Result<bytes::Bytes, Unsealable>,
+        seal: impl Fn(Option<&Stamp>) -> std::result::Result<bytes::Bytes, NotHanded>,
         turn: &mut Turn,
-    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, Unsealable> {
+    ) -> std::result::Result<std::result::Result<HttpResponse, TransportError>, NotHanded> {
         // Stamps tried, whether the server refused one outright, and whether one was waited for on its request.
         let (mut tries, mut refused, mut waited) = (0u8, false, false);
         self.hold(turn).await;
@@ -1203,7 +1287,7 @@ impl Outbox {
 impl Outbox {
     /// Delivers the batch of our mailbox `from`: every copy of it waiting to go and at least `min_delay` old
     /// (the privacy mode's), the very mails that were signed for their recipients, packed in age order into one
-    /// envelope ([`first_piece`], `e2e::sign_sent_batch`) sealed to our own `encPk`, and delivered anonymously like
+    /// envelope ([`first_piece`], `e2e::sign_sent_batch`) sealed to our own X-Wing key, and delivered anonymously like
     /// any mail, send stamp included ([`Self::deliver_stamped`]). What the server answers:
     ///
     /// - `200`: the piece's copies are forgotten and their mails are on the server (`LocalStore::copies_delivered`,
@@ -1278,12 +1362,11 @@ impl Outbox {
         let ids: Vec<i64> = mails.iter().map(|(id, _)| *id).collect();
         let bytes: Vec<&[u8]> = mails.iter().map(|(_, mail)| mail.as_slice()).collect();
         let size = e2e::sent_batch_length(bytes.iter().map(|mail| mail.len()));
-        let own_key = &from.keys.enc_public;
+        // Our own key, from the seed: nobody is asked for it.
+        let own_key = from.keys.kem_public.as_slice();
         let answer = match e2e::sign_sent_batch(&from.keys.auth_seed, &addr_key, &bytes) {
-            Ok(batch) if is_usable_mailbox_public_key(own_key) => {
-                self.deliver_stamped(&addr_key, own_key, &batch, &mut turn).await.ok()
-            }
-            _ => None,
+            Ok(batch) => self.deliver_stamped(&addr_key, own_key, &batch, &mut turn).await.ok(),
+            Err(_) => None,
         };
         drop(bytes);
         drop(mails);
@@ -1434,8 +1517,7 @@ fn sign_copy(
 }
 
 /// The stored message as the same mail again, signed for `recipient` (one of its list; the first one of a message
-/// sent before v12 gives its key here); the failure to store if the format refuses it now, or nothing can be sealed
-/// to the recipient's key.
+/// sent before v12 gives its key here); the failure to store if the format refuses it now.
 fn sign_again(
     sent: &SentMessage,
     list: &[SentRecipient],
@@ -1448,8 +1530,7 @@ fn sign_again(
     if list.iter().any(|r| r.address == recipient.address && r.reply_hidden) {
         mail.in_reply_to = None;
     }
-    let signed = e2e::sign_mail(auth_seed, &mail).map_err(|_| SendFailure::Failed)?;
-    if is_usable_mailbox_public_key(&recipient.enc_pk) { Ok(signed) } else { Err(SendFailure::RecipientKey) }
+    e2e::sign_mail(auth_seed, &mail).map_err(|_| SendFailure::Failed)
 }
 
 pub mod paced;

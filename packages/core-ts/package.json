@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/*.test.ts\"",
     "vectors": "node scripts/vectors.ts",
+    "vectors:v2": "node scripts/vectors-v2.ts",
     "vectors:pow": "node scripts/pow-vectors.ts"
   },
   "devDependencies": {

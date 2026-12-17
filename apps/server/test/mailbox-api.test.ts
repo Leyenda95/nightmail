@@ -6,14 +6,14 @@ import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import {
-  encodeAuthHeaders, envelopeLengthFor, type MailboxRequest, MemoryNonceStore, openMailbox, sealMailbox, signRequest,
+  encodeAuthHeaders, envelopeLengthForV2, type MailboxRequest, MemoryNonceStore, signRequest,
 } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { type ApiDeps, type ApiLimits, createApiServer, DEFAULT_API_LIMITS, parseRoute } from '../src/api/mailbox-api.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
-import { alias, LOW_ORDER_AUTH_PK, LOW_ORDER_ENC_PK, mailbox, type TestAddress } from './mail-fixtures.ts';
+import { alias, LOW_ORDER_AUTH_PK, mailbox, openedBy, sealTo, type TestAddress } from './mail-fixtures.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 
 /** Host of the configured base URL: different from the one the client connects to (127.0.0.1:port). */
@@ -83,7 +83,7 @@ const listPath = (address: TestAddress, query = '') => `/v1/box/${address.entry.
 const messagePath = (address: TestAddress, id: string) => `/v1/box/${address.entry.addrKey}/messages/${id}`;
 
 function deliver(api: Api, address: TestAddress, text: string): void {
-  api.store.deliver([{ addrKey: address.addrKey, envelope: sealMailbox(Buffer.from(address.entry.encPk, 'hex'), Buffer.from(text)) }], T0);
+  api.store.deliver([{ addrKey: address.addrKey, envelope: sealTo(address, text) }], T0);
 }
 
 const UNAUTHORIZED_BODY = '{"error":"unauthorized"}';
@@ -155,9 +155,9 @@ test('a request signed by the owner lists its messages and downloads the encrypt
   assert.equal(download.headers['content-type'], 'application/octet-stream');
   assert.equal(download.headers['cache-control'], 'no-store');
   assert.equal(download.headers['x-content-type-options'], 'nosniff');
-  assert.equal(download.body.length, envelopeLengthFor(7));
-  assert.equal(Number(download.headers['content-length']), envelopeLengthFor(7));
-  assert.equal(Buffer.from(openMailbox(juan.encSecretKey, download.body)).toString(), 'primero');
+  assert.equal(download.body.length, envelopeLengthForV2(7));
+  assert.equal(Number(download.headers['content-length']), envelopeLengthForV2(7));
+  assert.equal(openedBy(juan, download.body).toString(), 'primero');
 
   const forAlias = await call(api, listPath(nube), signed(nube, listPath(nube)));
   assert.equal(forAlias.json().messages.length, 1, 'an alias is a box like any other');
@@ -185,9 +185,8 @@ test('every authentication rejection is the same 401, with Date', async () => {
   const juan = mailbox('juan.perez');
   const ana = mailbox('ana.garcia');
   const badAuth = mailbox('firma.mala', { authPk: LOW_ORDER_AUTH_PK });
-  const badEnc = mailbox('cifrado.malo', { encPk: LOW_ORDER_ENC_PK });
   const stranger = mailbox('no.registrado');
-  const api = await apiWith([juan, ana, badAuth, badEnc]);
+  const api = await apiWith([juan, ana, badAuth]);
   deliver(api, juan, 'secreto');
   const { messages } = (await call(api, listPath(juan), signed(juan, listPath(juan)))).json();
   const path = listPath(juan);
@@ -213,7 +212,6 @@ test('every authentication rejection is the same 401, with Date', async () => {
     ['61 s in the future', path, signed(juan, path, { timestamp: T0 + 61 })],
     ['unregistered address', listPath(stranger), signed(stranger, listPath(stranger))],
     ['address with a low-order signing key', listPath(badAuth), signed(badAuth, listPath(badAuth))],
-    ['address with an unusable encryption key', listPath(badEnc), signed(badEnc, listPath(badEnc))],
     ['message of an unregistered address', messagePath(stranger, messages[0].id), signed(stranger, messagePath(stranger, messages[0].id))],
   ];
   const answers: Answer[] = [];
@@ -553,7 +551,7 @@ test('each response closes the connection: two addresses cannot share one', asyn
 
 test('a large envelope takes a slot while it is sent: with no slot 429, small ones do not need one, on a cut it is released', async () => {
   const juan = mailbox('juan.perez');
-  const api = await apiWith([juan], { limits: { largeDownloadBytes: envelopeLengthFor(0), largeDownloadSlots: 1 } }); // the small one is exactly at the threshold
+  const api = await apiWith([juan], { limits: { largeDownloadBytes: envelopeLengthForV2(0), largeDownloadSlots: 1 } }); // the small one is exactly at the threshold
   deliver(api, juan, 'g'.repeat(20 * 1024 * 1024));
   deliver(api, juan, 'pequeño');
   const [big, small] = api.store.list(juan.addrKey, 0, 10).messages;
@@ -571,7 +569,7 @@ test('a large envelope takes a slot while it is sent: with no slot 429, small on
   await new Promise((resolve) => setTimeout(resolve, 100));
   const answer = await call(api, bigPath, signed(juan, bigPath));
   assert.equal(answer.status, 200);
-  assert.equal(answer.body.length, envelopeLengthFor(20 * 1024 * 1024));
+  assert.equal(answer.body.length, envelopeLengthForV2(20 * 1024 * 1024));
   assert.equal((await call(api, bigPath, signed(juan, bigPath))).status, 200, 'and after a complete download it is free too');
 });
 

@@ -32,6 +32,7 @@ import {
   toFieldList,
   withoutOurs,
   pickFrom,
+  senderAddresses,
   problemText,
   recipientAddress,
   recipientProblem,
@@ -197,7 +198,7 @@ function inBoth(fn: () => void) {
 }
 
 test('every send error has its own text in Spanish and English, never the generic one', () => {
-  assert.equal(SEND_CODES.length, 15, 'the binding was read');
+  assert.equal(SEND_CODES.length, 16, 'the binding was read');
   inBoth(() => {
     const generic = describeError({ code: 'codigoNuevo' });
     for (const code of SEND_CODES) {
@@ -213,7 +214,7 @@ test('every send error has its own text in Spanish and English, never the generi
 });
 
 test('every delivery failure and state has its text in both languages', () => {
-  assert.equal(FAILURES.length, 9, 'the binding was read');
+  assert.equal(FAILURES.length, 11, 'the binding was read');
   inBoth(() => {
     const texts = FAILURES.map((f) => sentFailureText(f as never));
     assert.equal(new Set(texts).size, texts.length, 'one different text per reason');
@@ -227,6 +228,17 @@ test('every delivery failure and state has its text in both languages', () => {
   assert.equal(sentFailureText(null), sentFailureText('failed'));
   assert.equal(sentFailureText('dailyLimit'), 'Límite diario de envíos alcanzado.');
   assert.match(sentFailureText('chainUnavailable'), /guardar el mensaje/);
+  // The two ways the recipient's key can be missing say different things, and neither is the old generic one.
+  assert.match(sentFailureText('keyUnavailable'), /existe, pero el servidor de NightMail no ha entregado/);
+  assert.match(sentFailureText('keyMismatch'), /no corresponde a la dirección de destino/);
+  assert.notEqual(sentFailureText('keyUnavailable'), sentFailureText('recipientKey'));
+});
+
+test('a recipient whose key the server has not handed out can be retried; a key that does not match cannot', () => {
+  const now = new Date(2026, 10, 24, 12, 0, 0);
+  const failed = { status: 'failed' as const, retryAt: null };
+  assert.equal(sentActionText({ ...failed, failure: 'keyUnavailable' }, now), 'Puedes volver a intentarlo con el botón Reintentar.');
+  assert.equal(sentActionText({ ...failed, failure: 'keyMismatch' }, now), null);
 });
 
 test('states of the list: icon and word for each, and the subject when there is none', () => {
@@ -357,7 +369,14 @@ test('"Responder" refuses end-to-end mail proven not authentic, and not one whos
   assert.deepEqual(replyTarget(received(ana, true, { senderVerified: false, senderChecking: true }), DOMAIN), ok);
 });
 
-const addr = (addrKey: string, display: string): AddressView => ({ addrKey, display, slot: { kind: 'mailbox', n: 0, j: 0 } as AddressView['slot'], name: null, createdAt: 0 });
+const addr = (addrKey: string, display: string, outdated = false): AddressView => ({
+  addrKey,
+  display,
+  slot: { kind: 'mailbox', n: 0, j: 0 } as AddressView['slot'],
+  name: null,
+  createdAt: 0,
+  outdated,
+});
 
 test('"De": the inbox in view or the one that received the message, if it can send, otherwise the first one', () => {
   const list = [addr('a', 'ana@nightmail.local'), addr('b', ''), addr('c', 'x7@nightmail.local')];
@@ -368,6 +387,27 @@ test('"De": the inbox in view or the one that received the message, if it can se
   assert.equal(pickFrom(list, 'gone'), 'a');
   assert.equal(pickFrom([], 'a'), '');
   assert.equal(pickFrom([addr('b', '')], null), '');
+});
+
+test('"De": an address created with the encryption before cannot send, and its refusal goes under "De"', () => {
+  const list = [addr('old', 'vieja@nightmail.local', true), addr('new', 'nueva@nightmail.local')];
+  assert.deepEqual(senderAddresses(list).map((a) => a.addrKey), ['new']);
+  assert.equal(pickFrom(list, 'old'), 'new');
+  assert.equal(pickFrom([addr('old', 'vieja@nightmail.local', true)], 'old'), '');
+  assert.equal(sendErrorField('senderOutdated'), 'from');
+  inBoth(() => {
+    const text = describeError({ code: 'senderOutdated' });
+    assert.notEqual(text, describeError({ code: 'codigoNuevo' }));
+    assert.notEqual(text, describeError({ code: 'senderUnavailable' }));
+    assert.doesNotMatch(text, FORBIDDEN);
+  });
+  for (const words of [DICTIONARIES.es.screensPlan.addresses, DICTIONARIES.en.screensPlan.addresses]) {
+    assert.doesNotMatch(`${words.outdated} ${words.outdatedNote}`, FORBIDDEN);
+  }
+  // It says what happened, that nothing is lost and what to do.
+  assert.match(DICTIONARIES.es.screensPlan.addresses.outdatedNote, /cifrado anterior.*se pueden seguir leyendo.*crea una dirección nueva/s);
+  assert.match(DICTIONARIES.en.screensPlan.addresses.outdatedNote, /previous encryption.*can still be read.*create a new address/s);
+  assert.match(describeError({ code: 'senderOutdated' }), /cifrado anterior.*crea una nueva/s);
 });
 
 test('discarding asks only if something was written since opening; focus goes to the first empty field', () => {

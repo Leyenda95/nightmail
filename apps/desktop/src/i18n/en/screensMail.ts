@@ -196,6 +196,7 @@ export default {
     discard: 'Discard',
     shortcut: 'Ctrl+Enter to send',
     noAddress: 'To send mail you need an address of your own.',
+    noAddressOutdated: 'Your addresses were created with the previous encryption and no longer work. To send mail, create a new address.',
     goToAddresses: 'Go to Addresses',
     discardTitle: 'Discard this message?',
     discardText: "What you've written isn't saved.",
@@ -252,6 +253,12 @@ export default {
       chainUnavailable: "The server can't handle this send right now: it couldn't check the recipient's address or store the message.",
       failed: "The NightMail server didn't accept the message.",
       dailyLimit: 'Daily sending limit reached.',
+      keyUnavailable:
+        "The recipient's address exists, but the NightMail server hasn't provided what is needed to encrypt the message for it. " +
+        "A message never goes out unencrypted. Its owner may not have opened NightMail yet since creating the address.",
+      keyMismatch:
+        "The NightMail server has provided, to encrypt the message, data that doesn't belong to the recipient's address. " +
+        "The message hasn't been sent.",
     },
     retryLater: 'You can try again with the Retry button.',
     retryAtTime: (time: string): string => `You can retry from ${time}.`,

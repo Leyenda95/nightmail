@@ -1,34 +1,5 @@
-// Constants and helpers shared by the tests and the vector generator.
-import { createCipheriv, diffieHellman } from 'node:crypto';
-import { concatBytes, fromHex } from '../src/bytes.ts';
-import { privateKeyObject, publicKeyObject, x25519PublicKey } from '../src/keys.ts';
-import { deriveMailboxKey } from '../src/mailbox.ts';
-import type { SealRandomness } from '../src/mailbox.ts';
-
-/** Raw X25519, without the low-order check of the code under test. */
-export function x25519(secretKey: Uint8Array, publicKey: Uint8Array): Uint8Array {
-  return Uint8Array.from(diffieHellman({
-    privateKey: privateKeyObject('x25519', secretKey), publicKey: publicKeyObject('x25519', publicKey),
-  }));
-}
-
-/**
- * Envelope with an arbitrary header (version ‖ suite) and a tag valid for it. Anyone who knows the
- * public key can build one; used to check that the opener checks the header and does not rely on
- * the tag alone.
- */
-export function sealWithHeader(
-  header: Uint8Array, recipientPublicKey: Uint8Array, padded: Uint8Array, randomness: SealRandomness,
-): Uint8Array {
-  const { ephemeralSecretKey, nonce } = randomness;
-  const ephemeralPublicKey = x25519PublicKey(ephemeralSecretKey);
-  const key = deriveMailboxKey(x25519(ephemeralSecretKey, recipientPublicKey), ephemeralPublicKey, recipientPublicKey);
-  const cipher = createCipheriv('aes-256-gcm', key, nonce);
-  cipher.setAAD(header);
-  const ciphertext = cipher.update(padded);
-  cipher.final();
-  return concatBytes(header, ephemeralPublicKey, nonce, cipher.getAuthTag(), ciphertext);
-}
+// Constants shared by the tests and the vector generators.
+import { fromHex } from '../src/bytes.ts';
 
 /** Curve25519 low-order points (u coordinate), plus two variants with the high bit set. */
 export const X25519_LOW_ORDER: readonly string[] = [

@@ -37,12 +37,7 @@ struct Ctx {
 
 impl Ctx {
     fn bob(&self) -> Recipient {
-        Recipient {
-            address: BOB.into(),
-            addr_key: self.bob.addr_key,
-            enc_pk: self.bob.enc_public(),
-            auth_pk: self.bob.auth_public(),
-        }
+        self.bob.recipient(BOB)
     }
 
     fn fail_with(&self, error: Option<DirectoryError>) {
@@ -61,12 +56,7 @@ impl SendContext for Ctx {
         }
         match parse_address(text, DOMAIN)? {
             LocalPart::Mailbox(name) if name == "bob" => Ok(self.bob()),
-            LocalPart::Mailbox(name) if name == "carol" => Ok(Recipient {
-                address: CAROL.into(),
-                addr_key: self.carol.addr_key,
-                enc_pk: self.carol.enc_public(),
-                auth_pk: self.carol.auth_public(),
-            }),
+            LocalPart::Mailbox(name) if name == "carol" => Ok(self.carol.recipient(CAROL)),
             _ => Err(DirectoryError::NotFound),
         }
     }
@@ -83,6 +73,9 @@ struct Script {
     /// While the next delivery is under way this many seconds go by on the test's clock (`client::clock_ahead`; the server
     /// answers on the test's own thread).
     meanwhile: i64,
+    /// The X-Wing keys the server hands out (`GET /v1/kem`), and what it answers instead to the next requests for them.
+    kem: std::collections::HashMap<[u8; 32], Vec<u8>>,
+    kem_next: VecDeque<Reply>,
 }
 
 struct Fixture {
@@ -116,6 +109,13 @@ fn answer(script: &Mutex<Script>, store: &LocalStore, request: &Request) -> Repl
     if request.target == "/v1/pow" {
         return Reply::new(200).body(r#"{"pow":null}"#);
     }
+    if request.target.starts_with("/v1/kem") {
+        let mut script = script.lock().unwrap();
+        if let Some(reply) = script.kem_next.pop_front() {
+            return reply;
+        }
+        return crate::mail::fake_mailbox::kem_reply(&mut script.kem, request).unwrap_or_else(|| Reply::new(404));
+    }
     if request.target != "/v1/time" {
         let delay = script.lock().unwrap().delay;
         std::thread::sleep(delay);
@@ -136,14 +136,31 @@ fn answer(script: &Mutex<Script>, store: &LocalStore, request: &Request) -> Repl
 }
 
 async fn fixture_with(transport: TransportConfig) -> Fixture {
+    fixture_keys(transport, true).await
+}
+
+/// `known`: the recipients' keys are already stored, as after a first mail to each, so nobody is asked for them.
+/// Without it the server has them (`Script::kem`) and the store has none.
+async fn fixture_keys(transport: TransportConfig, known: bool) -> Fixture {
     let dir = TempDir::new().unwrap();
     let scope = StoreScope { network: "devnet".into(), contract: "c1".into() };
     let store = Arc::new(LocalStore::open(&dir.path().join("db"), &[5; 32], &scope).unwrap());
     let ctx =
         Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), carol: TestBox::new(0xc0), fail: Mutex::new(None) };
     store.insert_address(&alice_address(&ctx.alice)).unwrap();
-    let script =
-        Script { time: Some(SERVER_TIME), deliveries: VecDeque::new(), states_seen: Vec::new(), delay: Duration::ZERO, meanwhile: 0 };
+    let keys = [(ctx.bob.addr_key, ctx.bob.kem_public()), (ctx.carol.addr_key, ctx.carol.kem_public())];
+    if known {
+        store.keep_kem_keys(&keys).unwrap();
+    }
+    let script = Script {
+        time: Some(SERVER_TIME),
+        deliveries: VecDeque::new(),
+        states_seen: Vec::new(),
+        delay: Duration::ZERO,
+        meanwhile: 0,
+        kem: keys.into_iter().collect(),
+        kem_next: VecDeque::new(),
+    };
     let script = Arc::new(Mutex::new(script));
     let (seen_script, seen_store) = (script.clone(), store.clone());
     let server = TestServer::start(move |request| answer(&seen_script, &seen_store, request)).await;
@@ -184,6 +201,10 @@ impl Fixture {
         self.server.requests().into_iter().filter(|r| r.method == "POST").collect()
     }
 
+    fn key_requests(&self) -> Vec<String> {
+        self.server.requests().into_iter().filter(|r| r.target.starts_with("/v1/kem")).map(|r| r.target).collect()
+    }
+
     fn time_requests(&self) -> usize {
         self.server.requests().iter().filter(|r| r.target == "/v1/time").count()
     }
@@ -196,7 +217,7 @@ impl Fixture {
     fn open_as(&self, who: &TestBox, address: &str, envelope: &[u8]) -> ReceivedMail {
         let me = Party { addr_key: who.addr_key, address };
         let alice = (self.ctx.alice.addr_key, self.ctx.alice.auth_public());
-        open_mail_envelope(&who.enc_secret, envelope, &me, |key, address| {
+        open_mail_envelope(&who.kem_seed, envelope, &me, |key, address| {
             Ok((*key == alice.0 && address == ALICE).then_some(alice.1).map_or(SenderRecord::Refused, SenderRecord::Key))
         })
         .unwrap()
@@ -479,7 +500,7 @@ async fn a_reply_says_which_mail_it_answers_and_a_retry_and_the_copy_say_it_agai
     let signed = sign_copy(&f.store.get_sent(id).unwrap().unwrap(), &list, &copy, &f.alice_target()).unwrap();
     assert_eq!(e2e::declared_message(&signed).unwrap().1, stored.summary.message_id);
     assert_eq!(signed[e2e::MAGIC.len()], e2e::VERSION);
-    let plain = crate::crypto::open_envelope(&f.ctx.bob.enc_secret, &deliveries[1].body).unwrap();
+    let plain = crate::envelope::open_envelope(&f.ctx.bob.kem_seed, &f.ctx.bob.addr_key, &deliveries[1].body).unwrap();
     assert_eq!(signed.as_slice(), plain.as_slice(), "the copy holds the very mail Bob got");
 }
 
@@ -621,7 +642,7 @@ async fn delivers_through_the_real_mailbox_api() {
         Ctx { alice: TestBox::new(0xa1), bob: TestBox::new(0xb0), carol: TestBox::new(0xc0), fail: Mutex::new(None) };
     let boxes = serde_json::json!([{
         "addrKey": hex::encode(ctx.bob.addr_key),
-        "encPk": hex::encode(ctx.bob.enc_public()),
+        "encPk": hex::encode(ctx.bob.enc_pk()),
         "authPk": hex::encode(ctx.bob.auth_public()),
     }]);
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/test/serve-mailbox-api.ts");
@@ -651,9 +672,24 @@ async fn delivers_through_the_real_mailbox_api() {
     let client = || MailboxClient::new(transport.clone(), base.clone(), NO_PACE);
     let outbox = Outbox::new(client(), store.clone());
 
-    let body = Zeroizing::new("Hola, Bob.\r\nEsto va cifrado.".to_owned());
-    let id = outbox.send(&ctx, &ctx.alice.addr_key, &[BOB.into()], "De Alice", body, None).await.unwrap();
+    // Bob has not handed his key in yet: the mail waits, and nothing reaches his box.
+    let body = || Zeroizing::new("Hola, Bob.\r\nEsto va cifrado.".to_owned());
+    let early = outbox.send(&ctx, &ctx.alice.addr_key, &[BOB.into()], "Antes", body(), None).await.unwrap();
+    assert_eq!(store.get_sent(early).unwrap().unwrap().summary.state, SentState::Queued);
+    // The server takes only the key the registry names for the address, and only for an address it knows.
+    use crate::mail::client::KemUpload;
+    let intruder = TestBox::new(0xee);
+    assert_eq!(client().kem_upload(&ctx.bob.addr_key, intruder.kem_public()).await.unwrap(), KemUpload::Mismatch);
+    assert!(matches!(
+        client().kem_upload(&[0x77; 32], intruder.kem_public()).await.unwrap(),
+        KemUpload::UnknownAddress { .. }
+    ));
+    assert_eq!(client().kem_upload(&ctx.bob.addr_key, ctx.bob.kem_public()).await.unwrap(), KemUpload::Stored);
+    assert_eq!(store.kem_key_count().unwrap(), 0);
+    // Now it goes: the key is asked for with its group, checked and stored.
+    let id = outbox.send(&ctx, &ctx.alice.addr_key, &[BOB.into()], "De Alice", body(), None).await.unwrap();
     assert_eq!(store.get_sent(id).unwrap().unwrap().summary.state, SentState::Sent);
+    assert_eq!(store.kem_key(&ctx.bob.addr_key).unwrap(), Some(ctx.bob.kem_public()));
 
     let bob = client();
     let mut session = bob.open_session(&ctx.bob.addr_key, &ctx.bob.auth_seed).await.unwrap();
@@ -662,7 +698,7 @@ async fn delivers_through_the_real_mailbox_api() {
     let envelope = bob.download(&mut session, &page.messages[0]).await.unwrap();
     let me = Party { addr_key: ctx.bob.addr_key, address: BOB };
     let alice = (ctx.alice.addr_key, ctx.alice.auth_public());
-    let mail = open_mail_envelope(&ctx.bob.enc_secret, &envelope, &me, |key, address| {
+    let mail = open_mail_envelope(&ctx.bob.kem_seed, &envelope, &me, |key, address| {
         Ok((*key == alice.0 && address == ALICE).then_some(alice.1).map_or(SenderRecord::Refused, SenderRecord::Key))
     })
     .unwrap();
@@ -670,7 +706,7 @@ async fn delivers_through_the_real_mailbox_api() {
     assert_eq!((mail.subject.as_str(), mail.body.as_str()), ("De Alice", "Hola, Bob.\r\nEsto va cifrado."));
     assert_eq!(i64::try_from(mail.date).unwrap(), store.get_sent(id).unwrap().unwrap().summary.sent_at);
 
-    let stray = crate::crypto::seal_envelope(&ctx.bob.enc_public(), b"x").unwrap();
+    let stray = ctx.bob.seal(b"x");
     assert_eq!(outcome(client().deliver(&[0x77; 32], stray).await), (SentState::Failed(SendFailure::NoRecipient), None));
     drop(child);
 }
@@ -700,7 +736,7 @@ impl Fixture {
     fn open_batch(&self, index: usize) -> Vec<ReceivedMail> {
         let delivery = &self.deliveries()[index];
         assert_eq!(delivery.target, format!("/v1/box/{}/deliver", hex::encode(self.ctx.alice.addr_key)), "to Alice");
-        let plaintext = crate::crypto::open_envelope(&self.ctx.alice.enc_secret, &delivery.body).unwrap();
+        let plaintext = crate::envelope::open_envelope(&self.ctx.alice.kem_seed, &self.ctx.alice.addr_key, &delivery.body).unwrap();
         let batch = e2e::open_sent_batch(&plaintext, &self.ctx.alice.addr_key, &self.ctx.alice.auth_public()).unwrap();
         assert!(!batch.opaque);
         batch.mails
@@ -1348,9 +1384,9 @@ impl Fixture {
         self.deliveries().iter().map(|d| d.header("nightmail-stamp").map(str::to_owned)).collect()
     }
 
-    /// The ephemeral public key of each delivery's envelope.
+    /// The ephemeral public key of each delivery's envelope: the one a stamp is proved for.
     fn envelope_keys(&self) -> Vec<[u8; 32]> {
-        self.deliveries().iter().map(|d| d.body[2..34].try_into().unwrap()).collect()
+        self.deliveries().iter().map(|d| crate::envelope::stamp_key(&d.body).unwrap()).collect()
     }
 
     fn pow_queries(&self) -> usize {
@@ -1550,7 +1586,7 @@ async fn copies_of_sent_mail_to_our_own_box_carry_a_stamp_like_any_envelope() {
     assert_eq!(f.pow_queries(), 0);
     // The batch opens as before with our own key.
     let batch = f.deliveries().pop().unwrap();
-    let plain = crate::crypto::open_envelope(&f.ctx.alice.enc_secret, &batch.body).unwrap();
+    let plain = crate::envelope::open_envelope(&f.ctx.alice.kem_seed, &f.ctx.alice.addr_key, &batch.body).unwrap();
     assert!(crate::mail::e2e::is_sent_batch(&plain));
     // A stamp the server says was used gives way to the next for a batch as well.
     f.send().await;
@@ -1639,4 +1675,225 @@ async fn a_copys_moment_is_its_mailboxs_slot_not_a_count_from_the_delivery() {
     let other = fixture().await;
     let differ = (0..20).filter(|i| f.outbox.copy_slot(&alice, now + i * 270) != other.outbox.copy_slot(&alice, now + i * 270)).count();
     assert!(differ >= 15);
+}
+
+
+// ---------- The recipient's key (`mail::kem`) ----------
+
+/// A fixture whose store has nobody's key: the server hands them out.
+async fn asking() -> Fixture {
+    let config = TransportConfig {
+        total_timeout: Duration::from_secs(10),
+        connect_timeout: Duration::from_secs(5),
+        ..TransportConfig::default()
+    };
+    fixture_keys(config, false).await
+}
+
+impl Fixture {
+    fn recipient_states(&self, id: i64) -> Vec<SentState> {
+        self.store.sent_recipients(id).unwrap().iter().map(|r| r.state).collect()
+    }
+
+    /// Recipient `position`'s moment comes and its envelope is tried.
+    async fn again(&self, id: i64, position: u8) {
+        self.store.set_recipient_due(id, position, 0).unwrap();
+        self.outbox.deliver_due(&self.ctx, id, position).await.unwrap();
+    }
+
+    /// Every envelope that went out opens with one of the keys the registry names, and only with it.
+    fn assert_all_sealed_for(&self, who: &TestBox) {
+        for delivery in self.deliveries() {
+            assert_eq!(delivery.body[..2], crate::envelope::ENVELOPE_HEADER, "the only envelope there is");
+            assert!(crate::envelope::open_envelope(&who.kem_seed, &who.addr_key, &delivery.body).is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_first_mail_asks_for_the_key_with_its_group_and_no_later_one_asks_again() {
+    let f = asking().await;
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.key_requests(), ["/v1/kem?bits=0&prefix="], "asked when the mail goes, by group");
+    let mail = f.open_as_bob(&f.deliveries()[0].body);
+    assert!(mail.sender_verified());
+    assert_eq!(f.store.kem_key(&f.ctx.bob.addr_key).unwrap(), Some(f.ctx.bob.kem_public()));
+    // The request for the key and the delivery never share a connection.
+    let before = f.server.connection_count();
+    let again = f.send().await;
+    assert_eq!(f.state(again), SentState::Sent);
+    assert_eq!(f.key_requests().len(), 1, "never asked for again");
+    assert!(f.server.connection_count() > before);
+    f.assert_all_sealed_for(&f.ctx.bob);
+}
+
+#[tokio::test]
+async fn writing_a_mail_asks_nobody_for_a_key() {
+    let f = asking().await;
+    // Refused before anything is stored: the key is asked for only when a mail really goes.
+    let error = f.send_to(BOB, "a\nb", "x").await.unwrap_err();
+    assert_eq!(error, OutboxError::Send(SendError::SubjectInvalid));
+    assert!(f.key_requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_recipient_whose_key_is_not_there_yet_is_waited_for_and_then_written_to() {
+    let f = asking().await;
+    // Bob created his address a moment ago: the registry has it, the server does not have his key yet.
+    f.script.lock().unwrap().kem.remove(&f.ctx.bob.addr_key);
+    let before = local_now();
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Queued, "no warning yet");
+    assert!(f.deliveries().is_empty(), "nothing goes without the key");
+    let due = f.store.sent_recipients(id).unwrap()[0].due_at.unwrap();
+    assert!((before + KEY_WAIT.0.as_secs() as i64..=before + KEY_WAIT.1.as_secs() as i64 + 2).contains(&due), "{}", due - before);
+    // Not before its moment.
+    f.outbox.deliver_due(&f.ctx, id, 0).await.unwrap();
+    assert_eq!(f.key_requests().len(), 1);
+    // Still not there, then there.
+    f.again(id, 0).await;
+    assert_eq!((f.state(id), f.deliveries().len(), f.key_requests().len()), (SentState::Queued, 0, 2));
+    f.script.lock().unwrap().kem.insert(f.ctx.bob.addr_key, f.ctx.bob.kem_public());
+    f.again(id, 0).await;
+    assert_eq!(f.state(id), SentState::Sent);
+    assert_eq!(f.open_as_bob(&f.deliveries()[0].body).subject.as_str(), "Hola");
+    assert_eq!(f.key_requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_key_the_server_never_hands_out_fails_as_unavailable_after_the_waits_and_can_be_retried() {
+    let f = asking().await;
+    f.script.lock().unwrap().kem.remove(&f.ctx.bob.addr_key);
+    let id = f.send().await;
+    for tried in 1..KEY_MISSING_TRIES {
+        assert_eq!(f.state(id), SentState::Queued, "after {tried}");
+        f.again(id, 0).await;
+    }
+    assert_eq!(f.state(id), SentState::Failed(SendFailure::RecipientKey), "the message's own column");
+    assert_eq!(f.recipient_states(id), [SentState::Failed(SendFailure::KeyUnavailable)]);
+    assert_eq!(f.key_requests().len(), usize::from(KEY_MISSING_TRIES));
+    assert!(f.deliveries().is_empty(), "never sealed to anything else");
+    // A server from before the keys is the same case: the address exists and its key is not handed out.
+    f.script.lock().unwrap().kem_next.push_back(Reply::new(404).body(r#"{"error":"not_found"}"#));
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    assert_eq!((f.state(id), f.deliveries().len()), (SentState::Queued, 0));
+    // The key arrives: the retry's next moment sends it.
+    f.script.lock().unwrap().kem.insert(f.ctx.bob.addr_key, f.ctx.bob.kem_public());
+    f.again(id, 0).await;
+    assert_eq!(f.state(id), SentState::Sent);
+    f.assert_all_sealed_for(&f.ctx.bob);
+}
+
+#[tokio::test]
+async fn a_key_that_is_not_the_registrys_fails_at_once_and_nothing_goes() {
+    let f = asking().await;
+    // The server gives a key of its own under Bob's address.
+    let intruder = TestBox::new(0xee);
+    f.script.lock().unwrap().kem.insert(f.ctx.bob.addr_key, intruder.kem_public());
+    let id = f.send().await;
+    assert_eq!(f.recipient_states(id), [SentState::Failed(SendFailure::KeyMismatch)]);
+    assert_eq!(f.state(id), SentState::Failed(SendFailure::RecipientKey));
+    assert!(f.deliveries().is_empty());
+    assert_eq!(f.store.kem_key(&f.ctx.bob.addr_key).unwrap(), None);
+    assert_eq!(f.key_requests().len(), 1, "no waiting: it would not get better by itself");
+    // Retried while the server still lies: the same, and still nothing out.
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    assert_eq!(f.recipient_states(id), [SentState::Failed(SendFailure::KeyMismatch)]);
+    assert!(f.deliveries().is_empty());
+}
+
+#[tokio::test]
+async fn a_key_that_cannot_be_asked_for_is_a_network_failure_only_after_several_tries() {
+    let f = asking().await;
+    let down = || Reply::new(503);
+    f.script.lock().unwrap().kem_next.extend((0..KEY_NETWORK_TRIES).map(|_| down()));
+    let id = f.send().await;
+    for _ in 1..KEY_NETWORK_TRIES {
+        assert_eq!(f.state(id), SentState::Queued);
+        f.again(id, 0).await;
+    }
+    assert_eq!(f.recipient_states(id), [SentState::Failed(SendFailure::Network)]);
+    assert_eq!(f.state(id), SentState::Failed(SendFailure::Network));
+    assert!(f.deliveries().is_empty());
+    // One answer in between is enough: the count is of tries in a row.
+    f.script.lock().unwrap().kem_next.extend([down(), down()]);
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    f.again(id, 0).await;
+    f.again(id, 0).await;
+    assert_eq!(f.state(id), SentState::Sent);
+}
+
+#[tokio::test]
+async fn an_address_that_does_not_exist_is_refused_before_anything_is_asked_or_stored() {
+    let f = asking().await;
+    let error = f.send_to("nadie@nightmail.local", "Hola", "x").await.unwrap_err();
+    assert!(matches!(error, OutboxError::Recipient { error: SendError::RecipientNotFound, .. }), "{error:?}");
+    assert!(f.key_requests().is_empty());
+    f.assert_nothing_went_out();
+}
+
+#[tokio::test]
+async fn one_recipient_without_a_key_does_not_hold_the_others_back() {
+    let f = asking().await;
+    // Bob's key is missing, Carol's is there; then the other way round, with a key that does not match.
+    f.script.lock().unwrap().kem.remove(&f.ctx.bob.addr_key);
+    let to = [BOB.to_owned(), CAROL.to_owned()];
+    let body = || Zeroizing::new("Hola a los dos.".to_owned());
+    let id = f.outbox.send(&f.ctx, &f.ctx.alice.addr_key, &to, "Hola", body(), None).await.unwrap();
+    assert_eq!(f.recipient_states(id), [SentState::Queued, SentState::Queued]);
+    f.again(id, 1).await;
+    assert_eq!(f.recipient_states(id), [SentState::Queued, SentState::Sent], "Carol has hers");
+    let to_carol = f.open_as(&f.ctx.carol, CAROL, &f.deliveries()[0].body);
+    assert!(to_carol.sender_verified());
+    for _ in 1..KEY_MISSING_TRIES {
+        f.again(id, 0).await;
+    }
+    assert_eq!(f.recipient_states(id), [SentState::Failed(SendFailure::KeyUnavailable), SentState::Sent]);
+    assert_eq!(f.deliveries().len(), 1);
+
+    let intruder = TestBox::new(0xee);
+    f.script.lock().unwrap().kem.insert(f.ctx.carol.addr_key, intruder.kem_public());
+    f.script.lock().unwrap().kem.insert(f.ctx.bob.addr_key, f.ctx.bob.kem_public());
+    let g = asking().await;
+    g.script.lock().unwrap().kem.insert(g.ctx.carol.addr_key, intruder.kem_public());
+    let to = [CAROL.to_owned(), BOB.to_owned()];
+    let id = g.outbox.send(&g.ctx, &g.ctx.alice.addr_key, &to, "Hola", body(), None).await.unwrap();
+    assert_eq!(g.recipient_states(id), [SentState::Failed(SendFailure::KeyMismatch), SentState::Queued]);
+    g.again(id, 1).await;
+    assert_eq!(g.recipient_states(id), [SentState::Failed(SendFailure::KeyMismatch), SentState::Sent]);
+    assert_eq!(g.deliveries().len(), 1);
+    g.assert_all_sealed_for(&g.ctx.bob);
+}
+
+#[tokio::test]
+async fn nothing_is_sent_from_an_address_of_the_encryption_before() {
+    let f = asking().await;
+    f.store.mark_addresses_outdated().unwrap();
+    let error = f.send_to(BOB, "Hola", "x").await.unwrap_err();
+    assert_eq!(error, OutboxError::Send(SendError::SenderOutdated));
+    assert!(f.key_requests().is_empty());
+    f.assert_nothing_went_out();
+}
+
+/// The largest mail that can be written goes, and one byte more is refused when it is written, never later.
+#[tokio::test]
+async fn a_mail_exactly_at_the_limit_goes_and_one_byte_more_is_refused_when_written() {
+    use crate::mail::e2e::{MAX_MAIL_LENGTH, mail_length};
+    let f = fixture().await;
+    let empty = mail_length(ALICE.len(), &[BOB.len()], 4, 0);
+    let at_limit = "a".repeat(MAX_MAIL_LENGTH - empty);
+    let id = f.send_to(BOB, "Hola", &at_limit).await.unwrap();
+    assert_eq!(f.state(id), SentState::Sent);
+    let delivery = f.deliveries().pop().unwrap();
+    assert_eq!(delivery.body.len(), crate::envelope::MAX_ENVELOPE_LENGTH, "the largest envelope the server takes");
+    let mail = f.open_as_bob(&delivery.body);
+    assert_eq!(mail.body.len(), at_limit.len());
+    // Its copy fits too, alone in a batch.
+    const { assert!(MAX_MAIL_LENGTH + 86 <= crate::mail::e2e::MAX_SENT_BATCH_LENGTH) };
+    let over = format!("{at_limit}a");
+    let error = f.send_to(BOB, "Hola", &over).await.unwrap_err();
+    assert_eq!(error, OutboxError::Send(SendError::MessageTooLarge));
+    assert_eq!(f.deliveries().len(), 1, "refused when written: nothing queued that would fail later");
+    assert_eq!(f.store.count_sent(None).unwrap(), 1);
 }

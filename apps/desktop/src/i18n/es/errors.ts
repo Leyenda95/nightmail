@@ -284,6 +284,11 @@ export default {
     // --- Sending mail (`send_mail`): the core answers these only when nothing was stored or sent, but nothing is
     // claimed about it (no comforting sentence). The form also uses them for its own checks before sending.
     senderUnavailable: parts('La dirección elegida en «De» no puede enviar correo ahora mismo.', null, 'Elige otra dirección.'),
+    senderOutdated: parts(
+      'La dirección elegida en «De» se creó con el cifrado anterior y ya no funciona.',
+      'Nadie podría responderte a ella. Tus mensajes guardados siguen ahí.',
+      'Elige otra dirección o crea una nueva.',
+    ),
     subjectInvalid: parts(
       'El asunto es demasiado largo o tiene caracteres ocultos que no se pueden enviar.',
       null,

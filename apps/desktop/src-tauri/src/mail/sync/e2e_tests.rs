@@ -444,7 +444,7 @@ async fn smtp_mail_and_marked_text_that_is_no_e2e_mail_go_the_mime_way() {
 async fn vectors_fixture(vectors: &Value, recipient: &Value) -> Fixture {
     let tb = TestBox {
         addr_key: array(&recipient["addrKey"]),
-        enc_secret: array(&vectors["recipient"]["encSecretKey"]),
+        kem_seed: random_bytes(),
         auth_seed: random_bytes(),
     };
     let f = fixture_for(tb, text(&recipient["address"]), QUICK).await;
@@ -457,11 +457,11 @@ async fn vectors_fixture(vectors: &Value, recipient: &Value) -> Fixture {
 #[tokio::test]
 async fn the_shared_vectors_open_and_verify_through_sync() {
     let vectors = load("e2e-mail.json");
-    // Each valid mail (as the TypeScript side sealed it) in its own mailbox: they share sender and id, so one store
+    // Each valid mail (as the TypeScript side signed it) in its own mailbox: they share sender and id, so one store
     // would keep only the first.
-    for case in items(&vectors["valid"]).iter().filter(|case| case.get("envelope").is_some()) {
+    for case in items(&vectors["valid"]).iter().filter(|case| case.get("payload").is_some()) {
         let f = vectors_fixture(&vectors, &case["me"]).await;
-        f.fake.deliver_envelope(&f.tb, bytes(&case["envelope"]));
+        f.deliver(&[bytes(&case["payload"]), bytes(&case["signature"])].concat());
         assert_eq!(f.run().await.stored, 1, "{}", text(&case["name"]));
         let message = &f.messages()[0];
         let mail = &case["mail"];

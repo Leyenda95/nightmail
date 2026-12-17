@@ -163,7 +163,7 @@ export class MailboxStore {
   }
 
   private insert({ addrKey, envelope, origin }: Delivery, receivedAt: number): void {
-    bucketOfEnvelope(envelope.length); // only `sealMailbox` envelopes are stored (throws on other sizes)
+    bucketOfEnvelope(envelope.length); // only envelope lengths of the table are stored (throws on others)
     if (this.usedBytes(addrKey) + envelope.length > this.quotaBytes) throw new QuotaExceeded('mailbox quota exceeded');
     // Inside `deliver`'s transaction: a failed insert gives the number back too.
     const { last } = this.db

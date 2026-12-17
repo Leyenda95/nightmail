@@ -74,6 +74,12 @@ sql_enum!(
         // The server wants a send stamp (`429 stamp_required`) and this delivery had none: the day's quota of the
         // bono is spent, or no stamp could be made.
         DailyLimit => "daily-limit",
+        // The mail server does not hand out the recipient's X-Wing key, although the registry has the address: the
+        // mail is not sealed to anything else, so it does not go.
+        KeyUnavailable => "key-unavailable",
+        // The key the mail server hands out for the recipient is not the one whose hash the registry holds, or
+        // nothing can be sealed to it.
+        KeyMismatch => "key-mismatch",
     }
 );
 

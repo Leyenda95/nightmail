@@ -246,6 +246,7 @@ export function sendingText(progress: Progress | undefined): string {
 export function sendErrorField(code: string | null): ComposeField | null {
   switch (code) {
     case 'senderUnavailable':
+    case 'senderOutdated':
       return 'from';
     case 'recipientInvalid':
     case 'recipientForeignDomain':
@@ -264,9 +265,10 @@ export function sendErrorField(code: string | null): ComposeField | null {
   }
 }
 
-/** Our addresses that can send: those with a known name (a restored one without it has no address to write). */
+/** Our addresses that can send: those with a known name (a restored one without it has no address to write) that
+ *  still work (one created with the encryption before this one cannot be answered: `outdated`). */
 export function senderAddresses(addresses: readonly AddressView[]): AddressView[] {
-  return addresses.filter((a) => a.display !== '');
+  return addresses.filter((a) => a.display !== '' && !a.outdated);
 }
 
 /** The address a new message goes from: `preferred` (the inbox in view, or the one that received the message being
@@ -414,7 +416,16 @@ export function sentFailureText(failure: SentFailureView | null): string {
 /** The reasons that may clear by themselves (the server, the network, the registry, a full mailbox, a pause asked
  *  for, the day's limit): only with them is retrying suggested. Retrying to an address that does not exist or with a
  *  mail too large repeats the same. */
-const RETRY_HELPS: readonly SentFailureView[] = ['mailboxFull', 'rateLimited', 'network', 'chainUnavailable', 'failed', 'dailyLimit'];
+const RETRY_HELPS: readonly SentFailureView[] = [
+  'mailboxFull',
+  'rateLimited',
+  'network',
+  'chainUnavailable',
+  'failed',
+  'dailyLimit',
+  // The recipient may not have opened NightMail since creating the address: its key arrives when it does.
+  'keyUnavailable',
+];
 
 /** Is retrying worth it now? Not if it is already out, nor while the server asked to wait (`retryAt`), nor while it
  *  waits for its turn (it goes by itself). */

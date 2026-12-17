@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::crypto::open_envelope;
+use crate::envelope::open_envelope;
 use crate::mail::client::ClientConfig;
 use crate::mail::conversations::{ConversationList, ListConfig};
 use crate::mail::directory::{DirectoryError, Recipient};
@@ -489,7 +489,7 @@ fn over(
 
 fn entry(tb: &TestBox, address: &str) -> (Recipient, [u8; 32]) {
     let recipient =
-        Recipient { address: address.into(), addr_key: tb.addr_key, enc_pk: tb.enc_public(), auth_pk: tb.auth_public() };
+        tb.recipient(address);
     (recipient, tb.auth_seed)
 }
 
@@ -570,7 +570,7 @@ impl World {
         let mut session = client.open_session(&to.me.addr_key, &to.me.auth_seed).await.unwrap();
         let page = client.list(&mut session, 0).await.unwrap();
         let envelope = client.download(&mut session, page.messages.last().unwrap()).await.unwrap();
-        open_envelope(&to.me.enc_secret, &envelope).unwrap()
+        open_envelope(&to.me.kem_seed, &to.me.addr_key, &envelope).unwrap()
     }
 }
 
@@ -966,7 +966,7 @@ async fn the_server_cannot_tell_whose_boxes_they_are_nor_relate_them() {
     // All the same size, and nothing either address is known by is in what the server holds.
     let known: Vec<[u8; 32]> = [&alice.me, &bob.me]
         .iter()
-        .flat_map(|tb| [tb.addr_key, tb.enc_public(), tb.auth_public()])
+        .flat_map(|tb| [tb.addr_key, tb.enc_pk(), tb.auth_public()])
         .collect();
     for record in &records {
         assert_eq!(record.len(), boxes::RECORD_LENGTH);
@@ -986,7 +986,7 @@ async fn the_server_cannot_tell_whose_boxes_they_are_nor_relate_them() {
 }
 
 fn clone_box(tb: &TestBox) -> TestBox {
-    TestBox { addr_key: tb.addr_key, enc_secret: tb.enc_secret, auth_seed: tb.auth_seed }
+    TestBox { addr_key: tb.addr_key, kem_seed: tb.kem_seed, auth_seed: tb.auth_seed }
 }
 
 #[tokio::test]
@@ -1091,7 +1091,7 @@ async fn a_conversation_goes_through_the_real_server_boxes() {
     let listed = |tb: &TestBox| {
         serde_json::json!({
             "addrKey": hex::encode(tb.addr_key),
-            "encPk": hex::encode(tb.enc_public()),
+            "encPk": hex::encode(tb.enc_pk()),
             "authPk": hex::encode(tb.auth_public()),
         })
     };
@@ -1114,6 +1114,7 @@ async fn a_conversation_goes_through_the_real_server_boxes() {
     .unwrap()
     .unwrap();
     let base = BaseUrl::parse(line.trim()).expect("the server's base URL");
+    crate::mail::fake_mailbox::hand_in_keys(&base, &[&alice, &bob]).await;
 
     let book = Book(vec![entry(&alice, ALICE), entry(&bob, BOB)]);
     let (alice_box, bob_box) = (clone_box(&alice), clone_box(&bob));
@@ -1154,3 +1155,4 @@ mod news;
 mod paced;
 mod parcels;
 mod receipts;
+mod v2;
