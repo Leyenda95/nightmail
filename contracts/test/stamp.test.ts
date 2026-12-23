@@ -27,7 +27,7 @@ test('SendStamp computes the registry bono id and leaf, for both plans', () => {
   }
 });
 
-test('the send quota is 50 a day free and 500 paid, and its nullifier depends on day and number', () => {
+test('the send quota is 50 a day free and 500 paid, and its nullifier depends on context, secret, day and number', () => {
   assert.equal(stamp.sendLimit(Plan.free), 50n);
   assert.equal(stamp.sendLimit(Plan.paid), 500n);
   const [ctx, s] = [rand(), rand()];
@@ -35,6 +35,18 @@ test('the send quota is 50 a day free and 500 paid, and its nullifier depends on
   assert.notDeepEqual(stamp.sendNullifier(ctx, s, 20434n, 0n), n);
   assert.notDeepEqual(stamp.sendNullifier(ctx, s, 20433n, 1n), n);
   assert.notDeepEqual(stamp.sendNullifier(rand(), s, 20433n, 0n), n);
+  assert.notDeepEqual(stamp.sendNullifier(ctx, rand(), 20433n, 0n), n);
+});
+
+test('the send nullifier is exactly SHA-256 of its domain string, context, secret, day and number', () => {
+  const [ctx, s] = [rand(), rand()];
+  const dom = Buffer.alloc(32); // zero-padded
+  dom.write('nightmail:send:');
+  const numbers = Buffer.alloc(8); // day and k, 4 bytes little-endian each
+  numbers.writeUInt32LE(20433, 0);
+  numbers.writeUInt32LE(7, 4);
+  const expected = createHash('sha256').update(dom).update(ctx).update(s).update(numbers).digest();
+  assert.equal(hex(stamp.sendNullifier(ctx, s, 20433n, 7n)), expected.toString('hex'));
 });
 
 test('the server identity depends on the whole domain and is no registry hash', () => {

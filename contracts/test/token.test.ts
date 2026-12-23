@@ -43,6 +43,12 @@ test('mint mints the requested amount, of the token color, with the requested no
   assert.equal(outs[0].coinInfo.value, 300n);
 });
 
+test('the token domain is exactly its text, zero-padded to 32 bytes', () => {
+  const expected = Buffer.alloc(32);
+  expected.write('nightmail:test-token:');
+  assert.equal(hex(pureCircuits.domain()), expected.toString('hex'));
+});
+
 test('two deployments of the token have different colors', async () => {
   assert.notEqual(hex((await deploy()).color), hex((await deploy()).color));
 });

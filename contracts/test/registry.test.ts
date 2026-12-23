@@ -355,6 +355,12 @@ test('only the operator changes the price, and never to 0', async () => {
   await c.pay(50n);
 });
 
+test('the lowest price the operator can set is 1', async () => {
+  const c = await deploy();
+  await c.setPrice(1n);
+  assert.equal(c.view().price, 1n);
+});
+
 test('after a change, the old price is accepted during its window and rejected when it ends', async () => {
   const c = await deploy();
   await c.setPrice(50n); // at T0: the old price (100) is accepted until T0 + 15 min
@@ -534,6 +540,11 @@ test('the constructor stores operator, color and price', async () => {
   assert.equal(hex(v.paymentColor), hex(c.paymentColor));
   assert.equal(v.price, PRICE);
   assert.equal(v.oldPrices.size(), 0n, 'no old prices');
+});
+
+test('the constructor accepts price 1, the lowest valid one', async () => {
+  const c = await deploy({ price: 1n });
+  assert.equal(c.view().price, 1n);
 });
 
 test('the constructor rejects price 0, empty operator key and empty color (they could not be corrected)', async () => {
