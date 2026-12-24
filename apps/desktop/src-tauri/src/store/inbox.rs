@@ -160,7 +160,33 @@ pub(super) fn remove_unverified_copies(tx: &Transaction<'_>, key: &DedupKey, kee
     Ok(copies.len())
 }
 
+/// Keeps the signed mail of the verified message `message_id` ([`LocalStore::keep_sender_proof`]).
+pub(super) fn keep_proof(tx: &rusqlite::Transaction<'_>, message_id: i64, plaintext: &[u8]) -> Result<()> {
+    tx.execute(
+        "INSERT INTO sender_proofs (message_id, plaintext)
+         SELECT id, ?2 FROM messages WHERE id = ?1 AND e2e = 1 AND sender_verified = 1 AND deleted = 0
+         ON CONFLICT(message_id) DO UPDATE SET plaintext = excluded.plaintext",
+        params![message_id, plaintext],
+    )?;
+    Ok(())
+}
+
 impl LocalStore {
+    /// Keeps the signed mail (`plaintext`) of the end-to-end message `message_id`, whose sender was verified, so that
+    /// a copy of the history carries it and the signature is checked again where the copy is restored.
+    /// Nothing for a message that is not that (gone, deleted, not verified).
+    pub fn keep_sender_proof(&self, message_id: i64, plaintext: &[u8]) -> Result<()> {
+        if plaintext.len() > MAX_MAIL_LENGTH {
+            return Err(StoreError::OutOfRange);
+        }
+        self.write(|tx| keep_proof(tx, message_id, plaintext))
+    }
+
+    /// The server's id and arrival time of the stored message `message_id`: what its synthesised MIME is made with.
+    pub fn message_arrival(&self, message_id: i64) -> Result<Option<(String, i64)>> {
+        self.query_opt("SELECT server_id, received_at FROM messages WHERE id = ?1", [message_id], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
     /// What a reply to our received message `id` may say it answers: the sender's `addrKey` and the mail's
     /// `messageId`, only for end-to-end mail received at `addr_key` (the address the reply goes from) and visible.
     /// `None` otherwise: the reply goes out answering nothing, never with an id of another address of ours.
@@ -216,6 +242,8 @@ impl LocalStore {
                 return Ok(E2eInsert::Duplicate);
             }
             let replaced = if e2e.sender_verified() { remove_unverified_copies(tx, &key, None)? } else { 0 };
+            // A mark another installation sent before the mail came: it is stored as that one left it.
+            let waiting = super::devices::take_waiting(tx, &m.addr_key, &m.server_id)?;
             let is_read = super::cursors::read_before_restore(tx, m.received_at)?;
             tx.execute(
                 "INSERT INTO messages (addr_key, server_id, received_at, size_bucket, raw, from_addr, subject, sent_at,
@@ -243,6 +271,9 @@ impl LocalStore {
             )?;
             let message_id = tx.last_insert_rowid();
             super::held::note_digest(tx, message_id, &m.raw)?;
+            if let Some(mark) = waiting {
+                super::devices::apply_waiting(tx, message_id, &mark)?;
+            }
             if e2e.sender_verified() {
                 super::threads::link(tx, super::threads::Mail::Received(message_id))?;
                 super::receipts::owe(tx, &key.0, &key.1, &key.2, mark_set_now())?;
@@ -295,6 +326,20 @@ impl LocalStore {
         plaintext: &[u8],
         problem: Option<SenderProblem>,
     ) -> Result<SenderCheckSettled> {
+        self.settle_sender_check_as(message_id, plaintext, problem, None)
+    }
+
+    /// [`Self::settle_sender_check`] with what the mail says once opened with its sender's key (`reopened`: its
+    /// synthesised MIME, what the list shows of it and who signed it). Verified, the stored message becomes exactly
+    /// that, whatever it was stored with: a mail that came in a copy of the history is what its signed text says, not
+    /// what the copy said. The signed text is kept ([`Self::keep_sender_proof`]) for the next copy.
+    pub fn settle_sender_check_as(
+        &self,
+        message_id: i64,
+        plaintext: &[u8],
+        problem: Option<SenderProblem>,
+        reopened: Option<(&NewMessage, &E2eMeta)>,
+    ) -> Result<SenderCheckSettled> {
         self.write(|tx| {
             let ended = "DELETE FROM sender_checks WHERE message_id = ?1 AND plaintext = ?2";
             if tx.execute(ended, params![message_id, plaintext])? == 0 {
@@ -304,6 +349,26 @@ impl LocalStore {
                 let sql = "UPDATE messages SET sender_problem = ?2 WHERE id = ?1 AND e2e = 1 AND sender_verified = 0";
                 tx.execute(sql, params![message_id, problem.code()])?;
                 return Ok(SenderCheckSettled::Unverified);
+            }
+            if let Some((m, meta)) = reopened {
+                let sender_date = i64::try_from(meta.sender_date).ok().filter(|&d| d <= MAX_DATE as i64);
+                tx.execute(
+                    "UPDATE messages SET raw = ?2, from_addr = ?3, subject = ?4, sent_at = ?5, preview = ?6,
+                       sender_addr_key = ?7, sender_message_id = ?8, sender_date = ?9, in_reply_to = ?10
+                     WHERE id = ?1 AND e2e = 1 AND sender_verified = 0",
+                    params![
+                        message_id,
+                        m.raw,
+                        m.parsed.from_addr,
+                        m.parsed.subject,
+                        m.parsed.sent_at,
+                        m.parsed.preview,
+                        meta.sender_addr_key,
+                        meta.sender_message_id,
+                        sender_date.ok_or(StoreError::OutOfRange)?,
+                        meta.in_reply_to
+                    ],
+                )?;
             }
             let sql = "SELECT addr_key, server_id, sender_addr_key, sender_message_id FROM messages
                        WHERE id = ?1 AND e2e = 1 AND sender_verified = 0";
@@ -319,6 +384,7 @@ impl LocalStore {
             }
             let replaced = remove_unverified_copies(tx, &key, Some(message_id))?;
             tx.execute("UPDATE messages SET sender_verified = 1, sender_problem = NULL WHERE id = ?1", [message_id])?;
+            keep_proof(tx, message_id, plaintext)?;
             super::threads::link(tx, super::threads::Mail::Received(message_id))?;
             super::receipts::owe(tx, &key.0, &key.1, &key.2, mark_set_now())?;
             Ok(SenderCheckSettled::Verified { replaced })

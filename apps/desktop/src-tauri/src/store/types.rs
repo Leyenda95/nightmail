@@ -80,6 +80,9 @@ sql_enum!(
         // The key the mail server hands out for the recipient is not the one whose hash the registry holds, or
         // nothing can be sealed to it.
         KeyMismatch => "key-mismatch",
+        // The server took the request but cannot keep the mail now (its store for the boxes or the parcels is full,
+        // or a `503` that is not about checking the address or the stamp). Tried again by itself a few times first.
+        CannotStore => "cannot-store",
     }
 );
 

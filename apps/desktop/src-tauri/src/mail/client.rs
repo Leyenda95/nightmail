@@ -9,6 +9,9 @@
 //!   minute and address). The client follows the current server limit.
 //! - A `429` with a short `Retry-After` (`busy`) is waited out and retried a few times; a long one (`rate_limited`)
 //!   is returned as [`MailError::Busy`] so sync postpones the address.
+//! - A read past the server's free cap (`428`, `FreeFirstAdmission` on the server) is paid with the proof of work and
+//!   sent again on the same circuit ([`ReadPow`]), within [`READ_SOLVE_BUDGET`] and without the UI's notice; if the
+//!   work cannot be done in time the `428` stays the answer and that read is skipped, as before.
 //! - Bounded responses: the list (≤ 1000 entries, ≤ 128 KiB, valid size buckets and dates) and each envelope (at
 //!   most its bucket size).
 
@@ -24,20 +27,28 @@ use super::cover::{Cover, Turn};
 use super::random_between;
 use crate::crypto::{MailboxRequest, random_bytes, sign_request};
 use crate::envelope::{KEM_PUBLIC_KEY_LENGTH, MAX_ENVELOPE_LENGTH};
-use crate::pow::{BUSY_RETRY_S, Challenge, PowBudget};
+use crate::pow::{BUSY_RETRY_S, Challenge, POW_HEADER, PowBudget, PowHeader};
 use crate::stamp::Stamp;
 use crate::transport::{BaseUrl, HttpResponse, Isolation, OwnPath, Transport, TransportError};
 
 const TIME_PATH: &str = "/v1/time";
 /// The proof of work a delivery needs now (unsigned, like the time).
 const POW_PATH: &str = "/v1/pow";
+/// The proof of work a box written without a stamp, a conversation list and the start of a pack need: asked for
+/// before the write, which then goes once (the server asks it of every one of them).
+const BOX_POW_PATH: &str = "/v1/boxes/pow";
 /// The bulletin of news ([`super::bulletin`]): the last 2 hours, or the last 7 days (unsigned, like the time).
 const BULLETIN_PATH: &str = "/v1/bulletin";
 const BOX_NEWS_PATH: &str = "/v1/boxes/news";
+/// A group of private boxes, whole (`crate::boxes::Group`).
+const BOX_GROUP_PATH: &str = "/v1/boxes/group";
 const BULLETIN_FULL_PATH: &str = "/v1/bulletin/full";
 const POW_BODY_LIMIT: usize = 1024;
 const API_VERSION: u8 = 1;
 const TIME_BODY_LIMIT: usize = 1024;
+/// Most time one read spends on the proof of work, the wait for its turn included ([`ReadPow`]): well under a round
+/// of 30 s, so a read that cannot be paid in time is skipped and goes again in the next one.
+pub const READ_SOLVE_BUDGET: Duration = Duration::from_secs(10);
 /// The delivery answers are short fixed JSON bodies.
 const DELIVER_BODY_LIMIT: usize = 1024;
 /// Envelope header: what it takes on top of its bucket size.
@@ -339,8 +350,20 @@ pub enum BoxAnswer {
     Record(Vec<u8>),
     /// Never written, or expired.
     Absent,
-    /// Collected by a reader or deleted by its writer.
-    Gone,
+    /// Collected by a reader or deleted by its writer, the server says, with what it gives as proof of it: not
+    /// checked here (`crate::boxes::ReadCap::gone`). One that is not proved is not gone.
+    Gone(Vec<u8>),
+}
+
+/// What a group of boxes holds for one of them is what that box's own path would have answered.
+impl From<crate::boxes::Found> for BoxAnswer {
+    fn from(found: crate::boxes::Found) -> Self {
+        match found {
+            crate::boxes::Found::Record(record) => Self::Record(record),
+            crate::boxes::Found::Gone(proof) => Self::Gone(proof),
+            crate::boxes::Found::Absent => Self::Absent,
+        }
+    }
 }
 
 /// The proof of work a piece of a parcel needs now; `404` from a server without that store.
@@ -357,7 +380,7 @@ pub enum PieceAnswer {
     Piece(Vec<u8>),
     /// Never written, or expired.
     Absent,
-    /// Erased by whoever held its ticket.
+    /// Erased by whoever held its ticket: the server showed the secret its name is made from.
     Gone,
 }
 
@@ -469,6 +492,92 @@ fn into_body(response: HttpResponse) -> Result<Vec<u8>, MailError> {
     }
 }
 
+/// The proof of work of one read (or removal, or signed mailbox request) the server answered `428`: free reads have
+/// a global cap, and past it each one is paid ([`READ_SOLVE_BUDGET`], quietly: [`PowBudget::quiet`]). Created per
+/// operation and dropped with it, so a challenge is only ever paid back on the circuit it came from.
+///
+/// Two things keep the server from reading more than it should out of what it asks. Solves are one at a
+/// time in the whole app, so the reads it answers `428` together would come back one after the other, a solve apart:
+/// each waits a moment of its own, drawn in [`READ_PAID_WAIT`], before it goes again. And an effort that is not the
+/// one this client was asked a moment ago ([`AskedWork`]) is not paid: asking each read a different one would mark
+/// them.
+struct ReadPow {
+    /// What the log calls the request: a fixed name, never an id.
+    route: &'static str,
+    budget: PowBudget,
+    header: Option<PowHeader>,
+    asked: Arc<AskedWork>,
+    /// The longest wait before a paid read goes again.
+    wait: Duration,
+}
+
+/// The longest a paid read waits, after its work is done, before it goes again ([`ReadPow`]).
+pub const READ_PAID_WAIT: Duration = Duration::from_secs(3);
+/// For this long after a read was asked for work, only that same effort is paid ([`AskedWork`]): a round of the
+/// shortest length.
+pub const SAME_WORK_FOR: Duration = Duration::from_secs(30);
+
+/// The effort the server last asked this client for on each kind of read (`route`: the server keeps a level for each),
+/// and when. Within [`SAME_WORK_FOR`] of it only the same effort is paid; another one is left unpaid (its read is
+/// skipped, and goes again in a later round, when the level has settled). A server whose level really changed loses
+/// one round of paid reads; one that asks each read a different effort, to tell them apart or to time this computer,
+/// gets nothing.
+#[derive(Debug, Default)]
+pub(crate) struct AskedWork(std::sync::Mutex<std::collections::HashMap<&'static str, (u32, Instant)>>);
+
+impl AskedWork {
+    /// Whether `effort` is paid now for `route`; if so, it is the one to hold to from now on.
+    fn takes(&self, route: &'static str, effort: u32) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match last.get(route) {
+            Some((asked, at)) if *asked != effort && at.elapsed() < SAME_WORK_FOR => false,
+            _ => {
+                last.insert(route, (effort, Instant::now()));
+                true
+            }
+        }
+    }
+}
+
+impl ReadPow {
+    fn new(route: &'static str, client: &MailboxClient) -> Self {
+        Self {
+            route,
+            budget: PowBudget::quiet(client.read_budget),
+            header: None,
+            asked: Arc::clone(&client.asked_work),
+            wait: client.read_paid_wait,
+        }
+    }
+
+    /// The headers to send: the solution once there is one.
+    fn headers(&self) -> Vec<(&'static str, &str)> {
+        self.header.iter().map(|header| (POW_HEADER, header.as_str())).collect()
+    }
+
+    /// Whether `response` was a `428` now paid, so the same request goes again with [`Self::headers`]. `false` for
+    /// any other answer, a `428` without a challenge, or one this read cannot pay in time: that answer stands.
+    async fn paid(&mut self, response: &HttpResponse) -> bool {
+        if response.status != 428 {
+            return false;
+        }
+        let Some(challenge) = Challenge::from_required(&response.body) else { return false };
+        log::info!("mail: the server asks the proof of work for a read ({}, level {})", self.route, challenge.level());
+        if !self.asked.takes(self.route, challenge.effort()) {
+            log::info!("mail: a read ({}) skipped: the server asks another level than a moment ago", self.route);
+            return false;
+        }
+        self.header = self.budget.pay(challenge).await;
+        if self.header.is_none() {
+            log::info!("mail: a read ({}) skipped: its proof of work was not done in time", self.route);
+            return false;
+        }
+        // Not right when the solve ends: the reads paid together would go again in a row, a solve apart.
+        tokio::time::sleep(random_between(Duration::ZERO, self.wait)).await;
+        true
+    }
+}
+
 /// The Tor circuit of one mailbox (`addr_hex`, its key in hex): its signed reads and the server time for them, never
 /// shared with another mailbox, so the server cannot tell two mailboxes belong to the same person by their circuit.
 pub fn mailbox_circuit(addr_hex: &str) -> Isolation<'_> {
@@ -531,11 +640,42 @@ pub struct MailboxClient {
     /// The session's cover traffic: while it runs, private box reads, collects and writes go
     /// through it ([`super::cover`]).
     cover: Option<Arc<Cover>>,
+    /// What one read may spend on the proof of work: [`READ_SOLVE_BUDGET`] (the tests choose theirs, since solves
+    /// are one at a time in the whole process and other tests' solves count against it).
+    read_budget: Duration,
+    /// The longest a paid read waits before it goes again: [`READ_PAID_WAIT`].
+    read_paid_wait: Duration,
+    /// See [`AskedWork`].
+    asked_work: Arc<AskedWork>,
 }
 
 impl MailboxClient {
     pub fn new(transport: Arc<Transport>, base: BaseUrl, config: ClientConfig) -> Self {
-        Self { transport, base, config, clock: Arc::default(), cover: None }
+        Self {
+            transport,
+            base,
+            config,
+            clock: Arc::default(),
+            cover: None,
+            read_budget: READ_SOLVE_BUDGET,
+            read_paid_wait: READ_PAID_WAIT,
+            asked_work: Arc::default(),
+        }
+    }
+
+    /// Tests: what one read may spend on the proof of work, with no wait before a paid one goes again.
+    #[cfg(test)]
+    pub(crate) fn with_read_budget(mut self, within: Duration) -> Self {
+        self.read_budget = within;
+        self.read_paid_wait = Duration::ZERO;
+        self
+    }
+
+    /// Tests: the longest a paid read waits before it goes again.
+    #[cfg(test)]
+    pub(crate) fn with_read_paid_wait(mut self, wait: Duration) -> Self {
+        self.read_paid_wait = wait;
+        self
     }
 
     /// Private box reads, collects and writes go through the session's cover traffic while it runs.
@@ -559,7 +699,7 @@ impl MailboxClient {
         self.shaped().is_some()
     }
 
-    /// The next write moment of the cover traffic; at once, and not granted, without it.
+    /// The next write moment of the cover traffic for mail; at once, and not granted, without it.
     pub(crate) async fn turn(&self) -> Turn {
         match self.shaped() {
             Some(cover) => cover.turn().await,
@@ -567,11 +707,37 @@ impl MailboxClient {
         }
     }
 
-    /// A real write goes now, with `stamp` or without one ([`Cover::seen`]).
-    pub(crate) fn wrote(&self, stamp: Option<&Stamp>) {
-        if let Some(cover) = self.shaped() {
-            cover.seen(stamp);
+    /// The same for what is not mail, which lets mail go first ([`Cover::background_turn`]).
+    pub(crate) async fn background_turn(&self) -> Turn {
+        match self.shaped() {
+            Some(cover) => cover.background_turn().await,
+            None => Turn::background(),
         }
+    }
+
+    /// A real write goes now, with `stamp` or without one, `late` after its moment of the pace ([`Cover::seen`]).
+    pub(crate) fn wrote(&self, stamp: Option<&Stamp>, late: Duration) {
+        if let Some(cover) = self.shaped() {
+            cover.seen(stamp, late);
+        }
+    }
+
+    /// A real write asks the server for a recipient's key first, with `query` ([`Cover::looked_up`]).
+    pub(crate) fn looked_up(&self, query: &str) {
+        if let Some(cover) = self.shaped() {
+            cover.looked_up(query);
+        }
+    }
+
+    /// Whether the news of the boxes cannot be had now ([`Cover::news_down`]): no box is to be read until they are,
+    /// and [`Self::box_read`] refuses meanwhile.
+    pub(crate) fn box_news_down(&self) -> bool {
+        self.shaped().is_some_and(|cover| cover.news_down())
+    }
+
+    /// Whether the server has had the news of the boxes, as this session's cover traffic knows ([`Cover::had_news`]).
+    pub(crate) fn had_box_news(&self) -> bool {
+        self.cover.as_ref().is_some_and(|cover| cover.had_news())
     }
 
     /// Whether a request would go out now instead of waiting for Tor.
@@ -583,6 +749,47 @@ impl MailboxClient {
     pub fn with_clock(mut self, clock: Arc<ServerClock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// An unsigned `GET`, paying a `428` ([`ReadPow`]) and asking again on the same `isolation`, which must therefore
+    /// be a path that lasts (never [`Isolation::Fresh`]).
+    async fn get_paid(
+        &self,
+        route: &'static str,
+        path: &str,
+        max_body: usize,
+        isolation: Isolation<'_>,
+    ) -> Result<HttpResponse, TransportError> {
+        debug_assert!(isolation != Isolation::Fresh, "a challenge goes back on the path it came from");
+        let mut pow = ReadPow::new(route, self);
+        loop {
+            let response = self.transport.get(&self.base, path, &pow.headers(), max_body, isolation).await?;
+            if !pow.paid(&response).await {
+                return Ok(response);
+            }
+        }
+    }
+
+    /// [`Transport::post_octets`] (a removal: a box collected or deleted, a piece erased, a pack committed or
+    /// deleted), paying a `428` like [`Self::get_paid`].
+    async fn post_paid(
+        &self,
+        route: &'static str,
+        path: &str,
+        body: bytes::Bytes,
+        isolation: Isolation<'_>,
+    ) -> Result<HttpResponse, TransportError> {
+        debug_assert!(isolation != Isolation::Fresh, "a challenge goes back on the path it came from");
+        let mut pow = ReadPow::new(route, self);
+        loop {
+            let response = self
+                .transport
+                .post_octets_pow(&self.base, path, body.clone(), DELIVER_BODY_LIMIT, isolation, pow.header.as_ref())
+                .await?;
+            if !pow.paid(&response).await {
+                return Ok(response);
+            }
+        }
     }
 
     /// The server's time for dating a mail, got without telling the server who asks: the time last
@@ -598,12 +805,25 @@ impl MailboxClient {
         Ok(time)
     }
 
+    /// [`Self::unlinked_time`] asked now, whatever was heard before: the server found what was signed with that one
+    /// out of date (a backpack's order, [`super::packs`]).
+    pub(crate) async fn unlinked_time_again(&self) -> Result<u64, MailError> {
+        let time = self.server_time(Isolation::Fresh).await?;
+        self.clock.heard(time);
+        Ok(time)
+    }
+
     /// `GET /v1/time` (unsigned): server time, within the signable range. On `isolation`'s Tor circuit: a mailbox's
     /// own ([`mailbox_circuit`]) when it opens that mailbox's session.
     pub async fn server_time(&self, isolation: Isolation<'_>) -> Result<u64, MailError> {
         let response = self.transport.get(&self.base, TIME_PATH, &[], TIME_BODY_LIMIT, isolation).await?;
         let reply: TimeReply = serde_json::from_slice(&into_body(response)?).map_err(|_| MailError::Protocol)?;
         if reply.time <= MAX_TIMESTAMP { Ok(reply.time) } else { Err(MailError::Protocol) }
+    }
+
+    /// Returns once a request to the server would go out (Tor ready, or not needed): [`Transport::until_reachable`].
+    pub(crate) async fn until_reachable(&self) {
+        self.transport.until_reachable(&self.base).await;
     }
 
     /// The length of the server's rounds (`round` of `GET /v1/time`, on a Tor circuit of its own); `None` from a
@@ -618,8 +838,16 @@ impl MailboxClient {
     /// ([`super::box_news`]), each time on a Tor circuit of its own, the same bytes for whoever asks. `None`: the
     /// server has no news, or nothing of that day (`404`).
     pub(crate) async fn box_news(&self, day: Option<u64>) -> Result<Option<Tranche>, MailError> {
+        self.box_news_on(day, None).await
+    }
+
+    /// [`Self::box_news`] on the circuit `on` (`None`: one of its own): the downloads of one look at the profile's
+    /// devices, seconds apart, share one ([`Self::box_coverage_now`]).
+    pub(crate) async fn box_news_on(&self, day: Option<u64>, on: Option<&OwnPath>) -> Result<Option<Tranche>, MailError> {
         let path = day.map_or_else(|| BOX_NEWS_PATH.to_owned(), |day| format!("{BOX_NEWS_PATH}/{day}"));
-        let response = self.transport.get(&self.base, &path, &[], box_news::BODY_LIMIT, Isolation::Fresh).await?;
+        let own = self.transport.own_path();
+        let isolation = Isolation::Own(on.unwrap_or(&own));
+        let response = self.get_paid("box news", &path, box_news::BODY_LIMIT, isolation).await?;
         match into_body(response) {
             Ok(body) => Tranche::parse(&body).map(Some).ok_or(MailError::Protocol),
             Err(MailError::NotFound) => Ok(None),
@@ -628,18 +856,44 @@ impl MailboxClient {
     }
 
     /// The news of the boxes this session holds, back to `need` if the server's days allow ([`Cover::coverage`]).
-    /// `None`: no cover traffic runs, the server has no news, or they could not be had this round: whoever reads
-    /// asks box by box.
+    /// `None`: no cover traffic runs or the server has no news, and whoever reads asks box by box; or they could not
+    /// be had this round ([`Self::box_news_down`]), and then nothing is read: [`Self::box_read`] refuses.
     pub(crate) async fn box_coverage(&self, need: u64) -> Option<Arc<Coverage>> {
         self.shaped()?.coverage(need).await
+    }
+
+    /// The news of the boxes already here ([`Cover::listed`]): never a request, nor a wait for one.
+    pub(crate) fn boxes_listed(&self) -> Option<Arc<Coverage>> {
+        self.shaped()?.listed()
+    }
+
+    /// [`Self::box_coverage`] with the recent tranche downloaded now, on the circuit `on`, and not at the cover
+    /// traffic's next round ([`Cover::coverage_now`]): while the user looks at their devices.
+    pub(crate) async fn box_coverage_now(&self, need: u64, on: &OwnPath) -> Option<Arc<Coverage>> {
+        self.shaped()?.coverage_now(need, on).await
+    }
+
+    /// A circuit for the downloads of the news of one look at the profile's devices ([`Self::box_coverage_now`]).
+    pub(crate) fn news_circuit(&self) -> OwnPath {
+        self.transport.own_path()
     }
 
     /// `GET /v1/bulletin` (or `/full`), unsigned: the bulletin of news, each time on a Tor circuit of its own, so the
     /// server cannot tell that two downloads are the same reader's, nor tie one to a mailbox. `None`: the server has no
     /// bulletin (`404`: one older than it).
     pub async fn bulletin(&self, full: bool) -> Result<Option<Bulletin>, MailError> {
-        let path = if full { BULLETIN_FULL_PATH } else { BULLETIN_PATH };
-        let response = self.transport.get(&self.base, path, &[], bulletin::BODY_LIMIT, Isolation::Fresh).await?;
+        self.bulletin_span(if full { bulletin::Span::Full } else { bulletin::Span::Recent }).await
+    }
+
+    /// [`MailboxClient::bulletin`], any [`bulletin::Span`]: `GET /v1/bulletin?from=<s>` for only what is new.
+    pub async fn bulletin_span(&self, span: bulletin::Span) -> Result<Option<Bulletin>, MailError> {
+        let path = match span {
+            bulletin::Span::Recent => BULLETIN_PATH.to_owned(),
+            bulletin::Span::Full => BULLETIN_FULL_PATH.to_owned(),
+            bulletin::Span::From(from) => format!("{BULLETIN_PATH}?from={from}"),
+        };
+        let own = self.transport.own_path();
+        let response = self.get_paid("bulletin", &path, bulletin::BODY_LIMIT, Isolation::Own(&own)).await?;
         // The same download for everybody, on a circuit of its own: its `Date` is a time nobody can tie to a mailbox.
         if let (200, Some(date)) = (response.status, response.date) {
             self.clock.heard(date);
@@ -656,7 +910,8 @@ impl MailboxClient {
     /// to try again later.
     pub(crate) async fn kem_group(&self, query: &str) -> Result<KemGroupAnswer, MailError> {
         let path = format!("{KEM_PATH}?{query}");
-        let response = self.transport.get(&self.base, &path, &[], KEM_GROUP_BODY_LIMIT, Isolation::Fresh).await?;
+        let own = self.transport.own_path();
+        let response = self.get_paid("key group", &path, KEM_GROUP_BODY_LIMIT, Isolation::Own(&own)).await?;
         match response.status {
             200 => parse_kem_group(&response.body).map(KemGroupAnswer::Keys).ok_or(MailError::Protocol),
             413 => Ok(KemGroupAnswer::TooLarge),
@@ -707,14 +962,17 @@ impl MailboxClient {
         envelope: bytes::Bytes,
         stamp: Option<&Stamp>,
     ) -> Result<HttpResponse, TransportError> {
-        self.post_stamped(&deliver_path(recipient), envelope, stamp.map(|stamp| (stamp, None))).await
+        self.post_stamped(POW_PATH, &deliver_path(recipient), envelope, stamp.map(|stamp| (stamp, None))).await
     }
 
     /// An anonymous `POST` of `body` to `path` on a Tor circuit of its own, with the send stamp if there is one and
     /// the proof of work if the server asks for it: a delivery to a mailbox ([`Self::deliver_stamped`]) or the write
-    /// of a private box ([`Self::box_write`]).
+    /// of a private box ([`Self::box_write`]). Without a stamp the work is asked for first at `pow_path` and done
+    /// before the body goes, so the body goes once: a `428` all the same (the level went up meanwhile) is paid and
+    /// the body sent again.
     async fn post_stamped(
         &self,
+        pow_path: &str,
         path: &str,
         envelope: bytes::Bytes,
         stamp: Option<(&Stamp, Option<&str>)>,
@@ -724,17 +982,21 @@ impl MailboxClient {
         let busy = || HttpResponse { status: 429, date: None, retry_after: Some(BUSY_RETRY_S), body: Vec::new() };
         let mut pow = match stamp {
             Some(_) => None,
-            None => match self.transport.get(&self.base, POW_PATH, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await {
-                // Anything else (404 from an older server, an error, an odd body): go without; the delivery will tell.
-                Ok(HttpResponse { status: 200, body, .. }) => match Challenge::from_query(&body) {
-                    Ok(Some(challenge)) => match budget.pay(challenge).await {
-                        Some(header) => Some(header),
-                        None => return Ok(busy()),
+            None => {
+                let asked = self.transport.get(&self.base, pow_path, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await;
+                match asked {
+                    // Anything else (404 from an older server, an error, an odd body): go without; the delivery will
+                    // tell.
+                    Ok(HttpResponse { status: 200, body, .. }) => match Challenge::from_query(&body) {
+                        Ok(Some(challenge)) => match budget.pay(challenge).await {
+                            Some(header) => Some(header),
+                            None => return Ok(busy()),
+                        },
+                        Ok(None) | Err(()) => None,
                     },
-                    Ok(None) | Err(()) => None,
-                },
-                Ok(_) | Err(_) => None,
-            },
+                    Ok(_) | Err(_) => None,
+                }
+            }
         };
         loop {
             let response = self
@@ -761,10 +1023,16 @@ impl MailboxClient {
         record: bytes::Bytes,
         stamp: Option<&Stamp>,
     ) -> Result<HttpResponse, TransportError> {
-        if let Some(cover) = self.shaped() {
-            return cover.write(id, record, stamp).await;
+        let written = match self.shaped() {
+            Some(cover) => cover.write(id, record, stamp).await,
+            None => self.box_write_now(id, record, stamp).await,
+        };
+        // Diagnosis (how long a reply takes, in window.log): when a box went out. Nothing of its id.
+        match &written {
+            Ok(response) => log::info!("boxes: wrote a box (HTTP {})", response.status),
+            Err(error) => log::info!("boxes: a box could not be written ({error})"),
         }
-        self.box_write_now(id, record, stamp).await
+        written
     }
 
     /// [`Self::box_write`] at once, whatever the cover traffic.
@@ -776,30 +1044,79 @@ impl MailboxClient {
     ) -> Result<HttpResponse, TransportError> {
         let stamp_for = stamp.map(|stamp| hex::encode(crate::boxes::stamp_for(stamp.ephemeral(), id).1));
         let stamp = stamp.map(|stamp| (stamp, stamp_for.as_deref()));
-        self.post_stamped(&box_path(id, ""), record, stamp).await
+        self.post_stamped(BOX_POW_PATH, &box_path(id, ""), record, stamp).await
+    }
+
+    /// `POST /v1/boxes/<id>/now`: [`Self::box_write_now`] for a box the server lets be read at once, not after its
+    /// round (`apps/server/src/api/boxes.ts`): the steps of a pairing, with the user waiting in front of both devices,
+    /// and the word that another installation is signed out.
+    pub(crate) async fn box_write_readable_now(&self, id: &[u8; 32], record: bytes::Bytes) -> Result<HttpResponse, TransportError> {
+        self.post_stamped(BOX_POW_PATH, &box_path(id, "/now"), record, None).await
     }
 
     /// `GET /v1/boxes/<id>`: the box's record, or that it is not there (yet, or any more) or gone (collected or
-    /// deleted by its writer). On a circuit only the requests about this one box share: two boxes of a channel are
+    /// deleted by its writer; the caller checks the proof that comes with it). On a circuit only the requests about this one box share: two boxes of a channel are
     /// never asked on the same one.
     pub async fn box_read(&self, id: &[u8; 32]) -> Result<BoxAnswer, MailError> {
-        if let Some(cover) = self.shaped() {
-            return cover.read(id).await;
+        let answer = match self.shaped() {
+            Some(cover) => cover.read(id).await,
+            None => self.box_read_now(id).await,
+        };
+        // Diagnosis: when a written box was first read here (a box is written once). Nothing of its id.
+        if let Ok(BoxAnswer::Record(record)) = &answer {
+            log::info!("boxes: read a box with something in it ({} bytes)", record.len());
         }
-        self.box_read_now(id).await
+        answer
     }
 
     /// [`Self::box_read`] at once, whatever the cover traffic.
     pub(crate) async fn box_read_now(&self, id: &[u8; 32]) -> Result<BoxAnswer, MailError> {
         let hex = hex::encode(id);
         let isolation = Isolation::Path("box", &hex);
-        let response = self.transport.get(&self.base, &box_path(id, ""), &[], BOX_BODY_LIMIT, isolation).await?;
+        let response = self.get_paid("box", &box_path(id, ""), BOX_BODY_LIMIT, isolation).await?;
         match response.status {
             200 if response.body.len() == crate::boxes::RECORD_LENGTH => Ok(BoxAnswer::Record(response.body)),
             404 => Ok(BoxAnswer::Absent),
-            410 => Ok(BoxAnswer::Gone),
+            410 => Ok(BoxAnswer::Gone(response.body)),
             _ => into_body(response).and(Err(MailError::Protocol)),
         }
+    }
+
+    /// Reads the box at `cap`'s position, which the news of the boxes list (`news`): by the group the server put it
+    /// in, asked for whole at a moment of its own, so that the request names no box ([`Cover::read_listed`]). Never by its id, whatever fails: an error is for the next round. `early`: whether a box listed
+    /// before its round, which is in no group yet, is read by its id (only the profile's own channel while its user
+    /// looks at their devices: the steps of a pairing); otherwise it waits for its round.
+    pub(crate) async fn box_read_listed(
+        &self,
+        news: &Coverage,
+        cap: &crate::boxes::ReadCap,
+        early: bool,
+    ) -> Result<BoxAnswer, MailError> {
+        match self.shaped() {
+            Some(cover) => cover.read_listed(news, cap, early).await,
+            // The cover traffic stopped since the news were had (the session locks): nothing is asked.
+            None => Err(MailError::Busy { retry_after: 1 }),
+        }
+    }
+
+    /// [`Self::box_read_listed`] at once, whatever the cover traffic, and a box listed before its round by its id:
+    /// for the profile's own channel while its user looks at their devices or pairs one.
+    pub(crate) async fn box_read_listed_now(&self, news: &Coverage, cap: &crate::boxes::ReadCap) -> Result<BoxAnswer, MailError> {
+        let id = cap.box_id();
+        match news.place(&id) {
+            None => Ok(BoxAnswer::Absent),
+            Some(box_news::Place::Early) => self.box_read_now(&id).await,
+            Some(box_news::Place::Group(group)) => Ok(cap.find_in(&self.box_group_now(group).await?).into()),
+        }
+    }
+
+    /// `GET /v1/boxes/group/<n>`, unsigned, on a circuit of its own: the group `group` of boxes, whole, the same
+    /// length whatever it holds. What it holds for a box only that box's id opens (`crate::boxes::ReadCap::find_in`).
+    pub(crate) async fn box_group_now(&self, group: u32) -> Result<crate::boxes::Group, MailError> {
+        let own = self.transport.own_path();
+        let path = format!("{BOX_GROUP_PATH}/{group}");
+        let response = self.get_paid("box group", &path, crate::boxes::GROUP_LENGTH, Isolation::Own(&own)).await?;
+        crate::boxes::Group::parse(&into_body(response)?).ok_or(MailError::Protocol)
     }
 
     /// `POST /v1/boxes/<id>/collect`: tells the server this reader has the box, with the box's collect secret.
@@ -821,7 +1138,7 @@ impl MailboxClient {
     pub(crate) async fn list_read(&self, id: &[u8; 32]) -> Result<Option<Vec<u8>>, MailError> {
         let own = self.transport.own_path();
         let limit = super::conversations::RECORD_LENGTH;
-        let response = self.transport.get(&self.base, &conversation_list_path(id), &[], limit, Isolation::Own(&own)).await?;
+        let response = self.get_paid("list", &conversation_list_path(id), limit, Isolation::Own(&own)).await?;
         match response.status {
             200 if response.body.len() == limit => Ok(Some(response.body)),
             404 => Ok(None),
@@ -829,9 +1146,10 @@ impl MailboxClient {
         }
     }
 
-    /// `POST /v1/lists/<id>`: puts the list in place of the one before it, with the proof of work if asked.
+    /// `POST /v1/lists/<id>`: puts the list in place of the one before it, with the proof of work, asked for first
+    /// where the boxes ask theirs (the same service and level): the 64 KiB go once.
     pub(crate) async fn list_write(&self, id: &[u8; 32], record: Vec<u8>) -> Result<HttpResponse, TransportError> {
-        self.post_stamped(&conversation_list_path(id), bytes::Bytes::from(record), None).await
+        self.post_stamped(BOX_POW_PATH, &conversation_list_path(id), bytes::Bytes::from(record), None).await
     }
 
     /// A circuit for the chunks of one backpack ([`super::packs`]).
@@ -843,20 +1161,22 @@ impl MailboxClient {
     pub(crate) async fn pack_state(&self, id: &[u8; 32]) -> Result<HttpResponse, TransportError> {
         let own = self.transport.own_path();
         let path = format!("/v1/packs/{}", hex::encode(id));
-        self.transport.get(&self.base, &path, &[], LIST_BODY_LIMIT, Isolation::Own(&own)).await
+        self.get_paid("pack state", &path, LIST_BODY_LIMIT, Isolation::Own(&own)).await
     }
 
-    /// `POST /v1/packs/<id>/begin`, `/commit` or `/delete`, signed by its caller; the proof of work if asked.
+    /// `POST /v1/packs/<id>/begin`, `/commit` or `/delete`, signed by its caller; the proof of work if asked (a
+    /// `begin` always needs it: asked for first, where the boxes ask theirs).
     pub(crate) async fn pack_op(&self, id: &[u8; 32], op: PackOp, body: Vec<u8>) -> Result<HttpResponse, TransportError> {
         let path = format!("/v1/packs/{}/{}", hex::encode(id), op.name());
         if op == PackOp::Begin {
-            return self.post_stamped(&path, bytes::Bytes::from(body), None).await;
+            return self.post_stamped(BOX_POW_PATH, &path, bytes::Bytes::from(body), None).await;
         }
         let own = self.transport.own_path();
-        self.transport.post_octets(&self.base, &path, body, DELIVER_BODY_LIMIT, Isolation::Own(&own)).await
+        self.post_paid("pack", &path, bytes::Bytes::from(body), Isolation::Own(&own)).await
     }
 
-    /// `POST /v1/packs/<id>/<upload>/<position>`: one chunk.
+    /// `POST /v1/packs/<id>/<upload>/<position>`: one chunk, with the proof of work if the server asks for it (it
+    /// does not today).
     pub(crate) async fn pack_put(
         &self,
         circuit: &OwnPath,
@@ -866,7 +1186,7 @@ impl MailboxClient {
         chunk: bytes::Bytes,
     ) -> Result<HttpResponse, TransportError> {
         let path = format!("/v1/packs/{}/{upload}/{position}", hex::encode(id));
-        self.transport.post_octets(&self.base, &path, chunk, DELIVER_BODY_LIMIT, Isolation::Own(circuit)).await
+        self.post_paid("pack chunk", &path, chunk, Isolation::Own(circuit)).await
     }
 
     /// `GET /v1/packs/<id>/<upload>/<position>`: one chunk of the pack in place.
@@ -878,7 +1198,7 @@ impl MailboxClient {
         position: u32,
     ) -> Result<HttpResponse, TransportError> {
         let path = format!("/v1/packs/{}/{upload}/{position}", hex::encode(id));
-        self.transport.get(&self.base, &path, &[], crate::pack::CHUNK, Isolation::Own(circuit)).await
+        self.get_paid("pack chunk", &path, crate::pack::CHUNK, Isolation::Own(circuit)).await
     }
 
     /// `POST /v1/parcels/<name>`: one piece of a parcel (`crate::parcel`), anonymous, on a Tor circuit of its own and
@@ -922,11 +1242,13 @@ impl MailboxClient {
     /// circuit only the requests about this one piece share: two pieces of a parcel are never asked on the same one.
     pub(crate) async fn parcel_get(&self, name: &[u8; 32], size: usize) -> Result<PieceAnswer, MailError> {
         let hex = hex::encode(name);
-        let response = self.transport.get(&self.base, &parcel_path(name, ""), &[], size, Isolation::Path("parcel", &hex)).await?;
+        let response = self.get_paid("parcel", &parcel_path(name, ""), size, Isolation::Path("parcel", &hex)).await?;
         match response.status {
             200 => Ok(PieceAnswer::Piece(response.body)),
             404 => Ok(PieceAnswer::Absent),
-            410 => Ok(PieceAnswer::Gone),
+            410 if crate::parcel::erased(name, &response.body) => Ok(PieceAnswer::Gone),
+            // Gone on the server's word alone: as one that is not there, asked for again.
+            410 => Ok(PieceAnswer::Absent),
             _ => into_body(response).and(Err(MailError::Protocol)),
         }
     }
@@ -936,7 +1258,7 @@ impl MailboxClient {
     pub(crate) async fn parcel_erase(&self, name: &[u8; 32], secret: &[u8; 32]) -> Result<bool, MailError> {
         let hex = hex::encode(name);
         let (path, isolation) = (parcel_path(name, "/erase"), Isolation::Path("parcel", &hex));
-        let response = self.transport.post_octets(&self.base, &path, secret.to_vec(), DELIVER_BODY_LIMIT, isolation).await?;
+        let response = self.post_paid("parcel erase", &path, bytes::Bytes::copy_from_slice(secret), isolation).await?;
         match response.status {
             200 | 404 | 410 => Ok(true),
             // Not this piece's secret: asking again would change nothing.
@@ -947,28 +1269,42 @@ impl MailboxClient {
 
     /// A fake write of the cover traffic ([`super::cover`]): the smallest envelope's length of random bytes to the
     /// sink (`apps/server/src/api/sink.ts`), as a delivery (`envelope`) or as a box write, on a Tor path of its own and
-    /// asked just like a real one: the proof of work first unless it carries a (fake) stamp.
+    /// done just like a real one. Unless it carries a (fake) stamp, the proof of work is asked for first where a real
+    /// write of its kind asks it, the work is really done (as long a pause, by the same computer) and its header
+    /// goes with the one `POST`: the sink does not check it, but a request without it would be shorter and sooner. A
+    /// fake envelope begins as the real ones do (`crate::envelope::ENVELOPE_HEADER`): the sink reads it whole and
+    /// answers as to a delivery only then.
     pub(crate) async fn cover_write(
         &self,
         envelope: bool,
         stamp: Option<(&str, Option<&str>)>,
     ) -> Result<HttpResponse, TransportError> {
         let own = self.transport.own_path();
+        let mut pow = None;
         if stamp.is_none() {
-            // What a real write without a stamp asks first; the answer does not matter (the sink asks no work).
-            let _ = self.transport.get(&self.base, POW_PATH, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await;
+            let pow_path = if envelope { POW_PATH } else { BOX_POW_PATH };
+            let asked = self.transport.get(&self.base, pow_path, &[], POW_BODY_LIMIT, Isolation::Own(&own)).await;
+            if let Ok(HttpResponse { status: 200, body, .. }) = asked
+                && let Ok(Some(challenge)) = Challenge::from_query(&body)
+            {
+                // Work that cannot be done now: a real write would not go either.
+                let Some(header) = PowBudget::quiet(crate::pow::SOLVE_BUDGET).pay(challenge).await else {
+                    return Ok(HttpResponse { status: 429, date: None, retry_after: Some(BUSY_RETRY_S), body: Vec::new() });
+                };
+                pow = Some(header);
+            }
         }
         let mut body = vec![0u8; crate::boxes::RECORD_LENGTH];
         crate::crypto::fill_random(&mut body);
         let sink = hex::encode([0u8; 32]);
         let path = if envelope {
-            body[0] = 0x01;
-            body[1] = 0x01;
+            body[..crate::envelope::ENVELOPE_HEADER.len()].copy_from_slice(&crate::envelope::ENVELOPE_HEADER);
             format!("/v1/box/{sink}/deliver")
         } else {
             format!("/v1/boxes/{sink}")
         };
-        self.transport.post_cover(&self.base, &path, bytes::Bytes::from(body), DELIVER_BODY_LIMIT, &own, stamp).await
+        let body = bytes::Bytes::from(body);
+        self.transport.post_cover(&self.base, &path, body, DELIVER_BODY_LIMIT, &own, pow.as_ref(), stamp).await
     }
 
     /// `POST /v1/boxes/<id>/tombstone`: the writer deletes its box early, with its tombstone signature.
@@ -979,8 +1315,7 @@ impl MailboxClient {
     async fn box_remove(&self, id: &[u8; 32], what: &str, body: Vec<u8>) -> Result<bool, MailError> {
         let hex = hex::encode(id);
         let isolation = Isolation::Path("box", &hex);
-        let response =
-            self.transport.post_octets(&self.base, &box_path(id, what), body, DELIVER_BODY_LIMIT, isolation).await?;
+        let response = self.post_paid("box removal", &box_path(id, what), bytes::Bytes::from(body), isolation).await?;
         match response.status {
             200 | 404 | 410 => Ok(true),
             // Not this box's secret or signature: asking again would change nothing.
@@ -1094,7 +1429,9 @@ impl MailboxClient {
         retries < self.config.busy_retries && Duration::from_secs(retry_after) <= self.config.busy_max_wait
     }
 
-    /// Signed request; on `401`, a single retry with corrected time and a fresh nonce.
+    /// Signed request; on `401`, a single retry with corrected time and a fresh nonce. A `428` (the server's cap of
+    /// signed requests from everyone is full) is paid ([`ReadPow`]) and the request signed and sent again, on the
+    /// mailbox's circuit like the first.
     async fn authorized(
         &self,
         session: &mut Session<'_>,
@@ -1102,16 +1439,23 @@ impl MailboxClient {
         path: &str,
         limit: usize,
     ) -> Result<Vec<u8>, MailError> {
-        let first = self.send_signed(session, verb, path, limit).await?;
-        if first.status != 401 {
-            return into_body(first);
+        let mut pow = ReadPow::new("mailbox", self);
+        let mut corrected = false;
+        loop {
+            let response = self.send_signed(session, verb, path, limit, pow.header.as_ref()).await?;
+            if response.status == 401 && !corrected {
+                corrected = true;
+                let time = match response.date.filter(|&date| date <= MAX_TIMESTAMP) {
+                    Some(date) => date,
+                    None => self.server_time(mailbox_circuit(&hex::encode(session.addr_key))).await?,
+                };
+                session.clock = Clock::at(time);
+                continue;
+            }
+            if !pow.paid(&response).await {
+                return into_body(response);
+            }
         }
-        let corrected = match first.date.filter(|&date| date <= MAX_TIMESTAMP) {
-            Some(date) => date,
-            None => self.server_time(mailbox_circuit(&hex::encode(session.addr_key))).await?,
-        };
-        session.clock = Clock::at(corrected);
-        into_body(self.send_signed(session, verb, path, limit).await?)
     }
 
     /// Waits as long as needed to respect the session's pace.
@@ -1129,6 +1473,7 @@ impl MailboxClient {
         verb: Verb,
         path: &str,
         limit: usize,
+        pow: Option<&PowHeader>,
     ) -> Result<HttpResponse, MailError> {
         self.keep_pace(session).await;
         let circuit = hex::encode(session.addr_key);
@@ -1146,7 +1491,9 @@ impl MailboxClient {
                 nonce: random_bytes(),
             };
             let auth = sign_request(session.auth_seed, &request).map_err(|_| MailError::Protocol)?;
-            Ok(auth.pairs().map(|(name, value)| (name, value.to_owned())).to_vec())
+            let mut headers = auth.pairs().map(|(name, value)| (name, value.to_owned())).to_vec();
+            headers.extend(pow.map(|pow| (POW_HEADER, pow.as_str().to_owned())));
+            Ok(headers)
         };
         let circuit = mailbox_circuit(&circuit);
         match verb {

@@ -86,7 +86,7 @@ async fn no_time_no_work_and_a_budget_of_two_challenges() {
     assert!(budget.pay(ask(1, 600)).await.is_none(), "a third challenge in one operation");
     let mut fresh = PowBudget::default();
     assert!(fresh.pay(ask(MAX_EFFORT + 1, 600)).await.is_none(), "more than the app does: busy");
-    let mut late = PowBudget { challenges_left: 2, until: Instant::now() };
+    let mut late = PowBudget { challenges_left: 2, until: Instant::now(), notice: true };
     assert!(late.pay(ask(1, 600)).await.is_none(), "no time left");
 }
 
@@ -134,12 +134,30 @@ async fn a_long_solve_is_told_once_and_its_end_too() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&told);
     on_slow_solve(move |solving| seen.lock().unwrap().push(solving));
-    let challenge =
-        Challenge::parse(&json!({ "v": 1, "seed": "0c".repeat(32), "effort": MAX_EFFORT, "ttlS": 600 })).unwrap();
-    let _ = solve(challenge, Instant::now() + SLOW_SOLVE + Duration::from_millis(500)).await;
+    // Other tests solve meanwhile, one at a time: this solve may wait for its turn, and the notice is a timer that a
+    // loaded machine runs late. So it has time to spare, and is cut (dropped, as the app drops one) once told. The
+    // search is luck: a solve that ends before the notice is told nothing, and another seed is tried.
+    for _ in 0..10 {
+        let seed = hex::encode(random_bytes::<32>());
+        let challenge = Challenge::parse(&json!({ "v": 1, "seed": seed, "effort": MAX_EFFORT, "ttlS": 600 })).unwrap();
+        let solving = solve(challenge, Instant::now() + SLOW_SOLVE + Duration::from_secs(20));
+        let was_told = async {
+            while !told.lock().unwrap().contains(&true) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = solving => {}
+            () = was_told => break,
+        }
+    }
+    // Another test's solve that took the turn meanwhile tells its end before the next can begin.
+    while super::solving() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let told = told.lock().unwrap().clone();
-    // Other tests solve meanwhile (one at a time): whatever they add alternates too, starting with «solving».
-    assert!(!told.is_empty(), "a solve of 2.5 s is told");
+    // Whatever other tests add alternates too, starting with «solving».
+    assert!(!told.is_empty(), "a solve longer than SLOW_SOLVE is told");
     assert!(told.iter().enumerate().all(|(i, solving)| *solving == (i % 2 == 0)), "{told:?}");
     assert_eq!(told.last(), Some(&false), "and its end");
 }

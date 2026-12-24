@@ -346,7 +346,8 @@ impl LocalStore {
 
     /// One recipient got its envelope: it becomes `sent`, the message's state is settled and, if it is the first of
     /// its recipients to get it, the message's copy for the sender's own address is queued in its mailbox's batch
-    /// (`due_if_first` if none waits there), all in one transaction. Missing or hidden: `NotFound`.
+    /// (`due_if_first` if none waits there), all in one transaction. `due_if_first` `None`: no copy is queued (this
+    /// is the profile's only installation, `Outbox::with_alone`: the copy here is enough). Missing or hidden: `NotFound`.
     ///
     /// `key`: the recipient's key it was sealed to. A first recipient stored without one (a message failed before v12)
     /// gets it now, and the message joins its conversation, as it did when it was sent.
@@ -356,7 +357,7 @@ impl LocalStore {
         position: u8,
         key: &Bytes32,
         queued_at: i64,
-        due_if_first: i64,
+        due_if_first: Option<i64>,
     ) -> Result<()> {
         self.write(|tx| {
             let any_sent = "SELECT 1 FROM sent_recipients WHERE sent_id = ?1 AND status = 'sent'";
@@ -375,7 +376,7 @@ impl LocalStore {
                 }
                 None => None,
             };
-            if first_delivery {
+            if let (true, Some(due_if_first)) = (first_delivery, due_if_first) {
                 // The copy goes to the first recipient's mailbox key: known by now unless only another one got it.
                 let to = to.ok_or(StoreError::Conflict)?;
                 super::sent_copies::queue_in_batch(tx, id, &addr_key, &to, queued_at, due_if_first)?;
@@ -530,7 +531,7 @@ pub(super) fn set_recipient_in(tx: &rusqlite::Transaction<'_>, id: i64, position
 
 /// The message's state from its recipients': `queued` while one is, else `failed` (the first failed one's reason)
 /// while one is, else `sent`. `daily-limit` is `rate-limited` here, and the two failures about the recipient's key
-/// (v28) are `recipient-key`: `sent_messages.failure` (v3) does not know them.
+/// (v28) are `recipient-key`, and `cannot-store` (v31) is `chain-unavailable`: `sent_messages.failure` (v3) does not know them.
 pub(super) fn settle(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
     let sql = "UPDATE sent_messages SET
                  status = CASE
@@ -541,7 +542,8 @@ pub(super) fn settle(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
                    WHEN EXISTS(SELECT 1 FROM sent_recipients WHERE sent_id = ?1 AND status = 'queued') THEN NULL
                    ELSE (SELECT CASE failure WHEN 'daily-limit' THEN 'rate-limited'
                                            WHEN 'key-unavailable' THEN 'recipient-key'
-                                           WHEN 'key-mismatch' THEN 'recipient-key' ELSE failure END
+                                           WHEN 'key-mismatch' THEN 'recipient-key'
+                                           WHEN 'cannot-store' THEN 'chain-unavailable' ELSE failure END
                          FROM sent_recipients WHERE sent_id = ?1 AND status = 'failed'
                          ORDER BY position LIMIT 1) END
                WHERE id = ?1";

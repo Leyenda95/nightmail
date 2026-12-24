@@ -107,17 +107,18 @@ async fn with_other_devices_it_stays_on_the_server_and_is_not_downloaded_again()
 }
 
 #[tokio::test]
-async fn the_drawer_goes_with_the_setting_on_a_week_after_its_download_and_only_what_reads_back() {
+async fn the_drawer_goes_a_week_after_its_download_and_only_what_reads_back() {
     let f = fixture(1, QUICK).await;
     let a = &f.boxes[0];
     f.fake.to_drawer(a, &f.deliver_many(2));
     let later = f.fake.deliver(a, plain("m02", "x").as_bytes());
     f.fake.to_drawer(a, &[later]);
     let with = |holding: Holding| f.sync_for(&f.server.base, QUICK).with_holding(holding);
-    // With the setting off nothing is confirmed, even by the only device.
+    // With it off (only the tests can) nothing is confirmed, even by the only device.
+    f.store.set_holding_enabled(false).unwrap();
     assert_eq!(run(&f, &with(sole(Some(true)))).await.report.stored, 3);
     assert_eq!(f.fake.drawer(a).len(), 2);
-    // Turned on, the tranches are gone through again and read back (`Session::set_delete_when_held`).
+    // Turned on, the tranches are gone through again and read back.
     f.store.set_holding_enabled(true).unwrap();
     f.store.forget_all_drawer_tranches().unwrap();
     let week_over = || -> Holding {

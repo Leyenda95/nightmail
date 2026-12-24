@@ -28,6 +28,9 @@ KEY=$(grep '^NIGHTMAIL_ISSUER_RECEIPT_KEY=' "$RUN" | cut -d= -f2-)
 [ -n "$KEY" ] || { echo "ERROR: $RUN has no receipt key fingerprint."; exit 1; }
 
 export NIGHTMAIL_ISSUER_RECEIPT_KEY="$KEY"
+# The public key of the operator's notices, if this checkout has one (tools/detour.ts clave .data/dev/detour ...).
+DETOUR=$(sed -n 's/.*"publicKey": "\([0-9a-f]*\)".*/\1/p' "$STATE/detour/detour.json" 2>/dev/null)
+[ -z "$DETOUR" ] || export NIGHTMAIL_DETOUR_KEY="$DETOUR"
 export NIGHTMAIL_NETWORK=undeployed
 if [ -n "$PERFIL" ]; then
   export NIGHTMAIL_PROFILE_DIR="$STATE/profiles/$PERFIL"

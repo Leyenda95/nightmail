@@ -1,32 +1,45 @@
 // Reminder to make a copy of the history: there is mail here and no copy of the last 30 days. It
-// goes in the notice strip; closed, it comes back after 30 more days (the core keeps when). Texts: `copyReminder`.
-import { useEffect, useState } from 'react';
+// goes in the notice strip. At most once a month: the core counts the month from when it was shown (the first one, after
+// 30 days of use), so it is marked as soon as it shows; it stays until closed or until a copy is made. Texts:
+// `copyReminder`.
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api.ts';
-import type { CopiesView } from '../bindings/CopiesView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { t } from '../i18n/index.ts';
 import { copyReminder } from './devices.ts';
 
 /** `reloadKey`: rises when there may be new mail: it asks again. `hidden`: in Settings, whose card says it itself. */
 export function CopyNotice({ reloadKey, hidden, onOpen }: { reloadKey: number; hidden: boolean; onOpen: () => void }) {
-  const [copies, setCopies] = useState<CopiesView | null>(null);
+  const [reminder, setReminder] = useState<string | null>(null);
+  /** When it was shown (Unix seconds): a copy made after it takes it away. */
+  const shownAt = useRef<number | null>(null);
   useEffect(() => {
     let live = true;
     api.getCopies().then(
-      (read) => live && setCopies(read),
+      (read) => {
+        if (!live) return;
+        const text = copyReminder(read);
+        if (text !== null && !hidden) {
+          shownAt.current = Math.floor(Date.now() / 1000);
+          setReminder(text);
+          // Shown: not again for a month. If it does not reach the core, a later read shows it again.
+          api.dismissCopyReminder().catch(() => {});
+        } else if (shownAt.current !== null && read.lastCopy !== null && read.lastCopy.at >= shownAt.current) {
+          shownAt.current = null;
+          setReminder(null);
+        }
+      },
       () => {},
     );
     return () => {
       live = false;
     };
   }, [reloadKey, hidden]);
-  const reminder = copyReminder(copies);
   if (reminder === null || hidden) return null;
   const s = t().settings.copies;
   function dismiss() {
-    setCopies(null);
-    // If it does not reach the core, the next read shows it again.
-    api.dismissCopyReminder().catch(() => {});
+    shownAt.current = null;
+    setReminder(null);
   }
   const actions = (
     <button type="button" className="button button-small button-outline-weak nm-btn" onClick={onOpen}>

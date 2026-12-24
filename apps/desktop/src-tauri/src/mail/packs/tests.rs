@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use tempfile::TempDir;
@@ -15,6 +15,8 @@ use crate::store::{Address, MessageFilter, NewMessage, ParsedFields, SlotKind, S
 use crate::transport::{BaseUrl, Transport, TransportConfig};
 
 const ME: [u8; 32] = [1; 32];
+/// The mail domain of the fake server, and of the real one of the tests (`apps/server/test/serve-mailbox-api.ts`).
+const SERVER: &str = "nightmail.local";
 const SEED: [u8; 32] = [9; 32];
 const CONFIG: PacksConfig =
     PacksConfig { tries: 2, retry: Duration::from_millis(1), max_wait: Duration::from_millis(5), stale: 3600 };
@@ -34,6 +36,14 @@ pub(crate) struct FakePacks {
     room: AtomicU32,
     puts: AtomicU32,
     gets: AtomicU32,
+    /// Chunks it answers `429` to before it takes them again, and whether it has no room for any (`507`).
+    busy: AtomicU32,
+    full: std::sync::atomic::AtomicBool,
+    /// Seconds its clock runs ahead of this computer's, and how many times it was asked the time.
+    ahead: AtomicI64,
+    times: AtomicU32,
+    /// Orders refused as signed for another time (`400 stale`).
+    stale: AtomicU32,
 }
 
 impl FakePacks {
@@ -42,16 +52,30 @@ impl FakePacks {
         if request.target == "/v1/pow" {
             return Reply::new(200).body(r#"{"pow":null}"#);
         }
+        let now = u64::try_from(local_now() + self.ahead.load(Ordering::SeqCst)).unwrap();
+        if request.target == "/v1/time" {
+            self.times.fetch_add(1, Ordering::SeqCst);
+            return Reply::new(200).body(format!("{{\"time\":{now}}}"));
+        }
         let mut parts = request.target.strip_prefix("/v1/packs/").unwrap_or_default().split('/');
         let id: [u8; 32] = hex::decode(parts.next().unwrap()).unwrap().try_into().unwrap();
         let rest: Vec<&str> = parts.collect();
         let (mut staged, mut current) = (self.staged.lock().unwrap(), self.current.lock().unwrap());
+        // As the real one: signed by its id for this server, at one of the ten minutes around the server's time.
         let signed = |code: u8| {
             let (body, signature) = request.body.split_at(request.body.len() - 64);
-            let message = [DOMAIN, &[code], &id, body].concat();
+            let message = [b"nightmail/pack/v2", &[code][..], &id, &[SERVER.len() as u8], SERVER.as_bytes(), body].concat();
             let key = VerifyingKey::from_bytes(&id).unwrap();
-            key.verify_strict(&message, &Signature::from_slice(signature).unwrap()).expect("signed by its id");
-            (hex::encode(&body[..16]), body[16..].to_vec())
+            if key.verify_strict(&message, &Signature::from_slice(signature).unwrap()).is_err() {
+                return Err(Reply::new(400).body(r#"{"error":"bad_request"}"#));
+            }
+            let (body, time) = body.split_at(body.len() - 8);
+            let time = u64::from_be_bytes(time.try_into().unwrap());
+            if time % 600 != 0 || time.abs_diff(now - now % 600) > 600 {
+                self.stale.fetch_add(1, Ordering::SeqCst);
+                return Err(Reply::new(400).body(r#"{"error":"stale"}"#));
+            }
+            Ok((hex::encode(&body[..16]), body[16..].to_vec()))
         };
         match (request.method.as_str(), rest.as_slice()) {
             ("GET", []) => {
@@ -64,7 +88,10 @@ impl FakePacks {
                 Reply::new(200).body(state.to_string())
             }
             ("POST", ["begin"]) => {
-                let (upload, chunks) = signed(1);
+                let (upload, chunks) = match signed(1) {
+                    Ok(order) => order,
+                    Err(refused) => return refused,
+                };
                 let chunks = u32::from_be_bytes(chunks.try_into().unwrap());
                 if chunks > 8 {
                     return Reply::new(413).body(r#"{"error":"pack_too_large","max_chunks":8}"#);
@@ -75,7 +102,10 @@ impl FakePacks {
                 Reply::new(200).body(r#"{"status":"begun"}"#)
             }
             ("POST", ["commit"]) => {
-                let (upload, digest) = signed(2);
+                let (upload, digest) = match signed(2) {
+                    Ok(order) => order,
+                    Err(refused) => return refused,
+                };
                 let Some(half) = staged.take_if(|k| k.upload == upload && k.here.len() == k.chunks as usize) else {
                     return error(409);
                 };
@@ -86,13 +116,22 @@ impl FakePacks {
                 Reply::new(200).body(r#"{"status":"committed"}"#)
             }
             ("POST", ["delete"]) => {
-                let (upload, _) = signed(3);
+                let (upload, _) = match signed(3) {
+                    Ok(order) => order,
+                    Err(refused) => return refused,
+                };
                 current.take_if(|k| k.upload == upload);
                 Reply::new(200).body(r#"{"status":"gone"}"#)
             }
             ("POST", [upload, n]) => {
                 if self.room.load(Ordering::SeqCst) == 0 {
                     return error(500);
+                }
+                if self.full.load(Ordering::SeqCst) {
+                    return Reply::new(507).body(r#"{"error":"packs_full"}"#);
+                }
+                if self.busy.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    return Reply::new(429).body(r#"{"error":"busy"}"#);
                 }
                 self.room.fetch_sub(1, Ordering::SeqCst);
                 self.puts.fetch_add(1, Ordering::SeqCst);
@@ -141,6 +180,11 @@ struct Device {
 }
 
 fn device(base: &BaseUrl, seed: [u8; 32]) -> Device {
+    device_of(base, seed, "NightMail.local")
+}
+
+/// A device that takes the server for `server`.
+fn device_of(base: &BaseUrl, seed: [u8; 32], server: &str) -> Device {
     let dir = TempDir::new().unwrap();
     let scope = StoreScope { network: "devnet".into(), contract: "c1".into() };
     let store = Arc::new(LocalStore::open(&dir.path().join("db"), &[5; 32], &scope).unwrap());
@@ -157,7 +201,7 @@ fn device(base: &BaseUrl, seed: [u8; 32]) -> Device {
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
     let pace = ClientConfig { busy_retries: 0, busy_max_wait: Duration::ZERO, pace: Duration::ZERO, pace_jitter: Duration::ZERO };
     let client = MailboxClient::new(transport, base.clone(), pace);
-    let packs = Packs::new(Arc::clone(&store), client, Zeroizing::new(seed), dir.path().to_owned(), CONFIG);
+    let packs = Packs::new(Arc::clone(&store), client, server, Zeroizing::new(seed), dir.path().to_owned(), CONFIG);
     Device { dir, store, packs }
 }
 
@@ -356,4 +400,102 @@ async fn a_pack_goes_through_the_real_server() {
     assert_eq!(new.packs.download(None, None, &quiet()).await.unwrap().added, 2);
     new.packs.delete(&second).await.unwrap();
     assert_eq!(old.packs.download(None, None, &quiet()).await, Err(PacksError::NoPack));
+}
+
+/// The date a pack was made is sealed in it, and the server cannot pass an older pack for the one this
+/// device put there. Nor announce more chunks than it says it takes.
+#[tokio::test]
+async fn an_older_pack_of_the_server_is_not_joined_and_its_date_is_the_sealed_one() {
+    let (fake, server) = fake().await;
+    let (old, new) = (device(&server.base, SEED), device(&server.base, SEED));
+    old.receive("a", 10);
+    let before = local_now();
+    let first = old.packs.upload(true, &quiet()).await.unwrap();
+    let kept: Vec<(u32, Vec<u8>)> = fake.current.lock().unwrap().as_ref().unwrap().here.iter().map(|(n, c)| (*n, c.clone())).collect();
+    // Another device, with nothing noted, takes it and learns when it was made.
+    assert_eq!(new.packs.joined_made_at(), None);
+    assert_eq!(new.packs.download(Some(&first), None, &quiet()).await.unwrap().added, 1);
+    let made = new.packs.joined_made_at().unwrap();
+    assert!((before..=local_now()).contains(&made), "{made}");
+    // A later one goes up; the server gives the first again under the new name.
+    old.receive("b", 10);
+    old.store.set_meta(SERVER_MADE, (made + 100).to_string().as_bytes()).unwrap();
+    {
+        let mut current = fake.current.lock().unwrap();
+        current.as_mut().unwrap().here = kept.into_iter().collect();
+    }
+    assert_eq!(old.packs.download(None, None, &quiet()).await, Err(PacksError::Older));
+    assert!(old.files().iter().all(|name| !name.starts_with(IN_PREFIX)), "and not kept to be opened again");
+    // More chunks than it takes: nothing is asked for.
+    fake.current.lock().unwrap().as_mut().unwrap().chunks = 9;
+    let gets = fake.gets.load(Ordering::SeqCst);
+    assert_eq!(new.packs.download(None, None, &quiet()).await, Err(PacksError::Refused));
+    assert_eq!(fake.gets.load(Ordering::SeqCst), gets);
+}
+
+/// What a copy cut by the app's end left in the user's folder is deleted at the next opening.
+#[tokio::test]
+async fn a_copy_cut_by_the_end_of_the_app_leaves_nothing_in_the_users_folder() {
+    let (_fake, server) = fake().await;
+    let old = device(&server.base, SEED);
+    old.receive("a", 10);
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("copia.nmpack");
+    old.packs.export(path.clone(), true).await.unwrap();
+    assert!(old.store.get_meta(PART).unwrap().is_none_or(|noted| noted.is_empty()), "nothing left to delete");
+    // As the app's end leaves it: the file half written, and its name noted.
+    let part = folder.path().join("copia.nmpack.00112233.part");
+    std::fs::write(&part, b"half").unwrap();
+    old.store.set_meta(PART, part.to_str().unwrap().as_bytes()).unwrap();
+    old.packs.tidy().await.unwrap();
+    assert!(!part.exists() && path.exists(), "only what was half written goes");
+    // Never anything else of the user's, whatever was noted.
+    old.store.set_meta(PART, path.to_str().unwrap().as_bytes()).unwrap();
+    old.packs.tidy().await.unwrap();
+    assert!(path.exists());
+}
+
+/// A chunk the server has no room for (`507 packs_full`) says so, and one it is too busy for (`429`) is tried again.
+#[tokio::test]
+async fn a_chunk_without_room_says_the_server_is_full_and_a_busy_one_is_tried_again() {
+    let (fake, server) = fake().await;
+    let old = device(&server.base, SEED);
+    old.receive("a", 600_000);
+    fake.full.store(true, Ordering::SeqCst);
+    assert_eq!(old.packs.upload(true, &quiet()).await, Err(PacksError::ServerFull));
+    assert!(old.packs.unfinished().await.unwrap().is_some(), "it goes on later from what is up");
+    fake.full.store(false, Ordering::SeqCst);
+    // Busy once: waited out, and the same chunk goes again.
+    fake.busy.store(1, Ordering::SeqCst);
+    old.packs.upload(true, &quiet()).await.unwrap();
+    assert_eq!(fake.puts.load(Ordering::SeqCst), 3);
+    assert!(fake.current.lock().unwrap().is_some());
+}
+
+/// An order is signed for this server and for the server's time, asked again if the one heard was old.
+#[tokio::test]
+async fn an_order_names_the_server_and_its_time_and_is_signed_again_if_that_time_was_old() {
+    let (fake, server) = fake().await;
+    let old = device(&server.base, SEED);
+    old.receive("a", 10);
+    let upload = old.packs.upload(true, &quiet()).await.unwrap();
+    assert_eq!((fake.times.load(Ordering::SeqCst), fake.stale.load(Ordering::SeqCst)), (1, 0), "the time is asked once");
+    // The body of an order ends in the time, rounded down to ten minutes, and the signature.
+    let begin = server.requests().into_iter().find(|r| r.target.ends_with("/begin")).unwrap();
+    assert_eq!(begin.body.len(), 16 + 4 + 8 + 64);
+    let time = u64::from_be_bytes(begin.body[20..28].try_into().unwrap());
+    assert!(time % 600 == 0 && time.abs_diff(u64::try_from(local_now()).unwrap()) <= 600);
+    // Signed for another server, the same order is another signature.
+    let elsewhere = device_of(&server.base, SEED, "otro.example").packs;
+    let name: [u8; 16] = hex::decode(&upload).unwrap().try_into().unwrap();
+    assert_ne!(elsewhere.signed(PackOp::Delete, &name, &[], time), old.packs.signed(PackOp::Delete, &name, &[], time));
+    assert_eq!(elsewhere.delete(&upload).await, Err(PacksError::Refused));
+    assert!(fake.current.lock().unwrap().is_some(), "nothing was deleted");
+    assert_eq!((fake.times.load(Ordering::SeqCst), fake.stale.load(Ordering::SeqCst)), (2, 0), "refused, not stale");
+    // The server's clock is an hour past the one heard (the computer slept): the order is stale, the time is asked
+    // again and the order goes signed for it.
+    fake.ahead.store(3600, Ordering::SeqCst);
+    old.packs.delete(&upload).await.unwrap();
+    assert_eq!((fake.times.load(Ordering::SeqCst), fake.stale.load(Ordering::SeqCst)), (3, 1));
+    assert!(fake.current.lock().unwrap().is_none());
 }

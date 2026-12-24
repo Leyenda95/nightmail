@@ -115,17 +115,17 @@ fn a_bad_list_stores_nothing() {
 fn the_message_is_sent_once_every_recipient_is_and_its_copy_queued_at_the_first() {
     let (_d, s) = fresh();
     let id = three(&s);
-    s.recipient_delivered(id, 0, &SEALED_TO, 20, 500).unwrap();
+    s.recipient_delivered(id, 0, &SEALED_TO, 20, Some(500)).unwrap();
     assert_eq!(states(&s, id), [SentState::Sent, SentState::Queued, SentState::Queued]);
     assert_eq!((state(&s, id), copies(&s, id)), (SentState::Queued, 1), "the copy goes once one has it");
-    s.recipient_delivered(id, 2, &SEALED_TO, 21, 600).unwrap();
+    s.recipient_delivered(id, 2, &SEALED_TO, 21, Some(600)).unwrap();
     assert_eq!(state(&s, id), SentState::Queued);
-    s.recipient_delivered(id, 1, &SEALED_TO, 22, 700).unwrap();
+    s.recipient_delivered(id, 1, &SEALED_TO, 22, Some(700)).unwrap();
     assert_eq!(state(&s, id), SentState::Sent);
     let due: i64 = s.conn().query_row("SELECT due_at FROM sent_copies WHERE sent_id = ?1", [id], |r| r.get(0)).unwrap();
     assert_eq!((copies(&s, id), due), (1, 500), "one copy, at the first moment drawn");
     // Delivered twice: `sent` has no way out, and nothing changes.
-    s.recipient_delivered(id, 1, &SEALED_TO, 23, 800).unwrap();
+    s.recipient_delivered(id, 1, &SEALED_TO, 23, Some(800)).unwrap();
     assert_eq!(s.set_recipient_state(id, 1, SentState::Queued).err(), Some(StoreError::InvalidTransition));
     assert_eq!(s.set_recipient_state(id, 3, SentState::Sent).err(), Some(StoreError::NotFound));
 }
@@ -134,7 +134,7 @@ fn the_message_is_sent_once_every_recipient_is_and_its_copy_queued_at_the_first(
 fn a_failure_shows_until_retried_and_a_retry_touches_only_who_did_not_get_it() {
     let (_d, s) = fresh();
     let id = three(&s);
-    s.recipient_delivered(id, 0, &SEALED_TO, 20, 500).unwrap();
+    s.recipient_delivered(id, 0, &SEALED_TO, 20, Some(500)).unwrap();
     s.set_recipient_state(id, 2, SentState::Failed(SendFailure::MailboxFull)).unwrap();
     // One still waits: the message too.
     assert_eq!(state(&s, id), SentState::Queued);
@@ -190,7 +190,7 @@ fn a_retried_message_stored_without_its_recipients_key_gets_it_when_delivered() 
     let id = s.insert_sent(&message(4, &b)).unwrap().id();
     s.set_recipient_state(id, 0, SentState::Failed(SendFailure::Network)).unwrap();
     s.set_recipient_state(id, 0, SentState::Queued).unwrap();
-    s.recipient_delivered(id, 0, &[0xb0; 32], 20, 500).unwrap();
+    s.recipient_delivered(id, 0, &[0xb0; 32], 20, Some(500)).unwrap();
     let list = s.sent_recipients(id).unwrap();
     assert_eq!((list[0].addr_key, list[0].state), (Some([0xb0; 32]), SentState::Sent));
     assert_eq!((state(&s, id), copies(&s, id)), (SentState::Sent, 1), "sent, and its copy queued");
@@ -200,7 +200,7 @@ fn a_retried_message_stored_without_its_recipients_key_gets_it_when_delivered() 
 fn deleting_a_message_one_recipient_got_leaves_its_tombstone_though_another_failed() {
     let (_d, s) = fresh();
     let id = three(&s);
-    s.recipient_delivered(id, 0, &SEALED_TO, 20, 500).unwrap();
+    s.recipient_delivered(id, 0, &SEALED_TO, 20, Some(500)).unwrap();
     s.set_recipient_state(id, 1, SentState::Failed(SendFailure::MailboxFull)).unwrap();
     assert_eq!(state(&s, id), SentState::Queued, "one still waits for its moment");
     s.delete_sent_with(id, 30, 600).unwrap();
@@ -307,7 +307,7 @@ fn migration_v28_keeps_every_mail_and_recipient_and_marks_the_addresses_from_bef
         schema_before = recipients_schema(&s);
         assert_eq!((rows_before.len(), schema_before.len()), (4, 5), "three indexes and two triggers");
     }
-    let s = LocalStore::open(&path, &KEY, &scope()).unwrap();
+    let s = LocalStore::open_with_migrations(&path, &KEY, &scope(), &schema::MIGRATIONS[..28]).unwrap();
     assert_eq!(s.schema_version().unwrap(), 28);
     // Nothing was lost or changed, row by row, and the table has its indexes and triggers as before.
     assert_eq!(recipient_rows(&s), rows_before);
@@ -349,10 +349,47 @@ fn migration_v28_keeps_every_mail_and_recipient_and_marks_the_addresses_from_bef
     assert_eq!(s.sent_recipients(id).unwrap()[0].addr_key, Some([0xb1; 32]), "the second trigger");
     s.conn().execute("DELETE FROM sent_messages WHERE id = ?1", [three_id]).unwrap();
     assert_eq!(recipient_rows(&s).iter().filter(|row| row.0 == three_id).count(), 0);
-    // Opening again migrates nothing.
+    // Opening again migrates nothing of this (v29 only rebuilds `held_units`, v30 adds `device_waiting`, v31 rebuilds
+    // `sent_recipients` and `parcel_in` with their rows, v32 moves the profile channel's state to its tables,
+    // v33 to v35 add device sign-outs, signing keys and sender proofs, v36 the boxes to collect later).
     drop(s);
     let s = LocalStore::open(&path, &KEY, &scope()).unwrap();
-    assert_eq!((s.schema_version().unwrap(), s.outdated_addresses().unwrap().len()), (28, 2));
+    assert_eq!((s.schema_version().unwrap() as usize, s.outdated_addresses().unwrap().len()), (schema::MIGRATIONS.len(), 2));
+}
+
+#[test]
+fn migration_v31_keeps_every_recipient_and_parcel_and_takes_the_reason_of_a_mail_that_cannot_be_kept_now() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let (rows_before, schema_before, three_id);
+    {
+        let s = LocalStore::open_with_migrations(&path, &KEY, &scope(), &schema::MIGRATIONS[..30]).unwrap();
+        s.insert_address(&address(A)).unwrap();
+        three_id = three(&s);
+        s.set_recipient_state(three_id, 0, SentState::Sent).unwrap();
+        s.set_recipient_state(three_id, 1, SentState::Failed(SendFailure::ChainUnavailable)).unwrap();
+        // Not a reason this version knows yet.
+        let early = s.conn().execute("UPDATE sent_recipients SET failure = 'cannot-store' WHERE sent_id = ?1 AND position = 1", [three_id]);
+        assert!(early.is_err());
+        s.parcel_note((&[A; 32], &[2; 32]), &[3; 32], &[4; 40], &[5; 64], Some(9), 10).unwrap();
+        s.parcel_piece_keep(1, 0, &[6; 8]).unwrap();
+        rows_before = recipient_rows(&s);
+        schema_before = recipients_schema(&s);
+    }
+    let s = LocalStore::open_with_migrations(&path, &KEY, &scope(), &schema::MIGRATIONS[..31]).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 31);
+    assert_eq!(recipient_rows(&s), rows_before);
+    assert_eq!(recipients_schema(&s), schema_before, "its indexes and triggers, as before");
+    // The parcel read before is still wanted, with the piece kept of it, and it is no copy.
+    let wanted = s.parcels_wanted(i64::MAX, 10).unwrap();
+    assert_eq!((wanted.len(), wanted[0].have.as_slice(), wanted[0].copy_of.as_deref()), (1, &[0][..], None));
+    // The new reason is taken; the message's own column says `chain-unavailable`, which it knows.
+    s.set_recipient_state(three_id, 1, SentState::Failed(SendFailure::CannotStore)).unwrap();
+    s.set_recipient_state(three_id, 2, SentState::Sent).unwrap();
+    assert_eq!(states(&s, three_id)[1], SentState::Failed(SendFailure::CannotStore));
+    assert_eq!(state(&s, three_id), SentState::Failed(SendFailure::ChainUnavailable));
+    let broken: i64 = s.conn().query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(broken, 0);
 }
 
 #[test]

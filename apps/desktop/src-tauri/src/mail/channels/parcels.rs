@@ -18,6 +18,10 @@
 //!   mail, or a week has passed since the first download: `crate::store::held`), the pieces are erased first and then
 //!   the box is collected. With that setting off nothing is erased, and every installation finds the parcel until it
 //!   expires. An installation that reads the ticket after another erased the parcel finds its pieces gone, and stops.
+//! - **Copies of long sent mail**: a batch of sent copies to our own address carries a ticket for each long
+//!   mail (`store::parcels`, `copy_of`). Its parcel is fetched here like any other, and its mail goes back to
+//!   «Enviados» as a member of its copy envelope ([`Channels::take_copy`]). Its pieces are erased once the envelope
+//!   has left the server (by the rule of `crate::store::held`), by the installation that deleted it.
 //! - **What a writer left behind**: the pieces of a parcel whose ticket never went (its mail was deleted, the server
 //!   filled up half way, the upload was begun again) are erased by the app that sent them, here, a few at each reading.
 
@@ -25,7 +29,7 @@ use futures::StreamExt;
 use zeroize::Zeroizing;
 
 use super::super::client::PieceAnswer;
-use super::super::e2e;
+use super::super::e2e::{self, SenderRecord};
 use super::super::inbox::SenderDirectory;
 use super::super::{random_below, random_between};
 use super::Channels;
@@ -40,8 +44,12 @@ const PARCELS_PER_READING: u32 = 2;
 pub(crate) const PIECES_AT_ONCE: usize = 3;
 /// A parcel that could not be had is not left unasked for longer than this.
 const LONGEST_WAIT: i64 = 6 * 3600;
-/// Abandoned parcels of ours erased in one reading.
+/// Abandoned parcels of ours erased in one reading (and as many of copy envelopes that left the server).
 const ERASED_PER_READING: u32 = 2;
+/// When a repack that the copy of a long mail fetched from its parcel makes due goes, if its mailbox has no batch
+/// waiting: the window of «Privado» (`mail::sent_copies`).
+const COPY_REPACK: (std::time::Duration, std::time::Duration) =
+    (std::time::Duration::from_secs(60), std::time::Duration::from_secs(10 * 60));
 
 /// The message a ticket travels as.
 pub fn ticket_message(ticket: &Ticket) -> Zeroizing<Vec<u8>> {
@@ -168,6 +176,9 @@ impl Channels {
         if message.len() != length {
             return Fetched::Later;
         }
+        if let Some(server_id) = parcel.copy_of.clone() {
+            return self.take_copy(&parcel, server_id, message, senders, server_now).await;
+        }
         let (me, first) = (parcel.addr_key, parcel.first_box);
         let conversation = Conversation { addr_key: me, peer_key: parcel.peer_key, peer_offer: None };
         let Ok(new) = self.take_message(&conversation, first, message, senders, server_now).await else {
@@ -181,6 +192,58 @@ impl Channels {
             return Fetched::Later;
         }
         Fetched::Whole(new)
+    }
+
+    /// The long mail of a copy envelope of ours, fetched whole from its parcel: checked against our own key
+    /// in the registry, as any mail, and back in «Enviados» as a member of its envelope, which may then be held.
+    async fn take_copy(
+        &self,
+        parcel: &ParcelIn,
+        server_id: String,
+        message: Zeroizing<Vec<u8>>,
+        senders: &dyn SenderDirectory,
+        server_now: Option<u64>,
+    ) -> Fetched {
+        let (id, me) = (parcel.id, parcel.addr_key);
+        let lost = || async move {
+            log::warn!("sent copies: the parcel of a long mail's copy holds something else; it cannot be had");
+            let _ = self.store.with(move |s| s.parcel_lost(id)).await;
+            Fetched::Lost
+        };
+        let Some(message_id) = parcel.copy_message_id() else { return lost().await };
+        let Ok(Some(address)) = self.store.with(move |s| s.get_address(&me)).await else { return Fetched::Later };
+        let auth_public = match senders.resolve_sender(&me, &address.display).await {
+            Ok(SenderRecord::Key(key)) => key,
+            Ok(SenderRecord::Refused) => return lost().await,
+            Ok(SenderRecord::NotYetRegistered) | Err(_) => return Fetched::Later,
+        };
+        let mail = e2e::open_own_mail(&message, &me, &auth_public).filter(|mail| mail.message_id == message_id);
+        let Some(entry) = mail.as_ref().and_then(|mail| crate::mail::sync::copy_entry(mail, me)) else {
+            return lost().await;
+        };
+        drop(mail);
+        let now = self.now();
+        // A repack it may need goes in the window of «Privado»: this side does not know the privacy mode.
+        let due = now.saturating_add(i64::try_from(random_between(COPY_REPACK.0, COPY_REPACK.1).as_secs()).unwrap_or(0));
+        let envelope = server_id.clone();
+        let Ok(restored) = self.store.with(move |s| s.copy_parcel_arrived(&me, &envelope, &entry, now, due)).await else {
+            return Fetched::Later;
+        };
+        if self.holds().await {
+            let at = server_now.and_then(|t| i64::try_from(t).ok());
+            let held = self.store.with(move |s| s.hold_copy_envelope(&me, &server_id, at, now)).await;
+            log::info!(
+                "sent copies: a long mail's copy fetched from its parcel; its envelope {}",
+                if matches!(held, Ok(true)) { "is held here" } else { "is not held yet" }
+            );
+        }
+        if self.store.with(move |s| s.parcel_handed_on(id)).await.is_err() {
+            return Fetched::Later;
+        }
+        if restored.is_some() {
+            self.changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Fetched::Whole(false)
     }
 
     /// Erases from the server the pieces of the parcel whose ticket came in the held unit `unit`, if it is one.
@@ -208,6 +271,17 @@ impl Channels {
     /// Erases what the server has of the parcels this app began and will not go on with. All of their pieces are
     /// asked for, not only the ones known to be there: one may have got there just before the app was closed.
     pub(super) async fn erase_abandoned(&self) {
+        // The parcels of copy envelopes that left the server: nobody fetches them any more.
+        let gone = self.store.with(|s| s.copy_parcels_to_erase(ERASED_PER_READING)).await.unwrap_or_default();
+        for (id, ticket) in gone {
+            let erased = match Ticket::from_bytes(&ticket) {
+                Some(ticket) => self.erase(&ticket).await,
+                None => true,
+            };
+            if erased {
+                let _ = self.store.with(move |s| s.copy_parcel_erased(id)).await;
+            }
+        }
         let Ok(abandoned) = self.store.with(|s| s.parcels_abandoned(ERASED_PER_READING)).await else { return };
         for parcel in abandoned {
             let id = parcel.id;

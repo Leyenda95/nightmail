@@ -165,22 +165,23 @@ export type MailServerConfig = {
   powLevels: PowLevels;
   /** Send stamps on deliveries (stamp/stamps.ts). */
   stamp: StampConfig;
-  /** Private boxes (NIGHTMAIL_BOXES=on). Off by default: their routes do not exist. */
+  /** Private boxes (NIGHTMAIL_BOXES). On by default; `off`: their routes do not exist. */
   boxes: boolean;
   /**
-   * Rounds and the sink of cover traffic (NIGHTMAIL_ROUNDS=on, mailbox/rounds.ts and
-   * api/sink.ts). Off by default: what is received is published at once and the sink does not exist. With `boxes`
-   * too, the news of the boxes (boxes/news.ts), and `/v1/time` tells the length of the round.
+   * Rounds and the sink of cover traffic (NIGHTMAIL_ROUNDS, mailbox/rounds.ts and api/sink.ts).
+   * On by default; `off`: what is received is published at once and the sink does not exist. With `boxes` too, the
+   * news of the boxes (boxes/news.ts), and `/v1/time` tells the length of the round: without them the apps read
+   * each box once every 5 minutes.
    */
   rounds: boolean;
   /**
-   * The parcels of long mail (NIGHTMAIL_PARCELS=on, boxes/parcels.ts). Off by default: their routes
-   * do not exist and long mail goes as before. Only with `boxes`.
+   * The parcels of long mail (NIGHTMAIL_PARCELS, boxes/parcels.ts). On by default with `boxes`, and
+   * only with them: without their routes the long mail of a conversation waits in the app and never goes.
    */
   parcels: boolean;
   /** Megabytes of pieces held at most (NIGHTMAIL_PARCELS_MB, 64 to 1048576; default 8192). Only used with `parcels`. */
   parcelsMb: number;
-  /** Length of a round in seconds (NIGHTMAIL_ROUND_S, 10 to 3600; default 300). Only used with `rounds`. */
+  /** Length of a round in seconds (NIGHTMAIL_ROUND_S, 10 to 3600; default 30). Only used with `rounds`. */
   roundS: number;
   /** Drawers for mail nobody downloaded in a week, and 60 days at most for all mail (NIGHTMAIL_DRAWER=on; mailbox/drawer.ts). Off by default. */
   drawer: boolean;
@@ -319,6 +320,7 @@ export function loadMailServerConfig(
   if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(mailDomain)) throw new Error('NIGHTMAIL_MAIL_DOMAIN is not a domain name');
   const apiPort = portFrom(env['NIGHTMAIL_API_PORT'], DEFAULT_API_PORT, 'NIGHTMAIL_API_PORT');
   const onionHostnameFile = env['NIGHTMAIL_API_ONION_HOSTNAME_FILE'];
+  const boxes = parseChoice('NIGHTMAIL_BOXES', env['NIGHTMAIL_BOXES'], ['off', 'on'] as const, 'on');
   return {
     registryAddress,
     mailDomain,
@@ -332,10 +334,10 @@ export function loadMailServerConfig(
     debug: env['NIGHTMAIL_DEBUG'] === '1',
     powLevels: loadPowLevels(env),
     stamp: loadStampConfig(env),
-    boxes: parseChoice('NIGHTMAIL_BOXES', env['NIGHTMAIL_BOXES'], ['off', 'on'] as const, 'off') === 'on',
-    parcels: parseChoice('NIGHTMAIL_PARCELS', env['NIGHTMAIL_PARCELS'], ['off', 'on'] as const, 'off') === 'on',
+    boxes: boxes === 'on',
+    parcels: parseChoice('NIGHTMAIL_PARCELS', env['NIGHTMAIL_PARCELS'], ['off', 'on'] as const, boxes) === 'on',
     parcelsMb: parseInteger('NIGHTMAIL_PARCELS_MB', env['NIGHTMAIL_PARCELS_MB'], 8192, 64, 1_048_576),
-    rounds: parseChoice('NIGHTMAIL_ROUNDS', env['NIGHTMAIL_ROUNDS'], ['off', 'on'] as const, 'off') === 'on',
+    rounds: parseChoice('NIGHTMAIL_ROUNDS', env['NIGHTMAIL_ROUNDS'], ['off', 'on'] as const, 'on') === 'on',
     roundS: parseInteger('NIGHTMAIL_ROUND_S', env['NIGHTMAIL_ROUND_S'], DEFAULT_ROUND_S, MIN_ROUND_S, MAX_ROUND_S),
     drawer: parseChoice('NIGHTMAIL_DRAWER', env['NIGHTMAIL_DRAWER'], ['off', 'on'] as const, 'off') === 'on',
     ...given(loadSmtpTls(env)),

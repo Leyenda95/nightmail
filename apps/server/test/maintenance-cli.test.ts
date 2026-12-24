@@ -24,7 +24,11 @@ function run(...args: string[]) {
 const compiledKey = (circuit: string) => readFileSync(path.join(KEYS, `${circuit}.verifier`)).toString('hex');
 const write = (file: string, value: unknown) => writeFileSync(file, JSON.stringify(value));
 
-function proposalFor(authority: Authority, steps: Step[], network = 'preprod', at = new Date()): Proposal {
+/**
+ * Announced an hour ago by default: the command signs it in another process, reading the wall clock again, and a step
+ * back of the system clock (a VM resyncing its time) must not make it "too early" there.
+ */
+function proposalFor(authority: Authority, steps: Step[], network = 'preprod', at = new Date(Date.now() - 3_600_000)): Proposal {
   return newProposal({ network, contract: 'registry', address: ADDRESS, authority, steps, reason: 'bonos that expire' }, at);
 }
 

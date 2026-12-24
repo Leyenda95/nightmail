@@ -302,7 +302,7 @@ async fn each_refusal_becomes_its_failure() {
         (Reply::new(507), SendFailure::MailboxFull),
         (Reply::new(413), SendFailure::TooLarge),
         (Reply::new(400), SendFailure::Failed),
-        (Reply::new(503).header("Retry-After", "30"), SendFailure::ChainUnavailable),
+        (unavailable().header("Retry-After", "30"), SendFailure::ChainUnavailable),
         (Reply::new(500), SendFailure::Failed),
         (Reply::new(502), SendFailure::Network),
         (Reply::new(302).header("Location", "http://127.0.0.1:1/"), SendFailure::Failed),
@@ -329,7 +329,7 @@ async fn a_retry_after_is_kept_and_no_retry_goes_out_before_it() {
     assert_eq!(f.state(id), SentState::Failed(SendFailure::RateLimited));
 
     // A refusal without `Retry-After` does not hold a retry back.
-    f.answer_next(Reply::new(503));
+    f.answer_next(unavailable());
     let other = f.send().await;
     assert_eq!(f.outbox.retry_at(other), None);
 }
@@ -433,7 +433,7 @@ async fn only_our_active_addresses_send() {
 #[tokio::test]
 async fn a_retry_sends_the_same_mail_again_until_it_is_sent() {
     let f = fixture().await;
-    f.answer_next(Reply::new(503));
+    f.answer_next(unavailable());
     let id = f.send().await;
     assert_eq!(f.state(id), SentState::Failed(SendFailure::ChainUnavailable));
 
@@ -585,7 +585,14 @@ fn delivery_answers_map_to_fixed_states() {
     };
     assert_eq!(answer(200, Some(5)), (SentState::Sent, None));
     assert_eq!(answer(429, Some(3600)), (SentState::Failed(SendFailure::RateLimited), Some(3600)));
-    assert_eq!(answer(503, Some(30)), (SentState::Failed(SendFailure::ChainUnavailable), Some(30)));
+    assert_eq!(answer(503, Some(30)), (SentState::Failed(SendFailure::CannotStore), Some(30)), "not about checking");
+    let with = |status: u16, error: &str| {
+        let body = format!(r#"{{"error":"{error}"}}"#).into_bytes();
+        outcome(Ok(HttpResponse { status, date: None, retry_after: Some(30), body }))
+    };
+    assert_eq!(with(503, "unavailable"), (SentState::Failed(SendFailure::ChainUnavailable), Some(30)));
+    assert_eq!(with(503, "root_unknown"), (SentState::Failed(SendFailure::ChainUnavailable), Some(30)));
+    assert_eq!(with(507, "boxes_full"), (SentState::Failed(SendFailure::CannotStore), Some(30)), "the server's store");
     assert_eq!(answer(404, Some(30)), (SentState::Failed(SendFailure::NoRecipient), None), "only 429 and 503 wait");
     assert_eq!(answer(507, None), (SentState::Failed(SendFailure::MailboxFull), None));
     assert_eq!(answer(413, None), (SentState::Failed(SendFailure::TooLarge), None));
@@ -757,7 +764,7 @@ async fn a_delivered_mail_queues_its_copy_in_its_mailboxs_batch_at_one_moment() 
     assert_eq!(f.copy(later).unwrap().due_at, copy.due_at, "a later copy takes the mailbox's moment, unmoved");
     assert_eq!(f.store.copy_batches().unwrap().len(), 1, "one batch");
 
-    f.answer_next(Reply::new(503));
+    f.answer_next(unavailable());
     let failed = f.send().await;
     assert_eq!(f.copy(failed), None, "a mail that did not go has no copy");
     f.outbox.retry(&f.ctx, failed).await.unwrap();
@@ -1407,6 +1414,11 @@ fn stamp_error(status: u16, error: &str) -> Reply {
     Reply::new(status).header("Content-Type", "application/json").body(format!(r#"{{"error":"{error}"}}"#))
 }
 
+/// The server cannot check the address now (its index is behind): `chain-unavailable`.
+fn unavailable() -> Reply {
+    stamp_error(503, "unavailable")
+}
+
 #[tokio::test]
 async fn each_envelope_carries_a_stamp_noted_before_it_goes_and_without_asking_for_work() {
     let mut f = fixture().await;
@@ -1490,7 +1502,7 @@ async fn a_checkpoint_the_server_does_not_know_yet_gets_the_same_stamp_and_envel
     assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::ChainUnavailable));
     assert_eq!(f.stamps_sent()[3..], [stamp_header(1), stamp_header(1), stamp_header(1)]);
     // A `503` that is not about the stamp is not sent again here.
-    f.answer_next(Reply::new(503).header("Retry-After", "0"));
+    f.answer_next(unavailable().header("Retry-After", "0"));
     let id = f.send().await;
     assert_eq!(f.store.sent_recipients(id).unwrap()[0].state, SentState::Failed(SendFailure::ChainUnavailable));
     assert_eq!(f.stamps_sent()[6..], [stamp_header(2)]);
@@ -1896,4 +1908,40 @@ async fn a_mail_exactly_at_the_limit_goes_and_one_byte_more_is_refused_when_writ
     assert_eq!(error, OutboxError::Send(SendError::MessageTooLarge));
     assert_eq!(f.deliveries().len(), 1, "refused when written: nothing queued that would fail later");
     assert_eq!(f.store.count_sent(None).unwrap(), 1);
+}
+
+/// «The server cannot keep the mail now» is a reason of its own, apart from «the address could not be
+/// checked». The mail waits for its turn again by itself, after a few minutes or the server's `Retry-After`, and only
+/// after [`STORE_TRIES`] tries is the user told; a retry by hand sends it again.
+#[tokio::test]
+async fn a_mail_the_server_cannot_keep_now_goes_again_by_itself_before_the_user_is_told() {
+    assert_eq!(STORE_TRIES, 3, "the tries this test walks through");
+    let f = fixture().await;
+    f.answer_next(Reply::new(503));
+    let before = local_now();
+    let id = f.send().await;
+    assert_eq!(f.state(id), SentState::Queued, "«En cola», not failed");
+    let due = f.store.sent_recipients(id).unwrap()[0].due_at.expect("a moment of its own");
+    let (low, high) = (STORE_WAIT.0.as_secs() as i64, STORE_WAIT.1.as_secs() as i64);
+    assert!((before + low..=before + high + 2).contains(&due), "{}", due - before);
+    // A longer `Retry-After` is waited for, up to its ceiling.
+    f.answer_next(Reply::new(507).header("Retry-After", "1200").body(r#"{"error":"boxes_full"}"#));
+    let before = local_now();
+    f.again(id, 0).await;
+    assert_eq!(f.state(id), SentState::Queued);
+    let due = f.store.sent_recipients(id).unwrap()[0].due_at.unwrap();
+    assert!((before + 1200..=before + 1202).contains(&due), "{}", due - before);
+    // The tries spent: now the user is told, with its own reason (the message's own column knows only the old one).
+    f.answer_next(Reply::new(503));
+    f.again(id, 0).await;
+    assert_eq!(f.recipient_states(id), [SentState::Failed(SendFailure::CannotStore)]);
+    assert_eq!(f.state(id), SentState::Failed(SendFailure::ChainUnavailable));
+    assert_eq!(f.deliveries().len(), usize::from(STORE_TRIES));
+    // Retried by hand, it goes.
+    f.outbox.retry(&f.ctx, id).await.unwrap();
+    assert_eq!(f.state(id), SentState::Sent);
+    // A `503` about checking the address is told at once, as before.
+    f.answer_next(unavailable());
+    let other = f.send().await;
+    assert_eq!(f.recipient_states(other), [SentState::Failed(SendFailure::ChainUnavailable)]);
 }

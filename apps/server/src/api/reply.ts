@@ -15,8 +15,20 @@ export const INTERNAL_ERROR = json(500, { error: 'internal' });
 export const rateLimited = (limit: RateLimit): Reply =>
   json(429, { error: 'rate_limited' }, { 'Retry-After': String(Math.ceil(limit.windowMs / 1000)) });
 
+/** A client has this long, and what the body takes at this pace, to receive an answer; never over the route's own deadline. */
+const SEND_GRACE_MS = 30_000;
+const SEND_BYTES_PER_S = 10 * 1024;
+
 /**
- * Sends the response under an absolute deadline. The slot is freed exactly once: on finish or cut-off
+ * The deadline to send `length` bytes, `mostMs` at most: in proportion to the body, so that a place to send
+ * something small is not held for as long as one to send two megabytes. The largest keep `mostMs`: with 120 s, 2 MiB
+ * go down at 18 KB/s, and 256 KiB (some 56 s) at 5 KB/s, far under what Tor gives.
+ */
+export const sendDeadlineMs = (length: number, mostMs: number): number =>
+  Math.min(mostMs, SEND_GRACE_MS + Math.ceil((length * 1000) / SEND_BYTES_PER_S));
+
+/**
+ * Sends the response under an absolute deadline (`sendDeadlineMs`, `timeoutMs` at most). The slot is freed exactly once: on finish or cut-off
  * (`'close'`), or when the deadline fires in case `'close'` is never emitted.
  */
 export function send(res: ServerResponse, reply: Reply, timeoutMs: number): void {
@@ -30,7 +42,7 @@ export function send(res: ServerResponse, reply: Reply, timeoutMs: number): void
   const deadline = setTimeout(() => {
     res.destroy();
     finish();
-  }, timeoutMs);
+  }, sendDeadlineMs(reply.body.length, timeoutMs));
   deadline.unref();
   res.once('close', finish);
   res.writeHead(reply.status, {

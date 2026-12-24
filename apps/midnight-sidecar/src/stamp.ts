@@ -23,7 +23,7 @@
 //   same freshness rules as contract.proveCall for the state read. The bono secret is wiped at the end, as there.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
 import { createUnprovenCallTxFromInitialStates } from '@midnight-ntwrk/midnight-js-contracts';
 import {
@@ -109,7 +109,8 @@ export async function fixedStamp(): Promise<Fixed> {
   const state = ContractState.deserialize(Buffer.from(deploy.contractState, 'hex'));
   const key = state.operation('sendStamp')?.verifierKey;
   if (!inLedger || toHex(inLedger.serialize()) !== deploy.contractState || !key || !verifier.equals(key)) throw mismatch();
-  const { Contract } = await import(`${STAMP_DIR}contract/index.js`);
+  // A file:// URL: a disk path is not an ESM specifier on Windows (`D:\…` reads as a URL scheme).
+  const { Contract } = await import(pathToFileURL(`${STAMP_DIR}contract/index.js`).href);
   const compiled = CompiledContract.make('stamp', Contract).pipe(
     CompiledContract.withWitnesses(witnesses as never),
     CompiledContract.withCompiledFileAssets(STAMP_DIR),

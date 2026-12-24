@@ -9,7 +9,7 @@ export type CopiesView = { running: CopyRun | null, last: CopyEnd | null,
  */
 lastCopy: LastCopyView | null, hasHistory: boolean, 
 /**
- * There is mail, no copy of the last 30 days, and the user did not close the reminder in them.
+ * There is mail, no copy of the last 30 days, and no reminder in them (nor 30 days of use yet).
  */
 remind: boolean, 
 /**

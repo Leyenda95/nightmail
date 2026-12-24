@@ -4,9 +4,10 @@ import type { CopiesView } from '../bindings/CopiesView.ts';
 import type { CopyEnd } from '../bindings/CopyEnd.ts';
 import type { CopyRun } from '../bindings/CopyRun.ts';
 import type { CopySize } from '../bindings/CopySize.ts';
+import type { DevicesView } from '../bindings/DevicesView.ts';
 import type { PairingView } from '../bindings/PairingView.ts';
 import { describeError } from '../errors.ts';
-import { formatPercent, formatSize } from '../format.ts';
+import { formatDateTime, formatPercent, formatSize } from '../format.ts';
 import { t } from '../i18n/index.ts';
 
 const DAY_SECS = 24 * 3600;
@@ -37,17 +38,22 @@ export function copyRunLine(run: CopyRun): string {
   return sends(run) ? s.uploading(percent) : s.downloading(percent);
 }
 
-/** How a job ended: its tone and its sentences. One the user stopped says nothing. A pairing's goes in its own card. */
+/** How a job ended: its tone and its sentences. One the user stopped says nothing. A pairing's, on either device, goes
+ *  only in its own card: the history that came from another device is no copy restored here. */
 export function copyEndLines(end: CopyEnd | null): { tone: 'exito' | 'atencion' | 'error'; lines: string[] } | null {
-  if (end === null || end.task === 'pairSend') return null;
+  if (end === null || end.task === 'pairSend' || end.task === 'pairFetch') return null;
   const s = t().settings.copies;
   if (end.error !== null) {
-    return end.error.code === 'copyStopped' || end.task === 'pairFetch' ? null : { tone: 'error', lines: [describeError(end.error)] };
+    return end.error.code === 'copyStopped' ? null : { tone: 'error', lines: [describeError(end.error)] };
   }
   if (end.task === 'export') return { tone: 'exito', lines: [s.exported] };
   if (end.task === 'upload') return { tone: 'exito', lines: [s.uploaded] };
+  // When the copy was made, as sealed in it: an old one given for a new one is seen here.
+  const made = end.madeAt === null ? [] : [s.joinedMade(formatDateTime(end.madeAt))];
   const lines = [s.joined(end.added)];
-  return end.noAddress > 0 ? { tone: 'atencion', lines: [...lines, s.noAddress(end.noAddress)] } : { tone: 'exito', lines };
+  return end.noAddress > 0
+    ? { tone: 'atencion', lines: [...lines, s.noAddress(end.noAddress), ...made] }
+    : { tone: 'exito', lines: [...lines, ...made] };
 }
 
 export interface CopyChoice {
@@ -70,17 +76,24 @@ export function copyChoice(size: CopySize, max: number | null): CopyChoice {
 export const pairingGoes = (pairing: PairingView | null): boolean =>
   pairing !== null && ['waiting', 'compare', 'copying'].includes(pairing.phase);
 
-/** What the pairing needs now. `sent`: this device's history is already on the server. */
-export function pairingLine(pairing: PairingView, sent: boolean): string {
+/** Whether «Este es el equipo nuevo» is offered: only on a device with another one of the profile listed and no
+ *  history of its own yet (`ownHistory`, the core decides). Anywhere else it is not there at all. */
+export const offersPairing = (devices: Pick<DevicesView, 'others' | 'ownHistory'>): boolean => devices.others.length > 0 && !devices.ownHistory;
+
+/** What the pairing needs now. After «Coinciden» here, each device says whether the other one confirmed too, and the
+ *  one that has the mail whether the history is on the server yet: the core says both (`peerConfirmed`, `uploaded`). */
+export function pairingLine(pairing: PairingView): string {
   const s = t().settings.devices.pair;
   const isNew = pairing.role === 'new';
   switch (pairing.phase) {
     case 'waiting':
-      return isNew ? s.waitingNew : s.waitingOld;
+      return s.waitingNew;
     case 'compare':
       return s.compare;
     case 'copying':
-      return isNew ? s.copyingNew : sent ? s.waitingArrival : s.copyingOld;
+      if (isNew) return !pairing.peerConfirmed ? s.waitingConfirm : pairing.uploaded ? s.fetching : s.waitingUpload;
+      if (!pairing.uploaded) return s.uploading;
+      return pairing.peerConfirmed ? s.uploadedArrival : s.uploadedWaiting;
     case 'done':
       return isNew ? s.doneNew : s.doneOld;
     case 'cancelled':

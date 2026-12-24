@@ -2,21 +2,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { MemoryNonceStore } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { createApiServer } from '../src/api/mailbox-api.ts';
-import { levelForFill, Parcels, parseParcelRoute } from '../src/api/parcels.ts';
+import { levelForFill } from '../src/api/admission.ts';
+import { DEFAULT_PARCEL_LIMITS, Parcels, parseParcelRoute } from '../src/api/parcels.ts';
+import { json, send, sendDeadlineMs } from '../src/api/reply.ts';
 import { DEFAULT_PARCEL_RETENTION_S, MAX_PIECE_BYTES, ParcelStore, PIECE_SIZES, pieceName } from '../src/boxes/parcels.ts';
-import { DEFAULT_BOX_RETENTION_S } from '../src/boxes/store.ts';
+import { BoxStore, DEFAULT_BOX_RETENTION_S } from '../src/boxes/store.ts';
 import { silentLogger } from '../src/log.ts';
 import { parcelFile } from '../src/mail-server.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
-import { cheapPow, powHeader } from './pow-helpers.ts';
+import { CHEAP_EFFORTS, cheapPow, powHeader } from './pow-helpers.ts';
 import { tempDir } from './temp-dir.ts';
 
 const T0 = 1_794_873_600;
@@ -45,7 +48,7 @@ test('store: a piece is written once, read by its name and erased only by the se
   assert.equal(store.read(one.name).kind, 'piece');
   assert.equal(store.erase(one.name, one.secret), 'gone');
   assert.equal(store.erase(one.name, one.secret), 'gone', 'a repeat is harmless');
-  assert.deepEqual(store.read(one.name), { kind: 'gone' });
+  assert.deepEqual(store.read(one.name), { kind: 'gone', secret: new Uint8Array(one.secret) }, 'with the secret that erased it');
   assert.equal(store.bytes(), 0);
   assert.equal(store.write(one.name, one.body, T0), 'exists', 'never again under that name');
   const never = piece();
@@ -62,7 +65,7 @@ test('store: every size of piece and no other; nothing of when it came but the h
   }
   assert.equal(store.bytes(), PIECE_SIZES.reduce((sum, bytes) => sum + bytes, 0));
   const columns = (db.prepare('PRAGMA table_info(parcel_piece)').all() as { name: string }[]).map((column) => column.name);
-  assert.deepEqual(columns, ['at', 'name', 'stored_hour', 'bytes', 'piece']);
+  assert.deepEqual(columns, ['at', 'name', 'stored_hour', 'bytes', 'piece', 'secret']);
   const rows = db.prepare('SELECT stored_hour FROM parcel_piece').all() as { stored_hour: number }[];
   assert.ok(rows.every((row) => row.stored_hour === Math.floor((T0 + 1234) / 3600)));
   // The key is drawn at random: read in key order, the rows are not in the order they came in.
@@ -82,7 +85,7 @@ test('store: a bound on the bytes held, freed by an erasure; a piece lasts a day
   assert.throws(() => new ParcelStore(db, { maxBytes: MAX_PIECE_BYTES - 1 }), RangeError);
   assert.throws(() => new ParcelStore(db, { retentionS: 60 }), RangeError);
   assert.equal(DEFAULT_PARCEL_RETENTION_S, DEFAULT_BOX_RETENTION_S + DAY);
-  const store = new ParcelStore(db, { maxBytes: MAX_PIECE_BYTES + SMALL });
+  const store = new ParcelStore(db, { maxBytes: MAX_PIECE_BYTES + SMALL, maxGapS: Number.MAX_SAFE_INTEGER }); // the test jumps days at once
   const [large, small, more] = [piece(MAX_PIECE_BYTES), piece(), piece()];
   assert.equal(store.write(large.name, large.body, T0), 'stored');
   assert.equal(store.write(small.name, small.body, T0 + 3 * DAY), 'stored');
@@ -188,7 +191,10 @@ test('routes: a piece goes up, comes down to whoever knows its name and is erase
     assert.equal((await ask(on, 'POST', at(one.name, '/erase'), one.secret.subarray(1))).status, 400);
     assert.deepEqual(JSON.parse((await ask(on, 'POST', at(one.name, '/erase'), one.secret)).body.toString()), { status: 'gone' });
     assert.equal((await ask(on, 'POST', at(one.name, '/erase'), one.secret)).status, 200);
-    assert.equal((await ask(on, 'GET', at(one.name))).status, 410);
+    // Gone with its proof: the secret its name is made from.
+    const gone = await ask(on, 'GET', at(one.name));
+    assert.equal(gone.status, 410);
+    assert.ok(gone.body.equals(one.secret));
     assert.equal((await ask(on, 'POST', at(one.name), one.body)).status, 409);
     assert.equal((await ask(on, 'POST', at(more.name), more.body)).status, 200, 'the erasure made room');
   } finally {
@@ -258,6 +264,58 @@ test('routes: only so many bodies are received at once, and a body that never en
   }
 });
 
+test('routes: a place to receive a body costs its proof of work, looked at before the body, and one proof holds one place', async () => {
+  const now = () => T0 * 1000;
+  const pow = cheapPow('mail', { minLevel: 0, maxLevel: 4 }, silentLogger);
+  const store = new ParcelStore(openDatabase(MEMORY));
+  const api = apiWith(new Parcels({ store, log: silentLogger, now, pow, limits: { uploadsAtOnce: 1, bodyTimeoutMs: 1500 } }), now);
+  await listening(api);
+  try {
+    const { port } = api.address() as AddressInfo;
+    const challenge = async () => JSON.parse((await ask(api, 'GET', '/v1/parcels/pow')).body.toString()).pow;
+    /** A POST that sends 100 bytes of its body and waits: the status if one comes before `waitMs`, else null. */
+    const hang = (name: Buffer, headers: Record<string, string> = {}, waitMs = 150) => {
+      const req = http.request({ host: '127.0.0.1', port, path: at(name), method: 'POST', agent: false, headers: { 'content-type': 'application/octet-stream', 'content-length': String(SMALL), ...headers } });
+      const status = new Promise<number | null>((resolve) => {
+        req.on('response', (res) => {
+          res.resume();
+          resolve(res.statusCode!);
+        });
+        req.on('error', () => resolve(null));
+        setTimeout(() => resolve(null), waitMs);
+      });
+      req.write(randomBytes(100));
+      return { req, status };
+    };
+    // Without a proof: 428 at once, from the headers, and no place taken.
+    const unpaid = hang(piece().name);
+    assert.equal(await unpaid.status, 428);
+    unpaid.req.destroy();
+    // A good proof takes the only place while its body comes...
+    const header = powHeader(await challenge());
+    const slow = hang(piece().name, { 'nightmail-pow': header });
+    assert.equal(await slow.status, null, 'still receiving');
+    // ...the same proof again is spent already: 428, not a second place.
+    const twice = hang(piece().name, { 'nightmail-pow': header });
+    assert.equal(await twice.status, 428);
+    twice.req.destroy();
+    // Another good proof finds the place taken: 429 busy, and its proof is given back for the next try.
+    const other = piece();
+    const next = { 'nightmail-pow': powHeader(await challenge()) };
+    const busy = await ask(api, 'POST', at(other.name), other.body, next).catch(() => ({ status: 429, body: Buffer.alloc(0) }));
+    assert.equal(busy.status, 429);
+    // The slow body is cut at its deadline (long enough for the proof solved meanwhile): the place is free again, and
+    // the proof it spent is not given back.
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    slow.req.destroy();
+    assert.equal((await ask(api, 'POST', at(other.name), other.body, next)).status, 200, 'the proof refused as busy pays now');
+    assert.equal((await ask(api, 'POST', at(piece().name), other.body, { 'nightmail-pow': header })).status, 428, 'a proof whose body was cut is spent');
+  } finally {
+    api.closeAllConnections();
+    await closed(api);
+  }
+});
+
 test('on disk: the pieces are in a file of their own, outlive a restart, and writing or erasing 25 MiB holds nobody long', (t) => {
   const dir = tempDir(t);
   const main = path.join(dir, 'server', 'registry.sqlite');
@@ -285,4 +343,127 @@ test('on disk: the pieces are in a file of their own, outlive a restart, and wri
   t.diagnostic(`longest stop for one piece: write ${worst(writes).toFixed(1)} ms, read ${worst(reads).toFixed(1)} ms, erase ${worst(erases).toFixed(1)} ms`);
   // Each is one request: the server is held for that long at most, never for the whole mail.
   assert.ok(worst(writes) < 500 && worst(erases) < 500, 'a piece holds the server for a moment only');
+});
+
+test('reads: pieces over 256 KiB are sent so many at once, each held in memory until sent', () => {
+  const now = () => T0 * 1000;
+  const pow = cheapPow('mail', { minLevel: 0, maxLevel: 0 }, silentLogger);
+  const store = new ParcelStore(openDatabase(MEMORY));
+  const parcels = new Parcels({ store, log: silentLogger, now, pow, limits: { largeReadBytesAtOnce: MAX_PIECE_BYTES } });
+  const [large, other, small] = [piece(MAX_PIECE_BYTES), piece(524_288), piece()];
+  for (const p of [large, other, small]) assert.equal(store.write(p.name, p.body, T0), 'stored');
+  const get = (p: { name: Buffer }) => parcels.handle({ method: 'GET', headers: {} } as http.IncomingMessage, { kind: 'piece', name: p.name.toString('hex') }, now()) as { status: number; release?: () => void };
+  const first = get(large);
+  assert.equal(first.status, 200);
+  assert.equal(get(other).status, 429, 'the place is taken');
+  const quick = get(small);
+  assert.deepEqual([quick.status, quick.release], [200, undefined], 'a small piece takes no place');
+  first.release!();
+  assert.equal(get(other).status, 200);
+});
+
+test('reads: past half of what can be sent at once each read pays its work; below it none does', () => {
+  const now = () => T0 * 1000;
+  const pow = cheapPow('mail', { minLevel: 0, maxLevel: 4 }, silentLogger);
+  const store = new ParcelStore(openDatabase(MEMORY));
+  const parcels = new Parcels({ store, log: silentLogger, now, pow, limits: { largeReadBytesAtOnce: 4 * MAX_PIECE_BYTES } });
+  const large = piece(MAX_PIECE_BYTES);
+  assert.equal(store.write(large.name, large.body, T0), 'stored');
+  const get = (headers: Record<string, string> = {}) =>
+    parcels.handle({ method: 'GET', headers } as unknown as http.IncomingMessage, { kind: 'piece', name: large.name.toString('hex') }, now()) as { status: number; body: Uint8Array; release?: () => void };
+  const paid = () => {
+    const asked = get();
+    assert.equal(asked.status, 428);
+    const { pow: challenge } = JSON.parse(Buffer.from(asked.body).toString()) as { pow: { v: 1; seed: string; effort: number; ttlS: number } };
+    assert.equal(challenge.effort, CHEAP_EFFORTS[2], 'one level for all');
+    return get({ 'nightmail-pow': powHeader(challenge) });
+  };
+  const held = [get(), get()];
+  assert.deepEqual(held.map((reply) => reply.status), [200, 200], 'the first half is free');
+  held.push(paid(), paid());
+  assert.deepEqual(held.map((reply) => reply.status), [200, 200, 200, 200]);
+  assert.equal(paid().status, 429, 'and then there is no room');
+  for (const reply of held.slice(1)) reply.release!();
+  assert.equal(get().status, 200, 'free again');
+  // By default the free half is what was sent at once in all before: 32 pieces of the largest.
+  assert.equal(DEFAULT_PARCEL_LIMITS.largeReadBytesAtOnce / 2, 32 * MAX_PIECE_BYTES);
+});
+
+test('answers: the time to send one goes with its size, and lets a slow connection end', (t) => {
+  const most = 120_000;
+  assert.equal(sendDeadlineMs(0, most), 30_000);
+  assert.equal(sendDeadlineMs(262_144, most), 55_600);
+  assert.equal(sendDeadlineMs(MAX_PIECE_BYTES, most), most, 'the largest piece keeps the time it had');
+  assert.equal(sendDeadlineMs(MAX_PIECE_BYTES, 400), 400, 'never over the route\'s own');
+  for (const bytes of [...PIECE_SIZES, 83_000]) assert.ok((bytes / 20_000) * 1000 < sendDeadlineMs(bytes, most), `${bytes} bytes at 20 KB/s`);
+  // And it is the one a client that does not read is cut at.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cut = { destroyed: false, released: 0 };
+  const res = Object.assign(new EventEmitter(), { writeHead: () => {}, end: () => {}, destroy: () => { cut.destroyed = true; } });
+  send(res as unknown as http.ServerResponse, { ...json(200, {}), release: () => { cut.released += 1; } }, most);
+  t.mock.timers.tick(29_000);
+  assert.deepEqual(cut, { destroyed: false, released: 0 });
+  t.mock.timers.tick(2_000);
+  assert.deepEqual(cut, { destroyed: true, released: 1 });
+});
+
+test('store: a clock that jumps ahead, or a server stopped, does not expire the pieces before their box', () => {
+  const [boxDb, db] = [openDatabase(MEMORY), openDatabase(MEMORY)];
+  const boxes = new BoxStore(boxDb);
+  let store = new ParcelStore(db);
+  const [box, one] = [randomBytes(32), piece()];
+  boxes.write(box, Buffer.alloc(4158), T0);
+  store.write(one.name, one.body, T0);
+  const both = (at: number) => {
+    boxes.tick(at);
+    store.tick(at);
+    boxes.prune(at);
+    store.prune(at);
+    return [boxes.read(box).kind, store.read(one.name).kind];
+  };
+  both(T0 + 30);
+  // 100 days ahead for a round, and put right.
+  assert.deepEqual(both(T0 + 60 + 100 * DAY), ['record', 'piece']);
+  assert.deepEqual(both(T0 + 90), ['record', 'piece']);
+  // Stopped for 30 days, and started again on the same file.
+  store = new ParcelStore(db);
+  let at = T0 + 90 + 30 * DAY;
+  // From there on to the end, tick by tick: the piece is there as long as its box is, and it does end.
+  let kinds = both(at);
+  let days = 0;
+  while (kinds[0] === 'record') {
+    assert.equal(kinds[1], 'piece', `day ${days}`);
+    at += 1700;
+    days = Math.floor((at - T0) / DAY);
+    kinds = both(at);
+  }
+  assert.ok(days > 67);
+  for (let n = 0; n < 60 && kinds[1] === 'piece'; n++) kinds = both((at += 1700));
+  assert.equal(kinds[1], 'absent', 'a day or so after');
+  assert.equal((db.prepare('SELECT count(*) AS n FROM parcel_shift').get() as { n: number }).n, 0);
+  boxDb.close();
+  db.close();
+});
+
+test('the server ticks the clock of the pieces with nobody asking: at start and every ten minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const db = openDatabase(MEMORY);
+  const clock = { ms: T0 * 1000 };
+  const pow = cheapPow('mail', { minLevel: 0, maxLevel: 0 }, silentLogger);
+  const parcels = new Parcels({ store: new ParcelStore(db), log: silentLogger, now: () => clock.ms, pow });
+  const ticked = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    return (db.prepare('SELECT swept FROM parcel_clock').get() as { swept: number }).swept;
+  };
+  const stop = parcels.startPruning();
+  assert.equal(await ticked(), T0);
+  clock.ms += 600_000;
+  t.mock.timers.tick(600_000);
+  assert.equal(await ticked(), T0 + 600);
+  // Also when the clock is set back.
+  clock.ms = (T0 - 5 * DAY) * 1000;
+  t.mock.timers.tick(600_000);
+  assert.equal(await ticked(), T0 - 5 * DAY);
+  stop();
+  db.close();
 });

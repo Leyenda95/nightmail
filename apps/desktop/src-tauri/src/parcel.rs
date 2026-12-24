@@ -84,6 +84,14 @@ pub enum ParcelError {
     Damaged,
 }
 
+/// Whether `proof` shows that the piece `name` was erased: what the server gives with its "gone". It is
+/// the erase secret the name was made from, which only the two ends of the ticket could have shown. Without it a
+/// "gone" is only the server's word.
+pub fn erased(name: &[u8; 32], proof: &[u8]) -> bool {
+    let made: [u8; 32] = Sha256::new().chain_update(NAME_DOMAIN).chain_update(proof).finalize().into();
+    proof.len() == 32 && made == *name
+}
+
 /// What opens a parcel and finds its pieces.
 #[derive(Clone)]
 pub struct Ticket {
@@ -182,15 +190,15 @@ impl Ticket {
     }
 
     /// The secret that erases piece `index` from the server.
-    pub fn erase_secret(&self, index: u32) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        self.expand(b"erase", Some(index), &mut out);
+    pub fn erase_secret(&self, index: u32) -> Zeroizing<[u8; 32]> {
+        let mut out = Zeroizing::new([0u8; 32]);
+        self.expand(b"erase", Some(index), out.as_mut());
         out
     }
 
     /// The name piece `index` has on the server.
     pub fn name(&self, index: u32) -> [u8; 32] {
-        Sha256::new().chain_update(NAME_DOMAIN).chain_update(self.erase_secret(index)).finalize().into()
+        Sha256::new().chain_update(NAME_DOMAIN).chain_update(self.erase_secret(index).as_ref()).finalize().into()
     }
 
     fn nonce(index: u32) -> Nonce {
@@ -322,7 +330,7 @@ mod tests {
             }
         }
         // And the name is the hash of the erase secret, as the server works it out.
-        let name: [u8; 32] = Sha256::new().chain_update(NAME_DOMAIN).chain_update(ticket.erase_secret(1)).finalize().into();
+        let name: [u8; 32] = Sha256::new().chain_update(NAME_DOMAIN).chain_update(ticket.erase_secret(1).as_ref()).finalize().into();
         assert_eq!(name, ticket.name(1));
     }
 

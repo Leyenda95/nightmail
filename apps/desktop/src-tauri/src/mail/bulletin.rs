@@ -15,6 +15,14 @@
 //!   ([`Watch::settled`]); a minute that is over and has no tag is settled too. That minute is kept in the store, so
 //!   the next opening only looks at what came since.
 //!
+//! - Once the loop has read a bulletin, the next ones bring only what is new ([`Span::From`]): the tags from
+//!   the last whole 5 minutes before what it read ([`Watch::fresh_from`]), not the 2 hours again. With 10,000 tags in
+//!   2 hours that is some 10 MB a day instead of 350. A mailbox that needs more (one added meanwhile) gets the short
+//!   one, and the full one after it, as before.
+//!
+//! - The operator's notice «use the mailboxes for now» comes at its end, when there is one ([`super::detour`], which
+//!   checks it): the same bytes for everybody, like the rest.
+//!
 //! The server time used here is the bulletin's `now` plus the time gone by since it was received, so it is never
 //! ahead of the server's own.
 
@@ -25,6 +33,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+
+use super::detour::{NOTICE_LENGTH, RawNotice};
 
 pub const TAG_LENGTH: usize = 8;
 const MAGIC: &[u8; 4] = b"NMB1";
@@ -38,6 +48,20 @@ const MAX_TIMESTAMP: u64 = (1 << 53) - 1;
 const MAX_SPAN_S: u64 = 32 * 24 * 3600;
 /// A collection waits until this long after its minute is over.
 const AFTER_MINUTE: Duration = Duration::from_secs(1);
+/// A bulletin «only from» ([`Span::From`]) starts at a whole multiple of this many seconds (the server's
+/// `FROM_STEP_S`), so the apps online at one time all ask for the same one or two moments.
+pub const FROM_STEP_S: u64 = 300;
+
+/// Which bulletin to download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Span {
+    /// The last 2 hours.
+    Recent,
+    /// The last 7 days.
+    Full,
+    /// Only from this moment on (Unix seconds, a whole [`FROM_STEP_S`]): what is new since the last one read.
+    From(u64),
+}
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -107,11 +131,14 @@ pub struct Bulletin {
     /// It holds every tag of this moment's minute and later ones (Unix seconds, a whole minute).
     pub from: u64,
     tags: HashSet<[u8; TAG_LENGTH]>,
+    /// The operator's notice as it came, not checked ([`super::detour::Detour::heard`]).
+    pub detour: Option<RawNotice>,
 }
 
 impl Bulletin {
-    /// `"NMB1" ‖ id (8) ‖ now (8) ‖ from (8) ‖ count (4) ‖ count × tag (8)`, numbers big-endian; `None` if `body` is
-    /// not exactly that, or its times make no sense.
+    /// `"NMB1" ‖ id (8) ‖ now (8) ‖ from (8) ‖ count (4) ‖ count × tag (8)`, numbers big-endian, and after them nothing
+    /// or one notice of the operator's ([`NOTICE_LENGTH`]); `None` if `body` is not exactly that, or its times make no
+    /// sense.
     pub fn parse(body: &[u8]) -> Option<Self> {
         let (header, tags) = body.split_at_checked(HEADER_LENGTH)?;
         if &header[..4] != MAGIC {
@@ -122,11 +149,17 @@ impl Bulletin {
         let from = u64::from_be_bytes(header[20..28].try_into().ok()?);
         let count = u32::from_be_bytes(header[28..32].try_into().ok()?) as usize;
         let times_ok = now <= MAX_TIMESTAMP && from <= now && now - from <= MAX_SPAN_S && from % 60 == 0;
-        if !times_ok || tags.len() != count.checked_mul(TAG_LENGTH)? {
+        if !times_ok {
             return None;
         }
+        let (tags, rest) = tags.split_at_checked(count.checked_mul(TAG_LENGTH)?)?;
+        let detour = match rest.len() {
+            0 => None,
+            NOTICE_LENGTH => Some(rest.try_into().ok()?),
+            _ => return None,
+        };
         let tags = tags.chunks_exact(TAG_LENGTH).filter_map(|tag| tag.try_into().ok()).collect();
-        Some(Self { id, now, from, tags })
+        Some(Self { id, now, from, tags, detour })
     }
 
     /// Whether the mailbox with that key got mail in `minute`.
@@ -136,7 +169,7 @@ impl Bulletin {
 
     #[cfg(test)]
     pub(crate) fn of(id: [u8; 8], now: u64, from: u64, tags: &[[u8; TAG_LENGTH]]) -> Self {
-        Self { id, now, from, tags: tags.iter().copied().collect() }
+        Self { id, now, from, tags: tags.iter().copied().collect(), detour: None }
     }
 
     /// Tests: the bytes the server would send.
@@ -150,6 +183,7 @@ impl Bulletin {
         body.extend_from_slice(&self.from.to_be_bytes());
         body.extend_from_slice(&(tags.len() as u32).to_be_bytes());
         tags.iter().for_each(|tag| body.extend_from_slice(tag));
+        body.extend(self.detour.iter().flatten());
         body
     }
 }
@@ -214,6 +248,19 @@ impl Watch {
     /// The last bulletin read, to tell the server minute a fetch starts at ([`Watch::settled`]).
     pub fn anchor(&self) -> Option<Anchor> {
         self.lock().last
+    }
+
+    /// The moment a bulletin «only from» ([`Span::From`]) can start at, asked at `at`: the last whole step before
+    /// the minute the last bulletin read reached, which every mailbox it was read for has looked at. `None` before
+    /// any bulletin, and when that step is not one of the last two by the server's clock: an app back after a while
+    /// asks for the short one, like everybody else does at an opening, so its request does not say how long ago it
+    /// read the one before.
+    pub fn fresh_from(&self, at: Instant) -> Option<u64> {
+        let last = self.lock().last?;
+        let from = last.now / FROM_STEP_S * FROM_STEP_S;
+        let now = last.minute_at(at).saturating_mul(60).max(last.now);
+        let latest = now / FROM_STEP_S * FROM_STEP_S;
+        (from.saturating_add(FROM_STEP_S) >= latest).then_some(from)
     }
 
     /// `bulletin` arrived at `at`.
@@ -307,6 +354,10 @@ mod tests {
         assert_eq!(Bulletin::parse(&body[..body.len() - 1]), None, "a tag cut short");
         assert_eq!(Bulletin::parse(&[body.clone(), vec![0; 8]].concat()), None, "more tags than it says");
         assert_eq!(Bulletin::parse(&body[..31]), None, "no header");
+        let told = Bulletin { detour: Some([0xd5; NOTICE_LENGTH]), ..sent.clone() };
+        assert_eq!(Bulletin::parse(&told.encode()), Some(told.clone()), "with the operator's notice after the tags");
+        assert_eq!(Bulletin::parse(&told.encode()[..body.len() + 89]), None, "a notice cut short");
+        assert_eq!(Bulletin::parse(&[told.encode(), vec![0]].concat()), None, "something after it");
         let mut other = body.clone();
         other[0] = b'X';
         assert_eq!(Bulletin::parse(&other), None, "another format");
@@ -392,6 +443,27 @@ mod tests {
         watch.read(&full, Instant::now());
         assert_eq!(watch.settled(c, watch.anchor().unwrap(), Instant::now()), M0);
         assert_eq!(watch.look(c, &KEY, Some(M0), &bulletin(T0 + 60, T0 - 7140, &[]), false), Look::Quiet { checked: M0 + 1 });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_what_is_new_from_the_last_whole_step_and_the_short_one_after_a_while() {
+        let watch = Watch::default();
+        assert_eq!(watch.fresh_from(Instant::now()), None, "before any bulletin");
+        // Read at T0 + 7 min 20 s: from T0 + 5 min, which every mailbox looked at has read past.
+        let read = bulletin(T0 + 440, T0 - 7200, &[]);
+        watch.read(&read, Instant::now());
+        assert_eq!(watch.fresh_from(Instant::now()), Some(T0 + 300));
+        assert_eq!(watch.look(A, &KEY, Some(M0), &read, false), Look::Quiet { checked: M0 + 7 });
+        // A bulletin from there reaches back far enough for that mailbox.
+        let fresh = bulletin(T0 + 460, T0 + 300, &[]);
+        assert_eq!(watch.look(A, &KEY, Some(M0 + 7), &fresh, false), Look::Quiet { checked: M0 + 7 });
+        // One that does not (a mailbox never looked at in this loop) asks for more.
+        assert_eq!(watch.look([9; 32], &KEY, Some(M0 - 60), &fresh, false), Look::NeedsFull);
+        // Still one of the last two steps 5 minutes on; not 10 minutes on: the short one then.
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(watch.fresh_from(Instant::now()), Some(T0 + 300));
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(watch.fresh_from(Instant::now()), None);
     }
 
     #[tokio::test(start_paused = true)]

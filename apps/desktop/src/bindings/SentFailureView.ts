@@ -3,4 +3,4 @@
 /**
  * Why a delivery failed.
  */
-export type SentFailureView = "noRecipient" | "recipientKey" | "mailboxFull" | "rateLimited" | "tooLarge" | "network" | "chainUnavailable" | "failed" | "dailyLimit" | "keyUnavailable" | "keyMismatch";
+export type SentFailureView = "noRecipient" | "recipientKey" | "mailboxFull" | "rateLimited" | "tooLarge" | "network" | "chainUnavailable" | "failed" | "dailyLimit" | "keyUnavailable" | "keyMismatch" | "cannotStore";

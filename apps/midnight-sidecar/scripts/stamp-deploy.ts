@@ -11,7 +11,7 @@
 // are then updated together.
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
 import { createUnprovenDeployTxFromVerifierKeys } from '@midnight-ntwrk/midnight-js-contracts';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
@@ -40,7 +40,7 @@ if (existsSync(OUT)) {
   process.exit(1);
 }
 
-const { Contract } = await import(`${STAMP_DIR}/contract/index.js`);
+const { Contract } = await import(pathToFileURL(`${STAMP_DIR}/contract/index.js`).href);
 const unused = () => { throw new Error('not called by a deploy'); };
 const witnesses = Object.fromEntries(
   ['bonoSecret', 'bonoLeafIndex', 'bonoPlan', 'bonoValidUntil', 'sendIndex', 'bonoPath'].map((name) => [name, unused]),

@@ -45,6 +45,10 @@ const CONFIG: ChannelConfig = ChannelConfig {
     receipt_margin: Duration::from_secs(7 * DAY as u64),
     parcel_gap: (Duration::ZERO, Duration::ZERO),
     parcel_again: Duration::ZERO,
+    // Collected as soon as their message may go: the tests of what leaves the server wait for nothing.
+    leave_after: (Duration::ZERO, Duration::ZERO),
+    leave_late: (Duration::ZERO, Duration::ZERO),
+    leaves_a_reading: u32::MAX,
 };
 
 /// The seeds of both profiles' channels (`KeyManager::channels_seed`).
@@ -106,10 +110,17 @@ fn a_malformed_wrapper_is_refused() {
 
 /// The private boxes of the fake server: what the real one does with them (`apps/server/src/api/boxes.ts`), checked
 /// here with nothing of `crate::boxes` (the id is the key the record's signature must verify against).
+/// A box write the fake server refused: its id and the record it was sent.
+type Refused = ([u8; 32], Vec<u8>);
+
 #[derive(Default)]
 struct BoxServer {
     /// By id: the record, or `None` once collected or deleted.
     boxes: Mutex<HashMap<[u8; 32], Option<Vec<u8>>>>,
+    /// What each box gone was deleted with (the collect secret or the tombstone), given with its `410`.
+    proofs: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+    /// A server that lies: these boxes and pieces answer `410` with nothing to show for it, whatever they hold.
+    lying: Mutex<Vec<[u8; 32]>>,
     /// A server without `NIGHTMAIL_BOXES=on`: every box route is `404`.
     off: AtomicBool,
     /// The conversation lists, by id (`apps/server/src/boxes/lists.ts`).
@@ -118,6 +129,13 @@ struct BoxServer {
     desk: Mutex<Desk>,
     /// The parcels of long mail (`apps/server/src/api/parcels.ts`).
     parcels: Mutex<ParcelDesk>,
+    /// How many of the next box writes answer `502` (the record read, and kept here: a server sees what it refuses),
+    /// and those records with their ids.
+    refusing: Mutex<(usize, Vec<Refused>)>,
+    /// Box writes taken before every later one gets that answer; `None`: all are taken.
+    outage: Mutex<Option<(usize, u16)>>,
+    /// Every box write is told that it needs a send stamp (`429` `stamp_required`).
+    stamps_only: AtomicBool,
 }
 
 /// The parcels of the fake server: what the real one does with a piece (written once under a name, read by it, erased
@@ -128,10 +146,16 @@ struct ParcelDesk {
     on: bool,
     /// By name: the piece, or `None` once erased.
     pieces: HashMap<[u8; 32], Option<Vec<u8>>>,
+    /// The secret each piece gone was erased with, given with its `410`.
+    erased: HashMap<[u8; 32], Vec<u8>>,
+    /// A server that lies: every piece answers `410` with nothing to show for it.
+    lying: bool,
     /// Bytes it still has room for; `None`: all it is given.
     room: Option<usize>,
     /// Pieces taken before every later write answers `503`; `None`: all of them.
     writes_left: Option<u32>,
+    /// What those later writes answer instead of `503`.
+    refuse_with: Option<u16>,
     /// The next write never gets an answer, once.
     hang_write: bool,
     /// Pieces given before every later read answers `503`; `None`: all of them.
@@ -155,19 +179,20 @@ impl ParcelDesk {
         };
         let body = &request.body;
         let status = match (request.method.as_str(), what) {
+            ("GET", "") if self.lying => 410,
             ("GET", "") => match self.pieces.get(&name) {
                 Some(Some(_)) if self.reads_left == Some(0) => 503,
                 Some(Some(piece)) => {
                     self.reads_left = self.reads_left.map(|left| left - 1);
                     return Reply::new(200).body(piece.clone());
                 }
-                Some(None) => 410,
+                Some(None) => return Reply::new(410).body(self.erased.get(&name).cloned().unwrap_or_default()),
                 None => 404,
             },
             ("POST", "") if !crate::parcel::PIECE_SIZES.contains(&body.len()) => 400,
             ("POST", "") if self.pieces.contains_key(&name) => return Reply::new(409).body(r#"{"error":"piece_exists"}"#),
             ("POST", "") if self.room.is_some_and(|room| room < body.len()) => 507,
-            ("POST", "") if self.writes_left == Some(0) => 503,
+            ("POST", "") if self.writes_left == Some(0) => self.refuse_with.unwrap_or(503),
             ("POST", "") if std::mem::take(&mut self.hang_write) => return Reply::hang(),
             ("POST", "") => {
                 self.room = self.room.map(|room| room - body.len());
@@ -182,6 +207,7 @@ impl ParcelDesk {
                     Some(piece) => {
                         if let Some(piece) = piece.take() {
                             self.room = self.room.map(|room| room + piece.len());
+                            self.erased.insert(name, body.clone());
                         }
                         200
                     }
@@ -212,8 +238,17 @@ struct Desk {
     on: bool,
     /// Seconds the server's clock is ahead of this computer's: time goes by without waiting for it.
     ahead: i64,
-    /// When each box became readable, and its tag.
-    listed: Vec<(u64, u64)>,
+    /// When each box became readable, and its id, in the order they came: 20 after 20, they are the groups
+    /// (`apps/server/src/boxes/store.ts`).
+    listed: Vec<(u64, [u8; 32])>,
+    /// The reads of groups answer `500`.
+    groups_down: bool,
+    /// The collects answer `500`.
+    collects_down: bool,
+    /// The reads of groups answer with bytes that are no group.
+    groups_garbled: bool,
+    /// Boxes listed as in no group yet, as one read before its round is.
+    early: Vec<[u8; 32]>,
     /// Hours before this moment are no longer listed (expired, or cut for size).
     held_from: u64,
     /// The news answer `500`.
@@ -224,13 +259,27 @@ struct Desk {
     failing: Vec<[u8; 32]>,
 }
 
-/// A box's tag, worked out as the server does.
-fn news_tag(id: &[u8; 32]) -> u64 {
-    let digest = Sha256::new().chain_update(b"nightmail/box-news/v1").chain_update(id).finalize();
-    u64::from_be_bytes(digest[..8].try_into().unwrap())
-}
-
 impl Desk {
+    /// The group of a listed box: where it first came, 20 boxes to a group, from 1.
+    fn group_of(&self, id: &[u8; 32]) -> Option<u32> {
+        if self.early.contains(id) {
+            return Some(0);
+        }
+        let at = self.listed.iter().position(|(_, listed)| listed == id)?;
+        Some(1 + u32::try_from(at / crate::boxes::GROUP_SLOTS).unwrap())
+    }
+
+    /// The boxes of group `group`, each once.
+    fn group(&self, group: u32) -> Vec<[u8; 32]> {
+        let mut ids: Vec<[u8; 32]> = Vec::new();
+        for (_, id) in &self.listed {
+            if self.group_of(id) == Some(group) && !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
     fn now(&self) -> u64 {
         u64::try_from(crate::mail::client::local_now() + self.ahead).unwrap()
     }
@@ -256,15 +305,9 @@ impl Desk {
                 (from, end, now.min(end))
             }
         };
-        let mut tags: Vec<u64> = self.listed.iter().filter(|(at, _)| *at >= from && *at < end).map(|(_, tag)| *tag).collect();
-        tags.sort_unstable();
-        let mut body = b"NMC1".to_vec();
-        for number in [now, from, until] {
-            body.extend_from_slice(&number.to_be_bytes());
-        }
-        body.extend_from_slice(&u32::try_from(tags.len()).unwrap().to_be_bytes());
-        tags.iter().for_each(|tag| body.extend_from_slice(&tag.to_be_bytes()));
-        Reply::new(200).body(body)
+        let within = self.listed.iter().filter(|(at, _)| *at >= from && *at < end);
+        let boxes: Vec<([u8; 32], u32)> = within.map(|(_, id)| (*id, self.group_of(id).unwrap())).collect();
+        Reply::new(200).body(crate::mail::box_news::Tranche::body(now, from, until, &boxes))
     }
 }
 
@@ -302,6 +345,9 @@ impl BoxServer {
         if let Some(rest) = rest.strip_prefix("news") {
             return Some(self.desk.lock().unwrap().serve(rest));
         }
+        if let Some(group) = rest.strip_prefix("group/") {
+            return Some(self.group(group.parse().ok()?));
+        }
         let (id_hex, what) = rest.split_at_checked(64)?;
         let id: [u8; 32] = hex::decode(id_hex).ok()?.try_into().ok()?;
         if request.method == "GET" {
@@ -314,29 +360,50 @@ impl BoxServer {
         let mut boxes = self.boxes.lock().unwrap();
         let body = &request.body;
         let status = match (request.method.as_str(), what) {
+            ("GET", "") if self.lying.lock().unwrap().contains(&id) => 410,
             ("GET", "") => match boxes.get(&id) {
                 Some(Some(record)) => return Some(Reply::new(200).body(record.clone())),
-                Some(None) => 410,
+                Some(None) => {
+                    let proof = self.proofs.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                    return Some(Reply::new(410).body(proof));
+                }
                 None => 404,
             },
             ("POST", "") if boxes.contains_key(&id) => return Some(Reply::new(409).body(r#"{"error":"box_exists"}"#)),
+            ("POST", "") if self.stamps_only.load(Ordering::SeqCst) => {
+                return Some(Reply::new(429).body(r#"{"error":"stamp_required"}"#));
+            }
+            ("POST", "") if self.outage.lock().unwrap().is_some_and(|(left, _)| left == 0) => {
+                self.outage.lock().unwrap().unwrap().1
+            }
+            ("POST", "") if self.refusing.lock().unwrap().0 > 0 => {
+                let mut refusing = self.refusing.lock().unwrap();
+                refusing.0 -= 1;
+                refusing.1.push((id, body.clone()));
+                502
+            }
             ("POST", "") => {
                 let signed = body.len() == boxes::RECORD_LENGTH
                     && signed_by(&id, &[b"nightmail/box/v1", &id[..], &body[..64], &body[128..]].concat(), &body[64..128]);
                 if signed {
+                    if let Some((left, _)) = self.outage.lock().unwrap().as_mut() {
+                        *left -= 1;
+                    }
                     boxes.insert(id, Some(body.clone()));
                     let mut desk = self.desk.lock().unwrap();
                     let now = desk.now();
-                    desk.listed.push((now, news_tag(&id)));
+                    desk.listed.push((now, id));
                 }
                 if signed { 200 } else { 403 }
             }
+            ("POST", "/collect") if self.desk.lock().unwrap().collects_down => 500,
             ("POST", "/collect") => match boxes.get(&id) {
                 Some(Some(record)) => {
                     let tag = Sha256::new().chain_update(b"nightmail/box-collect/v1").chain_update(id).chain_update(body);
                     let ours = tag.finalize()[..] == record[32..64];
                     if ours {
                         boxes.insert(id, None);
+                        self.proofs.lock().unwrap().insert(id, body.clone());
                     }
                     if ours { 200 } else { 403 }
                 }
@@ -345,12 +412,45 @@ impl BoxServer {
             },
             ("POST", "/tombstone") if signed_by(&id, &[b"nightmail/box-tombstone/v1", &id[..]].concat(), body) => {
                 boxes.insert(id, None);
+                self.proofs.lock().unwrap().insert(id, body.clone());
                 200
             }
             ("POST", "/tombstone") => 403,
             _ => 405,
         };
         Some(Reply::new(status))
+    }
+
+    /// `GET /v1/boxes/group/<n>` (`apps/server/src/api/boxes.ts`): the boxes of the group, each sealed under its id,
+    /// with what the box's own path would answer; the same length for a group with nothing in it.
+    fn group(&self, group: u32) -> Reply {
+        let ids = {
+            let mut desk = self.desk.lock().unwrap();
+            if !desk.on {
+                return Reply::new(404);
+            }
+            let ids = desk.group(group);
+            // Boxes whose next read fails: the read of their group does, once.
+            let failing = desk.failing.iter().any(|failing| ids.contains(failing));
+            desk.failing.retain(|failing| !ids.contains(failing));
+            if desk.groups_down || failing {
+                return Reply::new(500);
+            }
+            if desk.groups_garbled {
+                return Reply::new(200).body(vec![0x5a; boxes::GROUP_LENGTH - 1]);
+            }
+            ids
+        };
+        let (boxes, proofs, lying) = (self.boxes.lock().unwrap(), self.proofs.lock().unwrap(), self.lying.lock().unwrap());
+        let held = ids.iter().filter_map(|id| {
+            let found = match boxes.get(id)? {
+                _ if lying.contains(id) => boxes::Found::Gone(Vec::new()),
+                Some(record) => boxes::Found::Record(record.clone()),
+                None => boxes::Found::Gone(proofs.get(id).cloned().unwrap_or_default()),
+            };
+            Some((*id, found))
+        });
+        Reply::new(200).body(boxes::Group::answer(&held.collect::<Vec<_>>()))
     }
 
     fn list(&self, id: &str, request: &Request) -> Reply {
@@ -457,9 +557,16 @@ fn peer_with(
         created_at: 1,
     };
     store.insert_address(&own).unwrap();
-    store.set_boxes_enabled(on).unwrap();
+    store.set_meta(TEST_BOXES_KEY, &[u8::from(on)]).unwrap();
+    // Each test turns on what it looks at: the app always keeps the marks here and deletes what is held.
+    store.set_marks_local(false).unwrap();
+    store.set_holding_enabled(false).unwrap();
     over(base, me, address, config, (dir, store), cover)
 }
+
+/// Whether a peer of these tests runs with the boxes (the app always does; here, to see the module's switch): kept in
+/// its store, so a reopening keeps it.
+const TEST_BOXES_KEY: &str = "test.boxes";
 
 /// What the app runs for the profile kept in `store`: a session of it.
 fn over(
@@ -479,7 +586,7 @@ fn over(
         }
     };
     let seed = if address == ALICE { ALICE_SEED } else { BOB_SEED };
-    let on = store.boxes_enabled().unwrap();
+    let on = store.get_meta(TEST_BOXES_KEY).unwrap().as_deref() != Some(&[0]);
     let channels = Arc::new(Channels::new(store.clone(), client(), Zeroizing::new(seed), config, on));
     let list = ConversationList::new(store.clone(), client(), &seed, ListConfig::default());
     let outbox = Outbox::new(client(), store.clone()).with_channels(channels.clone());
@@ -527,6 +634,26 @@ impl Peer {
                 self.outbox.deliver_claimed(ctx, claim).await;
             }
         }
+    }
+
+    /// Queues a mail to `to` and tries it once; it may not get there.
+    async fn try_send(&self, book: &Book, to: &Peer, subject: &str, body: &str) -> i64 {
+        let body = Zeroizing::new(body.to_owned());
+        let id = self.outbox.send(book, &self.me.addr_key, &[to.address.into()], subject, body, None).await.unwrap();
+        self.by_turns(book).await;
+        id
+    }
+
+    fn state(&self, id: i64) -> SentState {
+        self.store.sent_recipients(id).unwrap()[0].state
+    }
+
+    /// A mail waiting for its turn again (the server could not keep it) goes now, as its moment would send it.
+    async fn its_moment(&self, book: &Book, id: i64) {
+        self.outbox.ask_again();
+        self.store.set_recipient_due(id, 0, 0).unwrap();
+        self.outbox.deliver_due(book, id, 0).await.unwrap();
+        self.by_turns(book).await;
     }
 
     /// One round of the public mailbox; how many mails it stored.
@@ -614,6 +741,80 @@ async fn a_conversation_moves_to_private_boxes_from_the_first_answer_on() {
     assert_eq!(bob.channels.poll(book).await, 0);
     assert_eq!(bob.fetch(book).await, 0);
     assert_eq!(bob.subjects().len(), 4);
+}
+
+/// A box the server did not take keeps its place, and what is tried there next may be something else:
+/// another mail to the same person. The server would have seen two records signed for one id, and could serve the
+/// first in place of the second. What a box was sent goes there again, as it was, before anything else does.
+#[tokio::test]
+async fn a_box_the_server_refused_is_sent_the_same_content_again_whatever_comes_next() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { boxes, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    // What a record says: the plaintext's nonce and ciphertext (after the stamp's bind, the tag and the signature).
+    let content = |record: &[u8]| record[128..].to_vec();
+    let send = |subject: &'static str, body: String| async move {
+        let body = Zeroizing::new(body);
+        alice.outbox.send(book, &alice.me.addr_key, &[bob.address.into()], subject, body, None).await.unwrap()
+    };
+
+    // A mail of one box, refused (502): its recipient is not sent.
+    boxes.refusing.lock().unwrap().0 = 1;
+    let first = send("primero", "uno".into()).await;
+    assert_ne!(alice.store.get_sent(first).unwrap().unwrap().summary.state, SentState::Sent);
+    let (refused_id, refused) = boxes.refusing.lock().unwrap().1[0].clone();
+    assert!(!boxes.boxes.lock().unwrap().contains_key(&refused_id));
+
+    // Another mail to Bob goes before the first is tried again: the box gets what it was sent the first time, and
+    // the new mail starts at the box after it.
+    alice.outbox.ask_again();
+    let second = send("segundo", "dos".into()).await;
+    assert_eq!(alice.store.get_sent(second).unwrap().unwrap().summary.state, SentState::Sent);
+    let stored = boxes.boxes.lock().unwrap().get(&refused_id).cloned().flatten().expect("the box is written now");
+    assert_eq!(content(&stored), content(&refused), "one content for the id, whatever was tried next");
+    // Bob reads both: the first one came whole in the box that was refused, the second after it.
+    assert_eq!(bob.channels.poll(book).await, 2);
+    assert_eq!(bob.subjects(), ["hola", "primero", "segundo"]);
+    // The first mail's own retry finds nothing left over, and Bob keeps one of each.
+    alice.its_moment(book, first).await;
+    assert_eq!(alice.store.get_sent(first).unwrap().unwrap().summary.state, SentState::Sent);
+    bob.channels.poll(book).await;
+    assert_eq!(bob.subjects(), ["hola", "primero", "segundo"]);
+
+    // The same mail tried again as it was (nothing else in between) is not sent twice over: one box.
+    let before = boxes.counts().0;
+    boxes.refusing.lock().unwrap().0 = 1;
+    let third = send("tercero", "tres".into()).await;
+    alice.its_moment(book, third).await;
+    assert_eq!(alice.store.get_sent(third).unwrap().unwrap().summary.state, SentState::Sent);
+    assert_eq!(boxes.counts().0, before + 1);
+    let (id, refused) = boxes.refusing.lock().unwrap().1[1].clone();
+    assert_eq!(content(&boxes.boxes.lock().unwrap()[&id].clone().unwrap()), content(&refused));
+
+    // A long mail refused at its second box, and tried again from its start: the box refused gets what it was sent,
+    // and the mail goes whole after it.
+    let long = "párrafo largo. ".repeat(600);
+    boxes.refusing.lock().unwrap().0 = 0;
+    let before = boxes.counts().0;
+    let fourth = {
+        // The first box is taken, the second refused.
+        let id = send("largo", long.clone());
+        let refuse_second = async {
+            while boxes.counts().0 == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            boxes.refusing.lock().unwrap().0 = 1;
+        };
+        tokio::join!(id, refuse_second).0
+    };
+    if alice.store.get_sent(fourth).unwrap().unwrap().summary.state != SentState::Sent {
+        let (id, refused) = boxes.refusing.lock().unwrap().1.last().unwrap().clone();
+        alice.its_moment(book, fourth).await;
+        assert_eq!(alice.store.get_sent(fourth).unwrap().unwrap().summary.state, SentState::Sent);
+        assert_eq!(content(&boxes.boxes.lock().unwrap()[&id].clone().unwrap()), content(&refused));
+    }
+    bob.channels.poll(book).await;
+    assert_eq!(bob.subjects(), ["hola", "primero", "segundo", "tercero", "largo"]);
 }
 
 #[tokio::test]
@@ -744,10 +945,10 @@ async fn without_the_servers_time_a_mail_for_a_channel_waits_and_is_not_written_
     let to = [bob.address.into()];
     let id = alice.outbox.send(book, &alice.me.addr_key, &to, "esperando la hora", body, None).await.unwrap();
     let state = |id| alice.store.get_sent(id).unwrap().unwrap().summary.state;
-    assert_eq!(state(id), SentState::Failed(crate::store::SendFailure::Network), "to be tried again");
+    assert_eq!(state(id), SentState::Queued, "to be tried again");
     assert_eq!((boxes.counts().0, fake.delivered_to(&bob.me)), before, "neither a box nor the mailbox");
     fake.set(|state| state.time_down = false);
-    alice.outbox.retry(book, id).await.unwrap();
+    alice.its_moment(book, id).await;
     assert_eq!(state(id), SentState::Sent);
     assert_eq!((boxes.counts().0, fake.delivered_to(&bob.me)), (before.0 + 1, before.1));
     assert_eq!(bob.channels.poll(book).await, 1);
@@ -876,7 +1077,7 @@ async fn the_next_free_box_is_found_without_trying_them_one_by_one() {
         // Past the last one looked at, a try that finds it taken searches again.
         let mut searches = 0;
         while boxes.boxes.lock().unwrap().contains_key(&place.cap.box_id()) {
-            alice.channels.next_free(&mut place).await.unwrap();
+            assert!(alice.channels.next_free(&mut place).await.unwrap());
             searches += 1;
         }
         assert_eq!(place.cap.box_id(), cap.box_id(), "after {taken}");
@@ -937,22 +1138,6 @@ async fn with_the_cover_traffic_the_conversation_goes_on_its_writes_paced_and_it
 }
 
 #[tokio::test]
-async fn a_mail_too_long_for_its_boxes_goes_to_the_public_mailbox() {
-    let w = world(CONFIG, (true, true)).await;
-    let World { fake, boxes, book, alice, bob, .. } = &w;
-    w.introduce().await;
-    let long = "x".repeat(boxes::room_in(MAX_BOXES));
-    alice.send(book, bob, "muy largo", &long).await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 1));
-    assert_eq!(bob.fetch(book).await, 1);
-    // The channel is still good for what fits.
-    alice.send(book, bob, "corto", "cabe").await;
-    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (2, 2));
-    assert_eq!(bob.channels.poll(book).await, 1);
-    assert_eq!(bob.subjects(), ["hola", "muy largo", "corto"]);
-}
-
-#[tokio::test]
 async fn the_server_cannot_tell_whose_boxes_they_are_nor_relate_them() {
     let w = world(CONFIG, (true, true)).await;
     let World { boxes, book, alice, bob, .. } = &w;
@@ -990,19 +1175,22 @@ fn clone_box(tb: &TestBox) -> TestBox {
 }
 
 #[tokio::test]
-async fn a_server_without_boxes_gets_everything_in_the_public_mailbox() {
+async fn on_a_server_without_boxes_the_first_mail_goes_and_the_conversation_waits() {
     let w = world(CONFIG, (true, true)).await;
     let World { fake, boxes, book, alice, bob, .. } = &w;
     boxes.off.store(true, Ordering::SeqCst);
     alice.send(book, bob, "hola", "primera").await;
     assert_eq!(bob.fetch(book).await, 1);
-    bob.send(book, alice, "re: hola", "al buzón").await;
-    assert_eq!((fake.delivered_to(&alice.me), boxes.counts().0), (1, 0));
-    assert_eq!(alice.fetch(book).await, 1);
-    assert_eq!(alice.channels.poll(book).await, 0);
+    // Bob holds Alice's channel now: his answer never goes to her mailbox because the server says it has no boxes.
+    let answer = bob.try_send(book, alice, "re: hola", "por el canal").await;
+    assert_eq!((bob.state(answer), fake.delivered_to(&alice.me), boxes.counts().0), (SentState::Queued, 0, 0));
     // Nor does it keep lists: it is not taken for up to date.
     assert!(bob.list.sync().await.is_err());
     assert!(bob.list.behind().await);
+    boxes.off.store(false, Ordering::SeqCst);
+    bob.its_moment(book, answer).await;
+    assert_eq!((bob.state(answer), fake.delivered_to(&alice.me), boxes.counts().0), (SentState::Sent, 0, 1));
+    assert_eq!(alice.channels.poll(book).await, 1);
 }
 
 // ---------- The setting off ----------
@@ -1156,3 +1344,4 @@ mod paced;
 mod parcels;
 mod receipts;
 mod v2;
+mod waits;

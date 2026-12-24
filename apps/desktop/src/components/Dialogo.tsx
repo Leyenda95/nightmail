@@ -4,11 +4,13 @@
 // returns focus to where it was. No dependencies or plugins.
 //
 // It is only painted while needed: the caller mounts it to open it and unmounts it to close it. On opening, focus
-// goes to its first control: the content order decides (in a confirmation, "Cancelar" comes first).
+// goes to its first control: the content order decides (in a confirmation, "Cancelar" comes first). A control marked
+// with `data-foco-inicial` takes it instead.
 //
 // It is sized by its content (the dialog block in styles/app.css). With long content, title and footer stay fixed and
 // the body scrolls; only then does the body enter the keyboard order, so it can be scrolled without a mouse.
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { Icon } from './Icon.tsx';
 
 interface Props {
   title: string;
@@ -16,14 +18,18 @@ interface Props {
   size?: 's' | 'l';
   /** Footer buttons; the first one is the harmless one. */
   footer: ReactNode;
-  /** The dialog was closed with Esc: whoever uses it must stop painting it. */
+  /** The dialog was closed with Esc (or its X): whoever uses it must stop painting it. */
   onClose: () => void;
+  /** An X in the top corner that does what Esc does, named this. It comes first, so it takes the focus on opening:
+   *  for a question whose every footer button does something. */
+  closeLabel?: string;
   /** While `true`, Esc does not close it: an operation is running that can no longer be cancelled. */
   locked?: boolean;
   /** The body is the dialog's explanation (short confirmations): it is linked with `aria-describedby` and the screen
    *  reader reads it on opening, together with the title. */
   described?: boolean;
-  children: ReactNode;
+  /** None when the title says it all. */
+  children?: ReactNode;
 }
 
 function canShowModal(dialog: HTMLDialogElement): boolean {
@@ -50,6 +56,13 @@ function openDialog(dialog: HTMLDialogElement): () => void {
   };
 }
 
+/** The control marked with `data-foco-inicial` takes the focus on opening, wherever it sits: for a dialog whose first
+ *  control acts (the action goes on the left) and must not be the one a stray Enter or Space presses.
+ *  It runs right after showModal(), which runs after the children's effects: a child's `autoFocus` would be lost. */
+function focusInitial(dialog: HTMLDialogElement): void {
+  dialog.querySelector<HTMLElement>('[data-foco-inicial]')?.focus();
+}
+
 /** Does the body overflow? Checked when it resizes (also at the start: the observer reports on starting). It runs
  *  after the dialog opens, so it does not change where focus goes on opening. Without ResizeObserver, it is not checked. */
 function useOverflows(ref: RefObject<HTMLElement | null>): boolean {
@@ -64,7 +77,7 @@ function useOverflows(ref: RefObject<HTMLElement | null>): boolean {
   return overflows;
 }
 
-export function Dialogo({ title, size, footer, onClose, locked = false, described = false, children }: Props) {
+export function Dialogo({ title, size, footer, onClose, closeLabel, locked = false, described = false, children }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const overflows = useOverflows(bodyRef);
@@ -96,7 +109,10 @@ export function Dialogo({ title, size, footer, onClose, locked = false, describe
   // A layout effect, not a passive one: its cleanup runs before the <dialog> leaves the document.
   useLayoutEffect(() => {
     const dialog = ref.current;
-    return dialog ? openDialog(dialog) : undefined;
+    if (!dialog) return undefined;
+    const close = openDialog(dialog);
+    focusInitial(dialog);
+    return close;
   }, []);
 
   // Only without showModal(): with it, the browser already handles Esc. Handled here, nobody else uses it (`Main`'s Esc would
@@ -115,12 +131,19 @@ export function Dialogo({ title, size, footer, onClose, locked = false, describe
       aria-describedby={described ? bodyId : undefined}
       onKeyDown={closeOnEscape}
     >
+      {closeLabel !== undefined && (
+        <button type="button" className="nm-dialogo__cerrar" title={closeLabel} aria-label={closeLabel} disabled={locked} onClick={onClose}>
+          <Icon name="cross" className="nm-ic" />
+        </button>
+      )}
       <h2 id={titleId} className="nm-dialogo__titulo">
         {title}
       </h2>
-      <div ref={bodyRef} id={bodyId} className="nm-dialogo__cuerpo" tabIndex={overflows ? 0 : undefined}>
-        {children}
-      </div>
+      {children !== undefined && (
+        <div ref={bodyRef} id={bodyId} className="nm-dialogo__cuerpo" tabIndex={overflows ? 0 : undefined}>
+          {children}
+        </div>
+      )}
       <div className="nm-dialogo__pie">{footer}</div>
     </dialog>
   );

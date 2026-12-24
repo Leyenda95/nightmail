@@ -27,7 +27,7 @@ use crate::mail::client::{ClientConfig, MailboxClient};
 use crate::mail::e2e::{self as mail_e2e, MAX_MAIL_LENGTH, OutgoingMail, Party};
 use crate::mail::send::{SendContext, SendError, outcome};
 use crate::store::{SendFailure, SentState};
-use crate::transport::{BaseUrl, TransportConfig};
+use crate::transport::BaseUrl;
 
 /// Deadline for a mail to reach the other profile.
 const MAIL_WAIT: Duration = Duration::from_secs(180);
@@ -157,7 +157,20 @@ async fn send(from: &Profile, to: &str, subject: &str, body: &str) -> (SentView,
         )
         .await
         .expect("send_mail");
-    (sent, started.elapsed())
+    // It waits its turn first (the app spaces out what it sends): until the server has it.
+    loop {
+        let view = from.session.get_sent(sent.id).await.unwrap().summary.clone();
+        if view.status != SentStatusView::Queued {
+            return (view, started.elapsed());
+        }
+        assert!(started.elapsed() < MAIL_WAIT, "still queued");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The server has it: in a public mailbox or in private boxes, and maybe already confirmed as received.
+fn went(status: SentStatusView) -> bool {
+    matches!(status, SentStatusView::Sent | SentStatusView::Boxed | SentStatusView::Received)
 }
 
 /// The newest received mail with that subject, opened: it is sealed end to end by `from`, with the sender checked,
@@ -179,15 +192,14 @@ async fn check_received(to: &Profile, from: &Profile, list: &[MessageView], subj
 async fn check_sent(from: &Profile, to: &Profile, subject: &str, body: &str) {
     let list = from.session.list_sent(SentQuery::default()).await.unwrap();
     let sent = list.iter().find(|m| m.subject == subject).expect("in Sent");
-    assert_eq!((sent.status, sent.failure), (SentStatusView::Sent, None));
+    assert!(went(sent.status) && sent.failure.is_none(), "{:?} {:?}", sent.status, sent.failure);
     assert_eq!((sent.from.as_str(), sent.to[0].address.as_str()), (from.mailbox.display.as_str(), to.mailbox.display.as_str()));
     assert_eq!(sent.addr_key, from.mailbox.addr_key);
     assert_eq!(from.session.get_sent(sent.id).await.unwrap().body, body);
 }
 
 fn mailbox_client(app: &App) -> MailboxClient {
-    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
-    MailboxClient::new(transport, app.config.mail_api.clone(), ClientConfig::default())
+    MailboxClient::new(Arc::clone(&app.transport), app.config.mail_api.clone(), ClientConfig::default())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -206,7 +218,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let subject = format!("Hola desde A {tag}");
     let body = "Hola, B.\r\nEsto va cifrado de punta a punta.\r\nA.";
     let (sent, send_took) = send(&a, &b.mailbox.display, &subject, body).await;
-    assert_eq!((sent.status, sent.failure), (SentStatusView::Sent, None), "the server took it");
+    assert!(went(sent.status) && sent.failure.is_none(), "the server took it: {:?} {:?}", sent.status, sent.failure);
     let receiving = Instant::now();
     let (list, checked_late) = wait_for_verdict(&b.session, &subject).await;
     let receive_took = receiving.elapsed();
@@ -220,7 +232,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let reply_body = "Recibido, A.\r\nUn saludo.";
     let to_a = format!("  {}  ", a.mailbox.display.to_uppercase());
     let (reply, reply_send_took) = send(&b, &to_a, &reply_subject, reply_body).await;
-    assert_eq!(reply.status, SentStatusView::Sent);
+    assert!(went(reply.status), "{:?}", reply.status);
     let receiving = Instant::now();
     let (list, reply_checked_late) = wait_for_verdict(&a.session, &reply_subject).await;
     let reply_receive_took = receiving.elapsed();
@@ -306,7 +318,7 @@ async fn two_addresses_write_to_each_other_on_devnet() {
     let envelope = mail_e2e::seal_mail(&auth_seed, &recipient.addr_key, &key, &again).unwrap();
     assert_eq!(outcome(client.deliver(&recipient.addr_key, envelope).await).0, SentState::Sent, "the server takes it");
     // A retry of a message already sent sends nothing.
-    assert_eq!(a.session.retry_sent(first.id).await.unwrap().status, SentStatusView::Sent);
+    assert!(went(a.session.retry_sent(first.id).await.unwrap().status));
     let marker = format!("Marca {tag}");
     send(&a, &b.mailbox.display, &marker, "Después de la copia.").await;
     let list = wait_for_subject(&b.session, &marker).await;

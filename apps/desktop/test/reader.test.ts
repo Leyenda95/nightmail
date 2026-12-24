@@ -3,6 +3,7 @@ import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { t } from '../src/i18n/index.ts';
 import { bodyKind, canToggle, focusTarget, usableText } from '../src/reader.ts';
 
 const base = { unreadable: false, hasHtml: false, hasText: false, asText: false };
@@ -104,6 +105,12 @@ test('a signed date far from the arrival is noticed, a near one or none is not',
 test('the reader frames the paper and keeps the seal next to the address', () => {
   const reader = readFileSync(new URL('../src/screens/Reader.tsx', import.meta.url), 'utf8');
   assert.match(reader, /<p className="nm-papel__cab" aria-hidden="true">/);
-  assert.match(reader, /<SenderMark live=\{live\} domain=\{domain\} \/>\s*<\/dd>/);
-  assert.match(reader, /seal === 'none'\s*\? \{ icon: 'info-circle' as const, text: words\.sealPlain \}/);
+  assert.match(reader, /<SenderMark live=\{live\} domain=\{domain\} \/>\s*<\/span>\s*<\/dd>/);
+  // Mail from outside NightMail: a short mark and an «i» with the explanation.
+  assert.match(reader, /<span>\{words\.sealPlainShort\}<\/span>\s*<InfoTip label=\{words\.sealPlainInfo\} text=\{words\.sealPlain\} \/>/);
+  // «Llegó sin cifrar» is always in sight, not only behind the «i», and the «i» cannot be read as end to end.
+  const words = t().screensMail.reader;
+  assert.equal(words.sealPlainShort, 'Remitente externo · Llegó sin cifrar');
+  assert.match(words.sealPlain, /llegó sin cifrar: no va cifrado de extremo a extremo/);
+  assert.doesNotMatch(words.sealPlain, /solo para ti|servidor/);
 });

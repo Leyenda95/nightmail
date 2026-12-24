@@ -92,9 +92,14 @@ impl Challenge {
         }
     }
 
-    #[cfg(test)]
+    /// The effort asked: to compare with the one asked a moment ago (`mail::client::AskedWork`), never for a log.
     pub fn effort(&self) -> u32 {
         self.effort
+    }
+
+    /// How the logs name its effort ([`level`]): never the number itself.
+    pub fn level(&self) -> String {
+        level(self.effort)
     }
 }
 
@@ -280,8 +285,16 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Solves `challenge` before `until` (and before it expires, less [`TTL_MARGIN`]); `None` if there was no time.
+/// Solves `challenge` before `until` (and before it expires, less [`TTL_MARGIN`]); `None` if there was no time. The
+/// app solves through [`PowBudget::pay`]; the tests, directly.
+#[cfg(test)]
 pub async fn solve(challenge: Challenge, until: Instant) -> Option<PowHeader> {
+    solve_told(challenge, until, true).await
+}
+
+/// Solves `challenge` before `until`, telling the UI of a slow solve ([`SLOW_SOLVE`]) only if `notice`: a read in the
+/// background is not something the user waits for, and its notice would only flicker.
+async fn solve_told(challenge: Challenge, until: Instant, notice: bool) -> Option<PowHeader> {
     let until = until.min(challenge.expires.checked_sub(TTL_MARGIN)?);
     let Challenge { seed, effort, .. } = challenge;
     let level = level(effort);
@@ -292,7 +305,7 @@ pub async fn solve(challenge: Challenge, until: Instant) -> Option<PowHeader> {
     let stop = Arc::new(AtomicBool::new(false));
     let _guard = StopOnDrop(stop.clone());
     // Dropped before the turn: the end is told before the next solve can start.
-    let _notice = SlowNotice::start();
+    let _notice = notice.then(SlowNotice::start);
     let started = Instant::now();
     let count = threads();
     let (found, mut results) = tokio::sync::mpsc::channel(count);
@@ -336,15 +349,23 @@ pub async fn solve(challenge: Challenge, until: Instant) -> Option<PowHeader> {
 pub struct PowBudget {
     challenges_left: u8,
     until: Instant,
+    /// Whether a slow solve is told to the UI ([`on_slow_solve`]).
+    notice: bool,
 }
 
 impl Default for PowBudget {
     fn default() -> Self {
-        Self { challenges_left: MAX_CHALLENGES, until: Instant::now() + SOLVE_BUDGET }
+        Self { challenges_left: MAX_CHALLENGES, until: Instant::now() + SOLVE_BUDGET, notice: true }
     }
 }
 
 impl PowBudget {
+    /// A budget of `within` for a read (the reads past the server's free cap): the waiting turn included, and never
+    /// told to the UI, since reads run in the background and a skipped one goes again in the next round.
+    pub fn quiet(within: Duration) -> Self {
+        Self { challenges_left: MAX_CHALLENGES, until: Instant::now() + within, notice: false }
+    }
+
     /// The header for `challenge`, or `None` if this operation cannot do it (no challenge or time left): the caller
     /// then reports the server as busy ([`BUSY_RETRY_S`]).
     pub async fn pay(&mut self, challenge: Challenge) -> Option<PowHeader> {
@@ -356,7 +377,7 @@ impl PowBudget {
             return None;
         }
         self.challenges_left -= 1;
-        solve(challenge, self.until).await
+        solve_told(challenge, self.until, self.notice).await
     }
 }
 

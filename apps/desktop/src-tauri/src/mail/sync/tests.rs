@@ -65,6 +65,8 @@ async fn fixture_with(count: u8, config: SyncConfig, client: ClientConfig) -> Fi
     let dir = TempDir::new().unwrap();
     let scope = StoreScope { network: "devnet".into(), contract: "c1".into() };
     let store = Arc::new(LocalStore::open(&dir.path().join("db"), &[3; 32], &scope).unwrap());
+    // The read marks go to the server, as these tests see them (the app keeps them between its devices).
+    store.set_marks_local(false).unwrap();
     let (fake, server) = FakeMailbox::serve(0).await;
     let boxes: Vec<_> = (1..=count).map(TestBox::new).collect();
     for tb in &boxes {
@@ -718,6 +720,22 @@ async fn a_new_session_starts_without_fresh_mail() {
     let again = f.sync_for(&f.server.base, QUICK);
     let report = again.sync_all(&f.targets(), &NoRegistry).await.unwrap();
     assert_eq!((report.stored, report.fresh), (1, 0));
+}
+
+/// An address that the bulletin of news gives without news in a new session is never fetched, so its pass never
+/// reaches the end: it counts as caught up all the same, and the first mail that comes after is new (with its sound).
+/// Mail that came while the app was closed is not given as quiet by the bulletin, and stays backlog.
+#[tokio::test]
+async fn an_address_the_bulletin_gives_as_quiet_counts_its_next_mail_as_new() {
+    let f = fixture(2, QUICK).await;
+    let (a, b) = (&f.boxes[0], &f.boxes[1]);
+    f.run().await;
+    f.fake.deliver(b, plain("mientras estaba cerrada", "x").as_bytes());
+    let again = f.sync_for(&f.server.base, QUICK);
+    again.quiet(a.addr_key);
+    f.fake.deliver(a, plain("nuevo", "x").as_bytes());
+    let report = again.sync_all(&f.targets(), &NoRegistry).await.unwrap();
+    assert_eq!((report.stored, report.fresh), (2, 1), "only the one after the quiet bulletin is new");
 }
 
 // ---------- forged senders (not end-to-end, yet from our mail domain) ----------

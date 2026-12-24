@@ -46,9 +46,6 @@ pub enum OrchError {
     NameTaken,
     /// No bono has a free slot of that kind.
     NoFreeSlot,
-    /// There is a slot, but the bono cannot be spent yet: the tree does not have the required later insertions
-    /// ([`super::Pacing::later_issuances`]).
-    BonoNotReady,
     /// The contract rejected the call locally (nothing was proved or sent).
     CallRejected {
         reason: CallProblem,
@@ -109,8 +106,8 @@ impl From<StoreError> for OrchError {
     }
 }
 
-/// What keeps the wallet busy when the app is asked to close (`Orchestrator::busy_kind`): the UI asks before closing,
-/// with words that fit.
+/// What keeps the app busy when it is asked to close: the wallet (`Orchestrator::busy_kind`) or mail going out
+/// (`Sending`). The UI asks before closing, with words that fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../desktop/src/bindings/")]
@@ -121,6 +118,11 @@ pub enum BusyKind {
     /// A payment, a plan being obtained, or pending purchases being checked. Closing does not lose it (the journal
     /// entry and the requested leaf are resumed at the next unlock) but leaves it half done until then.
     Payment,
+    /// Something had not gone out yet when the window was closed (mail waiting for its turn, copies of «Enviados»,
+    /// what the other installations are to be told: `lib::ask_before_exit`). Never the wallet's. The UI offers to
+    /// send it now and close; closing without sending does not lose it: it keeps its place on disk and goes at the
+    /// next opening.
+    Sending,
 }
 
 /// Progress of an operation, for the UI.
@@ -381,7 +383,7 @@ mod tests {
         let view = AddressView::from(&address);
         assert_eq!((view.addr_key.as_str(), view.slot), ("ab".repeat(32).as_str(), SlotId::from(key)));
         assert!(!format!("{view:?}").contains("juan"));
-        let json = serde_json::to_value(OrchError::BonoNotReady).unwrap();
-        assert_eq!(json, serde_json::json!({ "code": "bonoNotReady" }));
+        let json = serde_json::to_value(OrchError::NoFreeSlot).unwrap();
+        assert_eq!(json, serde_json::json!({ "code": "noFreeSlot" }));
     }
 }

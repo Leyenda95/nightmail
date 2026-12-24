@@ -4,14 +4,15 @@ import type { PairingView } from "./PairingView.ts";
 
 export type DevicesView = { 
 /**
- * «Casilleros privados» is on: without it the devices do not hear from each other.
- */
-enabled: boolean, 
-/**
  * This device's name.
  */
 name: string, 
 /**
  * The others, the last seen first.
  */
-others: Array<DeviceView>, pairing: PairingView | null, };
+others: Array<DeviceView>, pairing: PairingView | null, 
+/**
+ * This installation has a history of its own ([`crate::store::LocalStore::has_own_history`]): it is no new
+ * device, and passing the history to it is not offered.
+ */
+ownHistory: boolean, };

@@ -29,6 +29,19 @@
 //!
 //! Each batch is an ordinary anonymous delivery (`MailboxClient::deliver`) on a Tor circuit of its own, never at a
 //! mailbox's fetch, so its timing says nothing that an incoming mail's would not. The same timings on every network.
+//!
+//! **Which copies go, and for how long they stay** (the rule of received mail): with the
+//! profile's only installation no copy goes up (`Outbox::with_alone`): the mails here are enough to restore. With
+//! several, or while that is not sure (the channel not read yet, a profile restored here in the last 45 days), they
+//! go, and each copy envelope leaves the server once every installation has it, or a week after the first download
+//! (`crate::store::held`, kind `SENT`). An installation added later sees only what was sent from then on.
+//!
+//! **A long mail's copy** (the parcels of 2026-12-16): a mail too long for four boxes
+//! goes up as a parcel, as it does to its recipients, and its batch carries only the ticket (`e2e::SENT_BATCH_PARCEL`).
+//! The batch is still one envelope with one stamp; the pieces bring the proof of work. Another installation fetches
+//! the parcel at its next reading of the conversations, and its envelope is not held there until it has
+//! (`mail::channels::parcels`). The pieces are erased when the envelope leaves the server. A server without the store
+//! for parcels (or with no room) gets the copy whole in the batch, as before, for the rest of the session.
 
 use std::collections::HashMap;
 use std::time::Duration;

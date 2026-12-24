@@ -99,7 +99,7 @@ const server = createApiServer({
   kem: new Kem({ keys: kemKeys, directory, log: silentLogger, now: Date.now }),
   ...(boxStore && { boxes: new Boxes({ store: boxStore, ...(boxNews && { news: boxNews }), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
   ...(held && { roundS }),
-  ...(withBoxes && { packs: new Packs({ store: new PackStore(db), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
+  ...(withBoxes && { packs: new Packs({ store: new PackStore(db), server: 'nightmail.local', log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
   ...(withBoxes && { lists: new Lists({ store: new ListStore(db), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
   ...(withParcels && { parcels: new Parcels({ store: new ParcelStore(openDatabase(MEMORY), { maxBytes: parcelsMb * 1_048_576 }), log: silentLogger, now: Date.now, pow: new PowService('mail', POW_OFF, silentLogger) }) }),
   ...(drawer && { drawer }),

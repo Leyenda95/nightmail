@@ -750,6 +750,11 @@ pub const SENT_BATCH_FORMAT: u8 = 1;
 /// Entry kind of a sent mail: its body is the mail exactly as [`sign_mail`] signs it for its recipient. `0x02` is kept
 /// for the mailbox state (archived, starred). A new kind of entry is a new kind, never a change inside this one.
 pub const SENT_BATCH_MAIL: u8 = 0x01;
+/// Entry kind of a long sent mail left as a parcel (`mail::send`): its body is the mail's Message-ID (16 bytes)
+/// and the parcel's ticket (`crate::parcel::Ticket::to_bytes`). The parcel holds the mail exactly as [`sign_mail`]
+/// signs it; only whoever signed the batch knew the ticket, and the mail's own signature is checked when it is fetched
+/// ([`open_own_mail`]). An app from before it skips the entry and keeps the batch opaque.
+pub const SENT_BATCH_PARCEL: u8 = 0x03;
 /// Distinct from the mail, copy and request signing domains, which use the same key.
 const SENT_BATCH_SIGNATURE_DOMAIN: &[u8] = b"nightmail:sent-batch-sig:v1";
 /// Magic, [`SENT_BATCH`], format, count and the batch signature: 81 bytes.
@@ -794,11 +799,20 @@ impl fmt::Display for SentBatchBuildError {
 
 impl std::error::Error for SentBatchBuildError {}
 
+/// A long sent mail of a batch, left as a parcel ([`SENT_BATCH_PARCEL`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentParcel {
+    pub message_id: [u8; MESSAGE_ID_LENGTH],
+    pub ticket: Zeroizing<Vec<u8>>,
+}
+
 /// What a sent batch holds for this app.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SentBatch {
     /// The sent mails taken, in the batch's order.
     pub mails: Vec<ReceivedMail>,
+    /// The long ones left as parcels, in the batch's order.
+    pub parcels: Vec<SentParcel>,
     /// At least one entry was not taken (a kind this app does not know, or a mail that does not check out): this app
     /// must never repack nor delete the envelope, which may hold what a newer app wrote.
     pub opaque: bool,
@@ -826,8 +840,25 @@ pub fn sign_sent_batch<M: AsRef<[u8]>>(
     me: &[u8; 32],
     mails: &[M],
 ) -> Result<Zeroizing<Vec<u8>>, SentBatchBuildError> {
-    let length = sent_batch_length(mails.iter().map(|mail| mail.as_ref().len()));
-    let count = u16::try_from(mails.len()).map_err(|_| SentBatchBuildError::Size)?;
+    sign_sent_batch_with(auth_seed, me, mails, &[])
+}
+
+/// The length of a parcel's entry body ([`SENT_BATCH_PARCEL`]).
+pub const SENT_PARCEL_ENTRY: usize = MESSAGE_ID_LENGTH + crate::parcel::TICKET_LENGTH;
+
+/// [`sign_sent_batch`] with, after the mails, the long ones left as parcels (Message-ID and ticket each).
+pub fn sign_sent_batch_with<M: AsRef<[u8]>>(
+    auth_seed: &[u8; 32],
+    me: &[u8; 32],
+    mails: &[M],
+    parcels: &[([u8; MESSAGE_ID_LENGTH], &[u8])],
+) -> Result<Zeroizing<Vec<u8>>, SentBatchBuildError> {
+    let lengths = mails.iter().map(|mail| mail.as_ref().len()).chain(parcels.iter().map(|_| SENT_PARCEL_ENTRY));
+    let length = sent_batch_length(lengths);
+    let count = u16::try_from(mails.len() + parcels.len()).map_err(|_| SentBatchBuildError::Size)?;
+    if parcels.iter().any(|(_, ticket)| ticket.len() != crate::parcel::TICKET_LENGTH) {
+        return Err(SentBatchBuildError::Entry);
+    }
     if count == 0 || length > MAX_SENT_BATCH_LENGTH {
         return Err(SentBatchBuildError::Size);
     }
@@ -850,6 +881,12 @@ pub fn sign_sent_batch<M: AsRef<[u8]>>(
         buffer.push(SENT_BATCH_MAIL);
         buffer.extend_from_slice(&mail_length.to_be_bytes());
         buffer.extend_from_slice(mail);
+    }
+    for (message_id, ticket) in parcels {
+        buffer.push(SENT_BATCH_PARCEL);
+        buffer.extend_from_slice(&(SENT_PARCEL_ENTRY as u32).to_be_bytes());
+        buffer.extend_from_slice(message_id);
+        buffer.extend_from_slice(ticket);
     }
     let signature = SigningKey::from_bytes(auth_seed).sign(&buffer);
     buffer.drain(..SENT_BATCH_SIGNATURE_DOMAIN.len());
@@ -909,8 +946,15 @@ pub fn open_sent_batch(plaintext: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) 
     if !verify_in(SENT_BATCH_SIGNATURE_DOMAIN, auth_public, signed, &signature) {
         return Err(SentCopyError::Forged);
     }
-    let mut batch = SentBatch { mails: Vec::with_capacity(entries.len()), opaque: false };
+    let mut batch = SentBatch { mails: Vec::with_capacity(entries.len()), parcels: Vec::new(), opaque: false };
     for (kind, body) in entries {
+        if kind == SENT_BATCH_PARCEL && body.len() == SENT_PARCEL_ENTRY {
+            let (message_id, ticket) = body.split_at(MESSAGE_ID_LENGTH);
+            if let (Ok(message_id), Some(_)) = (message_id.try_into(), crate::parcel::Ticket::from_bytes(ticket)) {
+                batch.parcels.push(SentParcel { message_id, ticket: Zeroizing::new(ticket.to_vec()) });
+                continue;
+            }
+        }
         let mail = (kind == SENT_BATCH_MAIL).then(|| decode(body)).flatten();
         match mail {
             Some(mail) if mail.sender.addr_key == *me && verify(auth_public, mail.payload, &mail.signature) => {
@@ -920,6 +964,13 @@ pub fn open_sent_batch(plaintext: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) 
         }
     }
     Ok(batch)
+}
+
+/// A long sent mail of ours fetched from its parcel ([`SENT_BATCH_PARCEL`]): taken only if it decodes, was sent from `me`
+/// and its signature checks out against our own auth public key `auth_public`.
+pub fn open_own_mail(mail: &[u8], me: &[u8; 32], auth_public: &[u8; 32]) -> Option<ReceivedMail> {
+    let decoded = decode(mail)?;
+    (decoded.sender.addr_key == *me && verify(auth_public, decoded.payload, &decoded.signature)).then(|| own_mail(&decoded))
 }
 
 /// [`open_envelope`] followed by [`open_mail`], for a resolver that can answer right away; an envelope that does not

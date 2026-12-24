@@ -39,6 +39,7 @@ impl LocalStore {
     }
 
     /// Every tranche is to be gone through again (what it holds is already here, and is not stored twice).
+    #[cfg(test)]
     pub fn forget_all_drawer_tranches(&self) -> Result<()> {
         self.exec("DELETE FROM drawer_tranches", [])
     }

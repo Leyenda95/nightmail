@@ -47,6 +47,16 @@ pub struct CopyEntry {
 
 opaque_debug!(CopyEntry { mail });
 
+/// The ticket of a parcel that carries a long mail of a batch of sent copies, and the mail's Message-ID.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CopyParcel {
+    pub message_id: [u8; super::SENT_MESSAGE_ID_LENGTH],
+    /// `crate::parcel::Ticket::to_bytes`.
+    pub ticket: zeroize::Zeroizing<Vec<u8>>,
+}
+
+opaque_debug!(CopyParcel {});
+
 /// A copy envelope downloaded from our address `addr_key`, already opened: the mails taken from it, and whether it
 /// held anything this app could not read (`opaque`: never repacked or deleted by this app).
 #[derive(Debug, Clone, Copy)]
@@ -233,31 +243,20 @@ impl LocalStore {
     /// transaction: their rows go, their mails get `copied_at`, their repack waits go, and every copy envelope left
     /// with nothing to wait for gets its delete mark. Returns how many envelopes got one.
     pub fn copies_delivered(&self, sent_ids: &[i64], at: i64) -> Result<usize> {
+        self.write(|tx| copies_settled(tx, sent_ids, Some(at)))
+    }
+
+    /// The copies of mailbox `addr_key` still waiting never go up (this is the profile's only installation: the mails
+    /// here are enough to restore), in one transaction: their rows go, without `copied_at` (their mails are not on
+    /// the server), and every copy envelope that waited for their repack gets its delete mark, as on a delivery.
+    /// Those given up stay as a trace. Returns how many copies were dropped.
+    pub fn skip_sent_copies(&self, addr_key: &Bytes32) -> Result<usize> {
         self.write(|tx| {
-            let mut released = Vec::new();
-            for sent_id in sent_ids {
-                let waiting = "SELECT addr_key, server_id FROM repack_waits WHERE sent_id = ?1";
-                released.extend(super::all(tx, waiting, [sent_id], |r| {
-                    Ok((r.get::<_, Bytes32>(0)?, r.get::<_, String>(1)?))
-                })?);
-                tx.execute("DELETE FROM sent_copies WHERE sent_id = ?1", [sent_id])?;
-                tx.execute("DELETE FROM repack_waits WHERE sent_id = ?1", [sent_id])?;
-                tx.execute(
-                    "UPDATE sent_messages SET copied_at = ?2 WHERE id = ?1 AND copied_at IS NULL",
-                    params![sent_id, at],
-                )?;
-            }
-            released.sort();
-            released.dedup();
-            let mut marked = 0;
-            for (addr_key, server_id) in released {
-                let left = "SELECT 1 FROM repack_waits WHERE addr_key = ?1 AND server_id = ?2";
-                if super::first(tx, left, params![addr_key, server_id], |r| r.get::<_, i64>(0))?.is_none() {
-                    super::deletions::queue_delete_mark(tx, &addr_key, &server_id, mark_set_now())?;
-                    marked += 1;
-                }
-            }
-            Ok(marked)
+            let waiting = "SELECT c.sent_id FROM sent_copies c JOIN sent_messages s ON s.id = c.sent_id
+                           WHERE s.addr_key = ?1 AND c.gave_up_at IS NULL";
+            let ids: Vec<i64> = super::all(tx, waiting, [addr_key], |r| r.get(0))?;
+            copies_settled(tx, &ids, None)?;
+            Ok(ids.len())
         })
     }
 
@@ -274,11 +273,29 @@ impl LocalStore {
         now: i64,
         due_if_first: i64,
     ) -> Result<EnvelopeInsert> {
+        self.record_copy_envelope_with(envelope, &[], mark_at, now, due_if_first)
+    }
+
+    /// [`Self::record_copy_envelope`] for a batch that also holds the tickets of parcels with long mails:
+    /// each is a member of the envelope from now on, by its Message-ID, and its ticket is noted
+    /// (`store::parcels`) to be fetched, unless its mail is already in «Enviados» or deleted here (the installation
+    /// that sent it): then there is nothing to fetch, and the ticket is kept only to erase the parcel with the
+    /// envelope. Until it is fetched the member is neither in «Enviados» nor deleted: the envelope is not held, never
+    /// repacked nor delete-marked ([`LocalStore::copy_parcel_arrived`] ends that).
+    pub fn record_copy_envelope_with(
+        &self,
+        envelope: &SeenEnvelope<'_>,
+        parcels: &[CopyParcel],
+        mark_at: Option<i64>,
+        now: i64,
+        due_if_first: i64,
+    ) -> Result<EnvelopeInsert> {
         let addr_key = envelope.addr_key;
         if envelope.entries.iter().any(|e| e.mail.addr_key != addr_key) {
             return Err(StoreError::Conflict);
         }
         let server_id = envelope.server_id;
+        let unit = super::held::Unit::named(super::held::SENT, addr_key, server_id);
         self.write(|tx| {
             let known = "SELECT 1 FROM copy_envelopes WHERE addr_key = ?1 AND server_id = ?2";
             if super::first(tx, known, params![addr_key, server_id], |r| r.get::<_, i64>(0))?.is_some() {
@@ -293,76 +310,62 @@ impl LocalStore {
                     params![addr_key, server_id, at],
                 )?;
             }
+            // An envelope whose server id is not a unit's cannot name its parcels: they are a part it cannot read.
+            let opaque = envelope.opaque || (!parcels.is_empty() && unit.is_none());
             tx.execute(
                 "INSERT INTO copy_envelopes (addr_key, server_id, opaque) VALUES (?1, ?2, ?3)",
-                params![addr_key, server_id, envelope.opaque],
+                params![addr_key, server_id, opaque],
             )?;
             let active = "SELECT 1 FROM addresses WHERE addr_key = ?1 AND abandoned_at IS NULL";
             let active = super::first(tx, active, [addr_key], |r| r.get::<_, i64>(0))?.is_some();
             let mut restored = Vec::new();
             for entry in envelope.entries {
-                let m = &entry.mail;
-                tx.execute(
-                    "INSERT INTO copy_members (addr_key, server_id, message_id) VALUES (?1, ?2, ?3)
-                     ON CONFLICT DO NOTHING",
-                    params![addr_key, server_id, m.message_id],
-                )?;
-                let dead = "SELECT 1 FROM deleted_sent WHERE message_id = ?1";
-                if super::first(tx, dead, [m.message_id], |r| r.get::<_, i64>(0))?.is_some() {
-                    continue;
-                }
-                tx.execute(
-                    "UPDATE sent_messages SET to_addr_key = COALESCE(to_addr_key, ?3), copied_at = COALESCE(copied_at, ?4)
-                     WHERE message_id = ?1 AND addr_key = ?2",
-                    params![m.message_id, addr_key, entry.to_addr_key, now],
-                )?;
-                // Already in «Sent» (the device that sent it, or an earlier copy): it is kept as it is.
-                let exists = "SELECT 1 FROM sent_messages WHERE message_id = ?1";
-                let exists = super::first(tx, exists, [m.message_id], |r| r.get::<_, i64>(0))?.is_some();
-                let storable = active && super::sent::check_limits(m).is_ok();
-                if !exists && storable && envelope.relink {
-                    // Seen here before v12, so its mail was in «Sent» then: missing now means deleted before the
-                    // update. Tombstoned, never brought back. One the app could not have stored then (an abandoned
-                    // address, over the limits) is unknown, not dead: its envelope is left alone.
+                restored.extend(restore_entry(tx, (&addr_key, server_id), active, entry, (now, envelope.relink))?);
+            }
+            if let Some(unit) = unit {
+                for parcel in parcels {
                     tx.execute(
-                        "INSERT INTO deleted_sent (message_id, addr_key) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                        params![m.message_id, addr_key],
+                        "INSERT INTO copy_members (addr_key, server_id, message_id) VALUES (?1, ?2, ?3)
+                         ON CONFLICT DO NOTHING",
+                        params![addr_key, server_id, parcel.message_id],
                     )?;
-                    continue;
+                    let here = "SELECT EXISTS(SELECT 1 FROM sent_messages WHERE message_id = ?1 AND addr_key = ?2)
+                                OR EXISTS(SELECT 1 FROM deleted_sent WHERE message_id = ?1)";
+                    let here: bool = tx.query_row(here, params![parcel.message_id, addr_key], |r| r.get(0))?;
+                    super::parcels::note_copy(tx, &unit, server_id, parcel, !here, now)?;
                 }
-                if exists || !storable {
-                    continue;
-                }
-                tx.execute(
-                    "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status,
-                       to_addr_key, copied_at, in_reply_to)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,'sent',?8,?9,?10)",
-                    params![
-                        m.message_id,
-                        m.addr_key,
-                        m.from_addr,
-                        m.to_addr,
-                        m.subject,
-                        m.body.as_str(),
-                        m.sent_at,
-                        entry.to_addr_key,
-                        now,
-                        m.in_reply_to
-                    ],
-                )?;
-                let id = tx.last_insert_rowid();
-                for (position, (address, key)) in (1_i64..).zip(&entry.others) {
-                    tx.execute(
-                        "INSERT INTO sent_recipients (sent_id, position, address, addr_key, status)
-                         VALUES (?1, ?2, ?3, ?4, 'sent') ON CONFLICT DO NOTHING",
-                        params![id, position, address, key],
-                    )?;
-                }
-                super::threads::link(tx, super::threads::Mail::Sent(id))?;
-                restored.push(id);
             }
             let fate = super::deletions::settle_envelope(tx, &addr_key, server_id, now, due_if_first)?;
             Ok(EnvelopeInsert::Recorded { restored, fate })
+        })
+    }
+
+    /// The long mail of a copy envelope's parcel, fetched and checked (`mail::channels::parcels`): back in «Enviados»
+    /// as any member of the envelope (unless it was deleted here meanwhile), and the deletion rule runs on the
+    /// envelope again, now that the member is known. Returns the id of the mail put back in «Enviados», if it was.
+    pub fn copy_parcel_arrived(
+        &self,
+        addr_key: &Bytes32,
+        server_id: &str,
+        entry: &CopyEntry,
+        now: i64,
+        due_if_first: i64,
+    ) -> Result<Option<i64>> {
+        if entry.mail.addr_key != *addr_key {
+            return Err(StoreError::Conflict);
+        }
+        self.write(|tx| {
+            let known = "SELECT 1 FROM copy_members WHERE addr_key = ?1 AND server_id = ?2 AND message_id = ?3";
+            let member = params![addr_key, server_id, entry.mail.message_id];
+            if super::first(tx, known, member, |r| r.get::<_, i64>(0))?.is_none() {
+                // The envelope left the server and was forgotten here meanwhile, or it never held this mail.
+                return Ok(None);
+            }
+            let active = "SELECT 1 FROM addresses WHERE addr_key = ?1 AND abandoned_at IS NULL";
+            let active = super::first(tx, active, [addr_key], |r| r.get::<_, i64>(0))?.is_some();
+            let restored = restore_entry(tx, (addr_key, server_id), active, entry, (now, false))?;
+            super::deletions::settle_envelope(tx, addr_key, server_id, now, due_if_first)?;
+            Ok(restored)
         })
     }
 
@@ -377,6 +380,8 @@ impl LocalStore {
     /// counted: a restore misses nothing without it. A deleted mail whose delete mark counts is counted once, not
     /// again for its read mark.
     pub fn backup_counts_of(&self, read_marks: bool, deletes: bool) -> Result<BackupCounts> {
+        // Read marks that stay between the installations ([`LocalStore::marks_local`]) never go to the server.
+        let read_marks = read_marks && !self.marks_local()?;
         let sql = "WITH active(addr_key) AS (SELECT addr_key FROM addresses WHERE abandoned_at IS NULL),
                    copies(addr_key) AS (
                      SELECT s.addr_key FROM sent_copies c JOIN sent_messages s ON s.id = c.sent_id
@@ -497,6 +502,33 @@ impl LocalStore {
     }
 }
 
+/// The copies of these sent messages are done with (inside the caller's transaction): their rows and repack waits go,
+/// their mails get `copied_at` if they went up (`at`), and every copy envelope left with nothing to wait for gets its
+/// delete mark. Returns how many envelopes got one.
+fn copies_settled(tx: &rusqlite::Transaction<'_>, sent_ids: &[i64], at: Option<i64>) -> Result<usize> {
+    let mut released = Vec::new();
+    for sent_id in sent_ids {
+        let waiting = "SELECT addr_key, server_id FROM repack_waits WHERE sent_id = ?1";
+        released.extend(super::all(tx, waiting, [sent_id], |r| Ok((r.get::<_, Bytes32>(0)?, r.get::<_, String>(1)?)))?);
+        tx.execute("DELETE FROM sent_copies WHERE sent_id = ?1", [sent_id])?;
+        tx.execute("DELETE FROM repack_waits WHERE sent_id = ?1", [sent_id])?;
+        if let Some(at) = at {
+            tx.execute("UPDATE sent_messages SET copied_at = ?2 WHERE id = ?1 AND copied_at IS NULL", params![sent_id, at])?;
+        }
+    }
+    released.sort();
+    released.dedup();
+    let mut marked = 0;
+    for (addr_key, server_id) in released {
+        let left = "SELECT 1 FROM repack_waits WHERE addr_key = ?1 AND server_id = ?2";
+        if super::first(tx, left, params![addr_key, server_id], |r| r.get::<_, i64>(0))?.is_none() {
+            super::deletions::queue_delete_mark(tx, &addr_key, &server_id, mark_set_now())?;
+            marked += 1;
+        }
+    }
+    Ok(marked)
+}
+
 /// Queues the copy of sent message `sent_id` (of our mailbox `addr_key`, to `to_addr_key`) in its mailbox's batch,
 /// inside the caller's transaction: it takes the moment and failed tries of the mailbox's copies already waiting, or
 /// `due_if_first` and none. A message that already has a copy row keeps it. Returns the copy's moment.
@@ -521,6 +553,77 @@ pub(super) fn queue_in_batch(
         params![sent_id, to_addr_key, queued_at, due_at, attempts],
     )?;
     Ok(due_at)
+}
+
+/// One mail of copy envelope `server_id` (inside the caller's transaction): a member of it, and back in «Enviados» as
+/// `sent` if it is not there and was not deleted here. Returns its new id if it came back. With `relink` (§9.2), a
+/// mail missing from «Enviados» was deleted before the update: tombstoned instead.
+fn restore_entry(
+    tx: &rusqlite::Transaction<'_>,
+    (addr_key, server_id): (&Bytes32, &str),
+    active: bool,
+    entry: &CopyEntry,
+    (now, relink): (i64, bool),
+) -> Result<Option<i64>> {
+    let m = &entry.mail;
+    tx.execute(
+        "INSERT INTO copy_members (addr_key, server_id, message_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT DO NOTHING",
+        params![addr_key, server_id, m.message_id],
+    )?;
+    let dead = "SELECT 1 FROM deleted_sent WHERE message_id = ?1";
+    if super::first(tx, dead, [m.message_id], |r| r.get::<_, i64>(0))?.is_some() {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE sent_messages SET to_addr_key = COALESCE(to_addr_key, ?3), copied_at = COALESCE(copied_at, ?4)
+         WHERE message_id = ?1 AND addr_key = ?2",
+        params![m.message_id, addr_key, entry.to_addr_key, now],
+    )?;
+    // Already in «Sent» (the device that sent it, or an earlier copy): it is kept as it is.
+    let exists = "SELECT 1 FROM sent_messages WHERE message_id = ?1";
+    let exists = super::first(tx, exists, [m.message_id], |r| r.get::<_, i64>(0))?.is_some();
+    let storable = active && super::sent::check_limits(m).is_ok();
+    if !exists && storable && relink {
+        // Seen here before v12, so its mail was in «Sent» then: missing now means deleted before the
+        // update. Tombstoned, never brought back. One the app could not have stored then (an abandoned
+        // address, over the limits) is unknown, not dead: its envelope is left alone.
+        tx.execute(
+            "INSERT INTO deleted_sent (message_id, addr_key) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![m.message_id, addr_key],
+        )?;
+        return Ok(None);
+    }
+    if exists || !storable {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO sent_messages (message_id, addr_key, from_addr, to_addr, subject, body, sent_at, status,
+           to_addr_key, copied_at, in_reply_to)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'sent',?8,?9,?10)",
+        params![
+            m.message_id,
+            m.addr_key,
+            m.from_addr,
+            m.to_addr,
+            m.subject,
+            m.body.as_str(),
+            m.sent_at,
+            entry.to_addr_key,
+            now,
+            m.in_reply_to
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    for (position, (address, key)) in (1_i64..).zip(&entry.others) {
+        tx.execute(
+            "INSERT INTO sent_recipients (sent_id, position, address, addr_key, status)
+             VALUES (?1, ?2, ?3, ?4, 'sent') ON CONFLICT DO NOTHING",
+            params![id, position, address, key],
+        )?;
+    }
+    super::threads::link(tx, super::threads::Mail::Sent(id))?;
+    Ok(Some(id))
 }
 
 fn seen(tx: &rusqlite::Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> Result<()> {

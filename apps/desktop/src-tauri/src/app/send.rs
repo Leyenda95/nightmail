@@ -69,6 +69,8 @@ pub enum SentFailureView {
     KeyUnavailable,
     /// The key the mail server hands out for the recipient is not the one the registry names: the mail was not sent.
     KeyMismatch,
+    /// It could not be delivered now (the server cannot keep it at the moment), after being tried again by itself.
+    CannotStore,
 }
 
 impl From<SendFailure> for SentFailureView {
@@ -85,6 +87,7 @@ impl From<SendFailure> for SentFailureView {
             SendFailure::DailyLimit => Self::DailyLimit,
             SendFailure::KeyUnavailable => Self::KeyUnavailable,
             SendFailure::KeyMismatch => Self::KeyMismatch,
+            SendFailure::CannotStore => Self::CannotStore,
         }
     }
 }
@@ -112,9 +115,11 @@ pub struct SentView {
     /// go out. Kept only while the app is unlocked.
     #[ts(type = "number | null")]
     pub retry_at: Option<i64>,
-    /// With «Casilleros privados» on: nothing is wrong, some recipient waits for its turn to go (`mail::send::paced`),
+    /// Nothing is wrong, some recipient waits for its turn to go (`mail::send::paced`),
     /// and will without anybody retrying.
     pub waiting_turn: bool,
+    /// Of those waiting, one does because the server does not take it now (`mail::send::held`). It goes by itself.
+    pub waiting_server: bool,
 }
 
 /// One recipient of a sent message and how its delivery went.
@@ -216,12 +221,14 @@ impl SentView {
             failure,
             retry_at,
             waiting_turn: false,
+            waiting_server: false,
         }
     }
 
-    /// With whether the mail goes by turns now.
-    fn paced(mut self, paced: bool) -> Self {
+    /// With whether the mail goes by turns now, and whether the server does not take this one.
+    fn paced(mut self, paced: bool, held: bool) -> Self {
         self.waiting_turn = paced && self.to.iter().any(|r| r.due_at.is_some());
+        self.waiting_server = self.waiting_turn && held;
         self
     }
 }
@@ -316,7 +323,7 @@ impl SendContext for Session {
 impl Session {
     /// Sends a mail from our address `from_addr_key` (hex) to the NightMail addresses in `to` (1 to 10, in the order
     /// written), and returns it as stored (`sent`, `queued` while the others wait for their moment, or `failed` with
-    /// the reason; with «Casilleros privados» on, always `queued` and `waiting_turn`: it goes later, by itself). Errors only when nothing was stored or sent; one about a recipient says which. Its progress
+    /// the reason; with the boxes (always on), always `queued` and `waiting_turn`: it goes later, by itself). Errors only when nothing was stored or sent; one about a recipient says which. Its progress
     /// (checking a recipient created a moment ago) goes out with the operation id `op`. `reply_to`: the received
     /// message it answers (its id), signed into the mail when it is end-to-end mail of that same address and sender.
     pub async fn send_mail(
@@ -365,9 +372,15 @@ impl Session {
     fn views(&self, list: &[(SentSummary, Vec<SentRecipient>)]) -> Vec<SentView> {
         let paced = self.outbox.paced();
         let view = |(summary, to): &(SentSummary, Vec<SentRecipient>)| {
-            SentView::new(summary, to, self.outbox.retry_at(summary.id)).paced(paced)
+            SentView::new(summary, to, self.outbox.retry_at(summary.id))
+                .paced(paced, self.outbox.waits_for_server(summary.id))
         };
         list.iter().map(view).collect()
+    }
+
+    /// Whether the operator's notice sends the mail of the conversations to the mailboxes now.
+    pub fn mail_detoured(&self) -> bool {
+        self.outbox.detoured()
     }
 
     /// The messages that failed while they waited for their turn and that the user was not told about yet (with
@@ -427,7 +440,7 @@ impl Session {
         let _op = self.enter("get_sent")?;
         let found = self.store.with(move |s| Ok(s.get_sent(id)?.map(|m| (m, s.sent_recipients(id))))).await?;
         let (message, to) = found.ok_or(CoreError::NotFound)?;
-        let summary = SentView::new(&message.summary, &to?, self.outbox.retry_at(id)).paced(self.outbox.paced());
+        let summary = SentView::new(&message.summary, &to?, self.outbox.retry_at(id)).paced(self.outbox.paced(), self.outbox.waits_for_server(id));
         Ok(SentDetail { summary, body: message.body.as_str().to_owned() })
     }
 
@@ -446,7 +459,7 @@ impl Session {
     async fn sent_view(&self, id: i64) -> Result<SentView> {
         let found = self.store.with(move |s| Ok(s.get_sent(id)?.map(|m| (m.summary, s.sent_recipients(id))))).await?;
         let (summary, to) = found.ok_or(CoreError::NotFound)?;
-        Ok(SentView::new(&summary, &to?, self.outbox.retry_at(id)).paced(self.outbox.paced()))
+        Ok(SentView::new(&summary, &to?, self.outbox.retry_at(id)).paced(self.outbox.paced(), self.outbox.waits_for_server(id)))
     }
 }
 

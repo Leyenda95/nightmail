@@ -34,10 +34,20 @@ use crate::pack::{self, CHUNK, PackError, PackKey};
 use crate::store::{CopyKind, Joined, LastCopy, LocalStore, PackItem, PackUpload, StoreError, Trim};
 use crate::transport::{HttpResponse, TransportError};
 
-const DOMAIN: &[u8] = b"nightmail/pack/v1";
+const DOMAIN: &[u8] = b"nightmail/pack/v2";
+/// What the time a signed order names is rounded down to (`PACK_OP_WINDOW_S` of the server): nothing finer of when
+/// it was made, and good for some twenty minutes.
+const ORDER_WINDOW: u64 = 600;
 /// Our own files in the profile's folder: the pack going up, and what has come of one coming down.
 const OUT_FILE: &str = "backpack-out.nmpack";
 const IN_PREFIX: &str = "backpack-in-";
+/// `meta` key: the file a copy is being written to, in a folder of the user's, until it has its name (a
+/// copy cut by the app's end leaves it there, and [`Packs::tidy`] deletes it at the next opening).
+const PART: &str = "packs.part";
+const PART_SUFFIX: &str = ".part";
+/// `meta` key: when the last pack this installation put on the server was made (decimal, as sealed in it). The
+/// server's pack is never older than that.
+const SERVER_MADE: &str = "packs.server-made";
 /// Records joined in one transaction, and the bytes after which it ends sooner.
 const BATCH_ITEMS: usize = 100;
 const BATCH_BYTES: usize = 8 << 20;
@@ -73,6 +83,8 @@ pub enum PacksError {
     ServerFull,
     /// There is none on the server.
     NoPack,
+    /// The server gave a pack made before the last one this installation put there: not joined.
+    Older,
     Pack(PackError),
     /// The local database.
     Storage,
@@ -139,11 +151,15 @@ pub type Pairing = Option<Zeroizing<[u8; 32]>>;
 pub struct Packs {
     store: Arc<LocalStore>,
     client: MailboxClient,
+    /// The server's mail domain, in lower case: named in every signed order.
+    server: String,
     seed: Zeroizing<[u8; 32]>,
     signing: SigningKey,
     dir: PathBuf,
     config: PacksConfig,
     work: Work,
+    /// When the last pack joined here was made, as sealed in it ([`Self::joined_made_at`]).
+    joined_made: Arc<Mutex<Option<i64>>>,
 }
 
 /// The work on files, on threads of its own that an aborted task does not stop: one at a time (two would write the same
@@ -172,15 +188,25 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
     tokio::task::spawn_blocking(work).await.map_err(|_| PacksError::Storage)?
 }
 
-/// Writes what is here to a pack at `path`: first beside it, under a name nothing there has, then in its place at once.
-/// Its number of chunks.
-fn make(store: &LocalStore, path: &Path, key: &PackKey, attachments: bool, go_on: &dyn Fn() -> Result<()>) -> Result<u32> {
+/// Where the pack at `path` is written until it is whole: beside it, under a name nothing there has.
+fn beside(path: &Path) -> PathBuf {
     let mut beside = path.as_os_str().to_owned();
-    beside.push(format!(".{}.part", hex::encode(random_bytes::<4>())));
-    let beside = PathBuf::from(beside);
+    beside.push(format!(".{}{PART_SUFFIX}", hex::encode(random_bytes::<4>())));
+    PathBuf::from(beside)
+}
+
+/// Writes what is here to a pack at `path`, made at `made_at`: first at `beside` ([`beside`]), then in its place at
+/// once. Its number of chunks.
+fn make(
+    store: &LocalStore,
+    (path, beside): (&Path, &Path),
+    key: &PackKey,
+    (attachments, made_at): (bool, i64),
+    go_on: &dyn Fn() -> Result<()>,
+) -> Result<u32> {
     let written = (|| {
         let trim: Option<Trim> = if attachments { None } else { Some(super::parser::without_attachments) };
-        let mut writer = pack::Writer::new(BufWriter::new(File::create_new(&beside)?), key)?;
+        let mut writer = pack::Writer::new(BufWriter::new(File::create_new(beside)?), key, made_at)?;
         for entry in store.pack_entries()? {
             go_on()?;
             if let Some(item) = store.pack_item(entry, trim)? {
@@ -193,16 +219,27 @@ fn make(store: &LocalStore, path: &Path, key: &PackKey, attachments: bool, go_on
         file.sync_all()?;
         u32::try_from(chunks).map_err(|_| PacksError::Pack(PackError::Io))
     })();
-    let done = written.and_then(|chunks| std::fs::rename(&beside, path).map(|()| chunks).map_err(PacksError::from));
+    let done = written.and_then(|chunks| std::fs::rename(beside, path).map(|()| chunks).map_err(PacksError::from));
     if done.is_err() {
-        let _ = std::fs::remove_file(&beside);
+        let _ = std::fs::remove_file(beside);
     }
     done
 }
 
-/// Joins the pack at `path` with what is here.
-fn join(store: &LocalStore, path: &Path, key: &PackKey, go_on: &dyn Fn() -> Result<()>) -> Result<Joined> {
+/// Joins the pack at `path` with what is here, unless it was made before `not_before` ([`PacksError::Older`]). What
+/// was joined, and when the pack was made.
+fn join(
+    store: &LocalStore,
+    path: &Path,
+    key: &PackKey,
+    (not_before, trusted): (Option<i64>, bool),
+    go_on: &dyn Fn() -> Result<()>,
+) -> Result<(Joined, i64)> {
     let mut reader = pack::Reader::new(BufReader::new(File::open(path)?), key)?;
+    let made_at = reader.made_at();
+    if not_before.is_some_and(|floor| made_at < floor) {
+        return Err(PacksError::Older);
+    }
     let mut joined = Joined::default();
     let mut batch: Vec<PackItem> = Vec::new();
     let mut bytes = 0;
@@ -215,7 +252,7 @@ fn join(store: &LocalStore, path: &Path, key: &PackKey, go_on: &dyn Fn() -> Resu
             batch.push(PackItem { kind: record.kind, fields: record.fields, content: record.content });
         }
         if ended || batch.len() >= BATCH_ITEMS || bytes >= BATCH_BYTES {
-            joined.add(store.join_pack(&batch, local_now()).map_err(|error| match error {
+            joined.add(store.join_pack(&batch, trusted, local_now()).map_err(|error| match error {
                 StoreError::OutOfRange => PacksError::Pack(PackError::Damaged),
                 _ => PacksError::Storage,
             })?);
@@ -223,7 +260,7 @@ fn join(store: &LocalStore, path: &Path, key: &PackKey, go_on: &dyn Fn() -> Resu
             bytes = 0;
         }
         if ended {
-            return Ok(joined);
+            return Ok((joined, made_at));
         }
     }
 }
@@ -250,10 +287,20 @@ fn digest(path: &Path) -> Result<[u8; 32]> {
 
 impl Packs {
     /// `seed`: `KeyManager::packs_seed`. `dir`: the profile's private folder, where its database is.
-    pub fn new(store: Arc<LocalStore>, client: MailboxClient, seed: Zeroizing<[u8; 32]>, dir: PathBuf, config: PacksConfig) -> Self {
+    /// `server`: the mail domain of the server, which every signed order names.
+    pub fn new(
+        store: Arc<LocalStore>,
+        client: MailboxClient,
+        server: &str,
+        seed: Zeroizing<[u8; 32]>,
+        dir: PathBuf,
+        config: PacksConfig,
+    ) -> Self {
         let mut sign = Zeroizing::new([0u8; 32]);
         Hkdf::<Sha256>::new(None, seed.as_ref()).expand(b"nightmail/pack/v1/sign", sign.as_mut()).expect("32 bytes");
-        Self { store, client, signing: SigningKey::from_bytes(&sign), seed, dir, config, work: Work::default() }
+        let signing = SigningKey::from_bytes(&sign);
+        let server = server.to_ascii_lowercase();
+        Self { store, client, server, signing, seed, dir, config, work: Work::default(), joined_made: Arc::default() }
     }
 
     /// Stops the work on files under way (the session locks, or the user cancels). What is on its way to or from the
@@ -269,6 +316,7 @@ impl Packs {
         if !kept {
             self.store.with(|s| s.set_pack_upload(None)).await?;
         }
+        self.forget_part().await;
         let files = std::fs::read_dir(&self.dir)?;
         for file in files.flatten() {
             let name = file.file_name();
@@ -280,6 +328,33 @@ impl Packs {
         Ok(())
     }
 
+    /// Deletes the file a copy cut by the app's end left in the user's folder, if it is still what it was: a plain
+    /// file under the name it was given (never what a link there points to).
+    async fn forget_part(&self) {
+        let Ok(Some(kept)) = self.store.with(|s| s.get_meta(PART)).await else { return };
+        if kept.is_empty() {
+            return;
+        }
+        if let Ok(path) = String::from_utf8(kept).map(PathBuf::from) {
+            let ours = path.to_str().is_some_and(|p| p.ends_with(PART_SUFFIX));
+            if ours && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let _ = self.store.with(|s| s.set_meta(PART, b"")).await;
+    }
+
+    /// When the pack last joined here (a file, the server's, a pairing's) was made, as sealed in it: the date to show.
+    pub fn joined_made_at(&self) -> Option<i64> {
+        *self.joined_made.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_joined(&self, joined: Result<(Joined, i64)>) -> Result<Joined> {
+        let (joined, made_at) = joined?;
+        *self.joined_made.lock().unwrap_or_else(|e| e.into_inner()) = Some(made_at);
+        Ok(joined)
+    }
+
     fn id(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
     }
@@ -288,10 +363,34 @@ impl Packs {
         PackKey::new(&self.seed, pairing)
     }
 
-    fn signed(&self, op: PackOp, upload: &[u8; 16], argument: &[u8]) -> Vec<u8> {
-        let body = [&upload[..], argument].concat();
-        let signature = self.signing.sign(&[DOMAIN, &[op.code()], &self.id(), &body].concat());
+    /// The body of an order: upload ‖ argument ‖ time ‖ signature. Signed over the order, the pack's id, the server's
+    /// name and the server's time `time` rounded down: one kept by whoever saw it is of no use on
+    /// another server, nor on this one later.
+    fn signed(&self, op: PackOp, upload: &[u8; 16], argument: &[u8], time: u64) -> Vec<u8> {
+        let time = (time - time % ORDER_WINDOW).to_be_bytes();
+        let body = [&upload[..], argument, &time[..]].concat();
+        let server = self.server.as_bytes();
+        let length = u8::try_from(server.len()).expect("a domain name: at most 253 bytes");
+        let signature = self.signing.sign(&[DOMAIN, &[op.code()], &self.id(), &[length], server, &body].concat());
         [&body[..], &signature.to_bytes()].concat()
+    }
+
+    /// Sends an order signed for the server's time now. If the server finds that time out of date (the clock heard
+    /// was old), the time is asked again and the order signed again, once.
+    async fn order(&self, op: PackOp, upload: &[u8; 16], argument: &[u8]) -> Result<HttpResponse> {
+        let id = self.id();
+        let mut time = self.client.unlinked_time().await.map_err(|_| PacksError::Offline)?;
+        for last in [false, true] {
+            let body = self.signed(op, upload, argument, time);
+            let response = self.ask(|| self.client.pack_op(&id, op, body.clone())).await?;
+            let stale = response.status == 400
+                && serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(|said| said["error"] == "stale");
+            if last || !stale {
+                return Ok(response);
+            }
+            time = self.client.unlinked_time_again().await.map_err(|_| PacksError::Offline)?;
+        }
+        Err(PacksError::Refused)
     }
 
     /// The history is whole in the device paired with this one.
@@ -327,14 +426,27 @@ impl Packs {
     /// Writes the pack to a file the user chose.
     pub async fn export(&self, path: PathBuf, attachments: bool) -> Result<()> {
         let (store, key) = (Arc::clone(&self.store), self.key(None));
-        self.work.run(move |go_on| make(&store, &path, &key, attachments, go_on)).await?;
+        let part = beside(&path);
+        self.work
+            .run(move |go_on| {
+                // Noted before it exists: if the app ends half way, the next opening deletes it.
+                if let Some(noted) = part.to_str() {
+                    store.set_meta(PART, noted.as_bytes())?;
+                }
+                let made = make(&store, (&path, &part), &key, (attachments, local_now()), go_on);
+                // Whole and under its name, or deleted by `make`.
+                let _ = store.set_meta(PART, b"");
+                made
+            })
+            .await?;
         self.note_copy(CopyKind::File).await
     }
 
     /// Joins the pack in a file with what is here.
     pub async fn import(&self, path: PathBuf) -> Result<Joined> {
         let (store, key) = (Arc::clone(&self.store), self.key(None));
-        self.work.run(move |go_on| join(&store, &path, &key, go_on)).await
+        let joined = self.work.run(move |go_on| join(&store, &path, &key, (None, false), go_on)).await;
+        self.note_joined(joined)
     }
 
     /// Asks until there is an answer worth reading: no network, a `429` and a failing server are waited out.
@@ -420,6 +532,8 @@ impl Packs {
             }
         };
         self.send(&up, progress).await?;
+        let made = up.made_at.to_string().into_bytes();
+        self.store.with(move |s| s.set_meta(SERVER_MADE, &made)).await?;
         self.note_copy(CopyKind::Server).await?;
         Ok(up.upload)
     }
@@ -441,8 +555,9 @@ impl Packs {
     async fn make_upload(&self, attachments: bool, pairing: Pairing) -> Result<PackUpload> {
         let (store, key, path) = (Arc::clone(&self.store), self.key(pairing), self.dir.join(OUT_FILE));
         self.store.with(|s| s.set_pack_upload(None)).await?;
-        let chunks = self.work.run(move |go_on| make(&store, &path, &key, attachments, go_on)).await?;
-        Ok(PackUpload { upload: hex::encode(random_bytes::<16>()), chunks, made_at: local_now() })
+        let (part, made_at) = (beside(&path), local_now());
+        let chunks = self.work.run(move |go_on| make(&store, (&path, &part), &key, (attachments, made_at), go_on)).await?;
+        Ok(PackUpload { upload: hex::encode(random_bytes::<16>()), chunks, made_at })
     }
 
     async fn send(&self, up: &PackUpload, progress: &Progress) -> Result<()> {
@@ -454,11 +569,10 @@ impl Packs {
             let path = path.clone();
             blocking(move || digest(&path)).await?
         };
-        let begin = self.signed(PackOp::Begin, &name, &up.chunks.to_be_bytes());
-        let commit = self.signed(PackOp::Commit, &name, &digest);
+        let chunks = up.chunks.to_be_bytes();
         // Twice at most: what was begun may have gone (two days, or another device began one meanwhile).
         for _ in 0..2 {
-            let response = self.ask(|| self.client.pack_op(&id, PackOp::Begin, begin.clone())).await?;
+            let response = self.order(PackOp::Begin, &name, &chunks).await?;
             match response.status {
                 200 => {}
                 // Already committed, its answer lost.
@@ -476,7 +590,7 @@ impl Packs {
             }
             let Some(staged) = self.state().await?.staged.filter(|staged| staged.upload == up.upload) else {
                 // Begun again by a pack already in place, or pushed aside: the commit tells which.
-                let response = self.ask(|| self.client.pack_op(&id, PackOp::Commit, commit.clone())).await?;
+                let response = self.order(PackOp::Commit, &name, &digest).await?;
                 if response.status == 200 {
                     return self.forget_unfinished().await;
                 }
@@ -491,9 +605,16 @@ impl Packs {
                 let path = path.clone();
                 let chunk = bytes::Bytes::from(blocking(move || read_chunk(&path, position)).await?);
                 let put = || self.client.pack_put(&circuit, &id, &up.upload, position, chunk.clone());
-                if self.ask(put).await?.status != 200 {
-                    whole = false;
-                    break;
+                // A `429` (the places for chunks are taken, or this pack's writes are spent) is waited out and tried
+                // again by `ask`, as a failing server is; what is up stays, and a later try goes on from there.
+                match self.ask(put).await?.status {
+                    200 => {}
+                    // No room left for this chunk (`packs_full`): said as it is, not as a refusal.
+                    507 => return Err(PacksError::ServerFull),
+                    _ => {
+                        whole = false;
+                        break;
+                    }
                 }
                 done += 1;
                 progress(done, total);
@@ -501,7 +622,7 @@ impl Packs {
             if !whole {
                 continue;
             }
-            let response = self.ask(|| self.client.pack_op(&id, PackOp::Commit, commit.clone())).await?;
+            let response = self.order(PackOp::Commit, &name, &digest).await?;
             if response.status == 200 {
                 return self.forget_unfinished().await;
             }
@@ -512,10 +633,24 @@ impl Packs {
     /// Brings the pack on the server (`expected`, if given, or none) and joins it with what is here.
     pub async fn download(&self, expected: Option<&str>, pairing: Pairing, progress: &Progress) -> Result<Joined> {
         let id = self.id();
-        let current = self.state().await?.current.ok_or(PacksError::NoPack)?;
+        let state = self.state().await?;
+        let current = state.current.ok_or(PacksError::NoPack)?;
         if expected.is_some_and(|upload| upload != current.upload) {
             return Err(PacksError::NoPack);
         }
+        // No more chunks than the server itself says it takes: a wrong answer does not fill the disk.
+        if current.chunks == 0 || current.chunks > state.max_chunks {
+            return Err(PacksError::Refused);
+        }
+        // The profile's own copy is never older than the last one this installation put there. The
+        // pack of a pairing is its own: only the device in front of the user could seal it.
+        let not_before = match pairing {
+            Some(_) => None,
+            None => {
+                let kept = self.store.with(|s| s.get_meta(SERVER_MADE)).await?;
+                kept.and_then(|at| String::from_utf8(at).ok()?.parse::<i64>().ok())
+            }
+        };
         // Only hexadecimal digits name a file.
         if current.upload.len() != 32 || !current.upload.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(PacksError::Refused);
@@ -523,10 +658,12 @@ impl Packs {
         let name = format!("{IN_PREFIX}{}", current.upload);
         let path = self.dir.join(&name);
         self.forget_downloads(Some(&name));
-        // What came before, whole chunks only.
-        let mut file = File::options().create(true).append(true).open(&path)?;
+        // What came before, whole chunks only. Not opened to append: on Windows a file opened so cannot be cut
+        // (`set_len` needs the right to write anywhere in it), and every download there ended at once.
+        let mut file = File::options().create(true).write(true).truncate(false).open(&path)?;
         let have = (file.metadata()?.len() / CHUNK as u64).min(u64::from(current.chunks));
         file.set_len(have * CHUNK as u64)?;
+        file.seek(SeekFrom::End(0))?;
         let circuit = self.client.pack_circuit();
         let mut position = u32::try_from(have).unwrap_or(0);
         while position < current.chunks {
@@ -541,13 +678,15 @@ impl Packs {
         }
         progress(current.chunks, current.chunks);
         drop(file);
+        // Only the pack of a pairing is taken at its word on who sent each mail.
+        let trusted = pairing.is_some();
         let (store, key) = (Arc::clone(&self.store), self.key(pairing));
-        let joined = self.work.run(move |go_on| join(&store, &path, &key, go_on)).await;
+        let joined = self.work.run(move |go_on| join(&store, &path, &key, (not_before, trusted), go_on)).await;
         // Joined, or not to be opened however many times it is asked for.
         if !matches!(joined, Err(PacksError::Storage | PacksError::Stopped | PacksError::Pack(PackError::Io))) {
             self.forget_downloads(None);
         }
-        joined
+        self.note_joined(joined)
     }
 
     /// Deletes what came of packs other than `keep`.
@@ -565,9 +704,7 @@ impl Packs {
     /// Deletes the pack `upload` from the server.
     pub async fn delete(&self, upload: &str) -> Result<()> {
         let name: [u8; 16] = hex::decode(upload).ok().and_then(|b| b.try_into().ok()).ok_or(PacksError::NoPack)?;
-        let body = self.signed(PackOp::Delete, &name, &[]);
-        let id = self.id();
-        let response = self.ask(|| self.client.pack_op(&id, PackOp::Delete, body.clone())).await?;
+        let response = self.order(PackOp::Delete, &name, &[]).await?;
         if response.status == 200 { Ok(()) } else { Err(PacksError::Refused) }
     }
 }

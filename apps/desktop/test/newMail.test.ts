@@ -7,7 +7,22 @@ import { test } from 'node:test';
 import type { SyncView } from '../src/bindings/SyncView.ts';
 import { createChime, GAIN, halfCosine, REST_AFTER_MS, SOUND, type ChimeContext } from '../src/chime.ts';
 import { DICTIONARIES } from '../src/i18n/index.ts';
-import { afterSync, BADGE_JUMP, badgeBump, badgeJumps, dismissNotice, holdNotice, nextNotice, noticeStart, watchingInbox } from '../src/newMail.ts';
+import {
+  afterSync,
+  BADGE_JUMP,
+  badgeBump,
+  badgeJumps,
+  dismissNotice,
+  followRead,
+  holdNotice,
+  NO_READ,
+  nextNotice,
+  noticeStart,
+  watchingInbox,
+  type MailNotice,
+  type NoticeRead,
+  type NoticeRow,
+} from '../src/newMail.ts';
 import { soundChoices } from '../src/screens/settings.ts';
 
 const round = (stored: number, more: Partial<SyncView> = {}): SyncView => ({ stored, skipped: 0, failed: 0, deferred: 0, fresh: 0, ...more });
@@ -55,6 +70,70 @@ test('entering the inbox clears the notice, what arrives later outside starts fr
   assert.equal(n.count, 0);
   n = nextNotice(n, 3, false);
   assert.equal(n.count, 1);
+});
+
+// --- The notice follows the inbox reads (mail read on another device of the profile)
+
+/** One step as the hook takes it: the arrival count and view first, then the inbox read. */
+function stepNotice(s: { notice: MailNotice; read: NoticeRead }, arrived: number, inbox: NoticeRow[] | null, inInbox = false) {
+  return followRead(s.read, nextNotice(s.notice, arrived, inInbox), inbox);
+}
+
+test('new mail read on another device takes the notice down, even if the read comes after the count', () => {
+  const old: NoticeRow[] = [{ id: 1, isRead: false }, { id: 2, isRead: true }];
+  let s = followRead(NO_READ, noticeStart(0), old);
+  assert.equal(s.read.mark, 2);
+  // The count rises before the read that holds the new mail: the notice shows and the late read does not touch it.
+  s = stepNotice(s, 1, old);
+  assert.equal(s.notice.count, 1);
+  s = stepNotice(s, 1, [...old, { id: 3, isRead: false }]);
+  assert.equal(s.notice.count, 1, 'the read that brings the new mail leaves the notice');
+  // The other device read it: a later sync round brings its mark and the inbox is read again.
+  s = stepNotice(s, 1, [...old, { id: 3, isRead: true }]);
+  assert.equal(s.notice.count, 0, 'nothing left to announce: the notice goes');
+  assert.equal(s.notice.seen, 1, 'and that arrival is not announced again');
+  assert.equal(stepNotice(s, 1, [...old, { id: 3, isRead: true }]).notice.count, 0);
+});
+
+test('only the announced mail that stops being unread lowers the notice; older unread mail read elsewhere does not', () => {
+  const old: NoticeRow[] = [{ id: 1, isRead: false }];
+  let s = followRead(NO_READ, noticeStart(0), old);
+  s = stepNotice(s, 2, old);
+  s = stepNotice(s, 2, [...old, { id: 2, isRead: false }, { id: 3, isRead: false }]);
+  assert.equal(s.notice.count, 2);
+  s = stepNotice(s, 2, [{ id: 1, isRead: true }, { id: 2, isRead: false }, { id: 3, isRead: false }]);
+  assert.equal(s.notice.count, 2, 'mail from before the notice was read: it stays');
+  s = stepNotice(s, 2, [{ id: 1, isRead: true }, { id: 2, isRead: true }, { id: 3, isRead: false }]);
+  assert.equal(s.notice.count, 1, 'one of the two was read: one left');
+  // Archived or deleted elsewhere: it leaves the inbox read and the notice too.
+  s = stepNotice(s, 2, [{ id: 1, isRead: true }, { id: 2, isRead: true }]);
+  assert.equal(s.notice.count, 0);
+});
+
+test('after the notice goes, the mail it announced and is still unread does not count for the next one', () => {
+  const old: NoticeRow[] = [{ id: 1, isRead: true }];
+  let s = followRead(NO_READ, noticeStart(0), old);
+  s = stepNotice(s, 1, old);
+  const withFirst = [...old, { id: 2, isRead: false }];
+  s = stepNotice(s, 1, withFirst);
+  s = { ...s, notice: dismissNotice(s.notice) };
+  s = stepNotice(s, 1, withFirst);
+  assert.equal(s.read.mark, 2, 'with no notice the mark climbs, without waiting for a new read');
+  s = stepNotice(s, 2, withFirst);
+  s = stepNotice(s, 2, [...withFirst, { id: 3, isRead: false }]);
+  assert.equal(s.notice.count, 1);
+  s = stepNotice(s, 2, [...withFirst, { id: 3, isRead: true }]);
+  assert.equal(s.notice.count, 0, 'the new one read elsewhere: the notice goes, though the first is still unread');
+});
+
+test('the same read, or none yet, changes nothing', () => {
+  const inbox: NoticeRow[] = [{ id: 4, isRead: false }];
+  const s = followRead(NO_READ, noticeStart(0), inbox);
+  const again = followRead(s.read, s.notice, inbox);
+  assert.equal(again.read, s.read);
+  assert.equal(again.notice, s.notice);
+  const none = followRead(NO_READ, noticeStart(0), null);
+  assert.equal(none.read, NO_READ);
 });
 
 test('closing the notice (button or timeout) clears it, the next arrival opens a new one with only its own', () => {
@@ -448,4 +527,14 @@ test('Sidebar: the badge carries the key, and the jump class only until its jump
   assert.ok(main.includes('bump={newMail.bump}'));
   const notice = readFileSync(new URL('../src/screens/NewMailNotice.tsx', import.meta.url), 'utf8');
   assert.ok(notice.includes('className="nm-correo-nuevo"'), 'the notice comes down into the strip');
+});
+
+test('raised over the Inbox with the window still: getting the focus back does not dismiss it', () => {
+  let n = nextNotice(noticeStart(0), 1, false, true);
+  assert.equal(n.count, 1);
+  assert.equal(nextNotice(n, 1, true, true), n, 'focus back on the Inbox: it stays');
+  n = nextNotice(n, 1, false, false);
+  assert.equal(n.inboxRaised, false, 'leaving the Inbox view forgets it');
+  assert.equal(nextNotice(n, 1, true, true).count, 0, 'raised elsewhere, then Inbox opened: dismissed as before');
+  assert.equal(nextNotice(nextNotice(noticeStart(0), 1, false, true), 2, true, true).count, 0, 'a new arrival seen in the Inbox hides it');
 });

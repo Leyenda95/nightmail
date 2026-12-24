@@ -155,7 +155,7 @@ test('en addresses: quota notice with plurals, menu tag, abandon texts', () => {
   assert.equal(pendingTag({ total: 0, stopped: 0 }), null);
   assert.deepEqual(abandonTexts(), {
     title: 'Abandon this address?',
-    body: ["This operation can't be undone.", "The slot in your plan isn't freed, and no one will be able to register this address again, not even you."],
+    body: ['You will lose all the mail of this address and it will stop receiving new mail. This cannot be undone.', "The slot in your plan isn't freed, and no one will be able to register this address again, not even you."],
     yes: 'Abandon address',
     no: 'Cancel',
   });

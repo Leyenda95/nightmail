@@ -27,6 +27,8 @@ pub enum ConfigError {
     /// The receipt key fingerprint is invalid, or missing on the local deployment
     /// (`NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:…`).
     IssuerKey,
+    /// `NIGHTMAIL_DETOUR_KEY` (or the record's) is not an Ed25519 public key (32-byte hex).
+    DetourKey,
     /// The record's payment token address or colour is not 32-byte hex.
     BadToken,
     /// Invalid URL (only `https` or loopback).
@@ -49,6 +51,8 @@ pub struct AppConfig {
     pub relayer: BaseUrl,
     /// `None`: the network's issuer key is not known yet, so no bono can be checked (see the module docs).
     pub issuer_key: Option<[u8; 32]>,
+    /// The key of the operator's notices ([`crate::mail::detour`]). `None`: there is no such switch.
+    pub detour_key: Option<ed25519_dalek::VerifyingKey>,
     pub captcha_token: String,
     pub card_token: String,
     pub pacing: Pacing,
@@ -82,6 +86,10 @@ pub struct AppConfig {
     /// TestToken of a test network (faucet and balance): the record's, or on the local network the deployment's.
     /// `None` means no faucet.
     pub test_token: Option<TestToken>,
+    /// The tests only: the private boxes off from the opening on (the app keeps them always on), for tests that count
+    /// every request the server gets.
+    #[cfg(test)]
+    pub boxes_off: bool,
 }
 
 /// A test network's payment token: its contract (for the faucet) and its colour (for the balance), in lowercase hex.
@@ -137,6 +145,13 @@ fn registry(text: &str) -> Result<String, ConfigError> {
     is_hex32(text).then(|| text.to_ascii_lowercase()).ok_or(ConfigError::BadContract)
 }
 
+/// The public key of the operator's notices, as written.
+pub(crate) fn detour_key(text: &str) -> Result<ed25519_dalek::VerifyingKey, ConfigError> {
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(text, &mut key).map_err(|_| ConfigError::DetourKey)?;
+    ed25519_dalek::VerifyingKey::from_bytes(&key).ok().filter(|key| !key.is_weak()).ok_or(ConfigError::DetourKey)
+}
+
 impl AppConfig {
     /// Settings for a profile on `network`. `env` reads a variable; `deployment` is the local deployment's
     /// `contracts.json` text, if any. Both only count on a network with `dev_overrides`.
@@ -174,6 +189,7 @@ impl AppConfig {
             Some(text) => Some(parse_fingerprint(text).ok_or(ConfigError::IssuerKey)?),
             None => None,
         };
+        let detour_key = env("NIGHTMAIL_DETOUR_KEY").as_deref().or(spec.detour_key).map(detour_key).transpose()?;
         if spec.dev_overrides {
             contract.as_ref().ok_or(ConfigError::MissingContract)?;
             issuer_key.ok_or(ConfigError::IssuerKey)?;
@@ -194,6 +210,7 @@ impl AppConfig {
             issuer: url(env("NIGHTMAIL_ISSUER_URL"), servers.issuer)?,
             relayer: url(env("NIGHTMAIL_RELAYER_URL"), servers.relayer)?,
             issuer_key,
+            detour_key,
             captcha_token: env("NIGHTMAIL_ISSUER_CAPTCHA_TOKEN").unwrap_or_else(|| spec.issuer_tokens.captcha.into()),
             card_token: env("NIGHTMAIL_ISSUER_CARD_TOKEN").unwrap_or_else(|| spec.issuer_tokens.card.into()),
             // Pacing and sync timings are shared by every network on purpose: one set for
@@ -217,6 +234,8 @@ impl AppConfig {
             upload_all: super::backup::UploadWindow::DEFAULT,
             kem: crate::mail::kem::PublishTimes::default(),
             test_token,
+            #[cfg(test)]
+            boxes_off: false,
         })
     }
 
@@ -232,7 +251,7 @@ impl AppConfig {
     }
 
     pub fn store_path(&self) -> PathBuf {
-        self.scope_dir().join("mail.db")
+        self.scope_dir().join(crate::accounts::DATABASE_FILE)
     }
 
     pub fn wallet_dir(&self) -> PathBuf {
@@ -476,6 +495,8 @@ pub(crate) mod tests {
         assert_eq!(fails(&bad_registry), ConfigError::BadContract);
         let bad_key = NetworkSpec { issuer_receipt_key: Some("sha256:00"), ..FILLED };
         assert_eq!(fails(&bad_key), ConfigError::IssuerKey);
+        let bad_detour = NetworkSpec { detour_key: Some("0a"), ..FILLED };
+        assert_eq!(fails(&bad_detour), ConfigError::DetourKey);
         let bad_address = NetworkSpec { token: Some(TokenSpec { address: "0a", color: COLOR }), ..FILLED };
         assert_eq!(fails(&bad_address), ConfigError::BadToken);
         let bad_color = NetworkSpec { token: Some(TokenSpec { address: TOKEN_UPPER, color: "0a" }), ..FILLED };

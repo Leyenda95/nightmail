@@ -6,4 +6,12 @@ export type PairingView = { role: PairRole, phase: PairPhase,
 /**
  * Six digits, only to compare.
  */
-code: string | null, };
+code: string | null, 
+/**
+ * The other device's user said the codes are the same.
+ */
+peerConfirmed: boolean, 
+/**
+ * The history is on the server.
+ */
+uploaded: boolean, };

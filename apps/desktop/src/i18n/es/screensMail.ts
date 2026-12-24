@@ -20,7 +20,8 @@ export default {
     syncing: 'Sincronizando…',
     syncAgain: 'Volver a sincronizar',
     exitDeferred: 'Hay una operación de la cartera de pago en curso: la app se cerrará sola al terminar.',
-    // screens/ExitDialog.tsx: closing the window while the wallet is busy (`exitAsk.ts`).
+    exitDeferredSending: 'Enviando los correos pendientes: la app se cerrará sola al terminar.',
+    // screens/ExitDialog.tsx: closing the window while the wallet is busy or with mail not sent yet (`exitAsk.ts`).
     exitAsk: {
       title: '¿Cerrar NightMail?',
       sync: [
@@ -31,9 +32,16 @@ export default {
         'Hay un pago o un plan en curso. Si cierras ahora, quedará sin terminar. Al volver a abrir NightMail se comprobará si llegó a completarse, y si no, tendrás que repetirlo.',
         'Es más seguro esperar. La app se cerrará sola al terminar.',
       ],
+      sending: [
+        'Hay correos o avisos a tus otros equipos sin salir: si los envías ahora, salen todos juntos, sin esperar su turno.',
+      ],
       stay: 'Seguir esperando',
       close: 'Cerrar',
       closeAnyway: 'Cerrar de todos modos',
+      /** The X in the corner of the question with mail not gone out yet: it only hides the question. */
+      keepOpen: 'Seguir con la app abierta',
+      closeUnsent: 'Cerrar sin enviar',
+      sendNow: 'Enviar ahora y cerrar',
     },
     // components/Campo.tsx: the eye button of the password fields.
     showPassword: 'Mostrar contraseña',
@@ -65,6 +73,10 @@ export default {
     emptyText: 'Cuando alguien te escriba, el mensaje aparecerá aquí.',
     restoringTitle: 'Falta terminar la restauración',
     restoringText: 'Cuando termine verás aquí tus direcciones y el correo que llegue a partir de ahora.',
+    // Just restored with the 24 words, while the mailboxes are fetched for the first time (`restoring`): only what
+    // was still waiting on the server comes, never the earlier history.
+    fetchingTitle: 'Buscando correo nuevo…',
+    fetchingText: 'Traemos el correo que te espera en el servidor. Tu historial anterior puedes traerlo desde una copia o desde otro equipo, en Ajustes.',
     firstTitle: 'Crea tu primera dirección',
     firstIntro: 'Todavía no tienes ninguna. Son dos pasos:',
     firstStep1: 'Elige un plan. Hay uno gratis, con 1 buzón y 2 alias.',
@@ -150,8 +162,11 @@ export default {
     replyExternal: 'Solo se puede responder a direcciones de NightMail.',
     replyUnknown: 'No se puede responder porque no se conoce la dirección del remitente.',
     replyForged: 'No se puede responder porque este correo no es auténtico.',
-    /** SMTP mail from outside NightMail: next to the sender, always. */
-    sealPlain: 'Llegó sin cifrar desde fuera de NightMail: el servidor pudo leerlo.',
+    /** SMTP mail from outside NightMail: next to the sender, always, with an «i» that explains it. */
+    sealPlainShort: 'Remitente externo · Llegó sin cifrar',
+    sealPlainInfo: 'Qué significa',
+    sealPlain:
+      'Este correo viene de un proveedor distinto de NightMail y llegó sin cifrar: no va cifrado de extremo a extremo, aunque desde su llegada se guarda cifrado.',
     /** Mail that is not end to end and that the mail server did not take on its own entrance: anyone can
      *  hand it in with any sender. Next to the sender, always. */
     sealUnchecked:
@@ -214,8 +229,12 @@ export default {
     discardYes: 'Descartar',
     replaceYes: 'Descartar y responder',
     sent: 'Mensaje enviado.',
-    /** With «Casilleros privados» on: nothing has gone out yet. */
-    waitsTurn: 'Mensaje en cola. Saldrá solo en unos minutos: puedes seguir su estado en Enviados.',
+    /** Mail waits for its turn: nothing has gone out yet. */
+    waitsTurn: 'Para proteger tu privacidad, el correo se enviará en breve.',
+    /** The "i" beside `waitsTurn` and its explanation; the minutes come from `sendWait.ts`. */
+    waitsTurnInfo: 'Cuándo sale el correo',
+    waitsTurnWhen: (minutes: number): string =>
+      `No sale en el instante en que pulsas Enviar, sino en un momento al azar, para que nadie pueda saber cuándo lo escribiste. Normalmente sale en menos de ${plural(minutes, { one: '1 minuto', other: `${minutes} minutos` }, 'es')}. Con varios destinatarios, cada uno sale en su turno y puede tardar algo más.`,
     dismiss: 'Cerrar el aviso',
   },
   // screens/Sent.tsx: the "Enviados" folder and its reader.
@@ -225,12 +244,10 @@ export default {
     count: (n: number): string => plural(n, { one: '1 mensaje', other: `${n} mensajes` }, 'es'),
     capped: (n: number): string => `Se ven los ${n} más recientes.`,
     empty: 'Aún no has enviado ningún mensaje.',
-    // When the profile was restored with its 24 words: this heading and then `emptyRestored`, instead of `empty`.
+    // When the profile was restored with its 24 words: this heading and then `emptyRestored`, instead of `empty`. The
+    // sent mail never comes back from the server by itself: only from a copy or from another device.
     emptyRestoredTitle: 'Todavía no hay mensajes enviados.',
-    emptyRestored:
-      'Los mensajes enviados que sigan en el servidor se recuperan poco a poco al recibir el correo. ' +
-      'Los más recientes pueden tardar un poco más. ' +
-      'Si no aparecen, trae el historial desde otro equipo o desde un archivo, en Ajustes.',
+    emptyRestored: 'Tu historial anterior puedes traerlo desde una copia o desde otro equipo, en Ajustes.',
     refresh: 'Actualizar la lista',
     toSr: 'Para ',
     noSubject: '(sin asunto)',
@@ -266,7 +283,7 @@ export default {
       rateLimited: 'Has enviado muchos mensajes en poco tiempo y el servidor pide esperar.',
       tooLarge: 'El servidor de NightMail no acepta un mensaje tan grande.',
       network: 'El servidor de NightMail no ha respondido.',
-      chainUnavailable: 'El servidor no puede atender este envío ahora: no ha podido comprobar la dirección de destino o guardar el mensaje.',
+      chainUnavailable: 'No se ha podido comprobar ahora la dirección de destino.',
       failed: 'El servidor de NightMail no ha aceptado el mensaje.',
       dailyLimit: 'Límite diario de envíos alcanzado.',
       keyUnavailable:
@@ -275,6 +292,7 @@ export default {
       keyMismatch:
         'El servidor de NightMail ha entregado, para cifrar el mensaje, un dato que no corresponde a la dirección de destino. ' +
         'El mensaje no se ha enviado.',
+      cannotStore: 'No se ha podido entregar ahora. NightMail lo ha reintentado varias veces sin éxito.',
     },
     retryLater: 'Puedes volver a intentarlo con el botón Reintentar.',
     retryAtTime: (time: string): string => `Podrás reintentarlo a partir de las ${time}.`,
@@ -282,10 +300,10 @@ export default {
     queuedNote: 'Este mensaje todavía no ha salido. Si lleva un rato así, pulsa Reintentar.',
     /** A mail to several: each of the others gets it at its own moment, within a minute of the first. */
     spreadNote: 'Sale a cada destinatario por separado, en el minuto siguiente al primero, para que no salgan juntos.',
-    /** With «Casilleros privados» on: everything waits for its turn, one a minute on average. */
-    turnNote:
-      'Este mensaje espera su turno y saldrá solo. Los envíos salen de uno en uno, cerca de un minuto entre cada uno, para que el ' +
-      'momento no diga cuándo escribes. Si cierras la app antes, saldrá cuando vuelvas a abrirla.',
+    /** The server does not take it now: it is tried again by itself. */
+    serverNote: 'El servidor no puede recibirlo ahora. Saldrá solo en cuanto pueda.',
+    /** Everything waits for its turn, one every 20 seconds on average. */
+    turnNote: 'Saldrá solo en breve, en un momento al azar para proteger tu privacidad.',
     retry: 'Reintentar',
     retrying: 'Reintentando…',
     retried: 'Mensaje enviado.',
@@ -320,6 +338,8 @@ export default {
     logOut: 'Cerrar sesión',
   },
   // screens/NewMailNotice.tsx: the new-mail notice outside the inbox. Only how many, never from whom nor the subject.
+  // screens/DetourNotice.tsx: the operator sends the mail to the recipients' mailboxes for now.
+  detour: 'Por una avería, tus correos salen ahora por el buzón de la dirección.',
   // screens/QueueFailedNotice.tsx: mail that waited for its turn and could not go.
   queueFailed: {
     title: (n: number): string =>

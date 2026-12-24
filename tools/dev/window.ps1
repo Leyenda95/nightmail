@@ -89,6 +89,9 @@ if (-not $keyLine) {
     exit 1
 }
 $env:NIGHTMAIL_ISSUER_RECEIPT_KEY = $keyLine.Substring('NIGHTMAIL_ISSUER_RECEIPT_KEY='.Length).Trim()
+# The public key of the operator's notices, if there is one beside it (tools/detour.ts).
+$detourFile = Join-Path (Split-Path $RunEnv) 'detour\detour.json'
+if (Test-Path $detourFile) { $env:NIGHTMAIL_DETOUR_KEY = (Get-Content $detourFile -Raw | ConvertFrom-Json).publicKey }
 $env:NIGHTMAIL_NETWORK = 'undeployed'
 $env:NIGHTMAIL_PROFILE_DIR = $ProfileDir
 # Devnet contracts: read straight from the WSL checkout, or the copy demo.ps1 took from the Docker backend.

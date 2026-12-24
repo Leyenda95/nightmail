@@ -19,8 +19,11 @@ fn db_path(dir: &TempDir) -> PathBuf {
     dir.path().join("sub").join("nightmail.db")
 }
 
+/// With the read marks going to the server, as these tests see them (the app keeps them between its devices).
 fn open_in(dir: &TempDir) -> LocalStore {
-    LocalStore::open(&db_path(dir), &KEY, &scope()).unwrap()
+    let store = LocalStore::open(&db_path(dir), &KEY, &scope()).unwrap();
+    store.set_marks_local(false).unwrap();
+    store
 }
 
 fn fresh() -> (TempDir, LocalStore) {
@@ -1835,6 +1838,8 @@ fn every_send_failure_and_status_is_accepted_by_the_schema() {
         let message = match *reason {
             SendFailure::DailyLimit => SendFailure::RateLimited,
             SendFailure::KeyUnavailable | SendFailure::KeyMismatch => SendFailure::RecipientKey,
+            // «The server cannot keep it now» (v31), which it says as before v31.
+            SendFailure::CannotStore => SendFailure::ChainUnavailable,
             other => other,
         };
         assert_eq!(s.get_sent(id).unwrap().unwrap().summary.state, SentState::Failed(message));

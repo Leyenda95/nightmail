@@ -152,7 +152,7 @@ export default {
     abandon: {
       title: '¿Abandonar esta dirección?',
       body: [
-        'Esta operación no se puede deshacer.',
+        'Perderás todos los correos de esta dirección y dejará de recibir correos nuevos. No se puede deshacer.',
         'El hueco de tu plan no se libera y nadie podrá volver a registrar esta dirección, tampoco tú.',
       ],
       yes: 'Abandonar dirección',
@@ -285,10 +285,6 @@ export default {
   // and only until Tor connects, of going without it.
   tor: {
     title: 'Tor',
-    /** `percent` already written (`formatPercent`). */
-    connecting: (percent: string): string => `Conectando a Tor… (${percent})`,
-    /** For the screen reader, once: without the percentage, which changes often. */
-    connectingAnnounce: 'Conectando a Tor…',
     slowTitle: 'Tor está tardando en conectar.',
     slowText: 'NightMail sigue intentándolo. Mientras tanto, este perfil no se conecta a ningún servidor, para no hacerlo sin Tor.',
     failedTitle: 'No se puede conectar a Tor.',
@@ -346,9 +342,8 @@ export default {
       connected: 'conectado',
       // Tor is connected but nothing through it has got anywhere for a while: Wi-Fi off, airplane mode…
       noInternet: 'sin internet',
-      connecting: (percent: string): string => `conectando (${percent})`,
       failed: 'no conecta',
-      // Connecting past `TOR_SLOW_MS`: the row beside it still says «conectando» with its percentage.
+      // Connecting past `TOR_SLOW_MS`.
       slow: 'tarda demasiado',
       unavailable: 'no puede iniciarse',
       stopped: 'detenido',

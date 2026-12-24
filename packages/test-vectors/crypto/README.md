@@ -537,7 +537,7 @@ Both sides produce exactly the same signed bytes, and agree on the envelope (§5
 
 ### 4.7 Sent copy (version `0x02`)
 
-When a mail is sent, the app also delivers a **copy to its own address**: what lets a profile restored from its 24 words get its sent mail back. The server must not tell it from incoming mail, so it is an ordinary envelope (§5.4) to the sender's own key, delivered like any other mail (anonymous, free, over a fresh Tor circuit), at a random moment between 5 minutes and 6 hours after the send.
+When a mail is sent, the app also delivers a **copy to its own address**: what lets the profile's other devices get its sent mail. It only goes when the profile has more than one device, and it leaves the server once all of them have it or a week after its first download (today the copies go in batches, §4.8). The server must not tell it from incoming mail, so it is an ordinary envelope (§5.4) to the sender's own key, delivered like any other mail (anonymous, free, over a fresh Tor circuit), at a random moment between 5 minutes and 6 hours after the send.
 
 ```
 mail      = the sent mail of §4.1 (payload ‖ signature), unchanged
@@ -553,9 +553,9 @@ envelope  = §5.4 envelope (copy), to the sender's own X-Wing key
   2. the inner sender `addrKey` is `me`, the copy signature verifies, and the inner mail signature verifies (otherwise: **forged**).
 - A separate signature domain: a mail signature is never valid as a copy signature, nor the other way round.
 - An app that does not know copies reads version `0x02` as a mail that does not decode (§4.5 `openFailures`) and skips it.
-- The receiving app stores the copy in Sent, marked read, once per `messageId`: a copy of a mail already there (the same device sent it) is only marked as downloaded. Either way it sends the server a read mark for the copy's envelope, in the mailbox's ordinary batches, so a copy is never the message left unread.
+- The receiving app stores the copy in Sent, marked read, once per `messageId`: a copy of a mail already there (the same device sent it) is only marked as downloaded. Read marks stay between the profile's devices and never go to the server, so a copy is never the message left unread there either.
 - A copy that is not taken for a reason that may pass (no network, busy, the box full, a server error) is tried again, waiting longer each time up to 6 hours, with no limit of tries. Only `400`, `404` and `413` give it up.
-- Known limits: the copy shares the size bucket of the original mail. The server has no delete, so a sent mail removed after its copy left comes back on a restore (also if the server delivers an old copy's envelope again, or a copy went twice). Mail sent before copies existed is not recovered.
+- Known limits: the copy shares the size bucket of the original mail. A restore from the 24 words only finds the copies still on the server, and a sent mail removed after its copy left comes back on a restore while that envelope is there (also if the server delivers an old copy's envelope again, or a copy went twice). Mail sent before copies existed is not recovered.
 
 What is in `sent-copy.json`:
 

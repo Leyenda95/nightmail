@@ -105,6 +105,14 @@ test('emptyState: with the restore unfinished, its empty state (also without kno
   assert.equal(emptyState(2, [BUZON], null, { restoring: true }), null);
 });
 
+test('emptyState: just restored, while the mailboxes are fetched, «Restaurando…» instead of the empty inbox', () => {
+  assert.deepEqual(emptyState(0, [BUZON], null, { fetching: true }), { kind: 'restaurando' });
+  assert.deepEqual(emptyState(0, [BUZON], BUZON.addrKey, { fetching: true }), { kind: 'restaurando' });
+  assert.equal(emptyState(0, null, null, { fetching: true }), null, 'addresses not known yet');
+  assert.equal(emptyState(1, [BUZON], null, { fetching: true }), null);
+  assert.deepEqual(emptyState(0, [BUZON], null, { fetching: true, restoring: true }), { kind: 'restauracion-pendiente' });
+});
+
 test('emptyState: without addresses the first use, with some the empty inbox with the address that can be given out', () => {
   assert.deepEqual(emptyState(0, [], null), { kind: 'primer-uso' });
   assert.deepEqual(emptyState(0, [BUZON], null), { kind: 'vacia', address: BUZON, archived: false });

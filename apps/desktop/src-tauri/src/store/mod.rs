@@ -65,8 +65,9 @@ pub use channels::*;
 pub use cursors::*;
 #[allow(unused_imports)]
 pub use deletions::*;
+pub use devices::{DeviceDay, DevicePeer, DeviceState, MarkKind, WaitingMark};
 #[allow(unused_imports)]
-pub use held::{BOXED, DeleteRule, MAIL, TRANCHE, Unit};
+pub use held::{BOXED, DeleteRule, MAIL, SENT, TRANCHE, Unit};
 pub use inbox::*;
 pub use kem::*;
 #[allow(unused_imports)]

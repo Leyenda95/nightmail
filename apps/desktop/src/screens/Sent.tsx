@@ -7,6 +7,7 @@
 // open one is Main's `sentOpen`, not `nav.openId`.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { api } from '../api.ts';
+import type { ProfileRestore } from '../bindings/ProfileRestore.ts';
 import type { SentDetail } from '../bindings/SentDetail.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
@@ -25,6 +26,7 @@ import { ErrorAviso } from './common.tsx';
 import { DeleteDialog } from './DeleteDialog.tsx';
 import { ListResizer } from './Inbox.tsx';
 import { useAction } from './useAction.ts';
+import { useRestore } from './useRestore.ts';
 import { useSpin } from './useSpin.ts';
 
 /** The row of message `id` (rows are told apart from the received ones: both lists stay mounted). */
@@ -36,8 +38,8 @@ interface SentList {
   /** How many there are in all (the list brings the newest, up to the core's page). */
   total: number | null;
   /** The profile was restored with its 24 words: an empty list says why (sent mail stays on the device that sent
-   * it). */
-  restored: boolean;
+   * it), and while its mailboxes are still being fetched after it, «Restaurando…». */
+  restore: ProfileRestore | null;
   error: string | null;
 }
 
@@ -45,16 +47,14 @@ interface SentList {
 function useSentList(reloadKey: number): SentList {
   const [messages, setMessages] = useState<SentView[] | null>(null);
   const [total, setTotal] = useState<number | null>(null);
-  const [restored, setRestored] = useState(false);
   const [failure, setFailure] = useState<{ error: unknown } | null>(null);
   useEffect(() => {
     let cancelled = false;
-    Promise.all([api.listSent({ offset: 0 }), api.countSent(null), api.profileRestored()])
-      .then(([list, count, wasRestored]) => {
+    Promise.all([api.listSent({ offset: 0 }), api.countSent(null)])
+      .then(([list, count]) => {
         if (cancelled) return;
         setMessages(list);
         setTotal(count);
-        setRestored(wasRestored);
         setFailure(null);
       })
       .catch((e: unknown) => {
@@ -64,7 +64,8 @@ function useSentList(reloadKey: number): SentList {
       cancelled = true;
     };
   }, [reloadKey]);
-  return { messages, total, restored, error: failure === null ? null : describeError(failure.error) };
+  const restore = useRestore(reloadKey);
+  return { messages, total, restore, error: failure === null ? null : describeError(failure.error) };
 }
 
 /** The state with its icon and word (never the colour alone). */
@@ -121,6 +122,8 @@ function List({ list, openId, hidden, resizable, onOpen, onRefresh }: ListProps)
   const messages = list.messages ?? [];
   const ids = messages.map((m) => m.id);
   const capped = list.total !== null && list.total > messages.length;
+  // Not known yet: neither empty text (no flicker between the two).
+  const restored = list.restore === null ? null : list.restore !== 'notRestored';
   // Reading the list again is local and instant: the icon makes its minimum turn.
   const spin = useSpin();
   return (
@@ -151,8 +154,8 @@ function List({ list, openId, hidden, resizable, onOpen, onRefresh }: ListProps)
         </div>
       )}
       {capped && <p className="nm-lista__vacia">{words.capped(messages.length)}</p>}
-      {list.messages?.length === 0 && !list.restored && <p className="nm-lista__vacia">{words.empty}</p>}
-      {list.messages?.length === 0 && list.restored && (
+      {list.messages?.length === 0 && restored === false && <p className="nm-lista__vacia">{words.empty}</p>}
+      {list.messages?.length === 0 && restored && (
         <>
           <p className="nm-lista__vacia">{words.emptyRestoredTitle}</p>
           <p className="nm-lista__vacia">{words.emptyRestored}</p>

@@ -532,6 +532,19 @@ impl Transport {
         }
     }
 
+    /// Returns once a request to `base` would go out (Tor is ready, or is not needed), however long that takes; also
+    /// once Tor will never be ready (it stopped, or could not start), or with no server address: then a request fails
+    /// at once, as before. Sends nothing.
+    pub async fn until_reachable(&self, base: &BaseUrl) {
+        let Some(main) = base.main.as_ref() else { return };
+        match &self.tor {
+            Some(paths) if main.place != Place::Loopback => {
+                let _ = paths.tor.wait_route(&paths.profile, Duration::MAX).await;
+            }
+            _ => {}
+        }
+    }
+
     /// A Tor circuit for one operation's requests only ([`Isolation::Own`]).
     pub fn own_path(&self) -> OwnPath {
         OwnPath::new()
@@ -639,8 +652,22 @@ impl Transport {
         max_body: usize,
         isolation: Isolation<'_>,
     ) -> Result<HttpResponse, TransportError> {
+        self.post_octets_pow(base, path, body, max_body, isolation, None).await
+    }
+
+    /// [`Self::post_octets`] with the proof of work, if one was asked (a removal past the server's free cap).
+    pub async fn post_octets_pow(
+        &self,
+        base: &BaseUrl,
+        path: &str,
+        body: impl Into<reqwest::Body>,
+        max_body: usize,
+        isolation: Isolation<'_>,
+        pow: Option<&PowHeader>,
+    ) -> Result<HttpResponse, TransportError> {
         let p = self.prepare(base, path, isolation).await?;
-        send(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), p.left, max_body).await
+        let request = with_pow(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), pow);
+        send(request, p.left, max_body).await
     }
 
     /// [`Self::post_delivery`] without a stamp.
@@ -688,7 +715,9 @@ impl Transport {
 
     /// A fake write of the cover traffic (`crate::mail::cover`): sent exactly as
     /// [`Self::post_delivery`] sends a real one, on the operation's own path, with header values given as text (a fake
-    /// stamp and, for a box, its fake signature) instead of a stamp.
+    /// stamp and, for a box, its fake signature) instead of a stamp, or the proof of work a real one without a stamp
+    /// brings.
+    #[allow(clippy::too_many_arguments)]
     pub async fn post_cover(
         &self,
         base: &BaseUrl,
@@ -696,10 +725,11 @@ impl Transport {
         body: bytes::Bytes,
         max_body: usize,
         own: &OwnPath,
+        pow: Option<&PowHeader>,
         stamp: Option<(&str, Option<&str>)>,
     ) -> Result<HttpResponse, TransportError> {
         let p = self.prepare(base, path, Isolation::Own(own)).await?;
-        let request = p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body);
+        let request = with_pow(p.client.post(p.url).header(CONTENT_TYPE, "application/octet-stream").body(body), pow);
         let request = match stamp {
             Some((stamp, None)) => request.header(STAMP_HEADER, stamp),
             Some((stamp, Some(stamp_for))) => request.header(STAMP_HEADER, stamp).header(STAMP_FOR_HEADER, stamp_for),

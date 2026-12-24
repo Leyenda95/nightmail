@@ -106,6 +106,9 @@ impl Device {
     }
 }
 
+/// A whole hour.
+const T: i64 = 1_900_000_800;
+
 fn core(error: CoreError) -> AppError {
     AppError::Core(error)
 }
@@ -117,28 +120,42 @@ async fn a_new_device_gets_the_history_of_the_old_one_by_pairing() {
     let (new, _) = Device::open(&server, Some(&phrase)).await;
     old.receive("a");
     new.receive("b");
-    assert_eq!(old.session.start_pairing(PairRole::Old).await, Err(core(CoreError::InvalidInput)), "the setting is off");
-    for device in [&old, &new] {
-        device.session.set_private_boxes(true).await.unwrap();
-    }
     assert_eq!(new.session.start_pairing(PairRole::New).await, Err(core(CoreError::RecoveryPending)));
     new.session.store.set_meta(RECOVERY_PENDING, b"").unwrap();
 
     old.session.set_device_name(" Sobremesa\n ".into()).await.unwrap();
     assert_eq!(old.session.set_device_name("x".repeat(65)).await, Err(core(CoreError::InvalidInput)));
+    // Only the new one is touched: the old one answers by itself and shows the code. Its screen asks for the devices
+    // (as Settings does while open), so its channel is read at once instead of at the cover traffic's turns.
     new.session.start_pairing(PairRole::New).await.unwrap();
-    old.session.start_pairing(PairRole::Old).await.unwrap();
-    let codes = (new.reaches(PairPhase::Compare).await.code, old.reaches(PairPhase::Compare).await.code);
+    let old_code = old.reaches(PairPhase::Compare).await.code;
+    let codes = (new.reaches(PairPhase::Compare).await.code, old_code);
     assert_eq!(codes.0, codes.1);
-    new.session.confirm_pairing().unwrap();
-    assert_eq!(new.session.confirm_pairing(), Err(core(CoreError::NotFound)), "once");
-    old.session.confirm_pairing().unwrap();
+    assert!(old.events.lock().unwrap().iter().any(|e| matches!(e, AppEvent::Pairing)), "the screen was told");
+    let (role, code) = new.session.pairing_to_confirm().unwrap();
+    assert_eq!(role, PairRole::New);
+    assert_eq!(new.session.confirm_pairing("000000x"), Err(core(CoreError::NotFound)), "not another code");
+    new.session.confirm_pairing(&code).unwrap();
+    assert_eq!(new.session.confirm_pairing(&code), Err(core(CoreError::NotFound)), "once");
+    let waiting = new.reaches(PairPhase::Copying).await;
+    assert!(!waiting.peer_confirmed && !waiting.uploaded, "it waits for the other user");
+    for _ in 0..1500 {
+        if old.session.devices().await.unwrap().pairing.is_some_and(|p| p.peer_confirmed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(old.session.devices().await.unwrap().pairing.unwrap().peer_confirmed);
+    old.session.confirm_pairing(&old.session.pairing_to_confirm().unwrap().1).unwrap();
     new.reaches(PairPhase::Done).await;
-    old.reaches(PairPhase::Done).await;
+    let done = old.reaches(PairPhase::Done).await;
+    assert!(done.peer_confirmed && done.uploaded);
 
     let end = new.ended().await;
     assert_eq!((end.task, end.error, end.added, end.no_address), (CopyTask::PairFetch, None, 1, 0));
     assert_eq!((new.mails(), old.mails()), (2, 1), "joined there, untouched here");
+    let copies = new.session.copies().await.unwrap();
+    assert!(!copies.remind && copies.last_copy.unwrap().kind == CopyKind::Paired, "what came is no mail without a copy");
     assert!(new.events.lock().unwrap().iter().any(|e| matches!(e, AppEvent::Synced { report } if report.stored == 1)));
     assert!(!packs.holds_any(), "deleted once it arrived");
     for _ in 0..100 {
@@ -150,6 +167,7 @@ async fn a_new_device_gets_the_history_of_the_old_one_by_pairing() {
     assert_eq!(old.session.copies().await.unwrap().last_copy.unwrap().kind, CopyKind::Paired);
     let seen = new.session.devices().await.unwrap();
     assert_eq!(seen.others.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Sobremesa"]);
+    assert_eq!(old.session.devices().await.unwrap().others.len(), 1, "a pairing leaves no device more");
     new.session.forget_device(seen.others[0].id.clone()).await.unwrap();
     assert!(new.session.devices().await.unwrap().others.is_empty());
     old.session.cancel_pairing().unwrap();
@@ -165,14 +183,11 @@ async fn a_pairing_cancelled_while_the_history_waits_leaves_nothing_on_the_serve
     let (new, _) = Device::open(&server, Some(&phrase)).await;
     new.session.store.set_meta(RECOVERY_PENDING, b"").unwrap();
     old.receive("a");
-    for (device, role) in [(&old, PairRole::Old), (&new, PairRole::New)] {
-        device.session.set_private_boxes(true).await.unwrap();
-        device.session.start_pairing(role).await.unwrap();
-    }
+    new.session.start_pairing(PairRole::New).await.unwrap();
     old.reaches(PairPhase::Compare).await;
     new.reaches(PairPhase::Compare).await;
     // The old one sends; the user of the new one never says the codes are the same, and cancels.
-    old.session.confirm_pairing().unwrap();
+    old.session.confirm_pairing(&old.session.pairing_to_confirm().unwrap().1).unwrap();
     assert_eq!(old.ended().await.error, None);
     assert!(packs.holds_any());
     new.session.cancel_pairing().unwrap();
@@ -198,7 +213,9 @@ async fn a_copy_in_a_file_needs_no_setting_and_the_reminder_goes_with_it() {
     let view = session.copies().await.unwrap();
     assert!(!view.has_history && !view.remind, "nothing to lose yet");
     device.receive("a");
-    assert!(session.copies().await.unwrap().remind);
+    assert!(!session.copies().await.unwrap().remind, "not before 30 days of use");
+    session.store.set_meta(REMINDED, (local_now() - REMIND_AFTER - 1).to_string().as_bytes()).unwrap();
+    assert!(session.copies().await.unwrap().remind, "after 30 days of use");
     session.dismiss_copy_reminder().await.unwrap();
     assert!(!session.copies().await.unwrap().remind);
     session.store.set_meta(REMINDED, (local_now() - REMIND_AFTER - 1).to_string().as_bytes()).unwrap();
@@ -212,9 +229,6 @@ async fn a_copy_in_a_file_needs_no_setting_and_the_reminder_goes_with_it() {
     assert_eq!(std::fs::metadata(&path).unwrap().len(), size.whole);
     let view = session.copies().await.unwrap();
     assert!(!view.remind && view.last_copy.unwrap().kind == CopyKind::File);
-    // The server only with the setting on.
-    assert_eq!(session.upload_copy(true), Err(core(CoreError::InvalidInput)));
-    assert_eq!(session.server_copy().await, Err(core(CoreError::InvalidInput)));
 
     let (other, _) = Device::open(&server, Some(&phrase)).await;
     assert_eq!(other.session.may_join().await, Err(core(CoreError::RecoveryPending)));
@@ -235,13 +249,20 @@ async fn the_copy_on_the_server_is_seen_brought_and_deleted_and_a_lock_stops_wha
     let (packs, server) = server().await;
     let (device, _) = Device::open(&server, None).await;
     let session = &device.session;
-    session.set_private_boxes(true).await.unwrap();
     device.receive("a");
     assert_eq!(session.server_copy().await.unwrap(), ServerCopyView { copy: None, max_bytes: 8 * CHUNK as u64 });
     session.upload_copy(true).unwrap();
     assert_eq!(device.ended().await.error, None);
     let copy = session.server_copy().await.unwrap().copy.unwrap();
     assert_eq!(copy.bytes, session.copy_size().await.unwrap().whole);
+    let noted = session.store.last_copy().unwrap().unwrap().at;
+    assert!(copy.since <= local_now(), "never later than now");
+    if (copy.expires - PACK_RETENTION - HOUR..=copy.expires - PACK_RETENTION).contains(&noted) {
+        assert_eq!(copy.since, noted, "the moment this device noted");
+    }
+    assert_eq!(copy_since(T + PACK_RETENTION, None), T - HOUR, "the start of the hour, not its end");
+    assert_eq!(copy_since(T + PACK_RETENTION, Some(T - 600)), T - 600);
+    assert_eq!(copy_since(T + PACK_RETENTION, Some(T + 600)), T - HOUR, "a moment that cannot be this one");
     session.download_copy().await.unwrap();
     let end = device.ended().await;
     assert_eq!((end.error, end.known), (None, 1));

@@ -1,5 +1,5 @@
-// "Eliminar perfil de este ordenador": a dialog that says what is erased (this computer's files only, nothing on
-// Midnight), asks for THAT profile's password and deletes it (`delete_account`). Used by the trash can of each box in
+// "Eliminar perfil de este ordenador": a dialog that names the profile, warns that without the 24 words it is lost for
+// good, asks for THAT profile's password and deletes it (`delete_account`). Used by the trash can of each box in
 // the profile list (`Accounts.tsx`) and by the Settings card for the open profile. The core checks the password as
 // unlocking does, with the same failed-attempt counter and waits: wrong, nothing is deleted. The password leaves React
 // state as soon as it is sent.
@@ -87,8 +87,6 @@ export function DeleteProfileDialog({ id, name, onClose, onDeleted }: Props) {
         <p>
           <strong>{s.which(name)}</strong>
         </p>
-        <p>{s.device}</p>
-        <p>{s.chain}</p>
         {/* Part of the explanation, not news: no live role. */}
         <Aviso tone="atencion" role={null}>
           <p>{s.words}</p>

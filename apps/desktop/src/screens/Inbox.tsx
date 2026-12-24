@@ -684,6 +684,13 @@ export function InboxEmpty({ state, error, syncing, spinning, onSync, onPlan, on
           </h1>
           <p>{words.restoringText}</p>
         </>
+      ) : state.kind === 'restaurando' ? (
+        <>
+          <h1 id={LIST_TITLE_ID} tabIndex={-1} className="nm-vacio__titulo">
+            {words.fetchingTitle}
+          </h1>
+          <p>{words.fetchingText}</p>
+        </>
       ) : state.kind === 'primer-uso' ? (
         <FirstUse planKey={planKey} onPlan={onPlan} onNew={onNew} />
       ) : (

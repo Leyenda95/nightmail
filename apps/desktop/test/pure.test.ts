@@ -47,7 +47,6 @@ test('describeError: variants with data', () => {
   assert.match(describeError({ code: 'rateLimited', retryAfterS: 3600 }), /dentro de 60 min\./, 'an hour is not given in seconds');
   assert.match(describeError({ code: 'nameRejected', reason: 'reserved' }), /reservado/);
   assert.match(describeError({ code: 'midnightError', rpcCode: -32000 }), /-32000/);
-  assert.match(describeError({ code: 'bonoNotReady' }), /se creará sola/);
   assert.match(describeError({ code: 'insufficientFunds', asset: 'token' }), /saldo/);
   assert.match(describeError({ code: 'callRejected', reason: 'address-taken' }), /otra dirección/);
   assert.match(describeError({ code: 'wallet', reason: 'not-synced' }), /sincroniz/);
@@ -221,9 +220,6 @@ test('errorParts: `stillPending` talks about the pending operation, not yours, a
 });
 
 test('errorParts: what the core does not guarantee is not promised', () => {
-  // No exact time is promised: the core waits for other bonos to land after yours, and the app finishes it.
-  assert.match(errorParts({ code: 'bonoNotReady' }).action ?? '', /No tienes que hacer nada/);
-  assert.doesNotMatch(errorParts({ code: 'bonoNotReady' }).safe ?? '', /\d+ (min|hora)/);
   // It also appears with no plan at all.
   assert.equal(errorParts({ code: 'noFreeSlot' }).what, 'No tienes huecos libres para crear direcciones.');
   // It can arrive on finishing an already reserved mailbox: it does not say that no slot was used.
@@ -366,7 +362,6 @@ test('English errors: waits, reasons and values are said with their grammar', ()
     assert.equal(errorParts({ code: 'wallet', reason: 'motivo-nuevo' }).what, "The payment wallet isn't available: unknown reason.");
     assert.equal(describeError({ code: 'midnightError', rpcCode: -32000 }), 'Midnight returned an error (code -32000). Try again.');
     assert.equal(describeError({ code: 'midnightError', rpcCode: 1.5 }), 'Midnight returned an error. Try again.');
-    assert.equal(errorParts({ code: 'bonoNotReady' }).what, 'The address is reserved and will be created by itself in a while.');
     assert.equal(describeError(new Error('internal secret')), 'An unexpected error occurred. Try again.');
     assert.equal(describeError({ code: 'internal' }), 'An unexpected error occurred. Try again.');
   });

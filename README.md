@@ -49,7 +49,7 @@ Private providers protect what your mail says. Midnight lets NightMail also prot
 
 ### Working today
 
-- Create a profile (24 words and a password) and restore it on a clean computer: mailboxes, aliases and received mail are recovered.
+- Create a profile (24 words and a password) and restore it on a clean computer: your mailboxes, your aliases and the mail still on the server are recovered. Your history comes from another of your devices or from a copy (Settings, "Copy of your history").
 - Get a plan: free (1 mailbox and 2 aliases) or Night Plus, the paid one (5 mailboxes and 20 aliases in total). Payment is simulated or made with the NightMail token, a shielded token on the Midnight network. Your wallet holds only that token: it has no NIGHT and no DUST, and you do not request or wait for any. NightMail's sponsor pays the network fee of the purchase.
 - Create mailboxes (with a custom name) and random aliases, **with no link between them in the keys, the chain or the payment** (the server could still infer a link from timing habits, see [SECURITY.md](SECURITY.md#what-we-see-and-what-we-dont)).
 - **Chosen mailbox names are public.** The chain keeps a fingerprint of a mailbox name for ever, and anyone can test guesses (`juan.perez`) against it with a dictionary. A random alias has no name to guess, so it does not have this problem: prefer an alias if the name itself is sensitive.
@@ -57,7 +57,8 @@ Private providers protect what your mail says. Midnight lets NightMail also prot
 - **Send mail** between NightMail addresses, end-to-end encrypted. On arrival, the app checks that the message was signed by the address shown as sender and marks it with a badge (verified sender). This way nobody can impersonate another NightMail address.
 - **Several profiles on the same computer.**
 - **Built-in Tor.** [Arti](https://arti.torproject.org), the Tor Project's Rust implementation, runs inside the NightMail Rust core. The app connects to Tor by itself, reaches the NightMail servers at their onion addresses and gives each address a separate circuit. Each mailbox is checked at its own random moment, never all at once.
-- **Sent mail and read state are kept privately.** A copy of each sent message goes to your own address and is restored with the profile, and which messages you have read is kept on the server too. Both leave in batches at random moments. Two privacy modes set how long those batches wait.
+- **Sent mail and read state stay between your devices.** Which messages you have read never goes to the server: your devices tell each other. With more than one device, a copy of each sent message goes to your own address, encrypted, so the others get it. The copies leave in batches at random moments, and two privacy modes set how long those batches wait. With a single device, no copy goes up.
+- **Mail does not stay on the server.** It is deleted once all your devices have it, or a week after the first one downloaded it; with a single device, at once.
 - **Delete mail on the server:** deleted messages are removed from the server, not only hidden in your app.
 - **The NightMail token** is a shielded test currency with no real value for now. Anyone can request it to simulate a private payment. The request is built and sealed on your computer, and the sponsor sends it.
 

@@ -6,9 +6,11 @@
 // reject existing addresses with a permanent `550`. Once running, if the sync becomes unhealthy, SMTP
 // answers `451` for unknown addresses instead (and the API's delivery route `503`).
 //
-// The database is compacted once a day (`compact`) so the file no longer records the arrival order
-// across mailboxes of what was received up to then. Right after each compaction a consistent copy of the whole
-// database is written to `snapshots/` next to it (`snapshotFile`): that copy is what the daily backup takes.
+// The database is compacted once a day (`compact`) so the file no longer records the arrival order across mailboxes of
+// what was received up to then (nobody is served meanwhile: some 100 s with the private boxes at their cap). Right
+// after each compaction a consistent copy of the whole database is written to `snapshots/` next to it
+// (`snapshotFile`), in turns, while the server goes on serving (`snapshotInTurns`): that copy is what the daily backup
+// takes.
 //
 // Send stamps (stamp/stamps.ts): unless NIGHTMAIL_STAMP=off, the Rust verifier is started as a child
 // process before the ports open and the `bonos` roots are read. In `required` mode a verifier that does not start
@@ -29,16 +31,17 @@ import { type ParcelLimits, Parcels } from './api/parcels.ts';
 import { ListStore } from './boxes/lists.ts';
 import { PackStore } from './boxes/packs.ts';
 import { ParcelStore, type ParcelStoreOptions } from './boxes/parcels.ts';
-import { BoxNews, type BoxNewsOptions, padForRound } from './boxes/news.ts';
+import { BoxNews, type BoxNewsOptions, maxTagsFor, padForRound } from './boxes/news.ts';
 import { BoxStore, type BoxStoreOptions } from './boxes/store.ts';
 import { loadPowLevels, type PowLevels, PowService } from './pow.ts';
 import { errorKind, type Logger } from './log.ts';
 import { OnionHost } from './onion-host.ts';
 import { Bulletin } from './mailbox/bulletin.ts';
+import { detourFile, DetourNotice } from './mailbox/detour.ts';
 import { Drawer, type DrawerOptions, startDrawer } from './mailbox/drawer.ts';
 import { DEFAULT_ROUND_S, HeldMailboxes, startRounds } from './mailbox/rounds.ts';
 import { MailboxStore } from './mailbox/store.ts';
-import { Sink, type SinkLimits } from './api/sink.ts';
+import { Sink, type SinkLimits, WriteTimes } from './api/sink.ts';
 import { AddressDirectory } from './registry/directory.ts';
 import { KemKeys } from './registry/kem-keys.ts';
 import { contractActionSource, httpGraphQL } from './registry/indexer.ts';
@@ -46,7 +49,7 @@ import { RegistryStore } from './registry/store.ts';
 import { type ActionSource, RegistrySync, waitForHead } from './registry/sync.ts';
 import type { RetryPolicy } from './retry.ts';
 import { createSmtpServer, type IngressLimits, type SmtpTls } from './smtp/ingress.ts';
-import { compact, type Database, MEMORY, openDatabase, snapshotFile, snapshotLogged } from './storage/db.ts';
+import { compact, type Database, MEMORY, openDatabase, snapshotFile, snapshotInTurns } from './storage/db.ts';
 import { StampNullifiers } from './stamp/nullifiers.ts';
 import { BonoRoots, indexerStampRegistry, type StampRegistry } from './stamp/roots.ts';
 import { serverIdOf, StampService } from './stamp/stamps.ts';
@@ -92,6 +95,8 @@ export type MailServerOptions = {
   onionHostnameFile?: string;
   /** How often that file is read again (one minute by default). */
   onionRefreshMs?: number;
+  /** How often the operator's notice (mailbox/detour.ts, beside the database) is read again (10 s by default). */
+  detourRefreshMs?: number;
   databaseFile: string;
   chain: ChainAccess;
   log: Logger;
@@ -107,19 +112,21 @@ export type MailServerOptions = {
   powLevels?: PowLevels;
   /** Tests only: a proof-of-work service of their own (cheap efforts), instead of one from `powLevels`. */
   pow?: PowService;
+  /** Tests only: the one of the reads past their caps (default: one of their own, with the levels and efforts of `pow`). */
+  readPow?: PowService;
   /** Send stamps (NIGHTMAIL_STAMP*; loadStampConfig). Absent: off. */
   stamp?: StampConfig;
   /** Tests only: a verifier of their own instead of the process of `stamp.verifierBinary`. */
   stampVerifier?: StampVerifier;
-  /** Private boxes (NIGHTMAIL_BOXES=on). Absent or false: off, nothing of them exists. */
+  /** Private boxes (NIGHTMAIL_BOXES, on unless `off`). Absent or false: none of them exists. */
   boxes?: boolean;
   boxLimits?: Partial<BoxLimits>;
   boxStore?: BoxStoreOptions;
   /** The news of the boxes (boxes/news.ts): they exist with `boxes` and `rounds` both on. */
   boxNews?: BoxNewsOptions;
   /**
-   * The parcels of long mail (NIGHTMAIL_PARCELS=on; boxes/parcels.ts), only with `boxes`. Absent or false: off,
-   * nothing of them exists and the apps send long mail as before.
+   * The parcels of long mail (NIGHTMAIL_PARCELS, on with the boxes; boxes/parcels.ts), only with `boxes`. Absent or
+   * false: nothing of them exists, and the long mail of the conversations waits in the apps.
    */
   parcels?: boolean;
   /** Megabytes of pieces held at most (NIGHTMAIL_PARCELS_MB; default 8192). */
@@ -127,11 +134,11 @@ export type MailServerOptions = {
   parcelStore?: ParcelStoreOptions;
   parcelLimits?: Partial<ParcelLimits>;
   /**
-   * Rounds and the sink of cover traffic (NIGHTMAIL_ROUNDS=on). Absent or false: off, received
-   * mail is published at once, as before, and nothing of them exists.
+   * Rounds and the sink of cover traffic (NIGHTMAIL_ROUNDS). The configuration turns them on by
+   * default (config.ts); absent or false here: off, received mail is published at once and nothing of them exists.
    */
   rounds?: boolean;
-  /** Length of a round in seconds (NIGHTMAIL_ROUND_S; default 300). */
+  /** Length of a round in seconds (NIGHTMAIL_ROUND_S; default 30). */
   roundS?: number;
   sinkLimits?: Partial<SinkLimits>;
   /**
@@ -161,27 +168,43 @@ export type MailServerOptions = {
   now?: () => number;
 };
 
-/** Compacts the database and writes its snapshot; a failure of either is logged and does not stop the server. */
-function compactLogged(db: Database, snapshotTo: string | undefined, log: Logger): void {
+/**
+ * Compacts the database and then writes its snapshot in turns, while the server goes on serving; a failure of either
+ * is logged and does not stop the server. Returns when the snapshot is written.
+ */
+async function compactLogged(db: Database, snapshotTo: string | undefined, log: Logger): Promise<void> {
   try {
+    const start = performance.now();
     compact(db);
-    log.info('storage: database compacted');
+    log.info(`storage: database compacted (${Math.round(performance.now() - start)} ms)`);
   } catch (error) {
     log.warn(`storage: compaction failed (${errorKind(error)})`);
   }
-  if (snapshotTo !== undefined) snapshotLogged(db, snapshotTo, log);
+  if (snapshotTo === undefined) return;
+  try {
+    const size = await snapshotInTurns(db, snapshotTo);
+    log.info(`storage: snapshot written to ${snapshotTo} (${size} bytes)`);
+  } catch (error) {
+    log.warn(`storage: snapshot to ${snapshotTo} failed (${errorKind(error)})`);
+  }
 }
 
 /**
- * Compacts and snapshots at startup (before the ports open, so it blocks no one) and then every `everyMs`, so a
- * server restarted before that interval still does both and the snapshot is never older than `everyMs` while the
- * server runs. Returns a stop function.
+ * Compacts and snapshots at startup (the compaction before the ports open, so it blocks no one) and then every
+ * `everyMs`, so a server restarted before that interval still does both and the snapshot is never older than
+ * `everyMs` while the server runs. Returns a stop function, which waits for a snapshot under way (the connection must
+ * stay open until it ends).
  */
-function scheduleCompaction(db: Database, snapshotTo: string | undefined, everyMs: number, log: Logger): () => void {
-  compactLogged(db, snapshotTo, log);
-  const timer = setInterval(() => compactLogged(db, snapshotTo, log), everyMs);
+function scheduleCompaction(db: Database, snapshotTo: string | undefined, everyMs: number, log: Logger): () => Promise<void> {
+  let running = compactLogged(db, snapshotTo, log);
+  const timer = setInterval(() => {
+    running = running.then(() => compactLogged(db, snapshotTo, log));
+  }, everyMs);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    return running;
+  };
 }
 
 export type RunningMailServer = {
@@ -208,6 +231,44 @@ export function parcelFile(databaseFile: string): string {
   if (databaseFile === MEMORY) return MEMORY;
   const { dir, name, ext } = path.parse(databaseFile);
   return path.join(dir, `${name}.parcels${ext}`);
+}
+
+/** Where the backpacks are kept: a file of their own beside the mail database (boxes/packs.ts). */
+export function packFile(databaseFile: string): string {
+  if (databaseFile === MEMORY) return MEMORY;
+  const { dir, name, ext } = path.parse(databaseFile);
+  return path.join(dir, `${name}.packs${ext}`);
+}
+
+/**
+ * A server started with the rounds off: what was held when they were last on is published now, once, as a round
+ * would. Those deliveries and boxes were answered as stored and spent their stamps; nothing else would
+ * ever read them. Boxes held while the boxes are now off stay where they are, and the operator is told.
+ */
+export function publishLeft(db: Database, mailboxes: MailboxStore, boxStore: BoxStore | undefined, nowSeconds: number, log: Logger): void {
+  const exists = (table: string) => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
+  if (exists('held_envelope')) {
+    const { published, dropped } = new HeldMailboxes(db, mailboxes).flush(nowSeconds);
+    if (published + dropped > 0) log.info(`rounds: off (NIGHTMAIL_ROUNDS=off); ${published} envelopes held from before published now${dropped > 0 ? `, ${dropped} dropped for want of room` : ''}`);
+  }
+  if (boxStore) {
+    const boxes = boxStore.publishLeft(nowSeconds);
+    if (boxes > 0) log.info(`rounds: off; ${boxes} boxes held from before published now`);
+  } else if (exists('held_box') && db.prepare('SELECT 1 FROM held_box LIMIT 1').get() !== undefined) {
+    log.warn('rounds: off and NIGHTMAIL_BOXES is off, with boxes held from before: nobody can read them until the boxes are on again');
+  }
+}
+
+/**
+ * Folds the journal into the database file and empties it (after each round: what waited in it, in the order it
+ * came, must not outlive the round; mailbox/rounds.ts). A failure only waits for the next round.
+ */
+export function foldJournal(db: Database, log: Logger): void {
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  } catch (error) {
+    log.debug(`rounds: the journal could not be folded (${errorKind(error)})`);
+  }
 }
 
 function given<K extends string, V>(key: K, value: V | undefined): { [P in K]?: V } {
@@ -263,22 +324,33 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
   const stop = new AbortController();
   let syncing: Promise<void> = Promise.resolve();
   const servers: { close(done: () => void): unknown }[] = [];
-  let stopCompaction = () => {};
+  let stopCompaction = (): Promise<void> => Promise.resolve();
   let stopOnion = () => {};
+  let stopDetour = () => {};
   let stopRounds = () => {};
   let stopDrawer = () => {};
+  let stopBoxes = () => {};
+  let stopParcels = () => {};
   let stampVerifier: StampVerifier | undefined;
   let parcelDb: Database | undefined;
+  let packDb: Database | undefined;
+  let flushing: Promise<void> | undefined;
   const close = async () => {
     stop.abort();
-    stopCompaction();
+    const compacting = stopCompaction();
     stopOnion();
+    stopDetour();
     stopRounds();
     stopDrawer();
+    stopBoxes();
+    stopParcels();
     await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+    await flushing;
     await stampVerifier?.close();
     await syncing;
+    await compacting;
     parcelDb?.close();
+    packDb?.close();
     db.close();
   };
 
@@ -295,7 +367,12 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       ...given('quotaBytes', options.quotaBytes), ...given('drawer', options.drawer),
       onDelivered: (addrKey, receivedAt) => bulletin?.delivered(addrKey, receivedAt),
     });
-    bulletin = new Bulletin(db, Math.floor(now() / 1000));
+    const news = new Bulletin(db, Math.floor(now() / 1000));
+    bulletin = news;
+    // The operator's notice for the apps, passed on in the bulletin. An in-memory server has nowhere to find one.
+    if (options.databaseFile !== MEMORY) {
+      stopDetour = new DetourNotice(detourFile(options.databaseFile), log, (notice) => news.carry(notice)).start(options.detourRefreshMs);
+    }
     const drawer = options.drawer ? new Drawer(db, options.drawerOptions) : undefined;
     if (!drawer && mailboxes.drawersLeft()) log.warn('drawer: NIGHTMAIL_DRAWER is off and there is mail in drawers: its owners cannot get it until it is on again');
     const directory = new AddressDirectory(loaded.index);
@@ -333,33 +410,62 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       ...given('tls', options.smtpTls),
     });
     const pow = options.pow ?? new PowService('mail', options.powLevels ?? loadPowLevels({}), log);
+    // The reads past their caps (api/admission.ts `FreeFirstAdmission`) remember their solutions apart: a flood of paid
+    // reads cannot fill the memory the deliveries' proofs of work need.
+    const readPow = options.readPow ?? new PowService('mail', pow.levels, log, { efforts: pow.efforts });
     // Private boxes: their table and routes exist only with the switch on.
     const boxStore = options.boxes ? new BoxStore(db, { ...options.boxStore, ...(options.rounds && { held: true }) }) : undefined;
+    if (!options.rounds) publishLeft(db, mailboxes, boxStore, Math.floor(now() / 1000), log);
     const roundS = options.roundS ?? DEFAULT_ROUND_S;
     // The news of the boxes are told round by round: without rounds there are none, and the apps ask box by box.
     const boxNews = boxStore && options.rounds
-      ? new BoxNews(db, boxStore, Math.floor(now() / 1000), { padTo: padForRound(roundS), ...options.boxNews })
+      ? new BoxNews(db, boxStore, Math.floor(now() / 1000), {
+        padTo: padForRound(roundS), maxTags: maxTagsFor(roundS, boxStore.maxBoxes, boxStore.retentionS), ...options.boxNews,
+      })
       : undefined;
     if (boxNews) log.info(`boxes: news on, ${boxNews.size} tags listed`);
-    const boxes = boxStore && new Boxes({ store: boxStore, log, now, pow, ...given('news', boxNews), ...given('stamps', stamps), ...given('limits', options.boxLimits) });
-    const lists = options.boxes ? new Lists({ store: new ListStore(db), log, now, pow }) : undefined;
-    const packs = options.boxes ? new Packs({ store: new PackStore(db), log, now, pow }) : undefined;
+    // What real writes take, for the sink to answer as late (api/sink.ts): only with the sink, that is with rounds.
+    const writeTimes = options.rounds ? new WriteTimes() : undefined;
+    const boxes = boxStore && new Boxes({
+      store: boxStore, log, now, pow, readPow, ...given('news', boxNews), ...given('stamps', stamps), ...given('limits', options.boxLimits),
+      ...given('times', writeTimes),
+    });
+    const lists = options.boxes ? new Lists({ store: new ListStore(db), log, now, pow, readPow }) : undefined;
+    // The backpacks: a file of their own beside the database, as the parcels (boxes/packs.ts says why). Their tables
+    // in the database itself, from before, go: what they held is a copy their apps upload again.
+    db.exec('DROP TABLE IF EXISTS pack_chunk; DROP TABLE IF EXISTS pack;');
+    if (options.boxes) packDb = openDatabase(packFile(options.databaseFile));
+    const packs = packDb ? new Packs({ store: new PackStore(packDb), server: options.mailDomain, log, now, pow, readPow }) : undefined;
+    if (boxes) stopBoxes = boxes.startPruning();
     if (boxStore) log.info(`boxes: on (NIGHTMAIL_BOXES=on), private boxes kept ${boxStore.retentionS / 3600} hours`);
     // The parcels of long mail: a file of their own beside the database (boxes/parcels.ts says why), only with the boxes.
     let parcels: Parcels | undefined;
+    let parcelStore: ParcelStore | undefined;
     if (options.parcels && !options.boxes) log.warn('parcels: NIGHTMAIL_PARCELS is on without NIGHTMAIL_BOXES: there are no parcels');
     if (options.parcels && options.boxes) {
       parcelDb = openDatabase(parcelFile(options.databaseFile));
-      const parcelStore = new ParcelStore(parcelDb, { ...(options.parcelsMb !== undefined && { maxBytes: options.parcelsMb * 1_048_576 }), ...options.parcelStore });
-      parcels = new Parcels({ store: parcelStore, log, now, pow, ...given('limits', options.parcelLimits) });
+      parcelStore = new ParcelStore(parcelDb, { ...(options.parcelsMb !== undefined && { maxBytes: options.parcelsMb * 1_048_576 }), ...options.parcelStore });
+      parcels = new Parcels({ store: parcelStore, log, now, pow, readPow, ...given('limits', options.parcelLimits) });
+      stopParcels = parcels.startPruning();
       log.info(`parcels: on (NIGHTMAIL_PARCELS=on), ${Math.round(parcelStore.bytes() / 1_048_576)} of ${Math.round(parcelStore.maxBytes / 1_048_576)} MiB held, pieces kept ${parcelStore.retentionS / 3600} hours`);
     }
-    const sink = options.rounds ? new Sink(log, options.sinkLimits) : undefined;
+    const sink = options.rounds ? new Sink(log, options.sinkLimits, writeTimes) : undefined;
     if (held) {
       stopRounds = startRounds(roundS, (seconds) => {
-        held.flush(seconds);
+        // The envelopes go a few per turn (mailbox/rounds.ts); a round that comes while the last is still at it leaves
+        // what waits for the next one. The journal is folded once both are done.
+        if (!flushing) {
+          flushing = held.flushInTurns(() => Math.floor(now() / 1000))
+            .then(() => undefined, (error: unknown) => log.warn(`rounds: a round could not be published (${errorKind(error)}); what waits goes at the next one`))
+            .finally(() => {
+              flushing = undefined;
+              if (!stop.signal.aborted) foldJournal(db, log);
+            });
+        }
         if (boxNews) boxNews.publish(seconds);
         else boxStore?.publish(seconds);
+        // The clock of the pieces ticks with the boxes', so that a jump between two prunes is seen by both.
+        parcelStore?.tick(seconds);
       }, now, log);
       log.info(`rounds: on (NIGHTMAIL_ROUNDS=on), received mail${boxStore ? ' and boxes' : ''} published every ${roundS} s; cover traffic dropped`);
     }
@@ -368,8 +474,8 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
       // In memory: it records its start time, so the API rejects requests that could predate it (replays).
       nonceStore: new MemoryNonceStore(Math.floor(now() / 1000)),
       ...given('limits', options.apiLimits), ...given('deliverLimits', options.deliverLimits),
-      pow, ...(held && { roundS }),
-      kem: new Kem({ keys: kemKeys, directory, log, now, ...given('limits', options.kemLimits) }),
+      pow, readPow, ...(held && { roundS }), ...given('writeTimes', writeTimes),
+      kem: new Kem({ keys: kemKeys, directory, log, now, readPow, ...given('limits', options.kemLimits) }),
       ...given('stamps', stamps), ...given('boxes', boxes), ...given('lists', lists), ...given('packs', packs), ...given('parcels', parcels), ...given('sink', sink), ...given('drawer', drawer),
     });
     servers.push(smtp, { close: (done) => { api.closeAllConnections(); api.close(done); } });

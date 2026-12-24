@@ -2,15 +2,15 @@
 // Tor part of the status panel and what Tor adds to its summary dot (`serviceLine`), and the notice's own state
 // changes. No React, so they can be tested with `node --test`.
 //
-// Tor is always on and nothing goes out without it. While it connects, the notice says so with its percentage. If it
-// fails, takes longer than `TOR_SLOW_MS`, or could not start at all, the notice offers "Conectar sin Tor esta vez"
+// Tor is always on and nothing goes out without it. Connecting happens behind the scenes: nothing says so, neither
+// the notice nor the panel, the first time or after a blink (the core logs each fall). If it fails, takes longer than
+// `TOR_SLOW_MS`, or could not start at all, the notice offers "Conectar sin Tor esta vez"
 // (after a warning): only the open profile, and only until Tor connects, then that profile goes back to Tor by itself
 // (the core forgets the choice). If Tor could not start, that is the next time NightMail opens. When Tor's last attempt
-// failed, the notice also offers "Reintentar ahora", which starts the next attempt without waiting. The local test
-// network shows the same "Conectando a Tor…", but if Tor does not connect it only says that its servers, on this
-// computer, do not need Tor: no button (its traffic never goes through Tor anyway).
+// failed, the notice also offers "Reintentar ahora", which starts the next attempt without waiting. On the local test
+// network (its traffic never goes through Tor) a slow Tor says nothing, and a failed one only that its servers, on
+// this computer, do not need Tor: no button.
 import type { TorView } from './bindings/TorView.ts';
-import { formatPercent } from './format.ts';
 import { t } from './i18n/index.ts';
 import type { StatusLineView } from './sidebar.ts';
 
@@ -21,11 +21,10 @@ export const TOR_SLOW_MS = 30_000;
  *  all (it will not try again while the app runs) or it is stopped (the app is closing). */
 export type StuckReason = 'slow' | 'failed' | 'unavailable' | 'stopped';
 
-/** The notice over the mail: connecting (with its percentage), unable to connect (`local`: on the local test network,
+/** The notice over the mail: unable to connect (`local`: on the local test network,
  *  which keeps working without Tor), or this profile is without Tor by its choice (`untilReopen`: Tor could not start,
  *  so it only tries again the next time NightMail opens). */
 export type TorNotice =
-  | { kind: 'connecting'; percent: number }
   | { kind: 'stuck'; reason: StuckReason; local: boolean }
   | { kind: 'withoutTor'; untilReopen: boolean };
 
@@ -36,7 +35,9 @@ export function torNotice(view: TorView | null, slow: boolean): TorNotice | null
   if (view === null || view.status.state === 'ready') return null;
   if (view.withoutTor) return { kind: 'withoutTor', untilReopen: view.status.state === 'unavailable' };
   const state = view.status.state;
-  if (state === 'connecting' && !slow) return { kind: 'connecting', percent: view.status.percent };
+  // Connecting is behind the scenes: nothing to say until it takes too long (and never on the local test network,
+  // which does not wait for Tor).
+  if (state === 'connecting' && (!slow || view.localDirect)) return null;
   return { kind: 'stuck', reason: state === 'connecting' ? 'slow' : state, local: view.localDirect };
 }
 
@@ -104,8 +105,6 @@ export function showsTorConfirm(ui: TorUi, notice: TorNotice | null): boolean {
 export function torNoticeTexts(notice: TorNotice): { title: string; text: string | null } {
   const w = t().status.tor;
   switch (notice.kind) {
-    case 'connecting':
-      return { title: w.connecting(formatPercent(notice.percent)), text: null };
     case 'stuck': {
       const words = STUCK_TEXTS[notice.reason];
       const title = w[words.title];
@@ -142,7 +141,8 @@ function connectionLine(view: TorView | null): StatusLineView {
       // only what is shown, nothing else changes (no notice, no button).
       return view.noInternet ? { tone: 'caido', text: w.noInternet } : { tone: 'ok', text: w.connected };
     case 'connecting':
-      return { tone: 'espera', text: w.connecting(formatPercent(view.status.percent)) };
+      // Behind the scenes: no «conectando» with its percentage, only that it is not settled yet.
+      return { tone: 'espera', text: t().mail.status.checkingDots };
     case 'failed':
       return { tone: 'caido', text: w.failed };
     case 'unavailable':
@@ -199,7 +199,6 @@ export function backOnTor(wasWithout: boolean, view: TorView | null): boolean {
 /** What the screen reader hears of the notice, once per change of notice (never the percentage). */
 export function torAnnounce(notice: TorNotice | null): string {
   if (notice === null) return '';
-  if (notice.kind === 'connecting') return t().status.tor.connectingAnnounce;
   const { title, text } = torNoticeTexts(notice);
   return text === null ? title : `${title} ${text}`;
 }

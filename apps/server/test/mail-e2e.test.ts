@@ -10,11 +10,14 @@ import { simpleParser } from 'mailparser';
 import { canonicalHost, encodeAuthHeaders, type MailboxRequest, signRequest } from '@nightmail/core-ts';
 import type { RegistryAddress, RegistryAt } from '@nightmail/midnight';
 import { run } from '../../../tools/demo-mailer/src/run.ts';
+import { makeKey, order } from '../../../tools/detour.ts';
 import { BOX_RECORD_BYTES } from '../src/boxes/format.ts';
-import { boxNewsTag, NEWS_HEADER_BYTES } from '../src/boxes/news.ts';
+import { boxNewsTag, NEWS_ENTRY_BYTES, NEWS_HEADER_BYTES } from '../src/boxes/news.ts';
 import { DEFAULT_STAMP_VERIFIER, STAMP_DEPLOY_FILE } from '../src/config.ts';
 import { pieceName } from '../src/boxes/parcels.ts';
-import { type ChainAccess, parcelFile, type RunningMailServer, startMailServer } from '../src/mail-server.ts';
+import { PACK_OP_WINDOW_S, packOpMessage } from '../src/boxes/packs.ts';
+import { type ChainAccess, packFile, parcelFile, type RunningMailServer, startMailServer } from '../src/mail-server.ts';
+import { detourFile, NOTICE_BYTES } from '../src/mailbox/detour.ts';
 import type { ActionNotice } from '../src/registry/sync.ts';
 import { RegistryStore, WrongContract } from '../src/registry/store.ts';
 import { DatabaseInUse, openDatabase, snapshotFile } from '../src/storage/db.ts';
@@ -289,16 +292,36 @@ test('without the onion address file the server starts on its clearnet name and 
   server = await startMailServer(options());
 });
 
+test('the operator\'s notice, left beside the database while the server runs, goes in everybody\'s bulletin', async () => {
+  await server.close();
+  server = await startMailServer({ ...options(), detourRefreshMs: 10 });
+  const bulletin = async () => Buffer.from(await (await fetch(`http://127.0.0.1:${server.apiPort}/v1/bulletin`)).arrayBuffer());
+  const without = await bulletin();
+  const keys = path.join(dir, 'operator');
+  makeKey(keys, 'nightmail.test');
+  const made = readFileSync(order(keys, 6).file);
+  writeFileSync(detourFile(databaseFile), made);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const [one, other] = [await bulletin(), await bulletin()];
+  assert.equal(one.length, without.length + NOTICE_BYTES);
+  assert.deepEqual([one.subarray(-NOTICE_BYTES), other.subarray(-NOTICE_BYTES)], [made, made]);
+  rmSync(detourFile(databaseFile));
+  await server.close();
+  server = await startMailServer(options());
+});
+
 test('assembly: a second server does not open the same database, the database is compacted at start and periodically, and without a healthy sync unknown recipients get 451', async () => {
   await assert.rejects(startMailServer(options()), DatabaseInUse);
   await server.close();
-  const compactions = () => logs.filter((l) => l === 'info storage: database compacted').length;
+  const compactions = () => logs.filter((l) => /^info storage: database compacted \(\d+ ms\)$/.test(l)).length;
   const before = compactions();
   server = await startMailServer({ ...options(), compactEveryMs: 20, syncStaleAfterMs: 0 });
   const atStart = compactions();
   assert.equal(atStart, before + 1, 'at start, before opening the ports');
   for (let i = 0; i < 200 && compactions() === atStart; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(compactions() > atStart, 'and afterwards, every compactEveryMs');
+  // The snapshots are written in turns, while the server serves.
+  for (let i = 0; i < 200 && logs.filter((l) => l.startsWith('info storage: snapshot written')).length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   const snapshotLine = new RegExp(`^info storage: snapshot written to ${snapshotFile(databaseFile).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(\\d+ bytes\\)$`);
   assert.ok(logs.filter((l) => snapshotLine.test(l)).length >= 2, 'each compaction also writes the snapshot');
   assert.equal(snapshotFile(databaseFile), path.join(path.dirname(databaseFile), 'snapshots', `${REGISTRY}.sqlite`));
@@ -321,7 +344,7 @@ test('a snapshot that cannot be written is logged as a warning and the server st
     const before = logs.length;
     server = await startMailServer(options());
     const lines = logs.slice(before);
-    assert.ok(lines.includes('info storage: database compacted'), 'the compaction still runs');
+    assert.ok(lines.some((l) => l.startsWith('info storage: database compacted')), 'the compaction still runs');
     assert.ok(lines.some((l) => /^warn storage: snapshot to .+ failed \(Error\/(ENOTDIR|EEXIST)\)$/.test(l)), lines.join('\n'));
     const { code, out } = await mail('--to', `juan.perez@${DOMAIN}`, '--template', 'welcome', '--retry-for', '0');
     assert.equal(code, 0, out.join('\n'));
@@ -330,6 +353,7 @@ test('a snapshot that cannot be written is logged as a warning and the server st
     rmSync(snapshots, { force: true });
   }
   server = await startMailServer(options());
+  for (let i = 0; i < 200 && !existsSync(snapshotFile(databaseFile)); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(existsSync(snapshotFile(databaseFile)), 'once the folder can be created again, the snapshot is written');
 });
 
@@ -449,7 +473,8 @@ test('with NIGHTMAIL_DRAWER=on, mail nobody downloaded waits in the drawer after
 
 test('with NIGHTMAIL_BOXES=on and NIGHTMAIL_ROUNDS=on: the news of the boxes and the round in /v1/time; a box that waited is listed after a restart', async () => {
   const file = path.join(dir, 'news', `${REGISTRY}.sqlite`);
-  const run = (extra: object) => startMailServer({ ...options(), databaseFile: file, ...extra });
+  // Without the proof of work, which every box write without a stamp now pays (tested in boxes.test.ts).
+  const run = (extra: object) => startMailServer({ ...options(), databaseFile: file, powLevels: { minLevel: 0, maxLevel: 0 }, ...extra });
   const get = (running: RunningMailServer, target: string) => fetch(`http://127.0.0.1:${running.apiPort}${target}`);
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const id = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
@@ -458,7 +483,7 @@ test('with NIGHTMAIL_BOXES=on and NIGHTMAIL_ROUNDS=on: the news of the boxes and
   const tag = boxNewsTag(id).toString('hex');
   const tagsOf = async (res: Response) => {
     const body = Buffer.from(await res.arrayBuffer());
-    return Array.from({ length: body.readUInt32BE(28) }, (_, i) => body.subarray(NEWS_HEADER_BYTES + 8 * i, NEWS_HEADER_BYTES + 8 * i + 8).toString('hex'));
+    return Array.from({ length: body.readUInt32BE(28) }, (_, i) => body.subarray(NEWS_HEADER_BYTES + NEWS_ENTRY_BYTES * i, NEWS_HEADER_BYTES + NEWS_ENTRY_BYTES * i + 8).toString('hex'));
   };
 
   const first = await run({ boxes: true, rounds: true, roundS: 3600 });
@@ -533,6 +558,38 @@ test('with NIGHTMAIL_PARCELS=on (and the boxes): pieces in a file of their own t
   assert.ok(logs.slice(from).some((l) => /NIGHTMAIL_PARCELS is on without NIGHTMAIL_BOXES/.test(l)));
 });
 
+test('with NIGHTMAIL_BOXES=on: the backpacks in a file of their own, never in the database, whose old tables go', async () => {
+  const file = path.join(dir, 'packs', `${REGISTRY}.sqlite`);
+  // A database with the backpack tables of before, in the database itself.
+  const before = openDatabase(file);
+  before.exec('CREATE TABLE pack (id BLOB); CREATE TABLE pack_chunk (upload BLOB)');
+  before.close();
+  const running = await startMailServer({ ...options(), databaseFile: file, powLevels: { minLevel: 0, maxLevel: 0 }, boxes: true });
+  try {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const id = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+    const upload = randomBytes(16);
+    const time = Buffer.alloc(8);
+    time.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000 / PACK_OP_WINDOW_S) * PACK_OP_WINDOW_S));
+    const signed = Buffer.concat([upload, Buffer.from([0, 0, 0, 1]), time]);
+    const body = Buffer.concat([signed, sign(null, packOpMessage('begin', id, DOMAIN, signed), privateKey)]);
+    const base = `http://127.0.0.1:${running.apiPort}/v1/packs/${id.toString('hex')}`;
+    const octets = { 'content-type': 'application/octet-stream' };
+    assert.equal((await fetch(`${base}/begin`, { method: 'POST', headers: octets, body })).status, 200);
+    assert.equal((await fetch(`${base}/${upload.toString('hex')}/0`, { method: 'POST', headers: octets, body: randomBytes(262_144) })).status, 200);
+    assert.ok(existsSync(packFile(file)), 'beside the mail database');
+  } finally {
+    await running.close();
+  }
+  const main = openDatabase(file);
+  try {
+    const tables = (main.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'pack%'").all() as { name: string }[]).map((row) => row.name);
+    assert.deepEqual(tables, []);
+  } finally {
+    main.close();
+  }
+});
+
 test('if there is no registry at the configured address, it does not start (and leaves nothing open)', async () => {
   const empty = path.join(dir, 'server', 'sin-registro.sqlite');
   const chain: ChainAccess = { fetchAt: async () => null, source: async function* () { /* empty */ } };
@@ -562,4 +619,24 @@ test('neither the content nor the addresses appear in the server logs', () => {
     assert.equal(all.includes(secret), false, secret);
   }
   assert.ok(logs.some((l) => l === 'debug smtp: message stored in 1 mailbox(es)'));
+});
+
+test('each round ticks the clock of the pieces of parcels with that of the boxes, so both see a jump put right a moment later', async () => {
+  await server.close();
+  const file = path.join(dir, 'clocks', `${REGISTRY}.sqlite`);
+  const [start, ahead] = [1_794_873_600_000, 100 * 86_400_000];
+  let clock = start - 50; // a round in 50 ms
+  server = await startMailServer({ ...options(), databaseFile: file, boxes: true, parcels: true, rounds: true, roundS: 10, now: () => clock });
+  clock = start + ahead;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await server.close();
+  const shiftOf = (name: 'box' | 'parcel', from: string) => {
+    const db = openDatabase(from);
+    const rows = db.prepare(`SELECT hours FROM ${name}_shift`).all() as { hours: number }[];
+    db.close();
+    return rows.map((row) => row.hours);
+  };
+  assert.deepEqual(shiftOf('box', file), [2401]);
+  assert.deepEqual(shiftOf('parcel', parcelFile(file)), [2401]);
+  server = await startMailServer(options());
 });

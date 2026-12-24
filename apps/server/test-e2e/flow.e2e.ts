@@ -4,9 +4,6 @@
 // Requires, already running (without NIGHTMAIL_NETWORK they target preprod):
 //   NIGHTMAIL_NETWORK=undeployed npm run operator-wallet -w apps/server
 //   NIGHTMAIL_NETWORK=undeployed npm run mail-server -w apps/server     (Issuer on 8788, relayer on 8789)
-// Start the mail server with NIGHTMAIL_STAMP_GROUP_CLOSE_MIN=1 too: a plan creates addresses only once its group of 16
-// leaves is complete, and on a quiet devnet only the server's filler leaves complete it (an hour by
-// default; with 1, some ten minutes).
 // Optional NIGHTMAIL_ISSUER_RECEIPT_KEY=sha256:... (printed at server startup) also checks the receipt key.
 // The issuer's free-plan cap is shared by every client (30 an hour by default; then 429 until the hour ends).
 // Not a model for the app: the seed and HKDF labels here are test-only, and the app spaces issuance,
@@ -15,7 +12,7 @@ import { before, after, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPublicKey, hkdfSync, randomBytes, verify } from 'node:crypto';
 import { ed25519PublicKey, kemKeyHash, kemPublicKey, toHex } from '@nightmail/core-ts';
-import { checkpointLeaves, NO_EXPIRY as MIDNIGHT_NO_EXPIRY } from '@nightmail/midnight';
+import { NO_EXPIRY as MIDNIGHT_NO_EXPIRY } from '@nightmail/midnight';
 import {
   CALL_REJECTED, eventually, proveCall as proveCallOf, type Proved, rpcError, seconds, Sidecar,
 } from '../../midnight-sidecar/test-devnet/sidecar-process.ts';
@@ -36,7 +33,6 @@ const ISSUED_UNTIL = 1;
 const FREE_ALIASES = 2; // free plan: 1 mailbox + 2 aliases (the contract's slotLimit)
 const MAX_RELAY_ATTEMPTS = 4;
 const MAX_BUSY_WAIT_S = 60;
-const MAX_GROUP_WAIT_S = 20 * 60;
 
 const config = loadConfig('undeployed');
 const R = readRegistryAddress(config);
@@ -223,13 +219,6 @@ step('free plan: the Issuer signs the receipt, the payer issues the bono and its
   const found = await eventually('the bono leaf', () => sidecar.call('contract.findBonos', { contractAddress: R, leaves: [leaf] }),
     (r) => r.positions[0] !== null);
   note('findBonos: leaf in the tree', `position ${found.positions[0]} of ${found.leafCount}`);
-
-  // As the app: nothing is proved with a leaf before a checkpoint covers it (the sidecar answers `checkpoint-pending`).
-  const t1 = performance.now();
-  await eventually('a checkpoint over the leaf (NIGHTMAIL_STAMP_GROUP_CLOSE_MIN=1, see the header)',
-    () => sidecar.call('contract.findBonos', { contractAddress: R, leaves: [leaf] }),
-    (r) => r.positions[0] < checkpointLeaves(r.leafCount), MAX_GROUP_WAIT_S / 5, 5000);
-  note('findBonos: group complete', seconds(performance.now() - t1));
 });
 
 step(`mailbox ${NAME} in one transaction: registerMailbox through the relayer`, async (t) => {

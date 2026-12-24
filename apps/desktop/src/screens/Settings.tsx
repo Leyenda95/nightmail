@@ -23,7 +23,7 @@ import { DevicesCards } from './DevicesCard.tsx';
 import { PasswordChange } from './PasswordChange.tsx';
 // The profile name card talks to the core too (`set_account_name`): it lives in its own file.
 import { ProfileNameCard } from './ProfileNameCard.tsx';
-import { BridgesCard, CaptureCard } from './SecurityCards.tsx';
+import { BridgesCard } from './SecurityCards.tsx';
 import { SeedReveal } from './SeedReveal.tsx';
 import {
   badgeCountChoices,
@@ -160,8 +160,9 @@ type SwitchWords = {
   loadFailed: string;
 };
 
-/** A card for an experimental setting of the open profile that is on or off, kept in its encrypted store. Off unless
- *  turned on here. Applied on choosing it; if the core refuses, the previous choice comes back with a notice. */
+/** A card for a setting that is on or off, with both choices always in view and the one in force marked (read from
+ *  the core when the card opens). Applied on choosing it; if the core refuses, the previous choice comes back with a
+ *  notice. */
 function SwitchCard(props: { name: string; words: SwitchWords; read: () => Promise<boolean>; write: (on: boolean) => Promise<void> }) {
   const { name, words: s, read, write } = props;
   const [on, setOn] = useState<boolean | null>(null);
@@ -207,30 +208,21 @@ function SwitchCard(props: { name: string; words: SwitchWords; read: () => Promi
   );
 }
 
-/** "Casilleros privados" card (experimental): whether the open profile's conversations with other
- *  NightMail addresses go through private boxes (`get_private_boxes`, `set_private_boxes`). */
-function PrivateBoxesCard() {
-  return <SwitchCard name="casilleros" words={t().settings.privateBoxes} read={api.getPrivateBoxes} write={api.setPrivateBoxes} />;
-}
-
 /** "Relleno de escrituras" (experimental): fake box writes at a steady pace, with what
  *  they cost in data (`get_cover_writes`, `set_cover_writes`). */
 function CoverWritesCard() {
   return <SwitchCard name="relleno-escrituras" words={t().settings.coverWrites} read={api.getCoverWrites} write={api.setCoverWrites} />;
 }
 
-/** "Marcas solo entre tus equipos" (experimental): read marks stop going to the server
- *  (`get_local_marks`, `set_local_marks`). */
-function LocalMarksCard() {
-  return <SwitchCard name="marcas-locales" words={t().settings.localMarks} read={api.getLocalMarks} write={api.setLocalMarks} />;
+/** «Capturas de pantalla»: the window is kept out of screenshots, screen recordings and Windows Recall,
+ *  on by default and for the whole app (`get_capture_protection`, `set_capture_protection`). Off is for remote help or
+ *  a screen reader that reads the screen. */
+function CaptureCard() {
+  return <SwitchCard name="capturas" words={t().settings.capture} read={api.getCaptureProtection} write={writeCapture} />;
 }
 
-/** "Borrar del servidor lo que ya tienen tus equipos" (experimental; `get_delete_when_held`,
- *  `set_delete_when_held`). */
-function DeleteWhenHeldCard() {
-  return (
-    <SwitchCard name="borrar-al-tenerlo" words={t().settings.deleteWhenHeld} read={api.getDeleteWhenHeld} write={api.setDeleteWhenHeld} />
-  );
+async function writeCapture(on: boolean): Promise<void> {
+  await api.setCaptureProtection(on);
 }
 
 /** How often the card reads the state again while a «Subir todo ahora» runs (it lasts about a minute). */
@@ -454,10 +446,7 @@ export function Settings() {
       />
       <ProfileNameCard />
       <PrivacyCard />
-      <PrivateBoxesCard />
       <CoverWritesCard />
-      <LocalMarksCard />
-      <DeleteWhenHeldCard />
       <DevicesCards />
       <PasswordCard />
       <SeedCard />

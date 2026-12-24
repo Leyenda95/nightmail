@@ -42,7 +42,9 @@ use crate::blockfrost::ProjectKey;
 ///
 /// 3.4: `contract.proveCall` proves an address against the registry's last checkpoint root (as `stamp.prove`), and
 /// answers CALL_REJECTED `checkpoint-pending` for a leaf past it.
-pub const PROTOCOL_VERSION: &str = "3.4";
+/// 3.5: `contract.proveCall` proves against the registry's current root again (a leaf pays for an address as soon as
+/// it is included) and `checkpoint-pending` is gone from its reasons; stamps still use the checkpoint.
+pub const PROTOCOL_VERSION: &str = "3.5";
 
 /// Major part of a `major.minor` string.
 pub fn major(version: &str) -> &str {
@@ -666,9 +668,6 @@ pub enum CallProblem {
     SlotAlreadyUsed,
     /// `registerMailbox`: the name already belongs to someone else.
     AddressTaken,
-    /// The bono's leaf is past the registry's last checkpoint (the first multiple of 16 leaves): an address is proved
-    /// against a checkpoint root, never the current one, so it waits until the leaf's group is complete (3.4).
-    CheckpointPending,
     /// `buyBono`: the coin is not the contract's token.
     WrongToken,
     /// `buyBono`: the amount is neither the current price nor a still accepted previous one.

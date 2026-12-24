@@ -47,8 +47,10 @@
 //! folder; account 1 only what is its own in the profile folder ([`MAIN_OWNED`]), never `accounts/`, `current-account`
 //! or anything unknown. Links are never followed: `accounts/` and the account's folder must be real folders, and a link
 //! inside is removed as a link. The account's lock is held throughout (taken here, or the one this process holds as its
-//! open account), so an account open in another window is not touched. The seed goes last but one: if anything fails
-//! before, the account is still listed, opens with the same password and the deletion can be repeated.
+//! open account), so an account open in another window is not touched. The seed goes last but one, and right before it
+//! the databases: if anything fails before, the account is still listed, opens with the same password and the deletion
+//! can be repeated. It is then the same installation as it was, and one signed out from another device still knows it
+//! (`mail::devices::SIGNED_OUT` is in the database): without its database it would come in as a new one.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -88,6 +90,8 @@ const ID_BYTES: usize = 16;
 const MAX_SMALL_FILE: u64 = 256;
 /// Folder, inside an account's folder, with the mail database and the wallet of each network (`AppConfig::scope_dir`).
 pub const NETWORKS_DIR: &str = "networks";
+/// The mail database of a network (`AppConfig::store_path`).
+pub const DATABASE_FILE: &str = "mail.db";
 /// File, inside the profile, asking to show the profile list first: written after deleting the open account, read and
 /// removed when the next account opens.
 pub const SHOW_ACCOUNTS_FILE: &str = "show-accounts";
@@ -388,11 +392,11 @@ impl Accounts {
         Ok(Deletion { id: id.clone(), dir, _lock: lock })
     }
 
-    /// Removes the account's files (see the module docs), the seed last but one and then its failed attempts. Account
-    /// 1 keeps its `instance.lock` in the profile folder. Another account's folder is removed too. If this process still
-    /// holds its lock (its open account, until the next one opens) and the system refuses to remove an open file
-    /// (Windows), the folder stays with that file only and is removed as abandoned when the accounts are read again. If
-    /// `current-account` named it, account 1 opens next.
+    /// Removes the account's files (see the module docs), the databases and then the seed last but one, and then its
+    /// failed attempts. Account 1 keeps its `instance.lock` in the profile folder. Another account's folder is removed
+    /// too. If this process still holds its lock (its open account, until the next one opens) and the system refuses to
+    /// remove an open file (Windows), the folder stays with that file only and is removed as abandoned when the
+    /// accounts are read again. If `current-account` named it, account 1 opens next.
     pub fn delete(&self, deletion: Deletion) -> io::Result<()> {
         let Deletion { id, dir, _lock: lock } = deletion;
         let main = id == AccountId::Main;
@@ -400,7 +404,7 @@ impl Accounts {
         if !main && (!is_real_dir(&self.root.join(ACCOUNTS_DIR)) || !is_real_dir(&dir)) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
-        let mut failed = None;
+        let (mut failed, mut databases) = (None, Vec::new());
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -416,15 +420,25 @@ impl Accounts {
             if keep_for_now || (main && !main_owned(name)) {
                 continue;
             }
-            if let Err(e) = remove_entry(&entry.path()) {
+            let networks = name == NETWORKS_DIR && is_real_dir(&entry.path());
+            let removed =
+                if networks { remove_but_databases(&entry.path(), &mut databases) } else { remove_entry(&entry.path()) };
+            if let Err(e) = removed {
                 failed.get_or_insert(e);
             }
         }
-        // Something stayed: the seed too, so the account is still there and the deletion can be repeated.
+        // Something stayed: the databases and the seed too, so the account is still there as it was and the deletion
+        // can be repeated.
         if let Some(e) = failed {
             return Err(e);
         }
+        databases.iter().try_for_each(|path| remove_file_if_present(path))?;
         remove_file_if_present(&dir.join(SEED_FILE_NAME))?;
+        // Only empty folders by now.
+        let networks = dir.join(NETWORKS_DIR);
+        if is_real_dir(&networks) && remove_entry(&networks).is_err() {
+            log::warn!("[accounts] the empty folders of a deleted account could not be removed");
+        }
         keys::forget_attempts(&dir);
         if self.current_file_names(&id) {
             let _ = fs::remove_file(self.root.join(CURRENT_FILE));
@@ -537,6 +551,33 @@ fn remove_entry(path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path).or_else(|e| if kind.is_symlink() { fs::remove_dir(path) } else { Err(e) })
     }
+}
+
+/// Removes what is under the folder `dir` ([`NETWORKS_DIR`] of an account), links as links, except the databases, with
+/// the files SQLite keeps beside them: added to `databases` in the order they are to be removed, each one after its own.
+fn remove_but_databases(dir: &Path, databases: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut failed = None;
+    let mut database = None;
+    for entry in fs::read_dir(dir)? {
+        let (path, name) = entry.map(|e| (e.path(), e.file_name()))?;
+        let name = name.to_string_lossy();
+        let removed = if is_real_dir(&path) {
+            remove_but_databases(&path, databases)
+        } else if name == DATABASE_FILE {
+            database = Some(path);
+            Ok(())
+        } else if name.starts_with(&format!("{DATABASE_FILE}-")) {
+            databases.push(path);
+            Ok(())
+        } else {
+            remove_entry(&path)
+        };
+        if let Err(e) = removed {
+            failed.get_or_insert(e);
+        }
+    }
+    databases.extend(database);
+    failed.map_or(Ok(()), Err)
 }
 
 fn remove_file_if_present(path: &Path) -> io::Result<()> {
@@ -1826,6 +1867,40 @@ mod tests {
         }
         assert!(accounts.has_seed(&id));
         assert_eq!(accounts.network(&id), Some(Network::Preprod), "it still opens on its own network");
+    }
+
+    /// With its seed still there it is the same installation: a deletion half done never leaves it without its database,
+    /// where one signed out from another device has it noted.
+    #[cfg(unix)]
+    #[test]
+    fn if_deleting_fails_midway_the_account_keeps_its_database() {
+        use std::os::unix::fs::PermissionsExt;
+        // Beside the networks, beside the database's folder, and inside it.
+        for stuck in ["atascada", "networks/undeployed/otra", "networks/undeployed/abc/wallet/atascada"] {
+            let dir = tempfile::tempdir().unwrap();
+            real_account(dir.path());
+            let accounts = Accounts::at_startup(dir.path().to_path_buf());
+            let id = AccountId::Extra("5".repeat(32));
+            let account = accounts.dir(&id);
+            real_account(&account);
+            let scope = account.join(NETWORKS_DIR).join("undeployed").join("abc");
+            fs::write(scope.join("mail.db-wal"), b"wal").unwrap();
+            let stuck = account.join(stuck);
+            fs::create_dir(&stuck).unwrap();
+            fs::write(stuck.join("f"), b"x").unwrap();
+            fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+            let failed = delete_with(&accounts, &id, PASSWORD, false);
+            fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).unwrap();
+            if failed.is_ok() {
+                return; // Running as root: nothing can be made to fail this way.
+            }
+            assert!(accounts.has_seed(&id));
+            assert_eq!(fs::read(scope.join(DATABASE_FILE)).unwrap(), b"db", "{stuck:?}");
+            assert_eq!(fs::read(scope.join("mail.db-wal")).unwrap(), b"wal");
+            // Repeated, it all goes.
+            delete_with(&accounts, &id, PASSWORD, false).unwrap();
+            assert!(!account.join(NETWORKS_DIR).exists() && !accounts.has_seed(&id));
+        }
     }
 
     fn save_network(dir: &Path, network: Network) {

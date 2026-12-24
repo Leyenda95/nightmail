@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { encodeAuthHeaders, type MailboxRequest, MemoryNonceStore, signRequest } from '@nightmail/core-ts';
 import { ResolutionIndex } from '@nightmail/midnight';
 import { type ApiLimits, createApiServer, DEFAULT_API_LIMITS, parseRoute } from '../src/api/mailbox-api.ts';
-import { Bulletin, BULLETIN_HEADER_BYTES, bulletinTag, DEFAULT_BULLETIN, type BulletinOptions } from '../src/mailbox/bulletin.ts';
+import { Bulletin, BULLETIN_HEADER_BYTES, bulletinTag, DEFAULT_BULLETIN, FROM_STEP_S, type BulletinOptions } from '../src/mailbox/bulletin.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
@@ -122,6 +122,53 @@ test('a built bulletin is served again for a moment, but never without a deliver
   assert.equal(parse(third).tags.length, 1);
 });
 
+test('only what is new: from a moment on, never further back than the short one nor ahead of this minute', () => {
+  const { store, bulletin } = storeWith(openDatabase(MEMORY), T0);
+  const ana = mailbox('ana');
+  store.deliver([{ addrKey: ana.addrKey, envelope: envelopeFor(ana) }], T0 - 600);
+  store.deliver([{ addrKey: ana.addrKey, envelope: envelopeFor(ana) }], T0 + 30);
+  const at = (T0 + 50) * 1000;
+  const recent = parse(bulletin.serve(at, false));
+  assert.equal(recent.tags.length, 2);
+  // From T0 - 300: only the later tag, and `from` says where it starts.
+  const fresh = parse(bulletin.serve(at, false, T0 - FROM_STEP_S));
+  assert.deepEqual(fresh, { ...recent, from: T0 - FROM_STEP_S, tags: [tagOf(bulletin, ana, M0)] });
+  // Further back than the short one: the short one's span.
+  assert.deepEqual(parse(bulletin.serve(at, false, T0 - 3 * 3600)), recent);
+  // Ahead of the clock: from this moment's step, which holds the tag of this minute.
+  assert.deepEqual(parse(bulletin.serve(at, false, T0 + 3600)), { ...recent, from: T0, tags: [tagOf(bulletin, ana, M0)] });
+  // Those are not bulletins of their own: the same cached body as the short one, or as this step's, whatever `from`
+  // (a value per request would make the server build and keep one per request).
+  const short = bulletin.serve(at, false);
+  for (const old of [0, FROM_STEP_S, T0 - 3 * 3600, T0 - DEFAULT_BULLETIN.recentS]) assert.equal(bulletin.serve(at, false, old), short, `from=${old}`);
+  const step = bulletin.serve(at, false, T0);
+  for (const ahead of [T0 + FROM_STEP_S, T0 + 3600, 999_999_999_900]) assert.equal(bulletin.serve(at, false, ahead), step, `from=${ahead}`);
+  // Each is built once for everybody, and built again after a delivery.
+  const once = bulletin.serve(at, false, T0 - FROM_STEP_S);
+  assert.equal(bulletin.serve(at + 1000, false, T0 - FROM_STEP_S), once);
+  store.deliver([{ addrKey: ana.addrKey, envelope: envelopeFor(ana) }], T0 + 51);
+  assert.notEqual(bulletin.serve(at + 1500, false, T0 - FROM_STEP_S), once);
+  // The full one ignores it.
+  assert.equal(parse(bulletin.serve(at + 1500, true, T0)).from, T0 - DEFAULT_BULLETIN.windowS);
+});
+
+test('a bulletin of ~10,000 tags in 2 hours: the short one every 20 s against only what is new', () => {
+  const { store, bulletin } = storeWith(openDatabase(MEMORY), T0);
+  const boxes = Array.from({ length: 50 }, (_, i) => mailbox(`m${i}`));
+  // 10,000 distinct (mailbox, minute) pairs over 2 hours: ~83 a minute.
+  for (let minute = 0; minute < 120; minute += 1) {
+    for (let i = 0; i < 84; i += 1) {
+      const box = boxes[(minute * 7 + i) % boxes.length]!;
+      store.deliver([{ addrKey: box.addrKey, envelope: envelopeFor(box) }], T0 + minute * 60 + (i % 60));
+    }
+  }
+  const end = T0 + 120 * 60;
+  const short = bulletin.serve(end * 1000, false).length;
+  const stepped = Math.floor((end - 20) / 60 / 5) * 5 * 60;
+  const fresh = bulletin.serve(end * 1000, false, stepped).length;
+  assert.ok(fresh * 10 < short, `${fresh} against ${short}`);
+});
+
 test('options that make no sense are refused', () => {
   assert.throws(() => new Bulletin(openDatabase(MEMORY), T0, { windowS: 60, recentS: 120 }), RangeError);
   assert.throws(() => new Bulletin(openDatabase(MEMORY), T0, { maxTags: 0 }), RangeError);
@@ -180,7 +227,13 @@ const listPath = (address: TestAddress) => `/v1/box/${address.entry.addrKey}/mes
 test('parseRoute: the bulletin, written exactly like this', () => {
   assert.deepEqual(parseRoute('/v1/bulletin'), { kind: 'bulletin', full: false });
   assert.deepEqual(parseRoute('/v1/bulletin/full'), { kind: 'bulletin', full: true });
-  for (const url of ['/v1/bulletin/', '/v1/bulletin?full', '/v1/bulletin/full/', '/v1/bulletin/FULL', '/v1/bulletin/full?x=1', '/v1/bulletins']) {
+  assert.deepEqual(parseRoute(`/v1/bulletin?from=${T0}`), { kind: 'bulletin', full: false, from: T0 });
+  assert.deepEqual(parseRoute('/v1/bulletin?from=0'), { kind: 'bulletin', full: false, from: 0 });
+  for (const url of [
+    '/v1/bulletin/', '/v1/bulletin?full', '/v1/bulletin/full/', '/v1/bulletin/FULL', '/v1/bulletin/full?x=1', '/v1/bulletins',
+    `/v1/bulletin?from=${T0 + 60}`, `/v1/bulletin?from=0${T0}`, '/v1/bulletin?from=', `/v1/bulletin?from=${T0}&x=1`,
+    `/v1/bulletin/full?from=${T0}`, '/v1/bulletin?from=-300', '/v1/bulletin?from=1e3',
+  ]) {
     assert.equal(parseRoute(url), undefined, url);
   }
 });
@@ -200,6 +253,9 @@ test('GET /v1/bulletin: unsigned, the same bytes for everybody, uncached; only G
   const full = await call(api, '/v1/bulletin/full');
   assert.deepEqual(parse(full.body), { ...parse(one.body), from: T0 - DEFAULT_BULLETIN.windowS });
   assert.equal((await call(api, '/v1/bulletin', {}, 'POST')).status, 405);
+  const fresh = await call(api, `/v1/bulletin?from=${T0 - FROM_STEP_S}`);
+  assert.deepEqual(parse(fresh.body), { ...parse(one.body), from: T0 - FROM_STEP_S });
+  assert.equal((await call(api, `/v1/bulletin?from=${T0 - 60}`)).status, 404, 'not a whole step');
   // Asking for it is not logged.
   assert.deepEqual(api.logs, []);
 });
@@ -243,5 +299,29 @@ test('bulletin downloads have a cap from everyone: past it 429 with Retry-After 
   assert.equal((await call(api, '/v1/time')).status, 200);
   api.clock.ms += 60_000;
   assert.equal((await call(api, '/v1/bulletin')).status, 200);
-  assert.deepEqual(DEFAULT_API_LIMITS.bulletin, { limit: 6000, windowMs: 60_000 });
+  assert.deepEqual(DEFAULT_API_LIMITS.bulletin, { limit: 6000, windowMs: 60_000, paid: 3000 });
+});
+
+test('a clock ahead and put right: the tags of before and of after are there, `from` is not in the future, and `message` is read again once', () => {
+  const juan = mailbox('juan.perez');
+  const ana = mailbox('ana.lopez');
+  for (const started of ['right', 'ahead'] as const) {
+    const db = openDatabase(MEMORY);
+    const BAD = 100 * 86_400;
+    if (started === 'ahead') storeWith(db, T0).store.deliver([{ addrKey: juan.addrKey, envelope: envelopeFor(juan) }], T0 + 60);
+    const { store, bulletin } = storeWith(db, started === 'ahead' ? T0 + BAD : T0, { cacheMs: 0 } as BulletinOptions);
+    if (started === 'right') store.deliver([{ addrKey: juan.addrKey, envelope: envelopeFor(juan) }], T0 + 60);
+    bulletin.serve((T0 + 90 + BAD) * 1000, false);
+    store.deliver([{ addrKey: ana.addrKey, envelope: envelopeFor(ana) }], T0 + 120);
+    let read = 0;
+    const load = (bulletin as unknown as { load: (now: number) => void }).load.bind(bulletin);
+    (bulletin as unknown as { load: (now: number) => void }).load = (now) => { read += 1; load(now); };
+    for (const full of [false, true, false]) {
+      const { from, now, tags } = parse(bulletin.serve((T0 + 130) * 1000, full));
+      assert.ok(from <= now, `${started}: from ${from - now} s ahead`);
+      assert.deepEqual([...tags].sort(), [tagOf(bulletin, juan, M0 + 1), tagOf(bulletin, ana, M0 + 2)].sort(), started);
+    }
+    assert.equal(read, 1);
+    db.close();
+  }
 });

@@ -1,6 +1,7 @@
 // Small pieces shared by the screens.
 import { useState } from 'react';
 import { api } from '../api.ts';
+import type { BusyKind } from '../bindings/BusyKind.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Progreso } from '../components/Progreso.tsx';
 import { describeError } from '../errors.ts';
@@ -47,11 +48,13 @@ export function StaleRetry({ onDone, resetOn }: { onDone?: () => void; resetOn?:
   );
 }
 
-/** Global strip: the app's exit was postponed until a payment finishes (`exitDeferred`). */
-export function ExitNotice() {
+/** Global strip: the app's exit was postponed until a wallet operation finishes, or the mail waiting for its turn
+ *  goes out (`exitDeferred`). */
+export function ExitNotice({ busy }: { busy: BusyKind }) {
+  const words = t().screensMail.common;
   return (
     <Aviso tone="info" strip>
-      <p>{t().screensMail.common.exitDeferred}</p>
+      <p>{busy === 'sending' ? words.exitDeferredSending : words.exitDeferred}</p>
     </Aviso>
   );
 }
@@ -65,15 +68,18 @@ export function ErrorAviso({
   code,
   tone = 'error',
   syncsByItself = false,
+  onHide,
 }: {
   message: string | null;
   code?: string | null;
   tone?: 'error' | 'atencion';
   syncsByItself?: boolean;
+  /** Hides itself (5 s for a short text) and calls this: for a harmless result such as «No se ha hecho nada». */
+  onHide?: () => void;
 }) {
   if (!message) return null;
   return (
-    <Aviso tone={tone} actions={code === 'staleState' && !syncsByItself ? <StaleRetry /> : undefined}>
+    <Aviso tone={tone} autoHide={onHide} actions={code === 'staleState' && !syncsByItself ? <StaleRetry /> : undefined}>
       <p>{message}</p>
     </Aviso>
   );

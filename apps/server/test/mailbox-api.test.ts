@@ -21,7 +21,10 @@ const HOST = 'mail.nightmail.test';
 const T0 = 1_794_873_600; // seconds
 
 type Api = {
-  port: number; store: MailboxStore; index: ResolutionIndex; logs: string[]; clock: { ms: number }; nonces: MemoryNonceStore; close(): Promise<void>;
+  port: number; store: MailboxStore; index: ResolutionIndex; logs: string[]; clock: { ms: number }; nonces: MemoryNonceStore;
+  /** Address key → times the server looked it up in the directory (a waiting request looks again on every poll). */
+  lookups: Map<string, number>;
+  close(): Promise<void>;
 };
 /** A short wait for new addresses, so unknown ones still go through it without slowing the tests. */
 const TEST_NEW_ADDRESS_WAIT: Partial<ApiLimits> = { newAddressWaitMs: 30, newAddressPollMs: 5 };
@@ -39,14 +42,17 @@ async function apiWith(addresses: TestAddress[], options: { limits?: Partial<Api
   const logs: string[] = [];
   const clock = { ms: T0 * 1000 + 500 };
   const nonces = new MemoryNonceStore(options.startedAt ?? T0 - 10_000);
+  const directory = new AddressDirectory(index);
+  const lookups = new Map<string, number>();
+  const counted = { box: (addrKey: string) => { lookups.set(addrKey, (lookups.get(addrKey) ?? 0) + 1); return directory.box(addrKey); } };
   const deps: ApiDeps = {
-    hosts: () => [HOST], directory: new AddressDirectory(index), store, nonceStore: nonces, log: capturingLogger(logs), now: () => clock.ms,
+    hosts: () => [HOST], directory: counted, store, nonceStore: nonces, log: capturingLogger(logs), now: () => clock.ms,
     limits: { ...TEST_NEW_ADDRESS_WAIT, ...options.limits },
   };
   const server = createApiServer(options.override ? options.override(deps) : deps);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const api: Api = {
-    port: (server.address() as AddressInfo).port, store, index, logs, clock, nonces,
+    port: (server.address() as AddressInfo).port, store, index, logs, clock, nonces, lookups,
     close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
   };
   open.push(api);
@@ -62,10 +68,36 @@ function call(api: Api, path: string, headers: Record<string, string | string[]>
         const body = Buffer.concat(chunks);
         resolve({ status: res.statusCode!, headers: res.headers, body, json: () => JSON.parse(body.toString('utf8')) });
       });
+      // A response the server cuts halfway has no 'end' (nor an 'error' without a listener): fail, never hang.
+      res.on('error', reject);
+      res.on('close', () => { if (!res.complete) reject(new Error(`the response to ${path} was cut before its end`)); });
     });
     req.on('error', reject);
     req.end();
   });
+}
+
+/**
+ * Only the status of the answer, read from its headers; the body is not waited for. For the slot checks with a short
+ * response deadline: a large envelope may not finish in time on a loaded machine, and that is not what they test.
+ */
+function statusOf(api: Api, path: string, headers: Record<string, string>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: api.port, path, headers, agent: false }, (res) => {
+      resolve(res.statusCode!);
+      res.destroy();
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/**
+ * Resolves once a request for `address`, which the server does not know, is waiting for it: looked up again after the
+ * first lookup. Waits on that, not on a fixed time, so a loaded machine cannot reorder the requests.
+ */
+async function waitingFor(api: Api, address: TestAddress): Promise<void> {
+  while ((api.lookups.get(address.entry.addrKey) ?? 0) < 2) await new Promise((resolve) => setTimeout(resolve, 1));
 }
 
 type Signing = Partial<MailboxRequest> & { secretKey?: Uint8Array };
@@ -254,7 +286,7 @@ test('an address the index never learns: 401 after the wait; with too many waiti
 
   const busy = await apiWith([], { limits: { newAddressWaitMs: 2000, newAddressPollMs: 5, newAddressWaiters: 1 } });
   const first = call(busy, path, signed(stranger, path));
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await waitingFor(busy, stranger);
   started = performance.now();
   assertUnauthorized(await call(busy, path, signed(stranger, path)), 'no place to wait');
   assert.ok(performance.now() - started < 1000, 'answered without waiting');
@@ -265,12 +297,12 @@ test('an address the index never learns: 401 after the wait; with too many waiti
   const other = mailbox('otro.no.registrado');
   const otherPath = listPath(other);
   const holding = call(perAddress, path, signed(stranger, path));
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await waitingFor(perAddress, stranger);
   started = performance.now();
   assertUnauthorized(await call(perAddress, path, signed(stranger, path)), 'this address already holds its place');
   assert.ok(performance.now() - started < 800, 'answered without waiting, though places are left for other addresses');
   const otherWaits = call(perAddress, otherPath, signed(other, otherPath));
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await waitingFor(perAddress, other);
   assertUnauthorized(await holding, 'the holder still ends in 401');
   started = performance.now();
   assertUnauthorized(await call(perAddress, path, signed(stranger, path)), 'its place is back once the wait ended');
@@ -471,7 +503,7 @@ test('regression: forged signatures cannot shut out the mailboxes; they only rai
 });
 
 test('global request cap: 6000 a minute by default; one waiting place per address twice, 32 in all', () => {
-  assert.deepEqual(DEFAULT_API_LIMITS.global, { limit: 6000, windowMs: 60_000 });
+  assert.deepEqual(DEFAULT_API_LIMITS.global, { limit: 6000, windowMs: 60_000, paid: 3000 });
   assert.deepEqual(DEFAULT_API_LIMITS.authFailures, { limit: 600, windowMs: 60_000 });
   assert.equal(DEFAULT_API_LIMITS.newAddressWaitersPerAddress, 2);
   assert.equal(DEFAULT_API_LIMITS.newAddressWaiters, 32);
@@ -582,7 +614,7 @@ test('a response that does not finish sending in time is cut and releases the sl
   const stalled = await stalledDownload(api, bigPath, signed(juan, bigPath));
   assert.equal((await call(api, bigPath, signed(juan, bigPath))).status, 429);
   await new Promise((resolve) => setTimeout(resolve, 600)); // the server cuts off the client that does not read
-  assert.equal((await call(api, bigPath, signed(juan, bigPath))).status, 200);
+  assert.equal(await statusOf(api, bigPath, signed(juan, bigPath)), 200);
   stalled.destroy();
 });
 
@@ -633,7 +665,7 @@ test('a request chained after another on the same connection (pipelining) is nei
     assert.equal(text.match(/^HTTP\/1\.1 /gm)?.length, 1, 'only the first one is answered');
   }
   await new Promise((resolve) => setTimeout(resolve, 300)); // past the deadline of any response
-  assert.equal((await call(api, bigPath, signed(juan, bigPath))).status, 200, 'the slot is still free');
+  assert.equal(await statusOf(api, bigPath, signed(juan, bigPath)), 200, 'the slot is still free');
 });
 
 const flagsPath = (address: TestAddress, query: string) => `/v1/box/${address.entry.addrKey}/flags?${query}`;

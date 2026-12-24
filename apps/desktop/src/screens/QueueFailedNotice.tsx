@@ -1,4 +1,4 @@
-// Notice about mail that waited for its turn («Casilleros privados» on) and could not go: the form closed minutes ago,
+// Notice about mail that waited for its turn and could not go: the form closed minutes ago,
 // so without it the failure would only show in "Enviados". One for all of them, in the notice strip, over any view. It
 // stays, also after a lock or a restart, until the user goes to see them or closes it (the core keeps which ones). It
 // names no recipient and no subject. Rules: `queueFailedNotice` (notices.ts).

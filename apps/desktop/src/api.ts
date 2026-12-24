@@ -22,6 +22,7 @@ import type { PairRole } from './bindings/PairRole.ts';
 import type { PendingSlot } from './bindings/PendingSlot.ts';
 import type { PlanView } from './bindings/PlanView.ts';
 import type { PrivacyMode } from './bindings/PrivacyMode.ts';
+import type { ProfileRestore } from './bindings/ProfileRestore.ts';
 import type { RecoveryReport } from './bindings/RecoveryReport.ts';
 import type { SeedDraft } from './bindings/SeedDraft.ts';
 import type { SeedPhrase } from './bindings/SeedPhrase.ts';
@@ -107,18 +108,9 @@ export const api = {
   // to go up again under the new numbers; nothing is sent because of the switch.
   getPrivacyMode: () => invoke<PrivacyMode>('get_privacy_mode'),
   setPrivacyMode: (mode: PrivacyMode) => invoke<void>('set_privacy_mode', { mode }),
-  // Experimental «Casilleros privados» of the open profile: off unless turned on.
-  getPrivateBoxes: () => invoke<boolean>('get_private_boxes'),
-  setPrivateBoxes: (on: boolean) => invoke<void>('set_private_boxes', { on }),
   // Experimental, off unless turned on: the fake writes of the cover traffic.
   getCoverWrites: () => invoke<boolean>('get_cover_writes'),
   setCoverWrites: (on: boolean) => invoke<void>('set_cover_writes', { on }),
-  // Experimental, both off unless turned on: read marks that stay between the profile's
-  // devices, and mail that leaves the server once every device holds it (or a week after the first download).
-  getLocalMarks: () => invoke<boolean>('get_local_marks'),
-  setLocalMarks: (on: boolean) => invoke<void>('set_local_marks', { on }),
-  getDeleteWhenHeld: () => invoke<boolean>('get_delete_when_held'),
-  setDeleteWhenHeld: (on: boolean) => invoke<void>('set_delete_when_held', { on }),
   // Copies of the history. The jobs run in the core, one at a time: these only start them, and
   // `getCopies` says how they go. `exportCopy` and `importCopy` open the system's own file dialog: `false` if the user
   // closed it, and the path never comes here.
@@ -133,26 +125,35 @@ export const api = {
   uploadCopy: (attachments: boolean) => invoke<void>('upload_copy', { attachments }),
   forgetCopyUpload: () => invoke<void>('forget_copy_upload'),
   downloadCopy: () => invoke<void>('download_copy'),
-  deleteServerCopy: (upload: string) => invoke<void>('delete_server_copy', { upload }),
+  // Asked once more by the system's own dialog (`declined` if the user says no there).
+  deleteServerCopy: (upload: string) => invoke<void>('delete_server_copy', { upload, lang: currentLocale() }),
   cancelCopy: () => invoke<void>('cancel_copy'),
   // The profile's devices and the pairing of two of them.
   getDevices: () => invoke<DevicesView>('get_devices'),
   setDeviceName: (name: string) => invoke<void>('set_device_name', { name }),
-  forgetDevice: (id: string) => invoke<void>('forget_device', { id }),
+  // «Cerrar sesión» of another device, or of all the others: each removes the profile from its computer on hearing it.
+  // Signing other devices out asks for this profile's password (checked as unlocking does) and then once more with
+  // the system's own dialog (`declined` if the user says no there).
+  forgetDevice: (id: string, password: string) => invoke<void>('forget_device', { id, password, lang: currentLocale() }),
+  forgetOtherDevices: (password: string) => invoke<void>('forget_other_devices', { password, lang: currentLocale() }),
   startPairing: (role: PairRole) => invoke<void>('start_pairing', { role }),
-  confirmPairing: () => invoke<void>('confirm_pairing'),
+  // Asked once more by the system's own dialog; what is confirmed is the code shown when it was asked.
+  confirmPairing: () => invoke<void>('confirm_pairing', { lang: currentLocale() }),
   cancelPairing: () => invoke<void>('cancel_pairing'),
   // «Subir todo ahora»: each address uploads what it has waiting at its own moment of the next minute (refused while
   // locked, nothing new while one runs). Both answer what is still waiting and the run under way.
   uploadAll: () => invoke<UploadStatus>('upload_all'),
   uploadStatus: () => invoke<UploadStatus>('upload_status'),
-  // Whether the open profile was restored with its 24 words (its sent mail from other devices is not here).
-  profileRestored: () => invoke<boolean>('profile_restored'),
+  // Whether the open profile was restored with its 24 words (its sent mail from other devices is not here), and whether
+  // its mailboxes are still being fetched for the first time after it.
+  profileRestored: () => invoke<ProfileRestore>('profile_restored'),
   // Actions after an error.
   retryStale: () => invoke<void>('retry_stale'),
   listPendingSlots: () => invoke<PendingSlot[]>('list_pending_slots'),
   // Sent messages that failed while they waited for their turn, until the notice is seen or closed (`QueueFailedNotice`).
   listQueueFailures: () => invoke<number[]>('list_queue_failures'),
+  // Whether the operator sends the mail to the recipients' mailboxes for now (`DetourNotice`).
+  mailDetoured: () => invoke<boolean>('mail_detoured'),
   dismissQueueFailures: (ids: number[]) => invoke<void>('dismiss_queue_failures', { ids }),
   listLostAddresses: () => invoke<LostAddressView[]>('list_lost_addresses'),
   dismissLostAddresses: (ids: number[]) => invoke<void>('dismiss_lost_addresses', { ids }),
@@ -191,10 +192,16 @@ export const api = {
   // `switched`: it was the open one and another one is open now (the profile list in front, or the welcome screen if
   // none is left), or, with an `error`, it could not be deleted after closing it and it is open again.
   deleteAccount: (id: string, password: string) => invoke<DeleteOutcome>('delete_account', { id, password }),
+  // Another device signed this one out (`signedOut`): the open profile is removed from this computer, as above,
+  // without its password. Refused unless the core heard it.
+  leaveSignedOut: () => invoke<DeleteOutcome>('leave_signed_out'),
   // Once, when a profile opens: the open profile was just deleted and the profile list goes in front.
   takeShowAccounts: () => invoke<boolean>('take_show_accounts'),
   /** The networks a profile can work on here ("Nuevo perfil" shows the others off). */
   availableNetworks: () => invoke<NonNullable<AccountView['network']>[]>('available_networks'),
   /** Close now, during the wallet operation that postponed the exit (`exitDeferred`, `screens/ExitDialog.tsx`). */
   confirmExit: () => invoke<void>('confirm_exit'),
+  /** «Enviar ahora y cerrar»: sends now what has not gone out yet (`exitDeferred` with `sending`) and the app closes
+   *  once it has gone. */
+  sendNowAndExit: () => invoke<void>('send_now_and_exit'),
 };

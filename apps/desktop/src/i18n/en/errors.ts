@@ -60,6 +60,8 @@ export default {
       'Use at least 10 characters that are not a known word or sequence. Better, a phrase of four or more words.',
     ),
     declined: parts('Nothing was done.', null, null),
+    // Another device of the profile signed this one out: the profile is being removed from here.
+    signedOut: parts('Your session was closed from another device.', null, null),
     neverWithoutTor: parts(
       'In Maximum privacy, NightMail never connects without Tor.',
       null,
@@ -113,8 +115,10 @@ export default {
     copyRefused: parts('The server is not taking copies right now.', null, 'Try again later or save the copy to a file.'),
     copyServerFull: parts('The server has no room for more copies.', null, 'Try again later or save the copy to a file.'),
     copyMissing: parts('That copy is no longer on the server.', null, 'Upload another one from the device that has the mail.'),
+    copyOlder: parts('The server gave a copy older than the last one you uploaded from this device.', null, 'Nothing was restored: upload another copy.'),
     copyNotOne: parts('That file is not a NightMail copy.', null, 'Choose another file.'),
     copyNewer: parts('That copy was made with a newer version of NightMail.', null, 'Update the app and try again.'),
+    copyOutdated: parts('That copy was made with an earlier version of NightMail and can no longer be opened.', null, null),
     copyOtherProfile: parts(
       'That copy belongs to another profile or was made to pass your history to another device.',
       null,
@@ -202,11 +206,6 @@ export default {
       "You don't have any free slots to create addresses.",
       null,
       'To create more, see the options in “Plan & wallet”.',
-    ),
-    bonoNotReady: parts(
-      'The address is reserved and will be created by itself in a while.',
-      'So that nobody can relate the address to the moment you got your plan, the app waits until more plans from other people come in after yours. It can take from a few minutes to a little over an hour.',
-      "You don't need to do anything: leave the app open and you'll see it under “In progress” until it is created.",
     ),
     attemptsExhausted: parts(
       'The address has stopped after several attempts.',
@@ -321,7 +320,6 @@ export default {
       'no-slots-left': 'there are no slots left in your plan',
       'slot-already-used': 'that slot had already been used',
       'address-taken': 'the name already belongs to another address',
-      'checkpoint-pending': "your plan can't be used to create addresses yet",
       'wrong-token': "the token isn't the one required",
       'wrong-amount': "the amount isn't the current price",
       'old-price-expired': 'the price you accepted has already expired',

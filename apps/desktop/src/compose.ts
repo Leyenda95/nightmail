@@ -425,6 +425,8 @@ const RETRY_HELPS: readonly SentFailureView[] = [
   'dailyLimit',
   // The recipient may not have opened NightMail since creating the address: its key arrives when it does.
   'keyUnavailable',
+  // The server could not keep it now: it was tried again by itself a few times, and may be by hand later.
+  'cannotStore',
 ];
 
 /** Is retrying worth it now? Not if it is already out, nor while the server asked to wait (`retryAt`), nor while it
@@ -441,6 +443,7 @@ export function sentActionText(
     failure: SentFailureView | null;
     retryAt: number | null;
     waitingTurn?: boolean;
+    waitingServer?: boolean;
     to?: readonly { dueAt: number | null }[];
   },
   now: Date,
@@ -448,8 +451,8 @@ export function sentActionText(
   const words = t().screensMail.sent;
   if (isOut(view.status)) return null;
   const nowSecs = Math.floor(now.getTime() / 1000);
-  // With «Casilleros privados» on everything waits for its turn, and goes without anybody retrying.
-  if (view.status === 'queued' && view.waitingTurn) return words.turnNote;
+  // Everything waits for its turn, and goes without anybody retrying.
+  if (view.status === 'queued' && view.waitingTurn) return view.waitingServer ? words.serverNote : words.turnNote;
   if (view.retryAt !== null && view.retryAt > nowSecs) {
     const at = new Date(view.retryAt * 1000);
     const sameDay = at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
@@ -479,4 +482,14 @@ export type AfterSend = 'list' | 'turn' | 'sent';
 export function afterSend(view: { status: SentStatusView; waitingTurn?: boolean }): AfterSend {
   if (isOut(view.status)) return 'list';
   return view.status === 'queued' && view.waitingTurn ? 'turn' : 'sent';
+}
+
+/** What the notice of a mail waiting for its turn does each time that mail is read again (after a sync, which follows
+ *  every delivery): `keep` while it is still queued (with several recipients, until every one has gone), `sent` once
+ *  all have gone out (it says "sent" a moment), `gone` if it failed or is no longer there ("Enviados" says why). */
+export type QueuedNotice = 'keep' | 'sent' | 'gone';
+
+export function queuedNoticeAfter(view: { status: SentStatusView } | undefined): QueuedNotice {
+  if (view === undefined || view.status === 'failed') return 'gone';
+  return isOut(view.status) ? 'sent' : 'keep';
 }

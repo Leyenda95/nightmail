@@ -443,3 +443,223 @@ mod pow {
         assert!(server.requests().iter().all(|r| r.header("nightmail-stamp").is_none()));
     }
 }
+
+// --- Proof of work on reads past the server's free cap ---
+
+mod read_pow {
+    use super::*;
+    use crate::mail::test_server::Request;
+    use crate::pow::{MAX_EFFORT, header_pays};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SEED: &str = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+
+    fn required(effort: u32, ttl: u64) -> Reply {
+        let pow = serde_json::json!({ "v": 1, "seed": SEED, "effort": effort, "ttlS": ttl });
+        Reply::new(428).body(serde_json::json!({ "error": "pow_required", "pow": pow }).to_string())
+    }
+
+    /// Answers `/v1/time`; anything else answers 428 (`effort`, `ttl`) until a request brings a header that pays it,
+    /// then `ok`. Every request but the time is counted.
+    fn handler(effort: u32, ttl: u64, ok: Reply) -> impl Fn(&Request) -> Reply {
+        move |r| {
+            if r.target == TIME_PATH {
+                return Reply::new(200).body(r#"{"time":1700000000}"#);
+            }
+            match r.header("nightmail-pow") {
+                Some(header) if header_pays(header, SEED, effort) => ok.clone(),
+                _ => required(effort, ttl),
+            }
+        }
+    }
+
+    /// Solves are one at a time in the whole test process, and other tests hold the turn for seconds (a long solve,
+    /// the time limit below): a read that must be paid waits for it within a budget that cannot run out here.
+    const ROOMY: Duration = Duration::from_secs(120);
+
+    /// A read's budget for the time limit: short, so it holds the turn of the others only briefly.
+    const SHORT: Duration = Duration::from_secs(1);
+
+    fn paying(server: &TestServer) -> MailboxClient {
+        client_for(server).with_read_budget(ROOMY)
+    }
+
+    fn reads(server: &TestServer) -> Vec<Request> {
+        server.requests().into_iter().filter(|r| r.target != TIME_PATH).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_428_on_an_unsigned_read_is_paid_and_the_read_sent_again() {
+        let record = vec![5u8; crate::boxes::RECORD_LENGTH];
+        let server = TestServer::start(handler(2, 600, Reply::new(200).body(record.clone()))).await;
+        let client = paying(&server);
+        assert_eq!(client.box_read_now(&[3; 32]).await, Ok(BoxAnswer::Record(record)));
+        let sent = reads(&server);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].header("nightmail-pow"), None, "nothing asked first: the read is free while it can be");
+        assert!(header_pays(sent[1].header("nightmail-pow").unwrap(), SEED, 2));
+        assert_eq!(sent[0].target, sent[1].target);
+
+        // The same for the reads on a circuit of their own: the bulletin (404 here: a server without it), the news,
+        // a group of keys, the conversation list and a piece of a parcel.
+        let server = TestServer::start(handler(1, 600, Reply::new(404))).await;
+        let client = paying(&server);
+        assert_eq!(client.bulletin(false).await, Ok(None));
+        assert_eq!(client.box_news(None).await, Ok(None));
+        assert_eq!(client.kem_group("bits=1&prefix=00").await, Ok(KemGroupAnswer::NoService));
+        assert_eq!(client.list_read(&[4; 32]).await, Ok(None));
+        assert_eq!(client.parcel_get(&[5; 32], 4096).await, Ok(PieceAnswer::Absent));
+        // And for a removal.
+        assert_eq!(client.box_collect_now(&[6; 32], &[7; 32]).await, Ok(true));
+        let sent = reads(&server);
+        assert_eq!(sent.len(), 12, "each one twice: {:?}", sent.iter().map(|r| &r.target).collect::<Vec<_>>());
+        let repeated = |pair: &[Request]| pair[0].target == pair[1].target && pair[1].header("nightmail-pow").is_some();
+        assert!(sent.chunks(2).all(repeated));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_428_on_a_signed_request_is_paid_and_signed_again_with_a_fresh_nonce() {
+        let page = Reply::new(200).body(r#"{"messages":[],"next":0}"#);
+        let server = TestServer::start(handler(2, 600, page)).await;
+        let client = paying(&server);
+        let tb = TestBox::new(1);
+        let mut session = open(&client, &tb).await;
+        let page = client.list(&mut session, 0).await.unwrap();
+        assert!(page.messages.is_empty());
+        let sent = reads(&server);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].target, list_path(&tb.addr_key, 0));
+        assert_eq!(sent[0].target, sent[1].target);
+        assert!(header_pays(sent[1].header("nightmail-pow").unwrap(), SEED, 2));
+        let nonces = nonces(&server);
+        assert_eq!(nonces.len(), 2);
+        assert_ne!(nonces[0], nonces[1], "a signed request is never repeated as it was");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_429_on_a_read_is_still_busy() {
+        let busy = Reply::new(429).header("Retry-After", "60").body(r#"{"error":"rate_limited"}"#);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&seen);
+        let server = TestServer::start(move |r: &Request| {
+            if r.target == TIME_PATH {
+                return Reply::new(200).body(r#"{"time":1700000000}"#);
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            busy.clone()
+        })
+        .await;
+        let client = client_for(&server);
+        assert_eq!(client.box_read_now(&[3; 32]).await, Err(MailError::Busy { retry_after: 60 }));
+        assert_eq!(client.bulletin(true).await.unwrap_err(), MailError::Busy { retry_after: 60 });
+        let tb = TestBox::new(1);
+        let mut session = open(&client, &tb).await;
+        assert_eq!(client.list(&mut session, 0).await, Err(MailError::Busy { retry_after: 60 }));
+        assert_eq!(seen.load(Ordering::SeqCst), 3, "asked once each, no work done");
+        assert!(server.requests().iter().all(|r| r.header("nightmail-pow").is_none()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_whose_work_is_not_done_in_time_is_skipped_as_before() {
+        // A challenge that expires before it could be solved (less than the margin): skipped at once.
+        let server = TestServer::start(handler(1, 5, Reply::new(200))).await;
+        let client = client_for(&server);
+        assert_eq!(client.box_read_now(&[3; 32]).await, Err(MailError::Protocol));
+        assert_eq!(reads(&server).len(), 1, "not asked again without the work");
+
+        // Work far longer than a read may spend: given up within its budget, never sent again.
+        let server = TestServer::start(handler(MAX_EFFORT, 600, Reply::new(200))).await;
+        let client = client_for(&server).with_read_budget(SHORT);
+        let started = Instant::now();
+        assert_eq!(client.list_read(&[4; 32]).await, Err(MailError::Protocol));
+        let took = started.elapsed();
+        let within = SHORT - Duration::from_millis(100)..SHORT + Duration::from_secs(3);
+        assert!(within.contains(&took), "{took:?}");
+        assert_eq!(reads(&server).len(), 1);
+    }
+
+    /// A server that asks each read another effort could tell them apart by it, and time this computer:
+    /// within a round of the last effort asked for a kind of read, only that same effort is paid.
+    #[test]
+    fn another_effort_than_a_moment_ago_is_not_paid_for_the_same_kind_of_read() {
+        let asked = AskedWork::default();
+        assert!(asked.takes("box", 64));
+        assert!(asked.takes("box", 64));
+        assert!(!asked.takes("box", 256), "another one, right after");
+        assert!(asked.takes("box", 64), "the one held to is still paid");
+        assert!(asked.takes("box news", 256), "each kind of read has its own level on the server");
+        // Long enough after, the level may have changed.
+        let before = Instant::now().checked_sub(SAME_WORK_FOR + Duration::from_secs(1)).unwrap();
+        asked.0.lock().unwrap().insert("box", (64, before));
+        assert!(asked.takes("box", 256));
+        assert!(!asked.takes("box", 64));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_asked_another_effort_is_skipped_and_a_paid_one_waits_before_it_goes_again() {
+        let record = vec![5u8; crate::boxes::RECORD_LENGTH];
+        let (odd, body) = (hex::encode([2u8; 32]), record.clone());
+        // The box `odd` is asked more work than the others.
+        let server = TestServer::start(move |r: &Request| {
+            let effort = if r.target.ends_with(&odd) { 2 } else { 1 };
+            match r.header("nightmail-pow") {
+                Some(header) if header_pays(header, SEED, effort) => Reply::new(200).body(body.clone()),
+                _ => required(effort, 600),
+            }
+        })
+        .await;
+        let client = paying(&server);
+        assert_eq!(client.box_read_now(&[1; 32]).await, Ok(BoxAnswer::Record(record.clone())));
+        assert_eq!(client.box_read_now(&[2; 32]).await, Err(MailError::Protocol), "its 428 stands");
+        assert_eq!(client.box_read_now(&[3; 32]).await, Ok(BoxAnswer::Record(record.clone())));
+        let sent = reads(&server);
+        let of = |id: u8| sent.iter().filter(|r| r.target.ends_with(&hex::encode([id; 32]))).count();
+        assert_eq!((of(1), of(2), of(3)), (2, 1, 2), "the odd one is asked once and never paid");
+
+        // Each paid read waits a moment of its own before it goes again: not right when its solve ends.
+        let slow = client_for(&server).with_read_budget(ROOMY).with_read_paid_wait(Duration::from_millis(500));
+        let started = Instant::now();
+        for id in 10..16u8 {
+            assert_eq!(slow.box_read_now(&[id; 32]).await, Ok(BoxAnswer::Record(record.clone())));
+        }
+        // Six waits drawn in 0 to 500 ms: all of them next to nothing is one chance in many millions.
+        assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
+    }
+
+    /// The server asks work of every box written without a stamp, every list and every start of a pack: it is asked
+    /// for first (`GET /v1/boxes/pow`) and the body goes once, with it. A chunk of a pack pays a `428` if one comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_without_a_stamp_asks_for_its_work_first_and_goes_once() {
+        let server = TestServer::start(move |r: &Request| {
+            if r.target == "/v1/boxes/pow" {
+                let pow = serde_json::json!({ "v": 1, "seed": SEED, "effort": 1, "ttlS": 600 });
+                return Reply::new(200).body(serde_json::json!({ "pow": pow }).to_string());
+            }
+            match r.header("nightmail-pow") {
+                Some(header) if header_pays(header, SEED, 1) => Reply::new(200).body(r#"{"status":"stored"}"#),
+                _ => required(1, 600),
+            }
+        })
+        .await;
+        let client = paying(&server);
+        let record = bytes::Bytes::from(vec![5u8; crate::boxes::RECORD_LENGTH]);
+        assert_eq!(client.box_write_now(&[1; 32], record.clone(), None).await.unwrap().status, 200);
+        assert_eq!(client.box_write_readable_now(&[2; 32], record.clone()).await.unwrap().status, 200);
+        assert_eq!(client.list_write(&[3; 32], vec![7; 64]).await.unwrap().status, 200);
+        assert_eq!(client.pack_op(&[4; 32], PackOp::Begin, vec![8; 64]).await.unwrap().status, 200);
+        let sent = server.requests();
+        assert_eq!(sent.len(), 8, "{:?}", sent.iter().map(|r| &r.target).collect::<Vec<_>>());
+        for pair in sent.chunks(2) {
+            assert_eq!((pair[0].method.as_str(), pair[0].target.as_str()), ("GET", "/v1/boxes/pow"));
+            assert_eq!(pair[1].method, "POST");
+            assert!(header_pays(pair[1].header("nightmail-pow").unwrap(), SEED, 1));
+        }
+        // A chunk: nothing asked first, and a 428 paid.
+        let circuit = client.pack_circuit();
+        let put = client.pack_put(&circuit, &[4; 32], "00ff", 0, record).await.unwrap();
+        assert_eq!(put.status, 200);
+        let sent = server.requests().split_off(8);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].header("nightmail-pow").is_none() && sent[1].header("nightmail-pow").is_some());
+    }
+}

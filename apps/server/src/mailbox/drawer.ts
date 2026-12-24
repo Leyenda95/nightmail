@@ -10,8 +10,8 @@
 // - **Tranches.** The block is a run of sealed tranches, all `TRANCHE_BYTES` long, filled up with zeros before sealing.
 //   Each one is sealed by this server to the mailbox's X-Wing key (`sealMailboxV2`, what it does with SMTP mail), so
 //   nobody who reads the database, this server included, can tell afterwards how many messages it holds, their dates,
-//   ids or marks: those travel inside, for the app, which shows the mail as if it had come by the list. The envelopes
-//   go in as they are: the server cannot open them.
+//   ids or marks (only how many days had mail, and how much: see below): those travel inside, for the app, which
+//   shows the mail as if it had come by the list. The envelopes go in as they are: the server cannot open them.
 //
 //       tranche = sealMailboxV2(addrKey, its key, version (1) = 1 ‖ first (4) ‖ used (4) ‖ data, zeros to TRANCHE_DATA_BYTES)
 //       data    = a piece of: id (16) ‖ received_at (8) ‖ marks (1) ‖ length (4) ‖ envelope, one after another
@@ -26,6 +26,12 @@
 // - **All or nothing.** A move puts the tranches and takes the messages out of the list in one transaction.
 // - **Moved once a day**: what arrived before the UTC day that began `waitS` ago, so mail of one day shares its
 //   tranches and the moment of a move says nothing of when a message came.
+// - **What the tranches still tell**. Each move begins tranches of its own, all stamped with the week of
+//   the move and numbered in a row, so whoever reads the database sees how many tranches each move of a mailbox made:
+//   at least how many days of that week brought mail its owner did not download, and how much, in steps of a tranche.
+//   Not how many messages, nor which day each came, nor anything inside. Moving once a week would hide the days but
+//   keep the rows of the list (minutes, sizes) a week longer; filling every move to a fixed number of tranches would
+//   cost room for every mailbox. Neither was taken.
 // - **Confirmed by name.** The app says which tranches it has (random ids), so what came to the drawer after its
 //   download is never deleted by the confirmation, nor is anything by one repeated late.
 // - **Kept the same for everybody**: until `retentionS` (60 days) after the mail arrived, and up to 8 more, as the only

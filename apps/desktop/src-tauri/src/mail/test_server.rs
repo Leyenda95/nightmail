@@ -46,15 +46,34 @@ pub struct Reply {
     pub hang: bool,
     /// Send headers and body, then go silent without closing.
     pub stall: bool,
+    /// Answer only once this is set ([`Reply::once`]), without holding a thread meanwhile.
+    pub gate: Option<Gate>,
 }
+
+/// What a reply waits for ([`Reply::once`]).
+#[derive(Debug, Clone)]
+pub struct Gate(pub Arc<std::sync::atomic::AtomicBool>);
+
+impl PartialEq for Gate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Gate {}
 
 impl Reply {
     pub fn new(status: u16) -> Self {
-        Self { status, headers: Vec::new(), body: Vec::new(), length: Length::Exact, hang: false, stall: false }
+        Self { status, headers: Vec::new(), body: Vec::new(), length: Length::Exact, hang: false, stall: false, gate: None }
     }
 
     pub fn hang() -> Self {
         Self { hang: true, ..Self::new(200) }
+    }
+
+    /// Sent once `open` is set.
+    pub fn once(self, open: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { gate: Some(Gate(open)), ..self }
     }
 
     pub fn stall(self) -> Self {
@@ -152,6 +171,11 @@ async fn serve(stream: TcpStream, (handler, _, requests): Shared) {
         let reply = handler(&request);
         if reply.hang {
             std::future::pending::<()>().await;
+        }
+        if let Some(Gate(open)) = &reply.gate {
+            while !open.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
         }
         let stream = reader.get_mut();
         let _ = stream.write_all(reply.head().as_bytes()).await;

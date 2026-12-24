@@ -68,7 +68,8 @@ export default {
       title: 'Restaurar desde tu frase',
       text:
         'Escribe tus 24 palabras en orden, separadas por espacios. No salen de este dispositivo. Recuperas tus direcciones y el ' +
-        'correo que siga en el servidor, no el historial: ese viene de otro equipo, de una copia reciente o de un archivo.',
+        'correo que siga en el servidor, no el historial. El correo se borra del servidor cuando lo tienen todos tus equipos, o a la ' +
+        'semana: ese y el historial vienen de otro equipo, de una copia reciente o de un archivo.',
       phrase: 'Frase semilla',
       password: 'Contraseña para este dispositivo',
       submit: 'Restaurar',
@@ -83,6 +84,9 @@ export default {
   },
   // screens/Accounts.tsx and accounts.ts: several accounts on one device ("Elige un perfil").
   accounts: {
+    // Another device of the profile signed this one out: the profile is gone from here (`signedOut.ts`).
+    signedOut: 'Tu sesión se ha cerrado desde otro dispositivo.',
+    signedOutOk: 'Entendido',
     title: 'Elige un perfil',
     text: 'Estos son los perfiles guardados en este dispositivo. Cada uno se abre con su propia contraseña.',
     name: (n: number): string => `Perfil ${n}`,
@@ -136,8 +140,8 @@ export default {
     later: 'También puedes poner el nombre más tarde, en «Direcciones».',
     doneTitle: 'Restauración terminada',
     sentNote:
-      'Los mensajes enviados se recuperan poco a poco al recibir el correo. ' +
-      'Los más recientes pueden tardar un poco más.',
+      'Perfil restaurado. Los correos nuevos irán llegando. Tu historial anterior puedes traerlo desde una copia o ' +
+      'desde otro equipo, en Ajustes.',
     continue: 'Continuar',
     retry: 'Reintentar restauración',
     retrying: RETRYING,
@@ -180,17 +184,14 @@ export default {
     tooLong: (max: number): string => `Usa como máximo ${max} caracteres.`,
   },
   // screens/DeleteProfile.tsx: deleting a profile from this computer (the trash can of each box in the profile list
-  // and the Settings card). Only this computer's files: nothing on the chain.
+  // and the Settings card). Only this computer's files.
   deleteProfile: {
     // `name`: the profile's name as the list shows it ("Perfil 2" or the one chosen). Trash can's accessible name.
     trashLabel: (name: string): string => `Eliminar ${name} de este ordenador`,
     title: 'Eliminar perfil de este ordenador',
     // `name`: as in `trashLabel`.
     which: (name: string): string => `Perfil: ${name}`,
-    device: 'Se borrarán de este ordenador las claves de este perfil, su correo guardado aquí y su nombre.',
-    chain:
-      'En Midnight no se borra nada. Las direcciones que registraste siguen existiendo y puedes recuperarlas con las 24 palabras.',
-    words: 'Si no tienes apuntadas las 24 palabras de este perfil, el perfil y su saldo se perderán para siempre.',
+    words: 'Si no tienes apuntadas las 24 palabras, perderás este perfil para siempre y toda su información.',
     password: 'Contraseña de este perfil',
     empty: 'Escribe la contraseña de este perfil.',
     cancel: CANCEL,

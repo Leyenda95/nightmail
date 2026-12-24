@@ -14,9 +14,11 @@ import type { PendingSlot } from '../bindings/PendingSlot.ts';
 import type { RecoveryReport } from '../bindings/RecoveryReport.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
+import { InfoTip } from '../components/InfoTip.tsx';
 import { Sidebar } from '../components/Sidebar.tsx';
-import { afterSend, EMPTY_DRAFT, hasContent, NEW_MESSAGE_ID, pickFrom, toFieldList, withoutOurs, type Draft, type ReplySeed } from '../compose.ts';
+import { afterSend, queuedNoticeAfter, EMPTY_DRAFT, hasContent, NEW_MESSAGE_ID, pickFrom, toFieldList, withoutOurs, type Draft, type ReplySeed } from '../compose.ts';
 import { showSentDrawing } from '../dibujos.ts';
+import { useDebouncedFlag } from '../debouncedFlag.ts';
 import { errorParts } from '../errors.ts';
 import { mailDomain } from '../format.ts';
 import { t } from '../i18n/index.ts';
@@ -27,6 +29,7 @@ import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocus
 import { classes } from '../pieces.ts';
 import { prefs, useEffectiveLayout, usePrefs, type Layout } from '../prefs.ts';
 import { listWidthStyle } from '../resize.ts';
+import { SEND_WAIT_MINUTES } from '../sendWait.ts';
 import { useServerLine } from '../serviceStatus.ts';
 import { mailDownShown } from '../sidebar.ts';
 import type { CoreEvents } from '../useCoreEvents.ts';
@@ -34,10 +37,13 @@ import { AddressesSection } from './AddressesSection.tsx';
 import { ArchiveView } from './Archive.tsx';
 import { Compose, DiscardDialog, type ComposeState } from './Compose.tsx';
 import { ExitNotice } from './common.tsx';
+import { DetourNotice } from './DetourNotice.tsx';
 import { ExitDialog } from './ExitDialog.tsx';
 import { Inbox, InboxEmpty } from './Inbox.tsx';
 import { CopyNotice } from './CopyNotice.tsx';
 import { KeyAlarmNotice } from './KeyAlarmNotice.tsx';
+import { PairingDialog } from './PairingDialog.tsx';
+import { ServerCopyOffer } from './ServerCopyOffer.tsx';
 import { PlanExpiredNotice } from './PlanExpiredNotice.tsx';
 import { LostAddressNotice } from './LostAddressNotice.tsx';
 import { MailDownNotice, MailDownStatus } from './MailDownNotice.tsx';
@@ -55,6 +61,7 @@ import { SentDrawing } from './SentDrawing.tsx';
 import { Settings } from './Settings.tsx';
 import { useAction } from './useAction.ts';
 import { useMessageList, useMessages, type Messages } from './useMessages.ts';
+import { useRestore } from './useRestore.ts';
 import { useSpin } from './useSpin.ts';
 import { WalletSection } from './WalletSection.tsx';
 
@@ -86,6 +93,8 @@ interface InboxViewProps {
   archived: MessageView[] | null;
   /** The restore has not finished: instead of "first use", "Falta terminar la restauración". */
   restoring: boolean;
+  /** Just restored and the mailboxes not fetched yet: instead of the empty inbox, «Restaurando…». */
+  fetching: boolean;
   /** Changes when the plan must be re-read (first use shows only the step still missing). */
   planKey: number;
   onNav: (action: NavAction) => void;
@@ -125,7 +134,7 @@ function useArrivals(inbox: MessageView[] | null, archived: MessageView[] | null
 
 /** Inbox: the list and the reader according to the layout (`panes`). With two panels the list is hidden, still mounted. With no
  *  messages (and none open), an empty state at full width in their place. */
-function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, unread, archived, restoring, planKey, onNav, onFlags, onLoaded, onGone, domain, onReply, arrived }: InboxViewProps) {
+function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, unread, archived, restoring, fetching, planKey, onNav, onFlags, onLoaded, onGone, domain, onReply, arrived }: InboxViewProps) {
   // Only the message opened from the inbox (the archive's is shown by `ArchiveView`).
   const openId = openHere(nav, 'bandeja');
   const show = panes({ openId }, layout);
@@ -142,7 +151,7 @@ function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, un
   );
   const shown = useShown(inbox.messages, nav.addrKey, onLoaded);
   const { arrives, onArrived } = useArrivals(inbox.messages, archived, arrived, hidden);
-  const empty = shown && openId === null ? emptyState(shown.length, addresses, nav.addrKey, { restoring, read: inbox.messages?.length, archived }) : null;
+  const empty = shown && openId === null ? emptyState(shown.length, addresses, nav.addrKey, { restoring, fetching, read: inbox.messages?.length, archived }) : null;
   // Swapping the empty state for the list (or back) while in view is not a change of view: no entrance (`quietSwap`).
   const [swap, setSwap] = useState<SwapState>(() => ({ hidden, empty: empty !== null, quiet: false }));
   const nextSwap = quietSwap(swap, hidden, empty !== null);
@@ -230,13 +239,21 @@ function focusSoon(targets: readonly (() => HTMLElement | null)[]) {
   });
 }
 
+/** The notice after «Enviar»: over `view`, about the mail `id` of the address `addrKey`. */
+interface SendNotice {
+  view: View;
+  waits: boolean;
+  id: number;
+  addrKey: string;
+}
+
 /**
  * The message being written (`Compose`) and what follows sending it: "Nuevo mensaje" and "Responder" open it (if
  * another one with something written is open, they ask before discarding it), discarding returns to where it was
  * opened from, and sending returns to the list with a discreet "Mensaje enviado." or, if it did not go out, opens it in
  * "Enviados" (it says why and offers to retry).
  */
-function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: AddressView[] | null) {
+function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: AddressView[] | null, syncTick: number) {
   const [compose, setCompose] = useState<ComposeState | null>(null);
   // Another message waiting for the one being written to be discarded (`DiscardDialog`).
   const [waiting, setWaiting] = useState<ComposeState | null>(null);
@@ -245,8 +262,29 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
   // Rises when something was sent: "Enviados" is re-read.
   const [sentTick, setSentTick] = useState(0);
   // "Mensaje enviado." (or that it waits for its turn, `waits`), over the list the app returned to. It leaves as soon as another view is shown.
-  const [notice, setNotice] = useState<{ view: View; waits: boolean } | null>(null);
+  // While it waits, it follows its mail (`id`): once that has gone out it says "sent" a moment (`queuedNoticeAfter`).
+  const [notice, setNotice] = useState<SendNotice | null>(null);
   if (notice !== null && nav.view !== notice.view) setNotice(null);
+  const waitingFor = notice?.waits ? notice : null;
+  useEffect(() => {
+    if (waitingFor === null) return;
+    const { id, addrKey } = waitingFor;
+    let live = true;
+    // The newest ones of its address: it is among them (only a sync can have moved it, and it re-reads at once).
+    api
+      .listSent({ addrKey, limit: 20, offset: 0 })
+      .then((list) => {
+        if (!live) return;
+        const next = queuedNoticeAfter(list.find((m) => m.id === id));
+        if (next === 'keep') return;
+        setNotice((n) => (n?.waits && n.id === id ? (next === 'sent' ? { ...n, waits: false } : null) : n));
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+    // Read again at each sync (every delivery ends with one) and whenever the notice starts following another mail.
+  }, [syncTick, waitingFor?.id, waitingFor?.addrKey]);
   // The "sent" drawing (`SentDrawing`): when it was shown, and its key. Unlike the notice, it does not follow the view: it
   // goes by itself after its 5 s, or on a click.
   const [sentDrawing, setSentDrawing] = useState<{ key: number; at: number } | null>(null);
@@ -309,7 +347,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
     }
     const list: List = compose && isList(compose.returnTo) ? compose.returnTo : 'bandeja';
     leave(list);
-    setNotice({ view: list, waits: outcome === 'turn' });
+    setNotice({ view: list, waits: outcome === 'turn', id: view.id, addrKey: view.addrKey });
     focusSoon(noticeFocusSelectors(list).map((selector) => () => document.querySelector<HTMLElement>(selector)));
   };
 
@@ -338,7 +376,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
   // The sidebar's addresses: AddressesSection (always mounted) loads them and reports with `onLoaded`, also after creating.
   // `null` until the first load: the inbox does not show "first use" before knowing whether there are any.
   const [addresses, setAddresses] = useState<AddressView[] | null>(null);
-  const composer = useCompose(nav, onNav, addresses);
+  const composer = useCompose(nav, onNav, addresses, events.syncTick);
   // The inbox messages: the list and the sidebar's unread counts (light and counter) come from the same read.
   const inbox = useMessages(events.syncTick + flagsTick);
   // One turn for every refresh icon of the inbox (sidebar, list, empty inbox, archive): whichever is pressed, they all
@@ -354,6 +392,8 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
   useTaskbarBadge(unread.total);
   // The archive: re-read with the same trigger as the inbox (archiving in one changes the other).
   const archive = useMessageList(events.syncTick + flagsTick, true);
+  // Just restored: «Restaurando…» in the empty inbox until every mailbox has been fetched once.
+  const restore = useRestore(events.syncTick);
   const { busy: locking, error, run } = useAction();
   const [late, setLate] = useState<RecoveryReport | null>(null);
   const [lateDone, setLateDone] = useState(false);
@@ -437,7 +477,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
 
   const view = nav.view;
   // New mail while looking at something else: notice and sound (`newMail.ts`).
-  const newMail = useMailNotice(events.mailArrived, view === 'bandeja');
+  const newMail = useMailNotice(events.mailArrived, view === 'bandeja', inbox.messages);
   const goToInbox = useCallback(() => onNav({ type: 'go', view: 'bandeja' }), [onNav]);
   // The mail of the queue that could not go: its message in "Enviados", or the list if they are several.
   const { setSentOpen } = composer;
@@ -454,6 +494,8 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
     [onNav, setSentOpen],
   );
   const recovered = late ?? events.recovered;
+  // «Muy ocupado»: the core turns it on after 2 s of work and off when done; short ones are not shown.
+  const powShown = useDebouncedFlag(events.powSolving);
   const mailDown = mailDownShown(isList(view), serverNow);
   const { notice: torNotice, slow: torSlow } = tor;
   const domain = mailDomain(addresses ?? []);
@@ -490,7 +532,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
           <div className="nm-main__avisos">
             {/* Tor first: while it is not connected, nothing reaches or leaves this profile. */}
             <TorNotice view={events.tor} notice={torNotice} />
-            {events.powSolving && (
+            {powShown && (
               <Aviso tone="info" strip>
                 <p>{t().status.pow.solving}</p>
               </Aviso>
@@ -503,19 +545,28 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             {/* After sending: discreet, over the list it returned to, until another view is shown. */}
             {composer.notice !== null && (
               <Aviso
+                // Waiting, it stays until its mail goes out; then "sent" starts its own time (a new notice).
+                key={composer.notice.waits ? 'espera' : 'enviado'}
                 tone={composer.notice.waits ? 'info' : 'exito'}
                 strip
-                autoHide={composer.dismissNotice}
+                autoHide={composer.notice.waits ? undefined : composer.dismissNotice}
                 dismiss={{ label: words.dismiss, onDismiss: composer.dismissNotice }}
               >
-                <p>{composer.notice.waits ? words.waitsTurn : words.sent}</p>
+                {composer.notice.waits ? (
+                  <p>
+                    {words.waitsTurn} <InfoTip label={words.waitsTurnInfo} text={words.waitsTurnWhen(SEND_WAIT_MINUTES)} inline />
+                  </p>
+                ) : (
+                  <p>{words.sent}</p>
+                )}
               </Aviso>
             )}
             {/* Once over the list and the reader (inbox and archive), also with the empty inbox. */}
             {isList(view) && mailDown && <MailDownNotice list={view} />}
             {newMail.count > 0 && <NewMailNotice count={newMail.count} onGo={goToInbox} onDismiss={newMail.dismiss} onHold={newMail.hold} />}
-            {events.exitDeferred && <ExitNotice />}
-            {events.exitAsk && <ExitDialog busy={events.exitAsk} onStay={events.dismissExitAsk} />}
+            {events.exitDeferred && <ExitNotice busy={events.exitDeferred} />}
+            {events.exitAsk && <ExitDialog busy={events.exitAsk} onStay={events.dismissExitAsk} onSendNow={events.sendingBeforeExit} onSendFailed={events.sendingBeforeExitFailed} />}
+            <DetourNotice reloadKey={events.syncTick} />
             <QueueFailedNotice
               reloadKey={composer.sentTick + events.syncTick}
               openId={view === 'enviados' ? composer.sentOpen : null}
@@ -526,6 +577,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             <PlanExpiredNotice reloadKey={planTick + events.syncTick} hidden={view === 'plan'} onPlan={() => onNav({ type: 'go', view: 'plan' })} />
             <LostAddressNotice reloadKey={events.syncTick} />
             <CopyNotice reloadKey={events.syncTick} hidden={view === 'ajustes'} onOpen={() => onNav({ type: 'go', view: 'ajustes' })} />
+            <ServerCopyOffer restore={restore} onOpen={() => onNav({ type: 'go', view: 'ajustes' })} />
             {events.recoverFailed && !late && <RecoveryRetry strip message={errorParts(events.recoverFailed).what} onReport={setLate} />}
           </div>
           <InboxView
@@ -540,6 +592,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             archived={archive.messages}
             arrived={events.mailArrived}
             restoring={events.recoverFailed !== null && !late}
+            fetching={restore === 'restoring'}
             planKey={planTick + events.syncTick}
             onNav={onNav}
             onFlags={onFlags}
@@ -622,6 +675,8 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
       </div>
       {/* Dialogs: the late result of a restore. */}
       {recovered && !lateDone && <RecoveryDialog report={recovered} onDone={closeLate} />}
+      {/* A new device of the profile asked for the history: the code to compare, wherever the user is. */}
+      <PairingDialog tick={events.pairingTick} />
       {composer.dialog}
     </div>
   );

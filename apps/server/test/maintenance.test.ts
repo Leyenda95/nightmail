@@ -337,8 +337,16 @@ test('the command itself, against an indexer: status tells the old registry apar
     assert.deepEqual(p.authority, authorityOf(chain.contract()));
     assert.equal((await run('propose-upgrade', '--address', chain.address, '--out', file, '--reason', 'again')).code, 1, 'a proposal file is never replaced');
 
+    // The command announced it now, with no notice on this network. It is signed and applied at that announced time,
+    // not at a second reading of the wall clock: that one, in another process, can read earlier when the system
+    // clock is stepped back (a VM resyncing its time), and the proposal would rightly be "too early".
+    const announced = Date.parse(p.announcedAt);
+    assert.ok(Math.abs(Date.now() - announced) < 10 * 60_000, `announced now (${p.announcedAt})`);
+    assert.equal(p.notBefore, p.announcedAt, 'no notice on a test network');
+    const when = new Date(announced);
+    assert.throws(() => signProposal(p, owner!, new Date(announced - 1)), /too early/);
     // Signed and applied (on the local ledger), the same command finds nothing left to do.
-    assert.equal(await chain.submit(p, [signProposal(p, owner!, new Date())], new Date()), '');
+    assert.equal(await chain.submit(p, [signProposal(p, owner!, when)], when), '');
     const after = await run('status', '--address', chain.address);
     assert.equal(after.code, 0, after.out);
     assert.match(after.out, /maintenance counter 1/);

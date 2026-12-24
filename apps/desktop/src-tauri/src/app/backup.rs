@@ -167,6 +167,25 @@ impl Session {
         plan.map(|plan| plan.moments.into_iter().map(|(key, _)| key).collect()).unwrap_or_default()
     }
 
+    /// The batches of sent copies waiting, but those of the mailboxes of the «upload everything now» under way: what
+    /// the session's copies loop and the lock's work may send. The plan is read before and after the batches, so
+    /// neither a press meanwhile (a plan made, its mailbox's batch due already) nor a turn over meanwhile (its batch
+    /// read while it went) leaves a plan mailbox's batch among them.
+    pub(super) async fn batches_outside_plan(&self) -> crate::store::Result<Vec<crate::store::CopyBatch>> {
+        let in_plan = |s: &LocalStore| -> crate::store::Result<Vec<[u8; 32]>> {
+            Ok(s.upload_plan()?.map(|plan| plan.moments.into_iter().map(|(key, _)| key).collect()).unwrap_or_default())
+        };
+        self.store
+            .with(move |s| {
+                let before = in_plan(s)?;
+                let batches = s.copy_batches()?;
+                let after = in_plan(s)?;
+                let planned = |key: &[u8; 32]| before.contains(key) || after.contains(key);
+                Ok(batches.into_iter().filter(|b| !planned(&b.addr_key)).collect())
+            })
+            .await
+    }
+
     /// While locked: no turn starts after this (local Unix seconds), the lock's limit in the privacy mode, if any.
     fn upload_deadline(&self) -> Option<i64> {
         if !self.locked() {
@@ -242,6 +261,16 @@ async fn upload_mailbox(session: &Session, addr_key: [u8; 32]) -> (bool, bool) {
     let turn = local_now();
     let targets = session.targets().await.unwrap_or_default();
     let Some(target) = targets.iter().find(|t| t.addr_key == addr_key) else { return (true, false) };
+    let (complete, waited) = upload_copies(session, target, turn).await;
+    let (complete_marks, waited_marks) = upload_marks(session, target).await;
+    (complete && complete_marks, waited || waited_marks)
+}
+
+/// The batch of sent copies of `target` queued by `turn`, whatever their age and even one waiting after a failure,
+/// piece after piece (a few at most); after it the session's copies keep their usual gap. Also «Enviar ahora y
+/// cerrar» ([`Session::send_all_now`]). Returns whether none was left behind, and whether the server asked to wait.
+pub(super) async fn upload_copies(session: &Session, target: &crate::mail::sync::SyncTarget, turn: i64) -> (bool, bool) {
+    let addr_key = target.addr_key;
     let (mut complete, mut waited) = (true, false);
     let waiting = move |s: &LocalStore| s.batch_copies(&addr_key, turn);
     let mut sent_any = false;
@@ -278,8 +307,7 @@ async fn upload_mailbox(session: &Session, addr_key: [u8; 32]) -> (bool, bool) {
             complete = false;
         }
     }
-    let (complete_marks, waited_marks) = upload_marks(session, target).await;
-    (complete && complete_marks, waited || waited_marks)
+    (complete, waited)
 }
 
 /// The marks of `target`, those set ahead too, while some are left and the server takes them (a few rounds at most).

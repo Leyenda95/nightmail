@@ -183,6 +183,13 @@ impl LocalStore {
         self.query_all(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     }
 
+    /// Whether a mail from `addr_key` to `peer_key` waits to go (queued, its moment come or not).
+    pub fn mail_queued_to(&self, addr_key: &Bytes32, peer_key: &Bytes32) -> Result<bool> {
+        let sql = "SELECT 1 FROM sent_recipients r JOIN sent_messages s ON s.id = r.sent_id
+                   WHERE s.addr_key = ?1 AND r.addr_key = ?2 AND r.status = 'queued' LIMIT 1";
+        Ok(self.query_opt(sql, params![addr_key, peer_key], |r| r.get::<_, i64>(0))?.is_some())
+    }
+
     pub fn set_receipt_due(&self, addr_key: &Bytes32, peer_key: &Bytes32, due: i64) -> Result<()> {
         let sql = "UPDATE conversations SET receipt_due = ?3 WHERE addr_key = ?1 AND peer_key = ?2";
         self.exec(sql, params![addr_key, peer_key, due])
@@ -388,5 +395,34 @@ mod tests {
         assert!(progress(&s.conn(), &ME, &BOB, &[8; 16]).unwrap().is_some());
         s.prune_receipts(101 + KEEP).unwrap();
         assert!(progress(&s.conn(), &ME, &BOB, &[8; 16]).unwrap().is_none());
+    }
+
+    /// A receipt waits for the next mail rather than spend a stamp. What a mail had no room for keeps the
+    /// moment drawn for it; and a mail waiting for its turn is seen, so the receipt rides it.
+    #[test]
+    fn what_a_mail_had_no_room_for_keeps_its_moment_and_a_mail_waiting_is_seen() {
+        let (_d, s) = store();
+        s.conversation_open(&ME, &BOB, 1).unwrap();
+        s.write(|tx| [[1; 16], [2; 16], [3; 16]].iter().try_for_each(|id| owe(tx, &ME, &BOB, id, 5))).unwrap();
+        s.set_receipt_due(&ME, &BOB, 4 * 86_400).unwrap();
+        let due = |s: &LocalStore| -> Option<i64> {
+            s.query_opt("SELECT receipt_due FROM conversations WHERE addr_key = ?1 AND peer_key = ?2", params![ME, BOB], |r| r.get(0))
+                .unwrap()
+                .flatten()
+        };
+        // A mail took two of them: the third keeps the moment it had, days away, instead of one minutes away.
+        s.receipts_given(&ME, &BOB, &[[1; 16], [2; 16]], None, 10).unwrap();
+        assert_eq!((s.receipts_owed(&ME, &BOB, 10).unwrap(), due(&s)), (vec![[3; 16]], Some(4 * 86_400)));
+        // The last one given: nothing left to tell, no moment.
+        s.receipts_given(&ME, &BOB, &[[3; 16]], None, 11).unwrap();
+        assert_eq!(due(&s), None);
+
+        // A mail to Bob waiting for its turn, then gone out: only while it waits.
+        assert!(!s.mail_queued_to(&ME, &BOB).unwrap());
+        let id = send(&s);
+        assert!(!s.mail_queued_to(&ME, &BOB).unwrap(), "sent");
+        s.conn().execute("UPDATE sent_recipients SET status = 'queued', failure = NULL WHERE sent_id = ?1 AND position = 0", [id]).unwrap();
+        assert!(s.mail_queued_to(&ME, &BOB).unwrap());
+        assert!(!s.mail_queued_to(&ME, &EVE).unwrap() && !s.mail_queued_to(&BOB, &ME).unwrap(), "only that conversation");
     }
 }

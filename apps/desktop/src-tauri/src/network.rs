@@ -76,6 +76,9 @@ pub struct NetworkSpec {
     pub token: Option<TokenSpec>,
     /// Fingerprint of the issuer's receipt key (`sha256:<hex>`).
     pub issuer_receipt_key: Option<&'static str>,
+    /// Public half (32-byte hex) of the key the operator signs «use the mailboxes for now» with
+    /// (`crate::mail::detour`, `tools/detour.ts`). `None`: there is no such switch and that mail waits.
+    pub detour_key: Option<&'static str>,
     pub mail_domain: Option<&'static str>,
     pub servers: Servers,
     /// What the issuer accepts as the free plan's captcha answer and as the simulated card payment.
@@ -102,6 +105,8 @@ pub const LOCAL: NetworkSpec = NetworkSpec {
     token: None,
     // Each local server has its own: `NIGHTMAIL_ISSUER_RECEIPT_KEY` (`tools/dev/up.sh` keeps it in `run.env`).
     issuer_receipt_key: None,
+    // Each developer has their own: `NIGHTMAIL_DETOUR_KEY` (`tools/dev/window.*` read it from `.data/dev/detour`).
+    detour_key: None,
     mail_domain: Some("nightmail.local"),
     servers: Servers {
         mail_api: Some(Server::at("http://127.0.0.1:8787")),
@@ -150,6 +155,9 @@ pub const PREPROD: NetworkSpec = NetworkSpec {
         color: "9537fd2a710bd368c33c1d89cd942cbf06ace44b0100cfff2984d87b8c206f25",
     }),
     issuer_receipt_key: Some("sha256:b59b683d613f5f71f4004876d28e9a25af51ca17a2e8041aca0b08d2237d63b4"),
+    // Not made yet: the operator makes it off the server (`node tools/detour.ts clave <folder> <domain>`) and its public half
+    // goes here. Until then these apps have no switch.
+    detour_key: None,
     mail_domain: Some("nightmail-test.com"),
     servers: Servers {
         mail_api: Some(PREPROD_MAIL_API),
@@ -381,6 +389,9 @@ mod tests {
             }
             if let Some(key) = spec.issuer_receipt_key {
                 assert!(parse_fingerprint(key).is_some(), "{key}");
+            }
+            if let Some(key) = spec.detour_key {
+                assert!(crate::app::config::detour_key(key).is_ok(), "{key}");
             }
             let m = spec.midnight;
             for url in [m.indexer, m.indexer_ws, m.node, m.proof_server] {

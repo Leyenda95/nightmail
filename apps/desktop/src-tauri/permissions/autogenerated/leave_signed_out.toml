@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-leave-signed-out"
+description = "Enables the leave_signed_out command without any pre-configured scope."
+commands.allow = ["leave_signed_out"]
+
+[[permission]]
+identifier = "deny-leave-signed-out"
+description = "Denies the leave_signed_out command without any pre-configured scope."
+commands.deny = ["leave_signed_out"]

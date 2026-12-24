@@ -1,5 +1,5 @@
-// Tor notice in the strip over every view: "Conectando a Tor… (45 %)" while Tor connects; if it fails or takes
-// longer than `TOR_SLOW_MS`, that the profile connects to no server meanwhile, with "Conectar sin Tor esta vez" (on the
+// Tor notice in the strip over every view: nothing while Tor connects (that is behind the scenes); if it fails or
+// takes longer than `TOR_SLOW_MS`, that the profile connects to no server meanwhile, with "Conectar sin Tor esta vez" (on the
 // local test network only that its servers do not need Tor, with no button); and,
 // once chosen, that this profile goes without Tor until Tor connects. When Tor connects again, a short notice says the
 // profile uses it again. Which notice shows is decided by `tor.ts` (`useTorNotice`).
@@ -166,7 +166,7 @@ export function TorNotice({ view, notice }: { view: TorView | null; notice: Noti
   ) : undefined;
   return (
     <div ref={box} tabIndex={-1} className="nm-tor-aviso">
-      <Aviso tone={notice.kind === 'connecting' ? 'info' : 'atencion'} strip role={null} actions={buttons}>
+      <Aviso tone="atencion" strip role={null} actions={buttons}>
         <p aria-hidden="true">{title}</p>
         {text !== null && <p aria-hidden="true">{text}</p>}
         {current.failure !== null && offer && <p role="alert">{describeError(current.failure)}</p>}

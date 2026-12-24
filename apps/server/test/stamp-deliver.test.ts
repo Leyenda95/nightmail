@@ -18,6 +18,7 @@ import { DAY_MS, serverIdOf, type StampMode, StampService } from '../src/stamp/s
 import { type StampAnswer, type StampVerifier, VerifierBusy } from '../src/stamp/verifier.ts';
 import { mailbox, sealTo, type TestAddress } from './mail-fixtures.ts';
 import type { DeliverLimits } from '../src/api/deliver.ts';
+import { WriteTimes } from '../src/api/sink.ts';
 import { cheapPow, powHeader } from './pow-helpers.ts';
 import { capturingLogger } from './smtp-helpers.ts';
 import { intakeOf } from './rounds-helpers.ts';
@@ -92,7 +93,7 @@ type Answer = { status: number; headers: http.IncomingHttpHeaders; body: string 
 
 type Options = {
   mode?: StampMode; stamps?: FakeStamp[]; powMinLevel?: number; quotaBytes?: number; roots?: (root: string, period: number) => RootCheck; at?: number;
-  deliverLimits?: Partial<DeliverLimits>;
+  deliverLimits?: Partial<DeliverLimits>; writeTimes?: WriteTimes;
 };
 
 const open: Api[] = [];
@@ -124,7 +125,7 @@ async function apiWith(addresses: TestAddress[], options: Options = {}): Promise
   const deps: ApiDeps = {
     hosts: () => [HOST], directory: new AddressDirectory(index), store: intake, nonceStore: new MemoryNonceStore(0), log, now: () => clock.ms,
     pow: cheapPow('mail', { minLevel: options.powMinLevel ?? 1, maxLevel: 4 }, log), stamps,
-    ...(options.deliverLimits && { deliverLimits: options.deliverLimits }),
+    ...(options.deliverLimits && { deliverLimits: options.deliverLimits }), ...(options.writeTimes && { writeTimes: options.writeTimes }),
   };
   const server = createApiServer(deps);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -501,4 +502,31 @@ test('a stamp of a checkpoint root or a period no longer accepted is 400 stamp_s
     assert.equal(api.nullifiers.count(), 0);
     assert.equal(stored(api, juan), 0);
   }
+});
+
+test('the time noted for the sink includes the check of the stamp, done with the body already in; without a stamp, only the store', async () => {
+  const juan = mailbox('juan.perez');
+  const good = stamp('AAAA');
+  const writeTimes = new WriteTimes();
+  const api = await apiWith([juan], { stamps: [good], powMinLevel: 0, writeTimes });
+  api.verifier.gate = new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal((await deliver(api, juan, envelopeFor(juan, 'hola'), good.header)).status, 200);
+  assert.ok(writeTimes.pick('deliver', true) >= 200, `${writeTimes.pick('deliver', true)} ms noted`);
+  // One whose body ends after the check: from its last byte, as before.
+  const slow = stamp('BBBB');
+  const other = envelopeFor(juan, 'adiós');
+  const times = new WriteTimes();
+  const next = await apiWith([juan], { stamps: [slow], writeTimes: times });
+  next.verifier.bind(slow.header, toHex(stampKeyOfEnvelopeV2(other)!));
+  const status = await new Promise<number>((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: next.port, path: `/v1/box/${juan.entry.addrKey}/deliver`, method: 'POST', agent: false,
+      headers: { 'content-type': 'application/octet-stream', 'content-length': String(other.length), 'NightMail-Stamp': slow.header },
+    }, (res) => { res.resume(); resolve(res.statusCode!); });
+    req.on('error', reject);
+    req.write(other.subarray(0, 100));
+    setTimeout(() => req.end(other.subarray(100)), 300);
+  });
+  assert.equal(status, 200);
+  assert.ok(times.pick('deliver', true) < 200, 'the wait for the body is not the server\'s time');
 });

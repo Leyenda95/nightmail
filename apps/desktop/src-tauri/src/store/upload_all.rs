@@ -117,7 +117,9 @@ impl LocalStore {
     /// Our mailboxes (not abandoned) with anything waiting that a restore would miss: sent copies (whatever their age
     /// or moment, not given up), read marks (with `read_marks`) or delete marks (with `deletes`), those set ahead too.
     /// A copy envelope's own read mark does not count (as in [`LocalStore::backup_counts_of`]). In a stable order.
+    /// Read marks that stay between the installations ([`LocalStore::marks_local`]) never count.
     pub fn mailboxes_to_upload(&self, read_marks: bool, deletes: bool) -> Result<Vec<Bytes32>> {
+        let read_marks = read_marks && !self.marks_local()?;
         let sql = "WITH active(addr_key) AS (SELECT addr_key FROM addresses WHERE abandoned_at IS NULL)
                    SELECT s.addr_key FROM sent_copies c JOIN sent_messages s ON s.id = c.sent_id
                      WHERE c.gave_up_at IS NULL AND s.addr_key IN active
@@ -227,6 +229,9 @@ mod tests {
         // Whatever the deletion did with the read mark of `g`, the deleted mail counts once.
         s.exec("INSERT OR IGNORE INTO read_marks (message_id, is_read, queued_at) VALUES (?1, 1, 5)", [gone]).unwrap();
         let counts = |read, deletes| s.backup_counts_of(read, deletes).unwrap().marks;
+        assert_eq!(counts(true, true), 1, "the read mark stays between the installations: only the deleted one");
+        s.set_marks_local(false).unwrap();
+        s.exec("INSERT OR IGNORE INTO read_marks (message_id, is_read, queued_at) VALUES (?1, 1, 5)", [read]).unwrap();
         assert_eq!(counts(true, true), 2, "one read, one deleted");
         assert_eq!(counts(true, false), 2, "deletes refused: the deleted mail's read mark is all that can go");
         assert_eq!(counts(false, true), 1, "read marks refused");

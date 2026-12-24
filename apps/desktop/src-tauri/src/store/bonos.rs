@@ -28,8 +28,8 @@ opaque_debug!(BonoLeaf {
     requested_at
 });
 
-/// The table's `usable_at` column (published migration v1) is read and written apart
-/// ([`LocalStore::bono_usable_at`]): the moment from which a leaf may pay for an address.
+/// The table still has a `usable_at` column (published migration v1) that nothing reads or writes any more: a bono is
+/// usable as soon as it is included.
 const BONO_COLUMNS: &str = "n, k, plan, id, status, position, requested_at, valid_until";
 
 fn map_bono(row: &Row<'_>) -> rusqlite::Result<BonoLeaf> {
@@ -170,22 +170,6 @@ impl LocalStore {
                 tx.execute("UPDATE meta SET value = x'' WHERE key = ?1", [key])?;
             }
             Ok(())
-        })
-    }
-
-    /// From when (local Unix seconds) leaf (n, k) may pay for an address, once drawn (a random moment
-    /// after the registry's checkpoint first covered it). `None`: not drawn yet.
-    pub fn bono_usable_at(&self, n: u32, k: u32) -> Result<Option<i64>> {
-        let sql = "SELECT usable_at FROM bonos WHERE n = ?1 AND k = ?2";
-        Ok(first(&self.conn(), sql, params![n, k], |r| r.get::<_, Option<i64>>(0))?.flatten())
-    }
-
-    /// Draws that moment if the leaf has none: the stored one wins (it is never drawn twice). Returns it.
-    pub fn set_bono_usable_at(&self, n: u32, k: u32, at: i64) -> Result<i64> {
-        self.write(|tx| {
-            tx.execute("UPDATE bonos SET usable_at = ?3 WHERE n = ?1 AND k = ?2 AND usable_at IS NULL", params![n, k, at])?;
-            let sql = "SELECT usable_at FROM bonos WHERE n = ?1 AND k = ?2";
-            first(tx, sql, params![n, k], |r| r.get::<_, Option<i64>>(0))?.flatten().ok_or(StoreError::NotFound)
         })
     }
 

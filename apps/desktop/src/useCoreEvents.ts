@@ -11,6 +11,7 @@ import type { ResumeReport } from './bindings/ResumeReport.ts';
 import type { TorView } from './bindings/TorView.ts';
 import type { WalletView } from './bindings/WalletView.ts';
 import { afterSync } from './newMail.ts';
+import { leaveSignedOut } from './signedOut.ts';
 import { IDLE_PASS, nextPass, withoutResume, type PassStep, type ResumePass } from './pending.ts';
 
 export interface CoreState {
@@ -20,6 +21,9 @@ export interface CoreState {
   syncTick: number;
   /** Rises with each `pendingChanged` (a half-done slot starts or stops running): re-reads "En proceso". */
   pendingTick: number;
+  /** Rises with each `pairing` (a new device of the profile asked and this one answered, or how it goes changed):
+   *  the pairing dialog reads the devices again. */
+  pairingTick: number;
   /** The wallet sync the core starts by itself when the session opens, while it runs (`null`: none running). */
   walletSync: WalletSync | null;
   /** The balance that sync read when it finished well (`null`: none yet in this session): the wallet card shows it by
@@ -32,10 +36,11 @@ export interface CoreState {
   /** A pending recovery retried on unlock and completed. */
   recovered: RecoveryReport | null;
   recoverFailed: OrchError | null;
-  /** Exit was postponed until a wallet operation finishes. */
-  exitDeferred: boolean;
+  /** Exit was postponed until what keeps the app busy finishes: a wallet operation, or what had not gone out yet,
+   *  going now after «Enviar ahora y cerrar» (`sending`). */
+  exitDeferred: BusyKind | null;
   /** The question "close anyway?" for the last postponed exit (`ExitDialog`), until it is answered: what keeps the
-   *  wallet busy. */
+   *  app busy, or `sending` when something has not gone out yet. */
   exitAsk: BusyKind | null;
   /** New messages that arrived in the session, without backlog (`newMail.ts`): the new-mail notice comes from here. */
   mailArrived: number;
@@ -51,8 +56,13 @@ export interface CoreEvents extends CoreState {
   /** Retries everything pending now (`resume_now`). The result arrives as an event; meanwhile `resumePass`
    *  is running. Throws if the request does not reach the core. */
   retryResume: () => Promise<void>;
-  /** Hides the question "close anyway?" ("Seguir esperando" or Esc): the app still closes when the operation ends. */
+  /** Hides the question "close anyway?" ("Seguir esperando", the X in the corner or Esc). For a wallet operation the app
+   *  still closes when it ends; with something not gone out yet the app stays open. */
   dismissExitAsk: () => void;
+  /** «Enviar ahora y cerrar» was pressed: the question goes and the strip says it closes on its own when done. */
+  sendingBeforeExit: () => void;
+  /** «Enviar ahora y cerrar» did not reach the core: the question goes and so does the strip, the app stays open. */
+  sendingBeforeExitFailed: () => void;
 }
 
 /** The background wallet sync: its percentage once the core knows it. */
@@ -64,6 +74,7 @@ export const INITIAL: CoreState = {
   progress: {},
   syncTick: 0,
   pendingTick: 0,
+  pairingTick: 0,
   walletSync: null,
   walletRead: null,
   resume: null,
@@ -71,7 +82,7 @@ export const INITIAL: CoreState = {
   resumePass: IDLE_PASS,
   recovered: null,
   recoverFailed: null,
-  exitDeferred: false,
+  exitDeferred: null,
   exitAsk: null,
   mailArrived: 0,
   tor: null,
@@ -97,9 +108,14 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
     case 'recoverFailed':
       return { ...state, recoverFailed: ev.error };
     case 'exitDeferred':
-      return { ...state, exitDeferred: true, exitAsk: ev.busy };
+      // Something not gone out yet is only a question: nothing closes until the user chooses (`sendingBeforeExit`).
+      // Closed again while it is already going: nothing to ask.
+      if (ev.busy === 'sending') return state.exitDeferred === 'sending' ? state : { ...state, exitAsk: ev.busy };
+      return { ...state, exitDeferred: ev.busy, exitAsk: ev.busy };
     case 'pendingChanged':
       return { ...state, pendingTick: state.pendingTick + 1 };
+    case 'pairing':
+      return { ...state, pairingTick: state.pairingTick + 1 };
     case 'walletBackgroundSync':
       return { ...state, walletSync: { percent: ev.percent } };
     case 'walletBackgroundSyncEnded':
@@ -116,6 +132,9 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
       return { ...state, powSolving: ev.solving };
     case 'locked':
       // Handled by `useCoreEvents`'s `onLocked`: nothing to keep here.
+      return state;
+    case 'signedOut':
+      // Handled by `leaveSignedOut` (`signedOut.ts`): the whole UI starts again without this profile.
       return state;
   }
 }
@@ -135,6 +154,17 @@ export function withTorRead(state: CoreState, tor: TorView): CoreState {
  *  background wallet sync (its task stops with the session, so its end never arrives). */
 /** `onLocked`: the core locked the profile by itself (the computer slept, or its clock went back: `locked` events),
  *  and the app goes to the lock screen as after «Bloquear». */
+/** «Enviar ahora y cerrar» pressed: no question, and the strip that says the app closes on its own. */
+export const sendingBeforeExit = (state: CoreState): CoreState => ({ ...state, exitAsk: null, exitDeferred: 'sending' });
+
+/** «Enviar ahora y cerrar» did not reach the core: nothing will close the app, so the strip goes too. A wallet
+ *  operation that put the exit off meanwhile keeps its own strip. */
+export const sendingBeforeExitFailed = (state: CoreState): CoreState => ({
+  ...state,
+  exitAsk: null,
+  exitDeferred: state.exitDeferred === 'sending' ? null : state.exitDeferred,
+});
+
 export function useCoreEvents(onLocked: () => void = () => undefined): CoreEvents & { clearSession: () => void } {
   const [state, setState] = useState<CoreState>(INITIAL);
   const lockedNow = useRef(onLocked);
@@ -143,6 +173,8 @@ export function useCoreEvents(onLocked: () => void = () => undefined): CoreEvent
   }, [onLocked]);
   const clearSession = useCallback(() => setState(withoutSession), []);
   const dismissExitAsk = useCallback(() => setState((s) => ({ ...s, exitAsk: null })), []);
+  const sendingNow = useCallback(() => setState(sendingBeforeExit), []);
+  const sendingNowFailed = useCallback(() => setState(sendingBeforeExitFailed), []);
   const retryResume = useCallback(async () => {
     setState((s) => step(s, 'asked'));
     try {
@@ -156,6 +188,7 @@ export function useCoreEvents(onLocked: () => void = () => undefined): CoreEvent
   useEffect(() => {
     const unlisten = listen<AppEvent>('nightmail', (e) => {
       if (e.payload.kind === 'locked') lockedNow.current();
+      if (e.payload.kind === 'signedOut') void leaveSignedOut();
       setState((s) => reduce(s, e.payload));
     });
     // Tor is only told on change: this mount (startup, or another profile opened) reads where it is now, once the
@@ -170,5 +203,5 @@ export function useCoreEvents(onLocked: () => void = () => undefined): CoreEvent
       void unlisten.then((f) => f());
     };
   }, []);
-  return { ...state, retryResume, dismissExitAsk, clearSession };
+  return { ...state, retryResume, dismissExitAsk, sendingBeforeExit: sendingNow, sendingBeforeExitFailed: sendingNowFailed, clearSession };
 }

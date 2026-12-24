@@ -7,13 +7,14 @@ use super::held::{OTHERS, SOLE};
 use super::paced::{Paced, every, paced};
 use super::*;
 use crate::parcel::{MAX_PIECE, PIECE_OVERHEAD};
+use crate::mail::send::BatchDelivery;
 use crate::store::{DeleteRule, Delivery};
 
 const CAROL: &str = "carol@nightmail.local";
 const MIB: usize = 1024 * 1024;
 
 /// A text of `bytes` bytes whose every line is different, so that a part lost, repeated or moved shows.
-fn text(bytes: usize) -> String {
+pub(super) fn text(bytes: usize) -> String {
     let mut text = String::with_capacity(bytes + 16);
     let mut line = 0u64;
     while text.len() < bytes {
@@ -30,7 +31,7 @@ fn pieces_for(bytes: usize) -> usize {
 }
 
 /// Alice and Bob, already writing to each other by boxes, on a server with the parcels' store.
-async fn parcel_world() -> World {
+pub(super) async fn parcel_world() -> World {
     let w = world(CONFIG, (true, true)).await;
     w.boxes.parcels.lock().unwrap().on = true;
     w.introduce().await;
@@ -97,21 +98,9 @@ impl Peer {
         self.store.list_messages(&MessageFilter::default()).unwrap().iter().any(|m| m.parsed.subject.as_deref() == Some(subject))
     }
 
-    /// Queues a mail to `to` and tries it once; it may not get there.
-    async fn try_send(&self, book: &Book, to: &Peer, subject: &str, body: &str) -> i64 {
-        let body = Zeroizing::new(body.to_owned());
-        let id = self.outbox.send(book, &self.me.addr_key, &[to.address.into()], subject, body, None).await.unwrap();
-        self.by_turns(book).await;
-        id
-    }
-
     async fn again(&self, book: &Book, id: i64) {
         self.outbox.retry(book, id).await.unwrap();
         self.by_turns(book).await;
-    }
-
-    fn state(&self, id: i64) -> SentState {
-        self.store.sent_recipients(id).unwrap()[0].state
     }
 }
 
@@ -239,15 +228,17 @@ async fn an_upload_cut_half_way_goes_on_with_what_is_missing_and_no_ticket_goes_
     let written = boxes.counts().0;
     w.desk().writes_left = Some(2);
     let sent = alice.try_send(book, bob, "a trozos", &body).await;
-    // A `503` on a piece is the server unable to keep it now (not a chain problem): it is told as "server unavailable".
-    assert_eq!(alice.state(sent), SentState::Failed(crate::store::SendFailure::ChainUnavailable));
+    // A `503` on a piece is the server unable to keep it now (`cannot-store`): it waits for its turn again by
+    // itself, «En cola», a few minutes.
+    assert_eq!(alice.state(sent), SentState::Queued);
+    assert!(alice.store.sent_recipients(sent).unwrap()[0].due_at.is_some_and(|due| due > local_now()));
     assert_eq!((w.pieces().0, boxes.counts().0 - written), (2, 0), "no ticket for a parcel that is not whole");
     assert_eq!(alice.store.parcel_out_counts().unwrap(), (1, 0));
     assert_eq!(bob.channels.poll(book).await, 0);
     // The server is back: only the missing pieces go, under the names they would have had.
     w.desk().writes_left = None;
     let before = w.piece_asks("POST", "");
-    alice.again(book, sent).await;
+    alice.its_moment(book, sent).await;
     assert_eq!(alice.state(sent), SentState::Sent);
     assert_eq!((w.piece_asks("POST", "") - before, w.pieces().0), (total - 2, total));
     assert_eq!(boxes.counts().0 - written, 1);
@@ -265,8 +256,20 @@ async fn an_app_closed_or_locked_in_the_middle_of_an_upload_goes_on_when_it_is_b
     let written = boxes.counts().0;
     // Locked: one piece never gets its answer, and the delivery is dropped while it waits, as a lock drops it.
     w.desk().hang_write = true;
-    let dropped = tokio::time::timeout(Duration::from_millis(1500), alice.try_send(book, bob, "con cierre", &body)).await;
-    assert!(dropped.is_err(), "it was still going");
+    // Dropped once the piece that hangs was asked for (and not before 1.5 s): a loaded machine may take longer than
+    // that to seal the first pieces, and the write left to hang would then hang the session opened later instead.
+    let started = tokio::time::Instant::now();
+    let hung = async {
+        while w.desk().hang_write {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep_until(started + Duration::from_millis(1500)).await;
+    };
+    let still_going = tokio::select! {
+        _ = alice.try_send(book, bob, "con cierre", &body) => false,
+        () = hung => true,
+    };
+    assert!(still_going, "it was still going");
     let there = w.pieces().0;
     assert!(there < total && boxes.counts().0 == written);
     let sent = alice.store.list_sent(&Default::default()).unwrap().iter().find(|m| m.subject == "con cierre").unwrap().id;
@@ -462,6 +465,20 @@ async fn an_installation_that_reads_the_ticket_after_the_parcel_was_erased_stops
     assert_eq!(w.asks(), asked);
 }
 
+/// A piece said to be gone without the secret that erased it is asked for again, and its mail is not lost.
+#[tokio::test]
+async fn a_piece_said_to_be_gone_without_proof_does_not_lose_the_parcel() {
+    let w = parcel_world().await;
+    let World { book, alice, bob, .. } = &w;
+    alice.send(book, bob, "largo", &text(3 * MIB)).await;
+    w.desk().lying = true;
+    assert_eq!(bob.channels.poll(book).await, 0);
+    assert_eq!(bob.store.parcel_in_counts().unwrap(), (1, 0, 0, 0), "still wanted, not lost");
+    w.desk().lying = false;
+    assert_eq!(bob.channels.poll(book).await, 1);
+    assert_eq!(bob.store.parcel_in_counts().unwrap().2, 0);
+}
+
 #[tokio::test]
 async fn the_writer_erases_only_what_never_got_a_ticket() {
     let w = parcel_world().await;
@@ -479,11 +496,12 @@ async fn the_writer_erases_only_what_never_got_a_ticket() {
     assert_eq!(boxes.counts().0, written);
     // An upload left for longer than the pieces should wait starts again, and the old pieces are erased.
     w.desk().writes_left = Some(1);
+    alice.outbox.ask_again();
     let stale = alice.try_send(book, bob, "de ayer", &text(3 * MIB)).await;
     assert_eq!(w.pieces(), (3, 1));
     alice.store.age_parcels_out(13 * 3600).unwrap();
     w.desk().writes_left = None;
-    alice.again(book, stale).await;
+    alice.its_moment(book, stale).await;
     assert_eq!((alice.state(stale), w.pieces()), (SentState::Sent, (3 + 2, 1 + 2)));
     alice.channels.poll(book).await;
     assert_eq!(w.pieces(), (5, 2), "the piece of the first try is gone");
@@ -566,44 +584,67 @@ async fn each_recipient_gets_a_parcel_of_its_own_and_one_erasing_its_own_takes_n
 // ---------- Where there is no store, or no room ----------
 
 #[tokio::test]
-async fn a_server_without_the_store_gets_the_long_mail_in_the_public_mailbox_as_before() {
+async fn without_the_store_the_long_mail_waits_and_goes_once_there_is_one() {
     let w = world(CONFIG, (true, true)).await;
     let World { fake, boxes, book, alice, bob, .. } = &w;
     w.introduce().await;
     let (mailbox, written) = (fake.delivered_to(&bob.me), boxes.counts().0);
     let body = text(3 * MIB);
-    let sent = alice.send(book, bob, "sin almacén", &body).await;
-    assert_eq!((fake.delivered_to(&bob.me) - mailbox, boxes.counts().0 - written), (1, 0));
-    assert!(is_wrapped(&w.last_envelope(bob).await));
-    assert_eq!((w.pieces(), alice.store.parcel_out_counts().unwrap().0), ((0, 0), 0));
+    let sent = alice.try_send(book, bob, "sin almacén", &body).await;
+    assert_eq!(alice.state(sent), SentState::Queued);
+    assert!(alice.outbox.waits_for_server(sent));
+    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (mailbox, written), "neither the mailbox nor a ticket");
     // Not one piece was sent to be refused: the question that comes first said there is no store.
     assert!(!w.server.requests().iter().any(|r| r.method == "POST" && r.target.starts_with("/v1/parcels/")));
-    assert_eq!(alice.store.sent_recipients(sent).unwrap()[0].delivery, Delivery::Unknown);
-    assert_eq!(bob.fetch(book).await, 1);
-    assert!(bob.body("sin almacén") == body);
-    // Short mail goes on by boxes.
+    // Short mail goes on by boxes meanwhile.
     alice.send(book, bob, "corto", "por el canal").await;
-    assert_eq!((fake.delivered_to(&bob.me) - mailbox, boxes.counts().0 - written), (1, 1));
+    assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0 - written), (mailbox, 1));
+    w.desk().on = true;
+    alice.its_moment(book, sent).await;
+    assert_eq!((alice.state(sent), fake.delivered_to(&bob.me)), (SentState::Sent, mailbox));
+    assert_eq!(bob.channels.poll(book).await, 2);
+    assert!(bob.body("sin almacén") == body);
+}
+
+/// A clock put right by a second or two between two tries does not send again what the server has.
+#[tokio::test]
+async fn a_clock_set_back_a_little_does_not_begin_the_parcel_again() {
+    for (back, pieces) in [(60, (2, 2)), (2 * 3600, (3, 3))] {
+        let w = parcel_world().await;
+        let World { book, alice, bob, .. } = &w;
+        *w.desk() = ParcelDesk { on: true, writes_left: Some(1), refuse_with: Some(503), ..ParcelDesk::default() };
+        let sent = alice.try_send(book, bob, "reloj", &text(3 * MIB)).await;
+        assert_eq!((alice.state(sent), w.pieces().0), (SentState::Queued, 1));
+        alice.store.age_parcels_out(-back).unwrap();
+        w.desk().writes_left = None;
+        alice.its_moment(book, sent).await;
+        assert_eq!((alice.state(sent), w.pieces()), (SentState::Sent, pieces), "{back} s");
+    }
 }
 
 #[tokio::test]
-async fn a_full_store_sends_the_mail_to_the_public_mailbox_and_what_went_up_is_erased() {
-    let w = parcel_world().await;
-    let World { fake, boxes, book, alice, bob, .. } = &w;
-    let (mailbox, written) = (fake.delivered_to(&bob.me), boxes.counts().0);
-    // Room for two pieces of a mail of five.
-    w.desk().room = Some(2 * MAX_PIECE);
-    let body = text(9 * MIB);
-    let sent = alice.send(book, bob, "sin sitio", &body).await;
-    assert_eq!(alice.state(sent), SentState::Sent);
-    assert_eq!((fake.delivered_to(&bob.me) - mailbox, boxes.counts().0 - written), (1, 0), "by the mailbox, with no ticket");
-    assert!(w.pieces().0 <= 2);
-    assert_eq!(bob.channels.poll(book).await, 0);
-    assert_eq!(bob.fetch(book).await, 1);
-    assert!(bob.body("sin sitio") == body);
-    // The pieces that did go up are nobody's now: their writer erases them at its next reading.
-    alice.channels.poll(book).await;
-    assert_eq!((w.pieces().1, alice.store.parcel_out_counts().unwrap()), (0, (0, 0)));
+async fn whatever_the_store_refuses_the_long_mail_waits_with_what_went_up() {
+    for status in [404, 405, 507, 400, 413, 503] {
+        let w = parcel_world().await;
+        let World { fake, boxes, book, alice, bob, .. } = &w;
+        let (mailbox, written) = (fake.delivered_to(&bob.me), boxes.counts().0);
+        // One piece of a mail of two is taken.
+        *w.desk() = ParcelDesk { on: true, writes_left: Some(1), refuse_with: Some(status), ..ParcelDesk::default() };
+        let body = text(3 * MIB);
+        let sent = alice.try_send(book, bob, "sin sitio", &body).await;
+        for _ in 0..3 {
+            assert_eq!(alice.state(sent), SentState::Queued, "{status}");
+            assert_eq!((fake.delivered_to(&bob.me), boxes.counts().0), (mailbox, written), "{status}");
+            alice.its_moment(book, sent).await;
+        }
+        w.desk().writes_left = None;
+        let before = w.pieces().0;
+        alice.its_moment(book, sent).await;
+        assert_eq!((alice.state(sent), fake.delivered_to(&bob.me)), (SentState::Sent, mailbox), "{status}");
+        assert_eq!((before, w.pieces()), (1, (2, 2)), "{status}: only what was missing went, under the same names");
+        assert_eq!(bob.channels.poll(book).await, 1);
+        assert!(bob.body("sin sitio") == body);
+    }
 }
 
 #[tokio::test]
@@ -733,7 +774,7 @@ async fn introduce(book: &Book, alice: &Peer, bob: &Peer) {
 
 /// Long mail against the real Mailbox API (`apps/server/test/serve-mailbox-api.ts`: the real routes, store and checks
 /// of the boxes and of the parcels): a mail of 25 MiB by parcel, read by two installations and erased with its box;
-/// then a store with no room, and a server without the store. Needs `node` 24 on the PATH (nvm) and the repo's
+/// then a store with no room, and a server without the store, where it waits. Needs `node` 24 on the PATH (nvm) and the repo's
 /// `node_modules`. Run: `cargo test --lib mail::channels::tests::parcels -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "needs node and the repo's node_modules (see the comment)"]
@@ -782,18 +823,19 @@ async fn a_long_mail_goes_through_the_real_server_as_a_parcel() {
     }
     drop(child);
 
-    // A store with room for three megabytes: the mail goes by the mailbox, as before, and nothing is left behind.
+    // A store with room for three megabytes: the mail waits, in no mailbox, and a mail that fits does go.
     let (child, base) = real_server(&a, &b, &[("NIGHTMAIL_PARCELS", "on"), ("NIGHTMAIL_PARCELS_MB", "3")]).await;
     let alice = peer(&base, clone_box(&a), ALICE, CONFIG, true);
     let bob = peer(&base, clone_box(&b), BOB, CONFIG, true);
     introduce(&book, &alice, &bob).await;
-    let body = text(9 * MIB);
-    alice.send(&book, &bob, "sin sitio", &body).await;
-    assert_eq!((bob.channels.poll(&book).await, bob.fetch(&book).await), (0, 1));
-    assert!(bob.body("sin sitio") == body);
+    let waits = alice.try_send(&book, &bob, "sin sitio", &text(9 * MIB)).await;
+    assert_eq!(alice.state(waits), SentState::Queued);
+    assert_eq!((bob.channels.poll(&book).await, bob.fetch(&book).await), (0, 0));
+    // Deleted, what went up is erased and leaves its room.
+    alice.outbox.delete(waits).await.unwrap();
     alice.channels.poll(&book).await;
     assert_eq!(alice.store.parcel_out_counts().unwrap(), (0, 0));
-    // With the room back (what went up was erased), a mail that fits goes as a parcel.
+    alice.outbox.ask_again();
     alice.send(&book, &bob, "cabe", &text(2 * MIB)).await;
     assert_eq!((bob.channels.poll(&book).await, bob.fetch(&book).await), (1, 0));
     drop(child);
@@ -803,8 +845,98 @@ async fn a_long_mail_goes_through_the_real_server_as_a_parcel() {
     let alice = peer(&base, clone_box(&a), ALICE, CONFIG, true);
     let bob = peer(&base, clone_box(&b), BOB, CONFIG, true);
     introduce(&book, &alice, &bob).await;
-    alice.send(&book, &bob, "sin almacén", &body).await;
-    assert_eq!((bob.channels.poll(&book).await, bob.fetch(&book).await), (0, 1));
-    assert!(bob.body("sin almacén") == body);
+    let waits = alice.try_send(&book, &bob, "sin almacén", &text(9 * MIB)).await;
+    assert_eq!(alice.state(waits), SentState::Queued);
+    assert_eq!((bob.channels.poll(&book).await, bob.fetch(&book).await), (0, 0));
     drop(child);
+}
+
+// ---------- The copy of a long mail in «Enviados» ----------
+
+impl Peer {
+    fn target(&self) -> SyncTarget {
+        SyncTarget { addr_key: self.me.addr_key, address: self.address.into(), keys: self.me.keys() }
+    }
+
+    /// Subject and body of each mail in «Enviados», oldest first.
+    fn sent_mails(&self) -> Vec<(String, String)> {
+        let mut list = self.store.list_sent(&Default::default()).unwrap();
+        list.sort_by_key(|m| m.id);
+        list.into_iter().map(|m| (m.subject, self.store.get_sent(m.id).unwrap().unwrap().body.to_string())).collect()
+    }
+}
+
+/// Long mail goes in parcels with one stamp, and so does the copy of «Enviados»: a
+/// long mail's copy goes up as a parcel and the batch to our own mailbox carries only its ticket, so the copy costs
+/// the batch's envelope and nothing more. Another installation fetches the parcel and gets the mail back in
+/// «Enviados»; until then its copy envelope is not «kept» there (never held, so never deleted for lack of it). Once
+/// the envelope has left the server, the parcel is erased.
+#[tokio::test]
+async fn the_copy_of_a_long_mail_goes_as_a_parcel_and_another_installation_fetches_it() {
+    let w = parcel_world().await;
+    let World { fake, book, alice, bob, .. } = &w;
+    let long = text(40 * 1024);
+    alice.send(book, bob, "largo", &long).await;
+    let (written, _) = w.pieces();
+    assert_eq!(written, pieces_for(long.len()), "the mail's own parcel");
+    // The batch of copies: the copy's pieces to the store, the ticket in an envelope of the smallest size.
+    let before = fake.delivered_to(&alice.me);
+    assert_eq!(alice.outbox.deliver_whole_batch(&alice.target(), local_now()).await.unwrap(), BatchDelivery::Delivered);
+    assert_eq!(fake.delivered_to(&alice.me), before + 1, "one envelope, one stamp");
+    assert_eq!(w.pieces().0, 2 * pieces_for(long.len()), "and the copy's parcel");
+    let envelope = w.last_envelope(alice).await;
+    assert!(envelope.len() < 4096 && !String::from_utf8_lossy(&envelope).contains("000000000000001"), "only a ticket");
+
+    // The installation that sent it reads its batch back: nothing to fetch, it has the mail.
+    alice.fetch(book).await;
+    let copy_id = fake.listed_ids(&alice.me).into_iter().last().unwrap();
+    assert_eq!(alice.store.copy_parcels(&alice.me.addr_key, &copy_id).unwrap().len(), 1);
+    assert_eq!(alice.store.copy_parcels(&alice.me.addr_key, &copy_id).unwrap()[0].1, 1, "handed on: nothing to fetch");
+    assert!(alice.store.copy_envelope_kept(&alice.me.addr_key, &copy_id).unwrap());
+
+    // Another installation: the envelope first, the mail when its parcel is whole.
+    let desk = w.installation(alice);
+    desk.fetch(book).await;
+    assert!(desk.sent_mails().iter().all(|(subject, _)| subject != "largo"));
+    assert!(!desk.store.copy_envelope_kept(&alice.me.addr_key, &copy_id).unwrap(), "not kept before the parcel");
+    desk.channels.poll(book).await;
+    let mails = desk.sent_mails();
+    let (_, body) = mails.iter().find(|(subject, _)| subject == "largo").expect("back in «Enviados»");
+    assert_eq!(body, &long);
+    assert!(desk.store.copy_envelope_kept(&alice.me.addr_key, &copy_id).unwrap());
+    // Fetched once: the next readings ask nothing more.
+    let asked = w.piece_asks("GET", "");
+    desk.channels.poll(book).await;
+    assert_eq!(w.piece_asks("GET", ""), asked);
+
+    // The envelope leaves the server: its parcel's pieces are erased by the installation that deleted it.
+    let held = w.pieces().1;
+    desk.store.deleted_on_server(&alice.me.addr_key, std::slice::from_ref(&copy_id)).unwrap();
+    desk.channels.poll(book).await;
+    assert_eq!(w.pieces().1, held - pieces_for(long.len()));
+    assert!(desk.store.copy_parcels(&alice.me.addr_key, &copy_id).unwrap().is_empty(), "nothing left to remember");
+    assert_eq!(desk.sent_mails().iter().filter(|(subject, _)| subject == "largo").count(), 1, "the mail stays");
+}
+
+/// A server without the store of parcels: the copy goes whole in its batch, as before.
+#[tokio::test]
+async fn without_a_store_for_parcels_the_long_copy_goes_whole_in_its_batch() {
+    let w = parcel_world().await;
+    let World { book, alice, bob, .. } = &w;
+    let long = text(40 * 1024);
+    alice.send(book, bob, "largo", &long).await;
+    w.desk().on = false;
+    for _ in 0..3 {
+        let went = alice.outbox.deliver_whole_batch(&alice.target(), local_now()).await.unwrap();
+        assert!(!matches!(went, BatchDelivery::GaveUp), "{went:?}");
+        if alice.store.copy_batches().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert!(alice.store.copy_batches().unwrap().is_empty(), "every copy went");
+    let envelope = w.last_envelope(alice).await;
+    assert!(envelope.len() > long.len(), "the whole mail");
+    let desk = w.installation(alice);
+    desk.fetch(book).await;
+    assert!(desk.sent_mails().iter().any(|(subject, body)| subject == "largo" && body == &long));
 }

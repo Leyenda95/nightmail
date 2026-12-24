@@ -391,6 +391,13 @@ impl FakeMailbox {
         self.state.lock().unwrap().boxes.get(&hex::encode(tb.addr_key)).map_or(0, |(_, messages)| messages.len())
     }
 
+    /// The ids of the messages delivered to the mailbox of `tb` and not deleted, oldest first.
+    pub fn listed_ids(&self, tb: &TestBox) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let messages = state.boxes.get(&hex::encode(tb.addr_key)).map(|(_, messages)| messages.clone()).unwrap_or_default();
+        messages.into_iter().map(|(id, _)| id).filter(|id| !state.deleted.contains(id)).collect()
+    }
+
     /// The read-marks requests received so far (paths with their query).
     pub fn read_requests(&self) -> Vec<String> {
         self.state.lock().unwrap().read_requests.clone()

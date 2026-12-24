@@ -38,8 +38,8 @@ test('torNotice: nothing once Tor is ready or before anything is known', () => {
   assert.equal(torNotice(view({ state: 'ready' }), true), null);
 });
 
-test('torNotice: connecting first, and the way out only once it takes long or fails', () => {
-  assert.deepEqual(torNotice(view(CONNECTING), false), { kind: 'connecting', percent: 45 });
+test('torNotice: nothing while connecting (behind the scenes), and the way out only once it takes long or fails', () => {
+  assert.equal(torNotice(view(CONNECTING), false), null);
   assert.deepEqual(torNotice(view(CONNECTING), true), { kind: 'stuck', reason: 'slow', local: false });
   assert.deepEqual(torNotice(view(FAILED), false), { kind: 'stuck', reason: 'failed', local: false });
   assert.deepEqual(torNotice(view({ state: 'stopped' }), false), { kind: 'stuck', reason: 'stopped', local: false });
@@ -57,8 +57,9 @@ test('torNotice: a profile without Tor by its choice says so while Tor is not re
   }
 });
 
-test('torNotice: the local test network connects the same, but stuck it only says its servers do not need Tor, with no button', () => {
-  assert.deepEqual(torNotice(view(CONNECTING, { localDirect: true }), false), { kind: 'connecting', percent: 45 });
+test('torNotice: the local test network never says it is connecting, and if Tor fails only that its servers do not need Tor, with no button', () => {
+  assert.equal(torNotice(view(CONNECTING, { localDirect: true }), false), null, 'nothing there waits for Tor');
+  assert.equal(torNotice(view(CONNECTING, { localDirect: true }), true), null, 'not even when it takes long');
   const stuck = torNotice(view(FAILED, { localDirect: true }), false);
   assert.deepEqual(stuck, { kind: 'stuck', reason: 'failed', local: true });
   assert.equal(offersWithoutTor(stuck), false);
@@ -94,7 +95,7 @@ test('torUiFor: a new notice starts without the warning open and without an old 
   const again = torUiFor(torUiFor(ready, connecting), torNotice(view(FAILED), false));
   assert.deepEqual(again, { kind: 'stuck', asking: false, failure: null });
   assert.equal(showsTorConfirm(again, stuck), false);
-  // Back to connecting with the warning open: it closes.
+  // Back to connecting (no notice) with the warning open: it closes.
   assert.equal(torUiFor(asking, connecting).asking, false);
   assert.equal(showsTorConfirm(asking, connecting), false);
   assert.equal(showsTorConfirm(asking, torNotice(view(FAILED, { localDirect: true }), false)), false);
@@ -112,14 +113,14 @@ test('slowWaitRanOut: a screen mounting after the wait ran out is stuck from its
   assert.equal(slowWaitRanOut(1000, 1000 + TOR_SLOW_MS), true);
 });
 
-test('torLine past the wait: red, worded as slow, consistent with the row that still says connecting', () => {
+test('torLine past the wait: red, worded as slow; the row beside it does not say connecting', () => {
   assert.deepEqual(torLine(view(CONNECTING), true), { tone: 'caido', text: 'tarda demasiado' });
-  assert.equal(torRows(view(CONNECTING))[0]?.line.text, 'conectando (45 %)');
+  assert.equal(torRows(view(CONNECTING))[0]?.line.text, 'comprobando…', 'never «conectando» with its percentage');
 });
 
 test('torLine: the panel title and what the summary hears', () => {
   assert.deepEqual(torLine(view({ state: 'ready' })), { tone: 'ok', text: 'conectado' });
-  assert.deepEqual(torLine(view(CONNECTING)), { tone: 'espera', text: 'conectando (45 %)' });
+  assert.deepEqual(torLine(view(CONNECTING)), { tone: 'espera', text: 'comprobando…' });
   assert.deepEqual(torLine(view(FAILED)), { tone: 'caido', text: 'no conecta' });
   assert.deepEqual(torLine(view({ state: 'stopped' })), { tone: 'caido', text: 'detenido' });
   assert.deepEqual(torLine(view(FAILED, { withoutTor: true })), { tone: 'aviso', text: 'sin Tor esta vez' });
@@ -150,7 +151,7 @@ test('torRows: the Tor connection as it is, and how this profile goes out', () =
     ['Este perfil', 'por Tor'],
   ]);
   assert.deepEqual(words(view(CONNECTING)), [
-    ['Conexión a Tor', 'conectando (45 %)'],
+    ['Conexión a Tor', 'comprobando…'],
     ['Este perfil', 'en espera'],
   ]);
   assert.deepEqual(words(view(FAILED, { withoutTor: true })), [
@@ -207,7 +208,6 @@ test('Tor could not start: told apart from stopped, stuck at once (it is final) 
 });
 
 test('notice and confirmation texts: the warning says what going without Tor means, for this profile only', () => {
-  assert.equal(torNoticeTexts({ kind: 'connecting', percent: 7 }).title, 'Conectando a Tor… (7 %)');
   const failed = torNoticeTexts({ kind: 'stuck', reason: 'failed', local: false });
   assert.equal(failed.title, 'No se puede conectar a Tor.');
   assert.match(failed.text ?? '', /ningún servidor/);
@@ -245,7 +245,6 @@ test('"Reintentar ahora" only when the last attempt failed: not while connecting
 test('en: the same states in English', () => {
   prefs.setLocale('en');
   try {
-    assert.equal(torNoticeTexts({ kind: 'connecting', percent: 7 }).title, 'Connecting to Tor… (7%)');
     assert.equal(torNoticeTexts({ kind: 'stuck', reason: 'failed', local: false }).title, 'Cannot connect to Tor.');
     assert.equal(torConfirmTexts(null).yes, 'Connect without Tor');
     assert.match(torConfirmTexts(torNotice(view(UNAVAILABLE), false)).body[0], /^Without Tor, the NightMail server/);
@@ -278,6 +277,5 @@ test('backOnTor: said once the profile that went without Tor finds Tor ready', (
 
 test('torAnnounce: the reader hears the notice without its changing percentage', () => {
   assert.equal(torAnnounce(null), '');
-  assert.equal(torAnnounce({ kind: 'connecting', percent: 12 }), 'Conectando a Tor…');
   assert.match(torAnnounce({ kind: 'stuck', reason: 'failed', local: false }), /^No se puede conectar a Tor\. NightMail/);
 });

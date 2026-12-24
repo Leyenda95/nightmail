@@ -204,6 +204,8 @@ struct Shared {
     reach: Mutex<Reach>,
     /// After how long without network the UI is told so ([`NO_INTERNET_AFTER`]; shorter in tests), in ms.
     no_internet_after_ms: AtomicU64,
+    /// Since when Tor has been connecting again after it was ready (logged, to tell the blinks apart).
+    relapsed_at: Mutex<Option<std::time::Instant>>,
 }
 
 /// How long the bridge holds a request that arrives while Tor is not ready, as the core's own HTTP waits for it
@@ -223,6 +225,7 @@ impl Shared {
             retry: Notify::new(),
             reach: Mutex::default(),
             no_internet_after_ms: AtomicU64::new(NO_INTERNET_AFTER.as_millis() as u64),
+            relapsed_at: Mutex::default(),
         }
     }
 
@@ -312,10 +315,33 @@ impl Shared {
             if !applies || *current == state {
                 return false;
             }
+            if bootstrapped {
+                self.log_relapse(current, &state);
+            }
             *current = state;
             self.once_ready(current);
             true
         });
+    }
+
+    /// After the first bootstrap, each fall from ready back to connecting, and the way back, go to the log (how far it
+    /// fell, the kind of problem arti gave, how long it lasted), to see what lies behind the blinks of «Conectando…».
+    fn log_relapse(&self, from: &TorState, to: &TorState) {
+        let mut relapsed = self.relapsed_at.lock().unwrap_or_else(|e| e.into_inner());
+        match (from, to) {
+            (TorState::Ready, TorState::Connecting { percent, problem }) => {
+                // Only the kind of problem (before its details), never addresses.
+                let kind = problem.as_deref().map(|p| p.split(':').next().unwrap_or("").trim());
+                log::info!("[tor] no longer ready for traffic: back to connecting at {percent} % (problem: {})", kind.unwrap_or("none"));
+                *relapsed = Some(std::time::Instant::now());
+            }
+            (TorState::Connecting { .. }, TorState::Ready) => {
+                if let Some(since) = relapsed.take() {
+                    log::info!("[tor] ready for traffic again after {} ms", since.elapsed().as_millis());
+                }
+            }
+            _ => {}
+        }
     }
 
     fn ready_engine(&self) -> Option<Arc<dyn Engine>> {

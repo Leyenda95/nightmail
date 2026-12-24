@@ -20,6 +20,10 @@
 //!   gap after it, so two mailboxes never go back to back. Then each goes on with its own period. The opening is the
 //!   first time the loop finds any address: one that found none (a list not read yet, or a profile with no mailbox
 //!   yet) gives the first ones it finds later the same window.
+//! - **The app's opening or unlock is a refresh** ([`poll`]): the loop the app runs does
+//!   at once what "Refresh" does ([`Schedule::refresh`]), so the mail waiting is asked for as soon as the network is
+//!   there instead of within the windows above. Its requests already go at random moments, so the server cannot tell
+//!   one from an ordinary one. The opening's own windows stay for a loop that does not ([`poll_with`]).
 //! - **A round of all of them** ("Refresh"): every address once, one by one, in a fresh random
 //!   order; the first one after a random `[0, start_max]` (0 to 10 s), each next one the gap above after the previous
 //!   one. Then each goes on with its own period. An address that appears later (created, restored) joins one the
@@ -29,14 +33,15 @@
 //! - **With the server's bulletin of news** ([`super::bulletin`]): polling every address shows the
 //!   server when each one's owner is connected, and addresses that come and go together are one person's. So the loop
 //!   downloads the bulletin instead ([`Mailboxes::news`]): first thing, then after random waits with no memory
-//!   (exponential around `bulletin_mean`, a minute, within `[bulletin_min, bulletin_max]`), and now and then the full
-//!   one again (around `full_mean`, half an hour), so that a full download does not mark an opening. An address that
-//!   follows the bulletin is not polled at all: it is fetched only when the bulletin says it has mail, at a moment of
-//!   its own, drawn independently of every other address in `[collect_min, collect_max]` after the bulletin (what was
-//!   already waiting when the loop started: `[backlog_min, backlog_max]`), with no gap and no turn to wait for (up to
+//!   (exponential around `bulletin_mean`, 20 s, within `[bulletin_min, bulletin_max]`, 5 s to a minute), and now
+//!   and then the full one again (around `full_mean`, half an hour), so that a full download does not mark an
+//!   opening. An address that follows the bulletin is not polled at all: it is fetched only when the bulletin says it
+//!   has mail, at a moment of its own, drawn independently of every other address in `[collect_min, collect_max]`
+//!   (2 to 15 s) after the bulletin (what was already waiting when the loop started: `[backlog_min, backlog_max]`), with no gap and no turn to wait for (up to
 //!   `max_in_flight` at once). The same when it needs a turn for its own reasons (read marks due, a fetch left
-//!   unfinished). A refresh asks for the bulletin at once and brings those collections forward; it fetches no
-//!   address without news. Addresses that do not follow it (no tag key yet: never fetched from a server with a
+//!   unfinished). A refresh asks for the bulletin at once and brings those collections forward (and those of a
+//!   first bulletin still on its way: collected in the usual window, not the backlog's); it fetches no address
+//!   without news. Addresses that do not follow it (no tag key yet: never fetched from a server with a
 //!   bulletin) are polled as above; all of them are while the server has no bulletin (an older one) or after
 //!   `bulletin_failures` failed downloads in a row. Nothing is fetched until the first download has answered.
 //!
@@ -123,15 +128,15 @@ impl ScheduleConfig {
         gap_max: Duration::from_secs(10),
         stuck_after: STUCK_AFTER,
         max_in_flight: MAX_IN_FLIGHT,
-        bulletin_mean: Duration::from_secs(60),
+        bulletin_mean: Duration::from_secs(20),
         bulletin_min: Duration::from_secs(5),
-        bulletin_max: Duration::from_secs(180),
+        bulletin_max: Duration::from_secs(60),
         full_mean: Duration::from_secs(30 * 60),
         bulletin_retry_min: Duration::from_secs(15),
         bulletin_retry_max: Duration::from_secs(90),
         bulletin_failures: 5,
         collect_min: Duration::from_secs(2),
-        collect_max: Duration::from_secs(40),
+        collect_max: Duration::from_secs(15),
         backlog_min: Duration::from_secs(5),
         backlog_max: Duration::from_secs(5 * 60),
     };
@@ -237,8 +242,10 @@ pub struct Schedule {
     fetched_since_asked: HashSet<[u8; 32]>,
     /// Downloads failed in a row.
     failures: u32,
-    /// No bulletin read yet in this loop: the news of the first one are backlog.
+    /// No bulletin read yet in this loop: the news of the first one are backlog (unless a refresh came first).
     first_read: bool,
+    /// The opening (the first time the loop meets addresses) is a refresh ([`Self::refreshing_at_opening`]).
+    refresh_at_opening: bool,
 }
 
 /// Fisher-Yates, with the system's randomness.
@@ -275,7 +282,15 @@ impl Schedule {
             fetched_since_asked: HashSet::new(),
             failures: 0,
             first_read: true,
+            refresh_at_opening: false,
         }
+    }
+
+    /// The opening (or the unlock) is a refresh, exactly as if the user had asked for one
+    /// the moment the loop met its addresses ([`Self::refresh`]).
+    pub fn refreshing_at_opening(mut self) -> Self {
+        self.refresh_at_opening = true;
+        self
     }
 
     /// When the bulletin of news is to be downloaded next, and whether the full one; `None` while a download is in
@@ -444,6 +459,9 @@ impl Schedule {
                 self.due.insert(key, Some(at));
                 self.opening.insert(key);
             }
+            if std::mem::take(&mut self.refresh_at_opening) {
+                self.refresh(now);
+            }
             return;
         }
         for key in &new {
@@ -454,10 +472,12 @@ impl Schedule {
 
     /// The user asked to refresh: a round of all the polled addresses (those already in one keep their place). With
     /// the bulletin, it is downloaded now (unless a download is in progress) and the collections already drawn come
-    /// forward into the usual window; an address without news is not fetched.
+    /// forward into the usual window; an address without news is not fetched. Before the first bulletin has been
+    /// read, what it brings is collected in the usual window too, not the backlog's: the user is waiting for it.
     pub fn refresh(&mut self, now: Instant) {
         let polled: Vec<[u8; 32]> = self.due.keys().filter(|key| !self.following.contains(*key)).copied().collect();
         self.join_round(polled, now);
+        self.first_read = false;
         if self.bulletin != BulletinState::On {
             return;
         }
@@ -615,9 +635,10 @@ pub struct Signals<'a> {
 
 /// Fetches each address at its own moment ([`Schedule`]) until the session stops or `live` says no (checked again right
 /// before each fetch, so a lock during a wait starts nothing). The fetches in progress then end first (a stop cuts
-/// them short), so the loop never leaves one behind.
+/// them short), so the loop never leaves one behind. The loop starts with a refresh, as soon as it meets its
+/// addresses ([`Schedule::refreshing_at_opening`]).
 pub async fn poll(mailboxes: &dyn Mailboxes, config: ScheduleConfig, signals: Signals<'_>, live: impl Fn() -> bool) {
-    poll_with(mailboxes, Schedule::new(config, Instant::now()), signals, live).await;
+    poll_with(mailboxes, Schedule::new(config, Instant::now()).refreshing_at_opening(), signals, live).await;
 }
 
 /// [`poll`] with a given schedule (tests choose how it draws).

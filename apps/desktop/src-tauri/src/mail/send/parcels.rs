@@ -12,8 +12,8 @@
 //! - **The pieces first, the ticket last.** A reader never holds a ticket whose pieces were not all taken by the
 //!   server. The ticket's box is a write like any other: it waits for a moment of the cover traffic's pace and for its
 //!   round.
-//! - **The pieces do not wait for the pace.** A moment of the pace is a request of a box's size, a minute apart on
-//!   average: thirteen pieces of 2 MiB would take a quarter of an hour of everybody's moments and look like nothing
+//! - **The pieces do not wait for the pace.** A moment of the pace is a request of a box's size, 20 seconds apart
+//!   on average: thirteen pieces of 2 MiB would take some five minutes of everybody's moments and look like nothing
 //!   else there. They go [`PIECES_AT_ONCE`] at a time, in random order, each after a short random wait and on a Tor
 //!   circuit of its own, while the boxes of other mails keep their moments (up to `paced::AT_ONCE` mails go at once).
 //!   Whoever watches the connection sees a large upload, as it does today when a long mail goes to a mailbox.
@@ -22,7 +22,9 @@
 //!   names: a try after a failure, or after the app was closed or locked, sends only what is missing. If what would
 //!   be sealed is not the same bytes, or the upload began longer ago than [`BEGIN_AGAIN`], it starts again with a new
 //!   seed and the old pieces are erased.
-//! - **No store, or a full one**: the mail goes to the public mailbox, as before parcels; what went up is erased.
+//! - **No store, or a full one**: the mail waits, with what went up, and goes on from there ([`super::held`]); it never
+//!   goes to the recipient's mailbox for that. Only the operator's notice sends it there
+//!   (`crate::mail::detour`), and then what went up is erased. The copy for our own address does go whole in its batch.
 //! - **Nothing is erased once the ticket is delivered**: from then on the parcel is its reader's to erase.
 
 use futures::StreamExt;
@@ -32,26 +34,42 @@ use super::super::channels::parcels::{PIECES_AT_ONCE, shuffled, ticket_message};
 use super::super::random_between;
 use super::*;
 use crate::parcel::Ticket;
+use zeroize::Zeroizing;
 
 /// An upload begun longer ago than this starts again: the pieces are kept a day longer than the box of their ticket,
 /// and must not be much older than it.
 const BEGIN_AGAIN: i64 = 12 * 3600;
+/// One that seems to begin later than now, by this much at most, goes on: the clock was set back a little meanwhile.
+const CLOCK_BACK: i64 = 3600;
+
+/// The place of a sent mail's own copy among its parcels going up (`store::parcels`): recipients are 0 to 9.
+pub(super) const COPY_POSITION: u8 = u8::MAX;
+
+/// What came of the parcel of a long mail's copy ([`Outbox::copy_parcel`]).
+pub(super) enum CopyParcelUp {
+    /// The server has every piece: its row in `parcel_out` and its ticket, for the batch.
+    Ready(i64, Zeroizing<[u8; crate::parcel::TICKET_LENGTH]>),
+    /// No store for parcels on the server, or no room in it: the copy goes in the batch, whole, as before.
+    NoStore,
+    /// Something failed: what went up is kept for the next try.
+    Failed,
+}
 
 /// What came of sending the pieces.
 enum Uploaded {
     /// The server has them all.
     Whole,
-    /// It has no store for them, or no room: the mail goes as before parcels.
-    NoStore,
+    /// It has no store for them, or no room, as it answered: a mail waits, a copy goes whole.
+    NoStore(HttpResponse),
     /// Something failed: the answer that says so. What went is kept for the next try.
     Failed(std::result::Result<HttpResponse, TransportError>),
 }
 
 impl Outbox {
     /// Sends `wrapped` to `peer` as a parcel: its pieces to the server's store, then its ticket through the boxes of
-    /// the channel `peer` gave `from`. `None`: it cannot go this way (no store on the server or no room in it, no
-    /// channel) and nothing of it is left to be read: the mail goes to the mailbox. Otherwise the answer that decides
-    /// the recipient's state: the `200` of the ticket's box, or what failed (a retry goes on from there).
+    /// the channel `peer` gave `from`. `None`: nothing went out (no channel, or it could not be noted here). Otherwise
+    /// what the server answered and to which of the two: the `200` of the ticket's box, or what failed (a retry goes
+    /// on from there).
     pub(super) async fn send_parcel(
         &self,
         channels: &Channels,
@@ -60,35 +78,45 @@ impl Outbox {
         auth_seed: &[u8; 32],
         wrapped: &[u8],
         turn: &mut Turn,
-    ) -> Option<std::result::Result<HttpResponse, TransportError>> {
+    ) -> Option<(Lane, std::result::Result<HttpResponse, TransportError>)> {
         // Before anything goes up: is there a box to put the ticket in.
         match channels.place(*from, *peer).await.ok()? {
             Placing::At(_) => {}
             Placing::Unknown => return None,
-            Placing::Later => return Some(Err(TransportError::Interrupted)),
+            Placing::Later => return Some((Lane::Boxes, Err(TransportError::Interrupted))),
         }
-        let give_up = || async move {
-            let _ = self.store.with(move |s| s.parcel_out_abandon(key.0, key.1)).await;
-        };
         let (row, ticket, done) = self.parcel_begun(key, wrapped).await?;
         match self.upload(channels, row, &ticket, &done, wrapped).await {
             Uploaded::Whole => {}
-            Uploaded::NoStore => {
-                give_up().await;
-                return None;
-            }
-            Uploaded::Failed(answer) => return Some(answer),
+            Uploaded::NoStore(answer) => return Some((Lane::Parcels, Ok(answer))),
+            Uploaded::Failed(answer) => return Some((Lane::Parcels, answer)),
         }
-        let answer = self.write_boxes(channels, (from, peer), auth_seed, &ticket_message(&ticket), turn).await;
-        match &answer {
-            Some(Ok(taken)) if taken.status == 200 => {
-                let _ = self.store.with(move |s| s.parcel_out_finish(row)).await;
-            }
-            // No boxes after all: the pieces are nobody's.
-            None => give_up().await,
-            Some(_) => {}
+        if done.contains(&0) {
+            // The store answers: the long mail that waited for it goes, whatever comes of this one's ticket.
+            self.bring_forward(self.held.taken(Lane::Parcels, key)).await;
         }
-        answer
+        let answer = self.write_boxes(channels, (from, peer), auth_seed, &ticket_message(&ticket), turn).await?;
+        if answer.as_ref().is_ok_and(|taken| taken.status == 200) {
+            let _ = self.store.with(move |s| s.parcel_out_finish(row)).await;
+        }
+        Some((Lane::Boxes, answer))
+    }
+
+    /// The copy of the long mail `sent_id` to our own address, `mail` as it was signed: its pieces to the
+    /// server's store, as a mail's parcel, so the batch of copies carries only its ticket and the copy costs no stamp
+    /// of its own (the batch's one). Resumed with the same seed after a failure, like any parcel. Only the pieces go
+    /// here: the ticket rides the batch, at the batch's moment.
+    pub(super) async fn copy_parcel(&self, channels: &Channels, sent_id: i64, mail: &[u8]) -> CopyParcelUp {
+        let key = (sent_id, COPY_POSITION);
+        let Some((row, ticket, done)) = self.parcel_begun(key, mail).await else { return CopyParcelUp::Failed };
+        match self.upload(channels, row, &ticket, &done, mail).await {
+            Uploaded::Whole => CopyParcelUp::Ready(row, ticket.to_bytes()),
+            Uploaded::NoStore(_) => {
+                let _ = self.store.with(move |s| s.parcel_out_abandon(key.0, key.1)).await;
+                CopyParcelUp::NoStore
+            }
+            Uploaded::Failed(_) => CopyParcelUp::Failed,
+        }
     }
 
     /// The parcel of that recipient: the one begun before, if it is for these very bytes and not too old, or a new
@@ -100,7 +128,7 @@ impl Outbox {
         if let Some(kept) = kept
             && kept.digest == digest
             && kept.length == length
-            && (0..BEGIN_AGAIN).contains(&now.saturating_sub(kept.begun_at))
+            && (-CLOCK_BACK..BEGIN_AGAIN).contains(&now.saturating_sub(kept.begun_at))
             && let Some(ticket) = Ticket::with_seed(*kept.seed, length)
             && kept.done.len() == ticket.pieces() as usize
         {
@@ -137,8 +165,8 @@ impl Outbox {
                     }
                 }
                 // No such store (a server from before parcels), no room in it, or pieces it does not take.
-                Ok(HttpResponse { status: 404 | 405 | 507 | 400 | 413, .. }) => {
-                    outcome = Uploaded::NoStore;
+                Ok(answer @ HttpResponse { status: 404 | 405 | 507 | 400 | 413, .. }) => {
+                    outcome = Uploaded::NoStore(answer);
                     break;
                 }
                 other => {

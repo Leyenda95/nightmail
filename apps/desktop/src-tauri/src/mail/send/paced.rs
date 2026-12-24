@@ -1,8 +1,8 @@
-//! Sending at the pace of the cover traffic (only while «Casilleros privados» is on).
+//! Sending at the pace of the cover traffic.
 //!
 //! With the setting off a mail goes as `super` says: the first envelope after a short wait, the others 5-60 s later.
 //! With it on, an envelope to a public mailbox waits for a moment of the same pace as the writes to the boxes
-//! ([`crate::mail::cover`]: a minute apart on average, 3 s to 5 minutes), in the same queue, so that the moment it
+//! ([`crate::mail::cover`]: 20 seconds apart on average, 1 s to 100 s), in the same queue, so that the moment it
 //! goes at says nothing of when the user pressed «Enviar». **That moment takes the place of the waits above**, it is
 //! not added to them: no wait before the first one, no 5-60 s between the others. The copies of sent mail keep their
 //! own moment, hours away at most and drawn for another reason, and then take one of the pace as well.
@@ -17,7 +17,7 @@
 //!   and the proof of work is asked for then, so none of them grows old in the queue. A box's write does the same.
 //! - **A large envelope holds nobody back.** The pace gives its moments whatever is still going up, and up to
 //!   [`AT_ONCE`] messages go at once. Of one message, one recipient at a time.
-//! - **How long it takes**: a minute on average for one recipient, ten for ten, and as many more as writes wait
+//! - **How long it takes**: 20 seconds on average for one recipient, some three minutes for ten, and as many more as writes wait
 //!   before it (a mail in four boxes takes four moments).
 //!
 //! What is still seen of an envelope: its size (a box is always 4 KiB, an envelope is as large as its mail), and, by
@@ -71,7 +71,7 @@ pub enum Waiting {
 }
 
 impl Outbox {
-    /// Whether mail waits for the moments of the cover traffic: «Casilleros privados» on.
+    /// Whether mail waits for the moments of the cover traffic: the boxes on (always, in the app).
     pub fn paced(&self) -> bool {
         self.channels.as_ref().is_some_and(|channels| channels.enabled()) && self.client.has_pace()
     }
@@ -112,15 +112,44 @@ impl Outbox {
         let mut way = Way { turn: std::mem::take(&mut claim.turn), keeps_place: true };
         if self.deliver_at(ctx, id, position, &mut way).await.is_err() {
             log::warn!("mail: an envelope did not go at its moment; it goes a little later");
-            let _ = self.again_later(id, position).await;
+            let _ = self.again_later(id, position, "its delivery could not begin").await;
         }
     }
 
-    /// Nothing of recipient `position` went out: it keeps waiting, for a later moment.
-    pub(super) async fn again_later(&self, id: i64, position: u8) -> Result<()> {
+    /// Nothing of recipient `position` went out, because of `why` (for the log): it keeps waiting, for a later moment.
+    pub(super) async fn again_later(&self, id: i64, position: u8, why: &str) -> Result<()> {
         let after = crate::mail::random_between(AGAIN.0, AGAIN.1).as_secs();
+        log::info!("send: mail {id} recipient {position} tried again in {after} s ({why})");
         let at = local_now().saturating_add(i64::try_from(after).unwrap_or(i64::MAX));
         Ok(self.store.with(move |s| s.set_recipient_due(id, position, at)).await?)
+    }
+
+    /// «Enviar ahora y cerrar»: every recipient still waiting goes now, its moment come or not (also one put off a
+    /// little after a try that could not begin, or while its key is not published yet), a few messages at a time
+    /// ([`AT_ONCE`]) and each recipient tried once: one that fails again keeps its place for the next opening. Without
+    /// waits only where the pace does not run (behind the lock screen, where the app calls it).
+    pub async fn deliver_all_now(&self, ctx: &impl SendContext) {
+        let now = local_now();
+        // Also what waits for the server: one mail of each way asks again, and if it is still down the rest wait on.
+        self.held.reopen();
+        let Ok(waiting) = self.store.with(|s| s.due_deliveries(i64::MAX)).await else { return };
+        let later: Vec<(i64, u8)> = waiting.iter().filter(|d| d.due_at > now).map(|d| (d.sent_id, d.position)).collect();
+        let moved = move |s: &crate::store::LocalStore| later.iter().try_for_each(|&(id, p)| s.set_recipient_due(id, p, now));
+        if self.store.with(moved).await.is_err() {
+            log::warn!("mail: the mail waiting could not be moved up; it goes at its moment");
+        }
+        let mut tries = waiting.len();
+        let mut going = FuturesUnordered::new();
+        loop {
+            while going.len() < AT_ONCE && tries > 0 {
+                let Ok(Some(claim)) = self.claim(Turn::default()).await else { break };
+                tries -= 1;
+                going.push(self.deliver_claimed(ctx, claim));
+            }
+            if going.next().await.is_none() {
+                break;
+            }
+        }
     }
 
     /// Behind the lock screen, where the pace does not run: what was already waiting for its turn goes at random

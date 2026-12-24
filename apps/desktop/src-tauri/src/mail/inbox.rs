@@ -121,7 +121,13 @@ pub fn settle(
         Ok(mail) => {
             let missing = mail.sender_problem == Some(SenderProblem::SenderNotFound);
             let check = missing.then_some(NewSenderCheck { plaintext, next_at: check_at });
-            store_mail(store, arrival, &mail, check).map(Settled::Stored)
+            let stored = store_mail(store, arrival, &mail, check)?;
+            // Verified: its signed text is kept, so that a copy of the history carries it and the signature is
+            // checked again where the copy is restored.
+            if let (None, E2eInsert::Stored { id, .. }) = (mail.sender_problem, stored) {
+                store.keep_sender_proof(id, plaintext)?;
+            }
+            Ok(Settled::Stored(stored))
         }
         Err(MailOpenError::SenderUnavailable) => Ok(Settled::SenderUnavailable),
         Err(MailOpenError::Invalid) => Ok(Settled::NotE2e),
@@ -161,6 +167,19 @@ pub fn recheck(
                 Err(error) => Err(error),
             };
         }
+        Ok(mail) if mail.sender_problem.is_none() => {
+            // Verified: the stored message becomes what its signed text says. One that arrived here already is that;
+            // one that came in a copy of the history was stored with what the copy said.
+            let Some((server_id, received_at)) = store.message_arrival(message_id)? else {
+                return Ok(Rechecked::Settled(SenderCheckSettled::Gone));
+            };
+            let arrival =
+                Arrival { addr_key: me.addr_key, address: me.address.to_owned(), server_id, received_at, size_bucket: 0 };
+            let (mut message, meta) = stored_form(store, &arrival, &mail)?;
+            let settled = store.settle_sender_check_as(message_id, plaintext, None, Some((&message, &meta)));
+            message.raw.zeroize();
+            return settled.map(Rechecked::Settled);
+        }
         Ok(mail) => mail.sender_problem,
         // It opened when it arrived; if it no longer does, it stays unverified.
         Err(MailOpenError::Invalid) => Some(SenderProblem::Undecodable),
@@ -168,17 +187,13 @@ pub fn recheck(
     store.settle_sender_check(message_id, plaintext, problem).map(Rechecked::Settled)
 }
 
-fn store_mail(
-    store: &LocalStore,
-    arrival: &Arrival,
-    mail: &ReceivedMail,
-    check: Option<NewSenderCheck<'_>>,
-) -> crate::store::Result<E2eInsert> {
+/// An opened mail as it is stored: its synthesised MIME, what the list shows of it and who signed it.
+fn stored_form(store: &LocalStore, arrival: &Arrival, mail: &ReceivedMail) -> crate::store::Result<(NewMessage, E2eMeta)> {
     let mut raw = synthesize_mime(mail, &arrival.address, arrival.received_at);
     // Through the sync circuit breaker like any other message, so the list shows what the reader will.
     let marker = [&arrival.addr_key[..], arrival.server_id.as_bytes()].concat();
     let parsed = parser::parse_once(store, Breaker::Sync, &marker, &raw)?;
-    let mut message = NewMessage {
+    let message = NewMessage {
         addr_key: arrival.addr_key,
         server_id: arrival.server_id.clone(),
         received_at: arrival.received_at,
@@ -193,6 +208,16 @@ fn store_mail(
         sender_problem: mail.sender_problem,
         in_reply_to: mail.in_reply_to,
     };
+    Ok((message, meta))
+}
+
+fn store_mail(
+    store: &LocalStore,
+    arrival: &Arrival,
+    mail: &ReceivedMail,
+    check: Option<NewSenderCheck<'_>>,
+) -> crate::store::Result<E2eInsert> {
+    let (mut message, meta) = stored_form(store, arrival, mail)?;
     let inserted = match check {
         Some(check) => store.insert_e2e_checking(&message, &meta, check),
         None => store.insert_e2e_message(&message, &meta),

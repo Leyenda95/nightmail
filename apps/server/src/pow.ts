@@ -120,10 +120,15 @@ export class PowService {
    * that is normally exempt, such as checking a send stamp, which the manual "under attack" switch must not tax.
    * `floor` gives a level the gate never goes below at that moment (still within the maximum, also with `loadOnly`):
    * a route can ask the most work while one of its caps is full instead of shutting everyone out (relayer.ts), or keep
-   * a fixed minimum of its own (the free plan, issuer-api.ts).
+   * a fixed minimum of its own (the free plan, issuer-api.ts). `base` is a level the gate always asks (within the
+   * maximum) and rests at: unlike a `floor` it is where the gate starts, so reaching it is not announced as a raise
+   * (the writes that would otherwise cost nothing: boxes, lists, packs, parcels).
    */
-  gate(name: string, caps: readonly GlobalCap[], { loadOnly = false, floor }: { loadOnly?: boolean; floor?: (now: number) => number } = {}): PowGate {
-    return new PowGate(this, name, caps, this.log, loadOnly, floor);
+  gate(
+    name: string, caps: readonly GlobalCap[],
+    { loadOnly = false, floor, base = 0 }: { loadOnly?: boolean; floor?: (now: number) => number; base?: number } = {},
+  ): PowGate {
+    return new PowGate(this, name, caps, this.log, loadOnly, floor, base);
   }
 
   private mac(salt: Uint8Array, expiry: Uint8Array): Buffer {
@@ -224,6 +229,8 @@ export class PowGate {
   private readonly log: Pick<Logger, 'info' | 'warn'>;
   private readonly loadOnly: boolean;
   private readonly floor: ((now: number) => number) | undefined;
+  /** The level the gate always asks and rests at (`base`). */
+  private readonly base: number;
   /** The route's own minimum at the last update (`floor`). */
   private floorLevel = 0;
   /** The level the load asks for, before the operator's minimum and maximum. */
@@ -231,25 +238,31 @@ export class PowGate {
   private lastRaise = Number.NEGATIVE_INFINITY;
   /** The last time a watched cap was at or above POW_ON_FILL, or the last step down. */
   private lastBusy = Number.NEGATIVE_INFINITY;
-  /** The level last announced in the log. Starts at 0, so an operator minimum above 0 is logged at the first request. */
-  private shown = 0;
+  /**
+   * The level last announced in the log. Starts at the gate's `base`, so an operator minimum above it is logged at the
+   * first request and the base itself never is.
+   */
+  private shown: number;
 
   constructor(
     service: PowService, name: string, caps: readonly GlobalCap[], log: Pick<Logger, 'info' | 'warn'>, loadOnly = false,
-    floor?: (now: number) => number,
+    floor?: (now: number) => number, base = 0,
   ) {
     if (!/^[a-z][a-z-]*$/.test(name)) throw new RangeError('proof of work: the gate name is lowercase words and dashes');
+    if (!Number.isSafeInteger(base) || base < 0 || base > MAX_POW_LEVEL) throw new RangeError(`proof of work: the base is a level from 0 to ${MAX_POW_LEVEL}`);
     this.service = service;
     this.name = name;
     this.caps = caps;
     this.log = log;
     this.loadOnly = loadOnly;
     this.floor = floor;
+    this.base = base;
+    this.shown = Math.min(service.levels.maxLevel, base);
   }
 
   private clamp(level: number): number {
     const { minLevel, maxLevel } = this.service.levels;
-    return Math.min(maxLevel, Math.max(this.loadOnly ? 0 : minLevel, this.floorLevel, level));
+    return Math.min(maxLevel, Math.max(this.loadOnly ? 0 : minLevel, this.base, this.floorLevel, level));
   }
 
   private busy(now: number): boolean {

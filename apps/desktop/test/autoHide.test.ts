@@ -3,7 +3,8 @@ import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
-import { NOTICE_HIDE_MS, NOTICE_LEAVE_ANIMATION, NOTICE_LEAVE_MS, startAutoHide, startLeave } from '../src/autoHide.ts';
+import { createElement } from 'react';
+import { NOTICE_HIDE_MS, noticeHideMs, textOf, NOTICE_LEAVE_ANIMATION, NOTICE_LEAVE_MS, startAutoHide, startLeave } from '../src/autoHide.ts';
 
 test('hides after 5 seconds, once', () => {
   mock.timers.enable({ apis: ['setTimeout'] });
@@ -71,7 +72,7 @@ test('which notices hide themselves: the event ones; errors and those with an ac
   for (const f of ['../src/screens/Main.tsx', '../src/screens/Settings.tsx', '../src/screens/ProfileNameCard.tsx', '../src/screens/AddressesSection.tsx', '../src/screens/Sent.tsx']) {
     assert.match(read(f), /autoHide=/, f);
   }
-  assert.match(read('../src/components/Aviso.tsx'), /useAutoHide\(autoHide\)/);
+  assert.match(read('../src/components/Aviso.tsx'), /useAutoHide\(autoHide, undefined, noticeHideMs\(textOf\(children\)\)\)/);
   assert.match(read('../src/newMail.ts'), /AUTO_HIDE_MS = NOTICE_HIDE_MS/);
   // Errors and notices with an action to press do not carry it.
   const main = read('../src/screens/Main.tsx');
@@ -128,4 +129,33 @@ test('a notice whose auto-hide goes and comes back starts a new countdown, not a
   const hook = readFileSync(new URL('../src/autoHide.ts', import.meta.url), 'utf8');
   assert.match(hook, /if \(wasEnabled !== enabled\) \{\s*setWasEnabled\(enabled\);\s*setLeft\(null\);\s*\}/);
   assert.match(hook, /const leaving = enabled && wasEnabled && left !== null && Object\.is\(left\.key, restartKey\);/);
+});
+
+test('window still: the countdown does not run; in front again it counts in full', () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let hidden = 0;
+    const h = startAutoHide(() => hidden++);
+    mock.timers.tick(4000);
+    h.setStill(true);
+    mock.timers.tick(60000);
+    assert.equal(hidden, 0);
+    h.setStill(false);
+    mock.timers.tick(4999);
+    assert.equal(hidden, 0);
+    mock.timers.tick(1);
+    assert.equal(hidden, 1);
+    let born = 0;
+    startAutoHide(() => born++, 5000, true);
+    mock.timers.tick(60000);
+    assert.equal(born, 0, 'born still: it waits');
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('long phrases stay 8 s, short ones 5 s; the text is read from the notice content', () => {
+  assert.equal(noticeHideMs('1 mensaje nuevo'), 5000);
+  assert.equal(noticeHideMs('x'.repeat(41)), 8000);
+  assert.equal(textOf(['a', createElement('p', null, 'b ', createElement('b', null, 'c'))]), 'a b  c');
 });

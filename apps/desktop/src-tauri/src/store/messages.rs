@@ -180,7 +180,8 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<Message> {
 impl LocalStore {
     /// Inserts a message. Idempotent on `(addr_key, server_id)`: returns the new id, or `None` if already present.
     /// The address must exist (foreign key). In a restored profile, mail that arrived before the restore is stored
-    /// as read ([`super::RESTORED_AT`]).
+    /// as read ([`super::RESTORED_AT`]); one another installation already marked is stored as it left it
+    /// ([`Self::device_wait`]).
     pub fn insert_message(&self, m: &NewMessage) -> Result<Option<i64>> {
         let conn = self.conn();
         let is_read = super::cursors::read_before_restore(&conn, m.received_at)?;
@@ -204,6 +205,10 @@ impl LocalStore {
         let id = (rows == 1).then(|| conn.last_insert_rowid());
         if let Some(id) = id {
             super::held::note_digest(&conn, id, &m.raw)?;
+            // A mark another installation sent before the mail came: it is stored as that one left it.
+            if let Some(mark) = super::devices::take_waiting(&conn, &m.addr_key, &m.server_id)? {
+                super::devices::apply_waiting(&conn, id, &mark)?;
+            }
         }
         Ok(id)
     }

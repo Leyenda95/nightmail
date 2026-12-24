@@ -840,6 +840,333 @@ CREATE TRIGGER sent_messages_first_recipient_key AFTER UPDATE OF to_addr_key ON 
 END;
 ";
 
+/// v29 (copies of «Enviados» leave the server by the same rule as received mail, `store::held::SENT`): `held_units`
+/// also knows kind 4, a copy envelope in a mailbox's list. The `CHECK` cannot be altered, so the table is rebuilt with
+/// its rows; no table references it.
+const MIGRATION_V29: &str = "
+CREATE TABLE held_units_v29 (
+  kind INTEGER NOT NULL CHECK(kind IN (1, 2, 3, 4)),
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  unit BLOB NOT NULL CHECK(length(unit) = 16),
+  first_at INTEGER,
+  here INTEGER NOT NULL DEFAULT 0 CHECK(here IN (0, 1)),
+  told INTEGER NOT NULL DEFAULT 0 CHECK(told IN (0, 1)),
+  boxes BLOB,
+  noted_at INTEGER NOT NULL,
+  PRIMARY KEY(kind, addr_key, unit)
+) STRICT;
+INSERT INTO held_units_v29 (kind, addr_key, unit, first_at, here, told, boxes, noted_at)
+  SELECT kind, addr_key, unit, first_at, here, told, boxes, noted_at FROM held_units;
+DROP TABLE held_units;
+ALTER TABLE held_units_v29 RENAME TO held_units;
+";
+
+/// v30 (marks of another installation for mail not downloaded here yet, `mail::devices`): kept here instead of in the
+/// channel's state, so a mail they name is stored already read (or deleted, starred, archived) the moment it arrives
+/// ([`super::devices`]). One row per mail; each field is the newest one heard (a deletion stays).
+const MIGRATION_V30: &str = "
+CREATE TABLE device_waiting (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  server_id TEXT NOT NULL,
+  is_read INTEGER CHECK(is_read IN (0, 1)),
+  deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),
+  starred INTEGER CHECK(starred IN (0, 1)),
+  archived INTEGER CHECK(archived IN (0, 1)),
+  at INTEGER NOT NULL,
+  PRIMARY KEY(addr_key, server_id)
+) STRICT;
+";
+
+/// v31:
+/// - `sent_recipients.failure` also knows `cannot-store`: the server took the request but cannot keep the mail now,
+///   apart from `chain-unavailable` (it could not check the address or the stamp). Rebuilt as in v28, its two
+///   triggers dropped first and created again. The message's own `sent_messages.failure` (v3) does not know it: it is
+///   `chain-unavailable` there (`store::sent::settle`), and the views read the recipients'.
+/// - `parcel_in.copy_of`: a parcel that carries the copy of a long sent mail (`mail::send`), named by the server id of
+///   the copy envelope whose batch holds its ticket; `NULL` for one read from a conversation. `state` also knows `3`:
+///   the copy envelope left the server, and the parcel's pieces are to be erased. Rebuilt with its rows (the `CHECK`
+///   cannot be altered); `parcel_piece` names it by id, which is kept.
+const MIGRATION_V31: &str = "
+DROP TRIGGER sent_messages_first_recipient;
+DROP TRIGGER sent_messages_first_recipient_key;
+CREATE TABLE sent_recipients_v31 (
+  sent_id INTEGER NOT NULL REFERENCES sent_messages(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 9),
+  address TEXT NOT NULL CHECK(length(CAST(address AS BLOB)) BETWEEN 1 AND 255),
+  addr_key BLOB CHECK(addr_key IS NULL OR length(addr_key) = 32),
+  status TEXT NOT NULL CHECK(status IN ('queued','sent','failed')),
+  failure TEXT CHECK(failure IS NULL OR failure IN
+    ('no-recipient','recipient-key','mailbox-full','rate-limited','too-large','network','chain-unavailable','failed',
+     'daily-limit','key-unavailable','key-mismatch','cannot-store')),
+  due_at INTEGER CHECK(due_at IS NULL OR status = 'queued'),
+  reply_hidden INTEGER NOT NULL DEFAULT 0 CHECK(reply_hidden IN (0, 1)),
+  CHECK((status = 'failed') = (failure IS NOT NULL)),
+  PRIMARY KEY(sent_id, position)
+) STRICT;
+INSERT INTO sent_recipients_v31 (sent_id, position, address, addr_key, status, failure, due_at, reply_hidden)
+  SELECT sent_id, position, address, addr_key, status, failure, due_at, reply_hidden FROM sent_recipients;
+DROP TABLE sent_recipients;
+ALTER TABLE sent_recipients_v31 RENAME TO sent_recipients;
+CREATE UNIQUE INDEX sent_recipients_by_address ON sent_recipients(sent_id, address);
+CREATE INDEX sent_recipients_by_key ON sent_recipients(addr_key) WHERE addr_key IS NOT NULL;
+CREATE INDEX sent_recipients_due ON sent_recipients(due_at) WHERE due_at IS NOT NULL;
+CREATE TRIGGER sent_messages_first_recipient AFTER INSERT ON sent_messages BEGIN
+  INSERT INTO sent_recipients (sent_id, position, address, addr_key, status, failure)
+    VALUES (NEW.id, 0, NEW.to_addr, NEW.to_addr_key, NEW.status, NEW.failure);
+END;
+CREATE TRIGGER sent_messages_first_recipient_key AFTER UPDATE OF to_addr_key ON sent_messages BEGIN
+  UPDATE sent_recipients SET addr_key = NEW.to_addr_key WHERE sent_id = NEW.id AND position = 0;
+END;
+CREATE TABLE parcel_in_v31 (
+  id INTEGER PRIMARY KEY,
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  peer_key BLOB NOT NULL CHECK(length(peer_key) = 32),
+  first_box BLOB NOT NULL CHECK(length(first_box) = 32),
+  ticket BLOB NOT NULL,
+  run BLOB NOT NULL,
+  server_at INTEGER,
+  noted_at INTEGER NOT NULL,
+  state INTEGER NOT NULL DEFAULT 0 CHECK(state IN (0, 1, 2, 3)),
+  tries INTEGER NOT NULL DEFAULT 0,
+  next_try INTEGER NOT NULL DEFAULT 0,
+  copy_of TEXT,
+  UNIQUE(addr_key, first_box)
+) STRICT;
+INSERT INTO parcel_in_v31 (id, addr_key, peer_key, first_box, ticket, run, server_at, noted_at, state, tries, next_try)
+  SELECT id, addr_key, peer_key, first_box, ticket, run, server_at, noted_at, state, tries, next_try FROM parcel_in;
+DROP TABLE parcel_in;
+ALTER TABLE parcel_in_v31 RENAME TO parcel_in;
+CREATE INDEX parcel_in_copies ON parcel_in(addr_key, copy_of) WHERE copy_of IS NOT NULL;
+";
+
+/// The bytes of a JSON array of numbers (`[1,2,…]`, as `serde` wrote them in v20's state) at `$path` of `$json`
+/// (MIGRATION_V32).
+macro_rules! json_bytes {
+    ($json:literal, $path:literal) => {
+        concat!(
+            "(SELECT unhex(group_concat(printf('%02x', b.value), '' ORDER BY b.key)) FROM json_each(",
+            $json,
+            ", '",
+            $path,
+            "') b)"
+        )
+    };
+}
+
+/// v32: the profile channel's state (`mail::devices`, v20) in tables of its own instead of
+/// one JSON document written whole at every round. Only what changed is written ([`super::devices`]), and the marks
+/// of each mail are asked one by one. The state there is carried over, piece by piece; `device_queue` (v20) and
+/// `device_waiting` (v30) stay as they are.
+/// - `device_sync`: one row, SDS's identity and clocks (`me`, `lamport`, `sequence`, `owes_ack`), the bono lane, from
+///   when sent mails are told (`sent_since`), the last `Hello` and the last write the server took.
+/// - `device_log`, `device_pending`, `device_outgoing` and its `device_acks`, `device_heard`: SDS's log, the
+///   messages held back, ours waiting to be acknowledged (who surely has each, and how many filters held it) and the
+///   participants heard from. Where a message can be read again is `day` and `idx` (both or neither).
+/// - `device_peers`, `device_ghosts`: the other installations, and those that may come back until `until`.
+/// - `device_days`: per day of the channel, the next box to read and when it had nothing left (`clean`).
+/// - `device_marks`: the Lamport clock and sender of the last mark taken for a mail (`kind` 0: read or deleted,
+///   1: starred, 2: archived), and when. A key of v20 that may be either a read mark of a mailbox beginning with 0xaf or
+///   an archiving is the read mark if that mailbox is ours.
+/// - `device_announced`: the sent mails already told, in order (`rowid`).
+const MIGRATION_V32: &str = concat!(
+    "
+CREATE TABLE device_sync_v32 (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  me BLOB NOT NULL CHECK(length(me) = 16),
+  lamport INTEGER NOT NULL,
+  sequence INTEGER NOT NULL,
+  owes_ack INTEGER NOT NULL CHECK(owes_ack IN (0, 1)),
+  lane INTEGER NOT NULL CHECK(lane BETWEEN 0 AND 255),
+  sent_since INTEGER NOT NULL,
+  hello_at INTEGER NOT NULL,
+  wrote_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE device_log (
+  id BLOB PRIMARY KEY CHECK(length(id) = 16),
+  sender BLOB NOT NULL CHECK(length(sender) = 16),
+  lamport INTEGER NOT NULL,
+  day INTEGER,
+  idx INTEGER,
+  at INTEGER NOT NULL,
+  CHECK((day IS NULL) = (idx IS NULL))
+) STRICT;
+CREATE TABLE device_pending (
+  id BLOB PRIMARY KEY CHECK(length(id) = 16),
+  message BLOB NOT NULL,
+  first_seen INTEGER NOT NULL,
+  day INTEGER,
+  idx INTEGER,
+  CHECK((day IS NULL) = (idx IS NULL))
+) STRICT;
+CREATE TABLE device_outgoing (
+  id BLOB PRIMARY KEY CHECK(length(id) = 16),
+  message BLOB NOT NULL,
+  created_at INTEGER NOT NULL,
+  published_at INTEGER
+) STRICT;
+CREATE TABLE device_acks (
+  id BLOB NOT NULL REFERENCES device_outgoing(id) ON DELETE CASCADE,
+  peer BLOB NOT NULL CHECK(length(peer) = 16),
+  acked INTEGER NOT NULL CHECK(acked IN (0, 1)),
+  hits INTEGER NOT NULL DEFAULT 0 CHECK(hits BETWEEN 0 AND 255),
+  PRIMARY KEY(id, peer)
+) STRICT;
+CREATE TABLE device_heard (
+  id BLOB PRIMARY KEY CHECK(length(id) = 16),
+  last_seen INTEGER NOT NULL
+) STRICT;
+CREATE TABLE device_peers (
+  id BLOB PRIMARY KEY CHECK(length(id) = 16),
+  lane INTEGER NOT NULL CHECK(lane BETWEEN 0 AND 255),
+  last_seen INTEGER NOT NULL,
+  name TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE TABLE device_ghosts (
+  id BLOB PRIMARY KEY CHECK(length(id) = 16),
+  until INTEGER NOT NULL
+) STRICT;
+CREATE TABLE device_days (
+  day INTEGER PRIMARY KEY,
+  next INTEGER NOT NULL DEFAULT 0,
+  clean INTEGER
+) STRICT;
+CREATE TABLE device_marks (
+  addr_key BLOB NOT NULL CHECK(length(addr_key) = 32),
+  server_id TEXT NOT NULL,
+  kind INTEGER NOT NULL CHECK(kind IN (0, 1, 2)),
+  lamport INTEGER NOT NULL,
+  sender BLOB NOT NULL CHECK(length(sender) = 16),
+  at INTEGER NOT NULL,
+  PRIMARY KEY(addr_key, server_id, kind)
+) STRICT;
+CREATE INDEX device_marks_by_age ON device_marks(at);
+CREATE TABLE device_announced (
+  message_id BLOB PRIMARY KEY CHECK(length(message_id) = 16)
+) STRICT;
+CREATE TEMP TABLE v20_state AS SELECT CAST(state AS TEXT) AS j FROM device_sync WHERE json_valid(CAST(state AS TEXT));
+INSERT INTO device_sync_v32 (id, me, lamport, sequence, owes_ack, lane, sent_since, hello_at, wrote_at)
+  SELECT 1, ", json_bytes!("s.j", "$.sds.me"), ", s.j ->> '$.sds.lamport', s.j ->> '$.sds.sequence',
+    s.j ->> '$.sds.owes_ack', s.j ->> '$.lane', s.j ->> '$.sent_since', s.j ->> '$.hello_at',
+    COALESCE(s.j ->> '$.wrote_at', 0)
+  FROM v20_state s;
+INSERT INTO device_log (id, sender, lamport, day, idx, at)
+  SELECT ", json_bytes!("e.value", "$.id"), ", ", json_bytes!("e.value", "$.sender"), ", e.value ->> '$.lamport',
+    e.value ->> '$.hint.day', e.value ->> '$.hint.index', e.value ->> '$.at'
+  FROM v20_state s, json_each(s.j, '$.sds.log') e WHERE true ORDER BY e.key
+  ON CONFLICT DO NOTHING;
+INSERT INTO device_pending (id, message, first_seen, day, idx)
+  SELECT substr(unhex(e.value ->> '$.bytes'), 18, 16), unhex(e.value ->> '$.bytes'), e.value ->> '$.first_seen',
+    e.value ->> '$.hint.day', e.value ->> '$.hint.index'
+  FROM v20_state s, json_each(s.j, '$.sds.pending') e WHERE true ORDER BY e.key
+  ON CONFLICT DO NOTHING;
+INSERT INTO device_outgoing (id, message, created_at, published_at)
+  SELECT ", json_bytes!("e.value", "$.id"), ", unhex(e.value ->> '$.bytes'), e.value ->> '$.created_at',
+    e.value ->> '$.published_at'
+  FROM v20_state s, json_each(s.j, '$.sds.outgoing') e WHERE true ORDER BY e.key
+  ON CONFLICT DO NOTHING;
+INSERT INTO device_acks (id, peer, acked, hits)
+  SELECT ", json_bytes!("e.value", "$.id"), ", ", json_bytes!("a.value", "$"), ", 1, 0
+  FROM v20_state s, json_each(s.j, '$.sds.outgoing') e, json_each(e.value, '$.acked_by') a WHERE true
+  ON CONFLICT DO NOTHING;
+INSERT INTO device_acks (id, peer, acked, hits)
+  SELECT ", json_bytes!("e.value", "$.id"), ", ", json_bytes!("h.value", "$[0]"), ", 0, h.value ->> '$[1]'
+  FROM v20_state s, json_each(s.j, '$.sds.outgoing') e, json_each(e.value, '$.bloom_hits') h WHERE true
+  ON CONFLICT(id, peer) DO UPDATE SET hits = excluded.hits;
+INSERT INTO device_heard (id, last_seen)
+  SELECT ", json_bytes!("e.value", "$.id"), ", e.value ->> '$.last_seen'
+  FROM v20_state s, json_each(s.j, '$.sds.peers') e WHERE true ORDER BY e.key
+  ON CONFLICT DO NOTHING;
+INSERT INTO device_peers (id, lane, last_seen, name)
+  SELECT unhex(e.key), e.value ->> '$.lane', e.value ->> '$.last_seen', COALESCE(e.value ->> '$.name', '')
+  FROM v20_state s, json_each(s.j, '$.peers') e;
+INSERT INTO device_ghosts (id, until)
+  SELECT unhex(e.key), e.value FROM v20_state s, json_each(s.j, '$.ghosts') e;
+INSERT INTO device_days (day, next)
+  SELECT CAST(e.key AS INTEGER), e.value FROM v20_state s, json_each(s.j, '$.days') e;
+INSERT INTO device_days (day, clean)
+  SELECT CAST(e.key AS INTEGER), e.value FROM v20_state s, json_each(s.j, '$.clean') e WHERE true
+  ON CONFLICT(day) DO UPDATE SET clean = excluded.clean;
+INSERT INTO device_marks (addr_key, server_id, kind, lamport, sender, at)
+  SELECT unhex(substr(m.key, m.skip + 1, 64)), substr(m.key, m.skip + 65), m.kind, m.value ->> '$[0]', ",
+    json_bytes!("m.value", "$[1]"), ", m.value ->> '$[2]'
+  FROM (SELECT k.key, k.value, k.kind, CASE k.kind WHEN 0 THEN 0 ELSE 2 END AS skip
+        FROM (SELECT e.key, e.value,
+                CASE WHEN substr(e.key, 1, 2) = 'sf' THEN 1
+                     WHEN substr(e.key, 1, 2) = 'af'
+                       AND NOT EXISTS (SELECT 1 FROM addresses WHERE addr_key = unhex(substr(e.key, 1, 64))) THEN 2
+                     ELSE 0 END AS kind
+              FROM v20_state s, json_each(s.j, '$.marks') e) k) m
+  WHERE length(unhex(substr(m.key, m.skip + 1, 64))) = 32
+  ON CONFLICT DO NOTHING;
+INSERT INTO device_announced (message_id)
+  SELECT ", json_bytes!("e.value", "$"), "
+  FROM v20_state s, json_each(s.j, '$.announced') e WHERE true ORDER BY e.key
+  ON CONFLICT DO NOTHING;
+DROP TABLE v20_state;
+DROP TABLE device_sync;
+ALTER TABLE device_sync_v32 RENAME TO device_sync;
+"
+);
+
+/// v33: `device_signed_out`, the installations this one signed out (or heard were signed out), and until
+/// when (this computer's clock): what they still write is not taken, and they are told again.
+const MIGRATION_V33: &str = "
+CREATE TABLE device_signed_out (
+  id BLOB PRIMARY KEY CHECK(length(id) = 16),
+  until INTEGER NOT NULL
+) STRICT;
+";
+
+/// v34: every installation signs what it writes in the profile's channel with a key of its own
+/// (`crate::sds`), and its id follows from that key. `device_sync` keeps the key (`sign_key`, the secret half) in place
+/// of the id, and no longer a sequence number (a message's id is a hash of its content). Nothing of the old format is
+/// carried over: this installation starts in the channel as a new one, with a new id, so SDS's state and everything
+/// that names an installation by its old id go. What was queued to be told, the marks and the sent mails already told
+/// stay.
+const MIGRATION_V34: &str = "
+DROP TABLE device_sync;
+CREATE TABLE device_sync (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  sign_key BLOB NOT NULL CHECK(length(sign_key) = 32),
+  lamport INTEGER NOT NULL,
+  owes_ack INTEGER NOT NULL CHECK(owes_ack IN (0, 1)),
+  lane INTEGER NOT NULL CHECK(lane BETWEEN 0 AND 255),
+  sent_since INTEGER NOT NULL,
+  hello_at INTEGER NOT NULL,
+  wrote_at INTEGER NOT NULL
+) STRICT;
+DELETE FROM device_acks;
+DELETE FROM device_outgoing;
+DELETE FROM device_pending;
+DELETE FROM device_log;
+DELETE FROM device_heard;
+DELETE FROM device_peers;
+DELETE FROM device_ghosts;
+DELETE FROM device_signed_out;
+DELETE FROM device_days;
+";
+
+/// v35: `sender_proofs`, the signed mail of each end-to-end mail whose sender was verified, kept so that
+/// a copy of the history carries it and whoever restores the copy checks the signature again instead of taking the
+/// copy's word for it. Gone with its message.
+const MIGRATION_V35: &str = "
+CREATE TABLE sender_proofs (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  plaintext BLOB NOT NULL CHECK(length(plaintext) <= 26214400)
+) STRICT;
+";
+
+/// v36: `box_leaves`, the boxes this installation may collect from the server (`store::held`), each
+/// with the secret that collects it and a moment of its own for it (`leave_at`, this computer's clock), drawn far
+/// from the moment it was read and from the others'. Kept here so that the moments outlive the session.
+const MIGRATION_V36: &str = "
+CREATE TABLE box_leaves (
+  box_id BLOB PRIMARY KEY CHECK(length(box_id) = 32),
+  secret BLOB NOT NULL CHECK(length(secret) = 32),
+  leave_at INTEGER NOT NULL
+) STRICT;
+";
+
 pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V1,
     MIGRATION_V2,
@@ -869,6 +1196,14 @@ pub(super) const MIGRATIONS: &[&str] = &[
     MIGRATION_V26,
     MIGRATION_V27,
     MIGRATION_V28,
+    MIGRATION_V29,
+    MIGRATION_V30,
+    MIGRATION_V31,
+    MIGRATION_V32,
+    MIGRATION_V33,
+    MIGRATION_V34,
+    MIGRATION_V35,
+    MIGRATION_V36,
 ];
 
 pub(super) fn version(conn: &Connection) -> Result<u32> {

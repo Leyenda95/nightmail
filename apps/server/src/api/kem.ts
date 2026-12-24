@@ -17,7 +17,8 @@
 //                             400 bad_request: not the length `n` needs, or a bit left over is not 0.
 //                             413 group_too_large: more than 256 keys, and no address's right prefix (kem-keys.ts): the
 //                             app reads the registry again and works it out anew.
-//                             429 rate_limited (from everyone) | busy (a large group, with its few slots taken).
+//                             428 the proof of work, past the cap from everyone (admission.ts); 429 rate_limited
+//                             (past the paid part too) | busy (a large group, with its few slots taken).
 //
 // **The upload is not signed.** The registry already says which 1216 bytes are the address's: whoever sends them, they
 // are the same, and any others are refused. A signature would protect nothing, and would show the server one more request
@@ -32,14 +33,16 @@ import type { IncomingMessage } from 'node:http';
 import { KEM_PUBLIC_KEY_LENGTH } from '@nightmail/core-ts';
 import { GlobalCap, type RateLimit, Slots } from '../limits.ts';
 import type { Logger } from '../log.ts';
+import { POW_OFF, PowService } from '../pow.ts';
 import type { AddressDirectory } from '../registry/directory.ts';
 import { type KemKeys, prefixOf } from '../registry/kem-keys.ts';
+import { FreeFirstAdmission, type OpenLimit } from './admission.ts';
 import { exactBody } from './boxes.ts';
-import { BUSY, json, rateLimited, type Reply } from './reply.ts';
+import { BUSY, json, type Reply } from './reply.ts';
 
 export type KemLimits = {
-  /** Groups read by everyone. */
-  reads: RateLimit;
+  /** Groups read by everyone; past it, with the proof of work (admission.ts `FreeFirstAdmission`). */
+  reads: OpenLimit;
   /** Uploads whose key is not the registry's, from everyone. Refuses nothing: past it, the operator's alarm goes off. */
   mismatches: RateLimit;
   /** Groups of more than `MAX_GROUP` keys being sent at once. */
@@ -50,7 +53,7 @@ export type KemLimits = {
 
 export const DEFAULT_KEM_LIMITS: KemLimits = {
   // An app asks once per new contact. A usual group is some 60 to 190 KB.
-  reads: { limit: 3000, windowMs: 60_000 },
+  reads: { limit: 3000, windowMs: 60_000, paid: 300 },
   mismatches: { limit: 600, windowMs: 60_000 },
   largeGroupSlots: 2,
   bodyTimeoutMs: 15_000,
@@ -82,26 +85,28 @@ export type KemDeps = {
   directory: Pick<AddressDirectory, 'box'>;
   log: Logger;
   now: () => number;
+  /** The proof of work of the reads past their cap (default: none, and a full cap refuses). */
+  readPow?: PowService;
   limits?: Partial<KemLimits>;
 };
 
 export class Kem {
   private readonly deps: KemDeps;
   private readonly limits: KemLimits;
-  private readonly reads: GlobalCap;
+  private readonly reads: FreeFirstAdmission;
   private readonly mismatches: GlobalCap;
   private readonly largeGroups: Slots;
 
   constructor(deps: KemDeps) {
     this.deps = deps;
     this.limits = { ...DEFAULT_KEM_LIMITS, ...deps.limits };
-    this.reads = new GlobalCap('kem-reads', this.limits.reads, deps.log);
+    this.reads = new FreeFirstAdmission(deps.readPow ?? new PowService('mail', POW_OFF, deps.log), 'kem-reads', this.limits.reads, deps.log);
     this.mismatches = new GlobalCap('kem-mismatches', this.limits.mismatches, deps.log);
     this.largeGroups = new Slots(this.limits.largeGroupSlots);
   }
 
   handle(req: IncomingMessage, route: KemRoute, time: number): Reply | Promise<Reply | null> {
-    if (route.kind === 'group') return req.method === 'GET' ? this.group(route, time) : methodNotAllowed('GET');
+    if (route.kind === 'group') return req.method === 'GET' ? this.group(req, route, time) : methodNotAllowed('GET');
     return req.method === 'POST' ? this.upload(req, route.addrKey) : methodNotAllowed('POST');
   }
 
@@ -118,11 +123,12 @@ export class Kem {
     return KEY_MISMATCH;
   }
 
-  private group(route: Extract<KemRoute, { kind: 'group' }>, time: number): Reply {
+  private group(req: IncomingMessage, route: Extract<KemRoute, { kind: 'group' }>, time: number): Reply {
     // `Buffer.from` drops an odd digit at the end: an odd prefix is refused here.
     const prefix = route.prefix.length % 2 === 0 ? prefixOf(route.bits, Buffer.from(route.prefix, 'hex')) : undefined;
     if (!prefix) return BAD_REQUEST;
-    if (!this.reads.hit(time)) return rateLimited(this.limits.reads);
+    const refused = this.reads.check(req.headers, time);
+    if (refused) return refused;
     const { keys } = this.deps;
     const size = keys.sizeOf(prefix);
     if (size === 'too-large') return GROUP_TOO_LARGE;

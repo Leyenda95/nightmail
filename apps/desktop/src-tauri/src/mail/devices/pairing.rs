@@ -10,8 +10,13 @@
 //! 2. `Offer` (old): its key and a random number.
 //! 3. `Reveal` (new): what it had committed to. Both work out the code, six digits of a hash of it all. Whoever stands
 //!    between them had to choose before knowing the other's number: one guess in a million, and a wrong one is seen.
-//! 4. Each user presses «Coinciden». The old one puts the backpack on the server, sealed also with the secret
+//! 4. Each user presses «Coinciden», and each device tells the other (`Confirmed`), so that each screen can say it waits
+//!    for the other one. The old one puts the backpack on the server, sealed also with the secret
 //!    (`crate::pack::PackKey`), and says which (`Ready`). The new one opens it, deletes it and says so (`Done`).
+//!
+//! Only the new device starts it, by the user's hand. Any other device of the profile that is on answers by itself
+//! (`super::ProfileSync`), and its user only sees the code once there is one: answering shows nothing to whoever asked
+//! but a code that the user of the answering device still has to see on both screens and confirm.
 //!
 //! Kept only in memory: a lock or an exit ends it, and it starts again.
 
@@ -25,6 +30,12 @@ use crate::sds::SenderId;
 
 /// Seconds a pairing lasts at most, and a step that arrives later counts for nothing.
 pub const LIFE: i64 = 30 * 60;
+/// Seconds a device that answered waits for the new one to go on: the new one goes on in its next round, so nothing
+/// after this long is a pairing still under way (another device's offer was taken, or it gave up).
+pub const ANSWER_WAIT: i64 = 3 * 60;
+/// Asks the old device takes in one pairing: the first, and one more of the same device that gave it up. Each one
+/// draws another number, so each is one more guess for whoever stands between them.
+pub const MAX_ASKS: u8 = 2;
 
 /// Which of the two this device is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
@@ -45,6 +56,23 @@ pub enum Step {
     Ready { upload: [u8; 16] },
     Done,
     Cancel,
+    /// Its user said the codes are the same.
+    Confirmed,
+}
+
+impl Step {
+    /// For the log: never what it carries.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ask { .. } => "ask",
+            Self::Offer { .. } => "offer",
+            Self::Reveal { .. } => "reveal",
+            Self::Ready { .. } => "ready",
+            Self::Done => "done",
+            Self::Cancel => "cancel",
+            Self::Confirmed => "confirmed",
+        }
+    }
 }
 
 /// One step of the pairing `id`, sent at `at` (its sender's clock).
@@ -81,6 +109,7 @@ impl PairMessage {
             }
             Step::Done => out.push(5),
             Step::Cancel => out.push(6),
+            Step::Confirmed => out.push(7),
         }
     }
 
@@ -93,6 +122,7 @@ impl PairMessage {
             4 => Step::Ready { upload: r.array()? },
             5 => Step::Done,
             6 => Step::Cancel,
+            7 => Step::Confirmed,
             _ => return None,
         };
         Some(Self { id, at, step })
@@ -110,7 +140,8 @@ pub enum Phase {
     Waiting,
     /// The user compares this code with the other screen's.
     Compare(String),
-    /// The user said it is the same here: the history goes, or is waited for.
+    /// The user said it is the same here: the history goes, or is waited for (see [`Pairing::peer_confirmed`] and
+    /// [`Pairing::uploaded`]).
     Copying,
     Done,
     /// The user of the other device cancelled, or said the codes differ.
@@ -141,6 +172,12 @@ pub struct Pairing {
     upload: Option<[u8; 16]>,
     phase: Phase,
     work_given: bool,
+    /// The other device's user said the codes are the same.
+    peer_confirmed: bool,
+    /// The old device: when it answered the first ask it took.
+    answered: i64,
+    /// The old device: asks taken ([`MAX_ASKS`]).
+    asks: u8,
 }
 
 fn commitment(id: &[u8; 16], key: &[u8; 32], number: &[u8; 32]) -> [u8; 32] {
@@ -168,9 +205,17 @@ impl Pairing {
             upload: None,
             phase: Phase::Waiting,
             work_given: false,
+            peer_confirmed: false,
+            answered: now,
+            asks: 0,
         };
         let ask = (role == PairRole::New).then_some(Step::Ask { commitment });
         (pairing, ask)
+    }
+
+    /// Whether `message` is of this pairing: a step of another one (an earlier try) changes nothing here.
+    pub fn owns(&self, message: &PairMessage) -> bool {
+        message.id == self.id
     }
 
     pub fn role(&self) -> PairRole {
@@ -185,14 +230,39 @@ impl Pairing {
         PairMessage { id: self.id, at: now, step }
     }
 
+    /// The old device: it failed because the same device asked too many times ([`MAX_ASKS`]).
+    pub fn asked_too_often(&self) -> bool {
+        self.role == PairRole::Old && self.phase == Phase::Failed && self.asks >= MAX_ASKS
+    }
+
     /// Nothing more will happen.
     pub fn over(&self) -> bool {
         matches!(self.phase, Phase::Done | Phase::Cancelled | Phase::Failed)
     }
 
+    /// Both devices worked out the code: before that, the user of a device that answered by itself was shown nothing.
+    pub fn compared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// The other device's user said the codes are the same (the old one also says so by its `Ready`).
+    pub fn peer_confirmed(&self) -> bool {
+        self.peer_confirmed
+    }
+
+    /// The history is on the server: the old device put it there, or the new one was told so.
+    pub fn uploaded(&self) -> bool {
+        self.upload.is_some()
+    }
+
     pub fn expire(&mut self, now: i64) {
+        let since = |at: i64| now.saturating_sub(at).abs();
         // Once copying, as long as it takes: a large history over Tor may need hours.
-        if matches!(self.phase, Phase::Waiting | Phase::Compare(_)) && now.saturating_sub(self.started).abs() > LIFE {
+        if matches!(self.phase, Phase::Waiting | Phase::Compare(_)) && since(self.started) > LIFE {
+            self.phase = Phase::Failed;
+        }
+        let answered = self.role == PairRole::Old && self.peer.is_some() && self.phase == Phase::Waiting;
+        if answered && since(self.answered) > ANSWER_WAIT {
             self.phase = Phase::Failed;
         }
     }
@@ -234,9 +304,16 @@ impl Pairing {
             && (self.peer.is_none() || self.peer == Some(from) && message.id != self.id)
         {
             if self.peer.is_some() {
+                if self.asks >= MAX_ASKS {
+                    self.phase = Phase::Failed;
+                    return None;
+                }
                 // Never the number it was already told: it could choose its own to make the code it wants.
                 (self.secret, self.number) = (StaticSecret::from(random_bytes::<32>()), random_bytes());
+            } else {
+                self.answered = now;
             }
+            self.asks += 1;
             (self.id, self.peer, self.commitment) = (message.id, Some(from), *commitment);
             return Some(Step::Offer { key: self.public(), number: self.number });
         }
@@ -265,7 +342,11 @@ impl Pairing {
                 None
             }
             (PairRole::New, Step::Ready { upload }) if self.peer == Some(from) => {
-                self.upload = Some(*upload);
+                (self.upload, self.peer_confirmed) = (Some(*upload), true);
+                None
+            }
+            (_, Step::Confirmed) if self.peer == Some(from) => {
+                self.peer_confirmed = true;
                 None
             }
             (PairRole::Old, Step::Done) if self.peer == Some(from) && self.phase == Phase::Copying => {
@@ -280,13 +361,13 @@ impl Pairing {
         }
     }
 
-    /// The user says the codes are the same.
-    pub fn confirm(&mut self) -> bool {
+    /// The user says the codes are the same: what to tell the other device, `None` if there was nothing to compare.
+    pub fn confirm(&mut self) -> Option<Step> {
         let comparing = matches!(self.phase, Phase::Compare(_));
         if comparing {
             self.phase = Phase::Copying;
         }
-        comparing
+        comparing.then_some(Step::Confirmed)
     }
 
     /// The user cancels, or says they differ.
@@ -295,8 +376,9 @@ impl Pairing {
             return None;
         }
         self.phase = Phase::Cancelled;
-        // With nobody there yet, nobody needs to know.
-        self.peer.map(|_| Step::Cancel)
+        // The new device's ask may have been answered already by devices it has not heard yet: they all stop. An old
+        // one with nobody there yet tells nobody.
+        (self.role == PairRole::New || self.peer.is_some()).then_some(Step::Cancel)
     }
 
     /// What there is to do now; each thing is given once.
@@ -315,7 +397,11 @@ impl Pairing {
 
     /// The history is on the server.
     pub fn ready(&mut self, upload: [u8; 16]) -> Option<Step> {
-        (self.role == PairRole::Old && self.phase == Phase::Copying).then_some(Step::Ready { upload })
+        let going = self.role == PairRole::Old && self.phase == Phase::Copying;
+        if going {
+            self.upload = Some(upload);
+        }
+        going.then_some(Step::Ready { upload })
     }
 
     /// The new device has it whole, or could not.
@@ -363,13 +449,22 @@ mod tests {
         assert_eq!(code(&new), code(&old));
         assert_eq!(code(&new).len(), 6);
         assert!(new.work().is_none() && old.work().is_none());
-        assert!(old.confirm() && !old.confirm());
+        let confirmed = old.confirm();
+        assert!(confirmed.is_some() && old.confirm().is_none());
+        assert!(!new.peer_confirmed());
+        pass((&old, OLD), confirmed, &mut new);
+        assert!(new.peer_confirmed() && !new.uploaded(), "told, and nothing is on the server yet");
         let Some(PairWork::Send { secret }) = old.work() else { panic!() };
         assert!(old.work().is_none(), "once");
+        assert!(!old.uploaded());
         let ready = old.ready([7; 16]);
+        assert!(old.uploaded() && !old.peer_confirmed());
         assert!(pass((&old, OLD), ready, &mut new).is_none());
+        assert!(new.uploaded());
         assert!(new.work().is_none(), "its own user has not said so yet");
-        assert!(new.confirm());
+        let confirmed = new.confirm();
+        pass((&new, NEW), confirmed, &mut old);
+        assert!(old.peer_confirmed());
         let Some(PairWork::Fetch { secret: theirs, upload }) = new.work() else { panic!() };
         assert_eq!((secret, upload), (theirs, hex::encode([7; 16])));
         let done = new.finished(true);
@@ -411,7 +506,7 @@ mod tests {
         assert!(matches!(old.phase(), Phase::Compare(_)));
         old.receive(NEW, &cancel, NOW);
         assert_eq!(old.phase(), &Phase::Cancelled);
-        assert!(!old.confirm());
+        assert!(old.confirm().is_none());
         new.expire(NOW + LIFE);
         assert!(!new.over());
         new.expire(NOW + LIFE + 1);
@@ -449,6 +544,50 @@ mod tests {
         assert_eq!(code(&again), code(&old));
     }
 
+    /// Each ask again draws another number, so only one more is taken, and the wait is not drawn out.
+    #[test]
+    fn a_device_that_asks_again_and_again_gets_one_more_number_and_no_more_time() {
+        let (mut old, _) = Pairing::start(PairRole::Old, OLD, NOW);
+        let (first, ask) = Pairing::start(PairRole::New, NEW, NOW);
+        assert!(pass((&first, NEW), ask, &mut old).is_some());
+        let later = NOW + ANSWER_WAIT / 2;
+        let (again, ask) = Pairing::start(PairRole::New, NEW, later);
+        assert!(old.receive(NEW, &again.message(ask.unwrap(), later), later).is_some(), "once more");
+        old.expire(NOW + ANSWER_WAIT + 1);
+        assert_eq!(old.phase(), &Phase::Failed, "the wait counts from the first ask");
+        let (mut old, _) = Pairing::start(PairRole::Old, OLD, NOW);
+        for n in 0..MAX_ASKS {
+            let (asking, ask) = Pairing::start(PairRole::New, NEW, NOW);
+            assert!(pass((&asking, NEW), ask, &mut old).is_some(), "ask {n}");
+        }
+        let (asking, ask) = Pairing::start(PairRole::New, NEW, NOW);
+        assert!(pass((&asking, NEW), ask, &mut old).is_none());
+        assert!(old.asked_too_often() && old.over());
+    }
+
+    #[test]
+    fn an_answer_nobody_goes_on_with_ends_soon_and_a_new_device_that_gives_up_tells_whoever_answered() {
+        let (new, ask) = Pairing::start(PairRole::New, NEW, NOW);
+        let (mut old, _) = Pairing::start(PairRole::Old, OLD, NOW);
+        assert!(pass((&new, NEW), ask.clone(), &mut old).is_some());
+        assert!(!old.compared());
+        old.expire(NOW + ANSWER_WAIT);
+        assert_eq!(old.phase(), &Phase::Waiting);
+        old.expire(NOW + ANSWER_WAIT + 1);
+        assert_eq!(old.phase(), &Phase::Failed);
+        // Nobody answered it yet as far as it knows, and still it says it gives up.
+        let (mut new, ask) = Pairing::start(PairRole::New, NEW, NOW);
+        let (mut old, _) = Pairing::start(PairRole::Old, OLD, NOW);
+        pass((&new, NEW), ask, &mut old);
+        let cancel = new.cancel();
+        assert!(matches!(cancel, Some(Step::Cancel)));
+        pass((&new, NEW), cancel, &mut old);
+        assert_eq!(old.phase(), &Phase::Cancelled);
+        // One waiting for an ask that never came tells nobody.
+        let (mut waiting, _) = Pairing::start(PairRole::Old, OLD, NOW);
+        assert!(waiting.cancel().is_none());
+    }
+
     #[test]
     fn steps_travel_whole() {
         let steps = [
@@ -458,6 +597,7 @@ mod tests {
             Step::Ready { upload: [6; 16] },
             Step::Done,
             Step::Cancel,
+            Step::Confirmed,
         ];
         for step in steps {
             let message = PairMessage { id: [8; 16], at: NOW, step };

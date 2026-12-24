@@ -10,4 +10,9 @@ export type CopyEnd = { task: CopyTask, error: CopyError | null,
  * Of a copy joined here: mails that were not here, those that were, and those of addresses this device does not
  * have.
  */
-added: number, known: number, noAddress: number, };
+added: number, known: number, noAddress: number, 
+/**
+ * Of a copy joined here: when it was made (Unix seconds, its maker's clock), as sealed in it (not
+ * what the server says).
+ */
+madeAt: number | null, };

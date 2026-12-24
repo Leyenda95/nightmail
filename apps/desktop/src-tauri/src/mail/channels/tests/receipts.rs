@@ -108,6 +108,48 @@ async fn one_overdue_because_the_app_was_closed_does_not_go_as_it_opens() {
     assert_eq!(boxes.counts().0, 3);
 }
 
+/// Each try of a receipt may spend a stamp: while the server does not take it, it waits twice as long each time, and
+/// neither that nor its failures hold a mail, which takes the receipt with it.
+#[tokio::test]
+async fn one_the_server_does_not_take_waits_longer_each_time_and_holds_no_mail() {
+    let late = (Duration::from_secs(600), Duration::from_secs(600));
+    let w = world(ChannelConfig { receipt_late: late, ..CONFIG }, (true, true)).await;
+    let World { boxes, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    let writes = || w.server.requests().iter().filter(|r| r.method == "POST" && r.target.starts_with("/v1/boxes/")).count();
+    // Its moment comes, and every ten minutes, for two days, the app looks.
+    let tries_in_two_days = async || {
+        alice.send(book, bob, "sigue", "por el canal").await;
+        assert_eq!(bob.channels.poll(book).await, 1);
+        bob.outbox.deliver_receipts(book).await;
+        bob.channels.skew(20 * DAY);
+        *boxes.outage.lock().unwrap() = Some((0, 503));
+        let mut tried = Vec::new();
+        for turn in 0..2 * DAY / 600 {
+            let before = writes();
+            bob.outbox.deliver_receipts(book).await;
+            if writes() > before {
+                tried.push(turn);
+            }
+            bob.channels.skew(601);
+        }
+        *boxes.outage.lock().unwrap() = None;
+        tried
+    };
+    let tried = tries_in_two_days().await;
+    let apart: Vec<i64> = tried.windows(2).map(|two| two[1] - two[0]).collect();
+    assert_eq!(apart[..5], [1, 2, 4, 8, 16], "in tens of minutes");
+    assert!(apart[5..].iter().all(|&turns| turns == 16), "{apart:?}");
+    assert!(tried.len() <= 22, "{} stamps instead of {}", tried.len(), 2 * DAY / 600);
+    // The first mail after it goes at once, with the receipt.
+    let answer = bob.send(book, alice, "re: sigue", "respuesta").await;
+    assert_eq!((bob.state(answer), bob.owed(alice)), (SentState::Sent, 0));
+    alice.channels.poll(book).await;
+    // Once one has gone, the next that fails begins again.
+    let again = tries_in_two_days().await;
+    assert_eq!(again[1] - again[0], 1);
+}
+
 #[tokio::test]
 async fn who_writes_for_the_first_time_learns_nothing_until_answered() {
     let w = world(CONFIG, (true, true)).await;
@@ -271,4 +313,50 @@ fn an_app_from_before_receipts_reads_the_same_mail_and_drops_a_receipt_alone() {
     let full = vec![9u8; boxes::room_in(2) - 299];
     assert_eq!(boxes::split_with(&full, &receipt), boxes::split(&full));
     assert_eq!(boxes::tail_room(full.len()), 299);
+}
+
+/// A receipt whose moment to go alone comes while a mail to that correspondent
+/// waits for its turn does not spend a box and a stamp of its own: it waits, and rides the mail.
+#[tokio::test]
+async fn a_receipt_due_while_a_mail_waits_for_its_turn_waits_for_that_mail() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { boxes, book, alice, bob, .. } = &w;
+    w.introduce().await;
+    let sent = alice.send(book, bob, "sigue", "por el canal").await;
+    assert_eq!(bob.channels.poll(book).await, 1);
+    assert_eq!((boxes.counts().0, bob.owed(alice)), (2, 1));
+    // A mail of Bob's to Alice waits for its turn, and the receipt's moment comes.
+    let waiting = crate::store::NewSentMessage {
+        message_id: [0x5e; 16],
+        addr_key: bob.me.addr_key,
+        from_addr: BOB.into(),
+        to_addr: ALICE.into(),
+        subject: "luego".into(),
+        body: Zeroizing::new("en cola".into()),
+        sent_at: local_now(),
+        in_reply_to: None,
+    };
+    let to = crate::store::NewRecipient {
+        address: ALICE.into(),
+        addr_key: alice.me.addr_key,
+        due_at: Some(local_now() + 3600),
+        reply_hidden: false,
+    };
+    let queued = bob.store.insert_sent_many(&waiting, &[to]).unwrap().id();
+    let (me, peer) = (bob.me.addr_key, alice.me.addr_key);
+    bob.store.set_receipt_due(&me, &peer, local_now() - 1).unwrap();
+    bob.outbox.deliver_receipts(book).await;
+    assert_eq!((boxes.counts().0, bob.owed(alice)), (2, 1), "no box of its own");
+    // The mail goes: the receipt with it, in no box more than the mail's.
+    bob.store.set_recipient_due(queued, 0, 0).unwrap();
+    bob.outbox.deliver_due(book, queued, 0).await.unwrap();
+    assert_eq!((boxes.counts().0, bob.owed(alice)), (3, 0));
+    assert_eq!(alice.channels.poll(book).await, 1);
+    assert_eq!(alice.delivery(sent), Delivery::Received);
+    // With no mail waiting, its moment sends it alone, as before.
+    alice.send(book, bob, "otra", "más").await;
+    assert_eq!(bob.channels.poll(book).await, 1);
+    bob.store.set_receipt_due(&me, &peer, local_now() - 1).unwrap();
+    bob.outbox.deliver_receipts(book).await;
+    assert_eq!((boxes.counts().0, bob.owed(alice)), (5, 0));
 }

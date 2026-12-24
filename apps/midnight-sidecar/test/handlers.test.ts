@@ -37,7 +37,7 @@ test('initialize with the example params', async () => {
   const state: SidecarState = { initialized: null };
   const h = createHandlers(state);
   const res = (await h.initialize(initParams(), ctx())) as { protocolVersion: string; methods: string[] };
-  assert.equal(res.protocolVersion, '3.4');
+  assert.equal(res.protocolVersion, '3.5');
   assert.deepEqual(res.methods.sort(),
     ['chain.head', 'contract.findBonos', 'contract.hashes', 'contract.proveCall', 'contract.snapshot', 'initialize', 'network.route', 'ping',
       'stamp.checkpoint', 'stamp.prove', 'wallet.balance', 'wallet.buyBono', 'wallet.close', 'wallet.faucet', 'wallet.open', 'wallet.releasePurchase', 'wallet.sync']);

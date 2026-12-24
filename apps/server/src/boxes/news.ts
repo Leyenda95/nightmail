@@ -19,11 +19,24 @@
 //   before its round is listed, as gone, at that round too. Nothing finer than the hour is kept: the tags are worked
 //   out again at every start from `private_box` (id and `stored_hour`, which it already held). Inside a tranche the
 //   tags go sorted by their bytes: neither the order nor the hour of each shows.
+// - **Group**: beside each tag, in 3 bytes, the number of the group its box is in (boxes/store.ts),
+//   which is what a reader asks for instead of the box (`GET /v1/boxes/group/<n>`, api/boxes.ts). It goes masked:
+//   `group XOR` bytes 8 to 10 of that same SHA-256, so only whoever knows the id reads it. To anyone else the 11
+//   bytes of a box are as random as those of a made-up tag (which has 3 random bytes there too): the list does not
+//   say which boxes go in a group, how many groups there are, nor when one fills up, which would count the real
+//   writes 20 at a time. Group 0 is no group: a box readable before its round (next point), which is in none yet.
+// - **A box written to be read at once** (`POST /v1/boxes/<id>/now`, the steps of a pairing: boxes/store.ts) is listed
+//   at once too (`listNow`), in the recent tranche and today's, and from its round on like any other. So a device
+//   whose user looks at their devices finds a pairing's first step by the list, downloaded every couple of seconds,
+//   instead of asking for the same box again and again. The price: whoever downloads the list sees, between
+//   two rounds, that one such box was written just then (the server already knew), nothing of whose.
 // - **Padding**: each round adds made-up tags until what it added is a multiple of `padTo` (8 for rounds of 5
-//   minutes or longer; at least that many, also in a round with no box). Without them, whoever downloads the list every
-//   round would count the real writes of each round, and so tell apart real writes from cover traffic on a quiet
-//   server. A made-up tag is `HMAC-SHA256(secret, "nightmail/box-news/pad/v1" ‖ hour (8) ‖ n (4))`, first 8 bytes;
-//   only how many each hour has is stored (`box_news_pad`), so they are the same after a restart. They match no box.
+//   minutes or longer, 4 for shorter ones: `padForRound`; at least that many, also in a round with no box). Without
+//   them, whoever downloads the list every round would count the real writes of each round, and so tell apart real
+//   writes from cover traffic on a quiet server; with them a round tells only its step of `padTo`. A made-up tag is
+//   `HMAC-SHA256(secret, "nightmail/box-news/pad/v1" ‖ hour (8) ‖ n (4))`, first 8 bytes; only how many each hour
+//   has is stored (`box_news_pad`), so they are the same after a restart. They match no box. The 3 bytes after it
+//   are the next 3 of that HMAC.
 //
 // The tranches, the same for everybody (`GET`, unsigned, `application/octet-stream`; 404 without the news; 429 past
 // `limits.news`, from everyone):
@@ -32,7 +45,8 @@
 //   /v1/boxes/news/<day>    one UTC day (`day` = Unix seconds / 86400, in decimal), today's included. 404 for a day
 //                           wholly before what is held, or after today.
 //
-//       "NMC1" ‖ now (8) ‖ from (8) ‖ until (8) ‖ count (4) ‖ count × tag (8)        (big-endian; times in Unix seconds)
+//       "NMC2" ‖ now (8) ‖ from (8) ‖ until (8) ‖ count (4) ‖ count × (tag (8) ‖ masked group (3))
+//                                                                             (big-endian; times in Unix seconds)
 //
 //   `now` is the server's time. `from` is a whole hour: the tranche holds the tag of every box made readable (or
 //   gone) from `from` up to `until`, that the server still holds. `until` is `now`, or the first second of the next
@@ -48,28 +62,32 @@
 // - An id it starts to wait for (a new conversation, the next box of a channel, a new week) may have been written
 //   before the tranches it holds: it looks it up in every tag it has kept since the id could first be written, or asks
 //   for that box once.
-// - A tag that matches and a box that answers 404 is a box that expired meanwhile, or one chance in 2^64 per pair.
+// - A tag that matches and a group that does not hold the box is a box that expired meanwhile, or one chance in 2^64
+//   per pair.
 // - Rounds end at whole multiples of the round's length since 1970 (`/v1/time` tells the length, `round`); a tranche
 //   only changes then, and when an hour's boxes expire.
 //
 // What each one learns. The server: that somebody downloaded a tranche (which one tells how long somebody was away,
-// nothing of who), and reads of boxes that exist, each some time after its round. Whoever downloads the list: how
+// nothing of who), and reads of groups that hold boxes, each some time after a round. Whoever downloads the list: how
 // many boxes each round added, in steps of `padTo`, and when they expire; no id, no reader, no writer, nor which boxes
-// go together. Whoever knows an id (the two ends of its channel) sees in which round it appeared, as by reading it.
+// go together or in which group. Whoever knows an id (the two ends of its channel) sees in which round it appeared
+// and its group, as by reading it.
 import { createHmac, hash, randomBytes } from 'node:crypto';
 import type { Database } from '../storage/db.ts';
-import type { BoxStore } from './store.ts';
+import { type BoxStore, DEFAULT_BOX_RETENTION_S, DEFAULT_MAX_BOXES, MAX_GROUP } from './store.ts';
 
-export const NEWS_MAGIC = Buffer.from('NMC1', 'latin1');
+export const NEWS_MAGIC = Buffer.from('NMC2', 'latin1');
 export const NEWS_HEADER_BYTES = 32;
 export const NEWS_TAG_BYTES = 8;
+/** The masked group after each tag. */
+export const NEWS_GROUP_BYTES = 3;
+export const NEWS_ENTRY_BYTES = NEWS_TAG_BYTES + NEWS_GROUP_BYTES;
 const SECRET_BYTES = 32;
 const HOUR_S = 3600;
 const DAY_HOURS = 24;
 const TAG_LABEL = Buffer.from('nightmail/box-news/v1', 'utf8');
 const PAD_LABEL = Buffer.from('nightmail/box-news/pad/v1', 'utf8');
-/** Built tranches kept at most. */
-const MAX_BUILT = 16;
+const DAY_S = DAY_HOURS * HOUR_S;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS box_news_secret (
@@ -86,7 +104,7 @@ export type BoxNewsOptions = {
   recentHours?: number;
   /** Each round adds a multiple of this many tags, never none (default 8; 0: no padding). */
   padTo?: number;
-  /** Most tags kept; past it the oldest hours are dropped and `from` moves up (default 2,000,000: 16 MB). */
+  /** Most tags kept; past it the oldest hours are dropped and `from` moves up (default 2,000,000: 22 MB). */
   maxTags?: number;
   /** A built tranche is served again for this long before it is built anew (default 2 s). */
   cacheMs?: number;
@@ -95,30 +113,64 @@ export type BoxNewsOptions = {
 export const DEFAULT_BOX_NEWS = { recentHours: 1, padTo: 8, maxTags: 2_000_000, cacheMs: 2000 } as const;
 
 /**
- * The padding for rounds of `roundS` seconds: 8 tags a round from 5 minutes up, fewer for shorter rounds, so that an
- * idle server adds some 2,300 made-up tags a day at most whatever its round.
+ * The padding for rounds of `roundS` seconds: 8 tags a round from 5 minutes up, 4 for shorter rounds. Never fewer
+ * than 4, so that a round with 1, 2 or 3 real writes looks like an empty one also with short rounds. An idle server
+ * adds 4 made-up tags a round: with the default round (30 s) some 11,500 a day (127 KB a day; the recent tranche,
+ * of 1 to 2 hours, holds at most some 960, under 11 KB).
  */
-export const padForRound = (roundS: number): number => Math.min(8, Math.max(1, Math.floor((8 * roundS) / 300)));
+export const padForRound = (roundS: number): number => (roundS >= 300 ? 8 : 4);
+
+/**
+ * The `maxTags` that holds every box of a full store and the padding of every round they may still be listed for
+ * (their retention and two days of breaks), with rounds of `roundS` seconds: never under the default. With rounds of
+ * 30 s the default holds it; with rounds of 10 s the padding alone would pass it and push out hours that still have
+ * boxes.
+ */
+export function maxTagsFor(roundS: number, maxBoxes = DEFAULT_MAX_BOXES, retentionS = DEFAULT_BOX_RETENTION_S): number {
+  const rounds = Math.ceil((retentionS + 2 * DAY_S) / roundS);
+  return Math.max(DEFAULT_BOX_NEWS.maxTags, maxBoxes + rounds * padForRound(roundS));
+}
 
 /** The tag of the box `id`. */
 export const boxNewsTag = (id: Uint8Array): Buffer => hash('sha256', Buffer.concat([TAG_LABEL, id]), 'buffer').subarray(0, NEWS_TAG_BYTES);
 
+/** What follows the tag of the box `id`, of group `group` (0: none yet), as a number: the group masked for whoever lacks the id. */
+export const boxNewsGroup = (id: Uint8Array, group: number): number =>
+  (group ^ hash('sha256', Buffer.concat([TAG_LABEL, id]), 'buffer').readUIntBE(NEWS_TAG_BYTES, NEWS_GROUP_BYTES)) & MAX_GROUP;
+
+/** The tags of an hour and, at the same place, the masked group of each. */
+type Listed = { tags: BigUint64Array; groups: Uint32Array };
+type Entry = readonly [tag: bigint, group: number];
+
 type Built = { at: number; body: Buffer };
+/** A day already over, as built: good while `fromHour` (where what is held begins, within it) stays the same. */
+type BuiltDay = { fromHour: number; body: Buffer };
 
 export class BoxNews {
   private readonly db: Database;
-  private readonly store: Pick<BoxStore, 'publish' | 'retentionS'>;
+  private readonly store: Pick<BoxStore, 'publish' | 'keptFromHour'>;
   private readonly secret: Buffer;
   private readonly options: Required<BoxNewsOptions>;
-  /** The tags of each hour (Unix hours), made-up ones included, as 64-bit numbers in no order. */
-  private readonly hours = new Map<number, BigUint64Array>();
+  /** The tags of each hour (Unix hours), made-up ones included, as 64-bit numbers in no order, each with its group. */
+  private readonly hours = new Map<number, Listed>();
   private count = 0;
   /** Hours before this one are no longer held (expired, or dropped for `maxTags`). */
   private heldFrom = 0;
+  /** What the store kept from at the last look (`prune`): one clearly earlier now is a clock that was set back. */
+  private keptFrom = 0;
+  /** The recent tranche and today's, each built at most every `cacheMs`. */
   private readonly built = new Map<string, Built>();
+  /**
+   * The days already over, kept once built: nothing is added to them any more, and what they hold only
+   * changes when their first hours go. Before, 16 tranches were kept in all, and asking 17 days in turn had every
+   * request sort a whole day. At most one per day still held (some 69), together the size of the tags held.
+   */
+  private readonly days = new Map<number, BuiltDay>();
+  /** The boxes readable before their round (`listNow`), until that round lists them with the rest: in no group. */
+  private readonly early = new Map<bigint, number>();
 
   /** Reads (or creates) the secret and works out the tags of the boxes held. `store` must be one with rounds (`held`). */
-  constructor(db: Database, store: Pick<BoxStore, 'publish' | 'retentionS'>, nowSeconds: number, options: BoxNewsOptions = {}) {
+  constructor(db: Database, store: Pick<BoxStore, 'publish' | 'keptFromHour'>, nowSeconds: number, options: BoxNewsOptions = {}) {
     this.db = db;
     this.store = store;
     this.options = { ...DEFAULT_BOX_NEWS, ...options };
@@ -130,6 +182,20 @@ export class BoxNews {
     this.heldFrom = this.oldestKept(nowSeconds);
     this.load(this.heldFrom);
     this.prune(nowSeconds);
+    // The ones that waited for their round when the server stopped.
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'held_now'").get() !== undefined) {
+      for (const { id } of db.prepare('SELECT id FROM held_now').all() as { id: Uint8Array }[]) this.listEarly(id);
+    }
+  }
+
+  /** The box `id` was written to be read before its round (`BoxStore.write`, `readableNow`): listed from now on. */
+  listNow(id: Uint8Array): void {
+    this.listEarly(id);
+    this.built.clear();
+  }
+
+  private listEarly(id: Uint8Array): void {
+    this.early.set(boxNewsTag(id).readBigUInt64BE(), boxNewsGroup(id, 0));
   }
 
   /** Tags held, made-up ones included. */
@@ -137,67 +203,101 @@ export class BoxNews {
     return this.count;
   }
 
-  /** The first hour whose boxes the store still keeps at `nowSeconds` (the rule of `BoxStore.prune`). */
+  /**
+   * The first hour whose boxes the store may still keep at `nowSeconds` (the rule of `BoxStore.prune`, with the
+   * hours a server stopped or a clock that jumped ahead added to them).
+   */
   private oldestKept(nowSeconds: number): number {
-    return Math.floor((nowSeconds - this.store.retentionS) / HOUR_S);
+    return this.store.keptFromHour(nowSeconds);
   }
 
-  private padTag(hour: number, n: number): bigint {
+  private pad(hour: number, n: number): Entry {
     const which = Buffer.alloc(12);
     which.writeBigUInt64BE(BigInt(hour));
     which.writeUInt32BE(n, 8);
-    return createHmac('sha256', this.secret).update(PAD_LABEL).update(which).digest().readBigUInt64BE();
+    const made = createHmac('sha256', this.secret).update(PAD_LABEL).update(which).digest();
+    return [made.readBigUInt64BE(), made.readUIntBE(NEWS_TAG_BYTES, NEWS_GROUP_BYTES)];
   }
 
   /** Works out again, from the database, the tags of `fromHour` and every later hour. */
   private load(fromHour: number): void {
     const first = Math.max(fromHour, this.heldFrom);
-    for (const [hour, tags] of this.hours) {
+    for (const [hour, { tags }] of this.hours) {
       if (hour < first) continue;
       this.count -= tags.length;
       this.hours.delete(hour);
     }
-    const add = (hour: number, tags: bigint[]) => {
-      if (tags.length === 0) return;
+    const add = (hour: number, entries: Entry[]) => {
+      if (entries.length === 0) return;
       const held = this.hours.get(hour);
-      const all = new BigUint64Array((held?.length ?? 0) + tags.length);
-      if (held) all.set(held);
-      tags.forEach((tag, i) => (all[(held?.length ?? 0) + i] = tag));
+      const before = held?.tags.length ?? 0;
+      const all: Listed = { tags: new BigUint64Array(before + entries.length), groups: new Uint32Array(before + entries.length) };
+      if (held) {
+        all.tags.set(held.tags);
+        all.groups.set(held.groups);
+      }
+      entries.forEach(([tag, group], i) => {
+        all.tags[before + i] = tag;
+        all.groups[before + i] = group;
+      });
       this.hours.set(hour, all);
-      this.count += tags.length;
+      this.count += entries.length;
     };
-    // The index holds the hour and the id, in the order of the hours: the records (4 KB each) are not read.
+    // The index holds the hour, the group and the id, in the order of the hours: the records (4 KB each) are not read.
     const boxes = this.db
-      .prepare('SELECT stored_hour, id FROM private_box INDEXED BY private_box_hour WHERE stored_hour >= ? ORDER BY stored_hour')
-      .iterate(first) as Iterable<{ stored_hour: number; id: Uint8Array }>;
+      .prepare('SELECT stored_hour, id, grp FROM private_box INDEXED BY private_box_hour WHERE stored_hour >= ? ORDER BY stored_hour')
+      .iterate(first) as Iterable<{ stored_hour: number; id: Uint8Array; grp: number | null }>;
     const labelled = Buffer.concat([TAG_LABEL, Buffer.alloc(32)]);
-    let [ofHour, tags]: [number, bigint[]] = [first, []];
-    for (const { stored_hour: hour, id } of boxes) {
+    let [ofHour, entries]: [number, Entry[]] = [first, []];
+    for (const { stored_hour: hour, id, grp } of boxes) {
       if (hour !== ofHour) {
-        add(ofHour, tags);
-        [ofHour, tags] = [hour, []];
+        add(ofHour, entries);
+        [ofHour, entries] = [hour, []];
       }
       labelled.set(id, TAG_LABEL.length);
-      tags.push(hash('sha256', labelled, 'buffer').readBigUInt64BE());
+      const digest = hash('sha256', labelled, 'buffer');
+      entries.push([digest.readBigUInt64BE(), ((grp ?? 0) ^ digest.readUIntBE(NEWS_TAG_BYTES, NEWS_GROUP_BYTES)) & MAX_GROUP]);
     }
-    add(ofHour, tags);
+    add(ofHour, entries);
     const pads = this.db.prepare('SELECT stored_hour, pads FROM box_news_pad WHERE stored_hour >= ?').all(first) as { stored_hour: number; pads: number }[];
-    for (const { stored_hour: hour, pads: n } of pads) add(hour, Array.from({ length: n }, (_, i) => this.padTag(hour, i)));
+    for (const { stored_hour: hour, pads: n } of pads) add(hour, Array.from({ length: n }, (_, i) => this.pad(hour, i)));
   }
 
-  /** Forgets the hours whose boxes have expired, and the oldest ones while there are more than `maxTags`. */
+  /**
+   * Forgets the hours whose boxes have expired, and the oldest ones while there are more than `maxTags`.
+   *
+   * `heldFrom` only grows, but for one case: a clock that was ahead and is put right (or a server started
+   * with it ahead). What was let go meanwhile is held by the store still, and `heldFrom` may even be in the future,
+   * which no reader takes. Then everything is worked out again, as at a start: once, not at each request, since the
+   * next look compares with this one. An hour's step back is not that (a small correction, a break counted in whole
+   * hours).
+   */
   private prune(nowSeconds: number): void {
-    this.heldFrom = Math.max(this.heldFrom, this.oldestKept(nowSeconds));
+    const kept = this.oldestKept(nowSeconds);
+    if (kept < this.keptFrom - 1 && kept < this.heldFrom) {
+      this.hours.clear();
+      this.days.clear();
+      this.built.clear();
+      this.count = 0;
+      this.heldFrom = kept;
+      this.load(kept);
+    }
+    this.keptFrom = kept;
+    this.heldFrom = Math.max(this.heldFrom, kept);
     const over = () => this.count > this.options.maxTags;
     let dropped = false;
     for (const hour of [...this.hours.keys()].sort((a, b) => a - b)) {
       if (hour >= this.heldFrom && !over()) break;
-      this.count -= this.hours.get(hour)!.length;
+      this.count -= this.hours.get(hour)!.tags.length;
       this.hours.delete(hour);
       this.heldFrom = Math.max(this.heldFrom, hour + 1);
       dropped = true;
     }
-    if (dropped) this.built.clear();
+    if (dropped) {
+      this.built.clear();
+      const firstDay = Math.floor(this.heldFrom / DAY_HOURS);
+      for (const day of this.days.keys()) if (day < firstDay) this.days.delete(day);
+    }
   }
 
   /**
@@ -214,41 +314,60 @@ export class BoxNews {
       if (pads > 0) this.db.prepare(sql).run(hour, pads);
       this.db.prepare('DELETE FROM box_news_pad WHERE stored_hour < ?').run(this.oldestKept(nowSeconds));
     });
-    if (roundHour !== undefined) this.load(roundHour);
+    if (roundHour !== undefined) {
+      this.load(roundHour);
+      // A clock set back may add to a day that looked over.
+      for (const day of this.days.keys()) if (day >= Math.floor(roundHour / DAY_HOURS)) this.days.delete(day);
+    }
+    // Listed with their round from here on.
+    this.early.clear();
     this.built.clear();
     this.prune(nowSeconds);
     return readable;
   }
 
-  /** The tranche of the hours `fromHour` to `endHour` (not included; absent: every later one), told as reaching `until`. */
+  /**
+   * The tranche of the hours `fromHour` to `endHour` (not included; absent: every later one), told as reaching `until`.
+   * One that reaches the present also holds the boxes readable before their round (`listNow`).
+   */
   private build(nowSeconds: number, fromHour: number, endHour: number | undefined, until: number): Buffer {
-    const parts: BigUint64Array[] = [];
-    for (const [hour, tags] of this.hours) if (hour >= fromHour && (endHour === undefined || hour < endHour)) parts.push(tags);
-    const sorted = new BigUint64Array(parts.reduce((n, part) => n + part.length, 0));
+    const parts: Listed[] = [];
+    for (const [hour, listed] of this.hours) if (hour >= fromHour && (endHour === undefined || hour < endHour)) parts.push(listed);
+    if (this.early.size > 0 && (endHour === undefined || endHour * HOUR_S > nowSeconds)) {
+      parts.push({ tags: BigUint64Array.from(this.early.keys()), groups: Uint32Array.from(this.early.values()) });
+    }
+    const count = parts.reduce((n, part) => n + part.tags.length, 0);
+    const [tags, groups] = [new BigUint64Array(count), new Uint32Array(count)];
     let at = 0;
     for (const part of parts) {
-      sorted.set(part, at);
-      at += part.length;
+      tags.set(part.tags, at);
+      groups.set(part.groups, at);
+      at += part.tags.length;
     }
-    sorted.sort();
-    const body = Buffer.alloc(NEWS_HEADER_BYTES + sorted.length * NEWS_TAG_BYTES);
+    // In the order of the tags, each with its group: the places, sorted by what is at them.
+    const order = new Uint32Array(count).map((_, i) => i).sort((a, b) => (tags[a]! < tags[b]! ? -1 : tags[a]! > tags[b]! ? 1 : 0));
+    const body = Buffer.alloc(NEWS_HEADER_BYTES + count * NEWS_ENTRY_BYTES);
     NEWS_MAGIC.copy(body, 0);
     body.writeBigUInt64BE(BigInt(nowSeconds), 4);
     body.writeBigUInt64BE(BigInt(fromHour * HOUR_S), 12);
     body.writeBigUInt64BE(BigInt(until), 20);
-    body.writeUInt32BE(sorted.length, 28);
-    for (let i = 0; i < sorted.length; i++) body.writeBigUInt64BE(sorted[i]!, NEWS_HEADER_BYTES + i * NEWS_TAG_BYTES);
+    body.writeUInt32BE(count, 28);
+    order.forEach((place, i) => {
+      body.writeBigUInt64BE(tags[place]!, NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES);
+      body.writeUIntBE(groups[place]!, NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES + NEWS_TAG_BYTES, NEWS_GROUP_BYTES);
+    });
     return body;
   }
 
   /** The recent tranche at `nowMs`, or the one of the UTC day `day`; undefined for a day of which nothing is held. */
   serve(nowMs: number, day?: number): Buffer | undefined {
+    const nowSeconds = Math.floor(nowMs / 1000);
+    const nowHour = Math.floor(nowSeconds / HOUR_S);
+    if (day !== undefined && (day + 1) * DAY_HOURS <= nowHour) return this.serveDay(nowSeconds, day);
     const key = day === undefined ? 'recent' : String(day);
     const cached = this.built.get(key);
     if (cached && nowMs >= cached.at && nowMs - cached.at < this.options.cacheMs) return cached.body;
-    const nowSeconds = Math.floor(nowMs / 1000);
     this.prune(nowSeconds);
-    const nowHour = Math.floor(nowSeconds / HOUR_S);
     let body: Buffer;
     if (day === undefined) {
       body = this.build(nowSeconds, Math.max(this.heldFrom, nowHour - this.options.recentHours), undefined, nowSeconds);
@@ -258,8 +377,25 @@ export class BoxNews {
       if (fromHour >= endHour || day * DAY_HOURS > nowHour) return undefined;
       body = this.build(nowSeconds, fromHour, endHour, Math.min(nowSeconds, endHour * HOUR_S));
     }
-    if (this.built.size >= MAX_BUILT) this.built.clear();
+    // Only the recent tranche and today's are kept here.
+    for (const other of this.built.keys()) if (other !== 'recent' && other !== key) this.built.delete(other);
     this.built.set(key, { at: nowMs, body });
+    return body;
+  }
+
+  /** A day already over: built once, and then the same tags with the time of each request. */
+  private serveDay(nowSeconds: number, day: number): Buffer | undefined {
+    this.prune(nowSeconds);
+    const fromHour = Math.max(this.heldFrom, day * DAY_HOURS);
+    const endHour = (day + 1) * DAY_HOURS;
+    if (fromHour >= endHour) return undefined;
+    let built = this.days.get(day);
+    if (built?.fromHour !== fromHour) {
+      built = { fromHour, body: this.build(nowSeconds, fromHour, endHour, endHour * HOUR_S) };
+      this.days.set(day, built);
+    }
+    const body = Buffer.from(built.body);
+    body.writeBigUInt64BE(BigInt(nowSeconds), 4);
     return body;
   }
 }

@@ -3,7 +3,7 @@
 //!
 //! - One copy job at a time, in the background: the UI asks how it goes ([`Session::copies`]).
 //! - A lock stops it, and ends a pairing. An upload left half way is gone on with when the user asks, never by itself.
-//! - The file works always; the server and the pairing, only with «Casilleros privados» on.
+//! - The file, the server and the pairing work always (the boxes are always on).
 //! - Nothing is joined nor paired until a restore has finished: the mail of addresses not here yet would stay out.
 
 use std::path::PathBuf;
@@ -15,16 +15,17 @@ use ts_rs::TS;
 
 use super::{AppError, AppEvent, CoreError, Result, Session, local_now};
 use crate::mail::devices::pairing::{PairRole, PairWork, Phase};
-use crate::mail::devices::{MAX_NAME, default_name};
+use crate::mail::devices::{MAX_NAME, PairStatus, default_name};
 use crate::mail::packs::{Packs, PacksError, Progress};
 use crate::mail::sync::SyncReport;
 use crate::pack::{CHUNK, PackError};
 use crate::store::{CopyKind, Joined, LocalStore};
 
-/// A copy older than this is worth a reminder, and so is one never made; a reminder the user closed comes back after
-/// the same time.
+/// A copy older than this is worth a reminder, and so is one never made; a reminder already shown comes back after the
+/// same time, and the first one comes after this much use of the profile.
 const REMIND_AFTER: i64 = 30 * 24 * 3600;
-/// `meta` key: when the user last closed the reminder (Unix seconds, decimal).
+/// `meta` key: when the reminder was last shown (Unix seconds, decimal). Set the first time the copies are read, so a
+/// new profile gets its first reminder after 30 days of use, not as soon as it has mail.
 const REMINDED: &str = "packs.reminded";
 
 /// Why a copy could not be made, sent, brought or opened. Their codes share one table with every other error of the UI
@@ -47,10 +48,14 @@ pub enum CopyError {
     CopyServerFull,
     /// There is none on the server (any more).
     CopyMissing,
+    /// The server gave a copy made before the last one this device put there: nothing was restored.
+    CopyOlder,
     /// The file is not a copy of NightMail.
     CopyNotOne,
     /// Made by a later version of the app.
     CopyNewer,
+    /// Made by an earlier version of the app: a format this one no longer opens.
+    CopyOutdated,
     /// Of another profile, or made for a pairing.
     CopyOtherProfile,
     /// Cut or changed.
@@ -71,8 +76,10 @@ impl From<PacksError> for CopyError {
             PacksError::TooLarge { max } => Self::CopyTooLarge { max_bytes: max },
             PacksError::ServerFull => Self::CopyServerFull,
             PacksError::NoPack => Self::CopyMissing,
+            PacksError::Older => Self::CopyOlder,
             PacksError::Pack(PackError::NotAPack) => Self::CopyNotOne,
             PacksError::Pack(PackError::Newer) => Self::CopyNewer,
+            PacksError::Pack(PackError::Older) => Self::CopyOutdated,
             PacksError::Pack(PackError::OtherProfile) => Self::CopyOtherProfile,
             PacksError::Pack(PackError::Damaged) => Self::CopyDamaged,
             PacksError::Pack(PackError::Io) => Self::CopyDisk,
@@ -124,6 +131,10 @@ pub struct CopyEnd {
     pub added: u32,
     pub known: u32,
     pub no_address: u32,
+    /// Of a copy joined here: when it was made (Unix seconds, its maker's clock), as sealed in it (not
+    /// what the server says).
+    #[ts(type = "number | null")]
+    pub made_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
@@ -144,7 +155,7 @@ pub struct CopiesView {
     /// The last copy made here (Unix seconds, this device's clock).
     pub last_copy: Option<LastCopyView>,
     pub has_history: bool,
-    /// There is mail, no copy of the last 30 days, and the user did not close the reminder in them.
+    /// There is mail, no copy of the last 30 days, and no reminder in them (nor 30 days of use yet).
     pub remind: bool,
     /// An upload left half way can go on.
     pub unfinished: bool,
@@ -173,6 +184,24 @@ pub struct ServerCopy {
     /// When it goes (Unix seconds, the server's clock).
     #[ts(type = "number")]
     pub expires: i64,
+    /// When it was put there: the time this device noted if it put it there, otherwise the start of the hour it was
+    /// put there in (the server keeps one [`PACK_RETENTION`] from then and says only when it goes, rounded up to the
+    /// hour), never later than it was.
+    #[ts(type = "number")]
+    pub since: i64,
+}
+
+/// How long the server keeps a copy (`apps/server/src/boxes/packs.ts`, `DEFAULT_PACK_RETENTION_S`).
+const PACK_RETENTION: i64 = 7 * 24 * 3600;
+const HOUR: i64 = 3600;
+
+/// When a copy that goes at `expires` was put on the server: in the hour before `expires` less [`PACK_RETENTION`]
+/// (the server rounds up), so the start of that hour unless this device noted the moment it put one there (`made_here`)
+/// within it.
+fn copy_since(expires: i64, made_here: Option<i64>) -> i64 {
+    let latest = expires.saturating_sub(PACK_RETENTION);
+    let earliest = latest.saturating_sub(HOUR);
+    made_here.filter(|at| (earliest..=latest).contains(at)).unwrap_or(earliest)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -219,19 +248,24 @@ pub struct PairingView {
     pub phase: PairPhase,
     /// Six digits, only to compare.
     pub code: Option<String>,
+    /// The other device's user said the codes are the same.
+    pub peer_confirmed: bool,
+    /// The history is on the server.
+    pub uploaded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../desktop/src/bindings/")]
 pub struct DevicesView {
-    /// «Casilleros privados» is on: without it the devices do not hear from each other.
-    pub enabled: bool,
     /// This device's name.
     pub name: String,
     /// The others, the last seen first.
     pub others: Vec<DeviceView>,
     pub pairing: Option<PairingView>,
+    /// This installation has a history of its own ([`crate::store::LocalStore::has_own_history`]): it is no new
+    /// device, and passing the history to it is not offered.
+    pub own_history: bool,
 }
 
 /// The session's copy work.
@@ -274,18 +308,21 @@ struct Job {
 
 impl Job {
     fn end(mut self, result: std::result::Result<Joined, PacksError>) {
+        let joins = matches!(self.task, CopyTask::Import | CopyTask::Download | CopyTask::PairFetch);
+        let made_at = if joins && result.is_ok() { self.session.copies.packs.joined_made_at() } else { None };
         let error = result.err().map(CopyError::from);
         let Joined { added, known, no_address } = result.unwrap_or_default();
         if let Some(error) = error {
             log::info!("copies: {:?} did not end well: {error:?}", self.task);
         }
-        self.end = Some(CopyEnd { task: self.task, error, added, known, no_address });
+        self.end = Some(CopyEnd { task: self.task, error, added, known, no_address, made_at });
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        let stopped = CopyEnd { task: self.task, error: Some(CopyError::CopyStopped), added: 0, known: 0, no_address: 0 };
+        let stopped =
+            CopyEnd { task: self.task, error: Some(CopyError::CopyStopped), added: 0, known: 0, no_address: 0, made_at: None };
         let mut state = self.session.copies.state();
         state.running = None;
         state.last = Some(self.end.take().unwrap_or(stopped));
@@ -356,9 +393,17 @@ impl Session {
     pub async fn copies(&self) -> Result<CopiesView> {
         let _op = self.enter("copies")?;
         let now = local_now();
-        let read = |s: &LocalStore| Ok((s.last_copy()?, s.has_history()?, s.get_meta(REMINDED)?));
+        let read = move |s: &LocalStore| {
+            let reminded = match s.get_meta(REMINDED)? {
+                Some(bytes) => std::str::from_utf8(&bytes).ok().and_then(|text| text.parse().ok()),
+                None => {
+                    s.set_meta(REMINDED, now.to_string().as_bytes())?;
+                    Some(now)
+                }
+            };
+            Ok((s.last_copy()?, s.has_history()?, reminded))
+        };
         let (last_copy, has_history, reminded) = self.store.with(read).await?;
-        let reminded = reminded.and_then(|b| std::str::from_utf8(&b).ok()?.parse().ok());
         let old = |at: Option<i64>| at.is_none_or(|at| now.saturating_sub(at) > REMIND_AFTER);
         let unfinished = self.copies.packs.unfinished().await?.is_some();
         let state = self.copies.state();
@@ -372,7 +417,8 @@ impl Session {
         })
     }
 
-    /// The user closed the reminder: not again for 30 days.
+    /// The reminder was shown: not again for 30 days. The UI calls it as soon as it shows it, so it comes at most once a
+    /// month whether it is closed or not.
     pub async fn dismiss_copy_reminder(&self) -> Result<()> {
         let _op = self.enter("dismiss_copy_reminder")?;
         let now = local_now().to_string();
@@ -416,7 +462,13 @@ impl Session {
         let _op = self.enter("server_copy")?;
         self.require_boxes()?;
         let (copy, max_bytes) = self.unless_locked(async { Ok(self.copies.packs.on_server().await?) }).await?;
-        let copy = copy.map(|c| ServerCopy { upload: c.upload, bytes: u64::from(c.chunks) * CHUNK as u64, expires: c.expires });
+        let made_here = self.store.with(|s| s.last_copy()).await?.filter(|last| last.kind == CopyKind::Server).map(|last| last.at);
+        let copy = copy.map(|c| ServerCopy {
+            upload: c.upload,
+            bytes: u64::from(c.chunks) * CHUNK as u64,
+            expires: c.expires,
+            since: copy_since(c.expires, made_here),
+        });
         Ok(ServerCopyView { copy, max_bytes })
     }
 
@@ -479,17 +531,20 @@ impl Session {
 
     // ---------- The profile's devices ----------
 
+    /// Also tells the channel the user is looking at their devices ([`crate::mail::devices::ProfileSync::watch`]):
+    /// the screen asks for this every few seconds while it is open.
     pub async fn devices(&self) -> Result<DevicesView> {
         let _op = self.enter("devices")?;
-        let name = self.store.with(|s| s.device_name()).await?.unwrap_or_else(default_name);
-        let enabled = self.devices.enabled();
-        let mut others = Vec::new();
-        if enabled {
-            let (_, peers) = self.devices.peers().await?;
-            others.extend(peers.into_iter().map(|(id, peer)| DeviceView { id, name: peer.name, last_seen: peer.last_seen }));
-            others.sort_by_key(|device| std::cmp::Reverse(device.last_seen));
+        if self.devices.enabled() && self.devices.watch() {
+            self.copies.wake.notify_one();
         }
-        let pairing = self.devices.pairing().map(|(role, phase)| {
+        let (name, own_history) = self.store.with(|s| Ok((s.device_name()?, s.has_own_history()?))).await?;
+        let name = name.unwrap_or_else(default_name);
+        let (_, peers) = self.devices.peers().await?;
+        let mut others: Vec<_> =
+            peers.into_iter().map(|(id, peer)| DeviceView { id, name: peer.name, last_seen: peer.last_seen }).collect();
+        others.sort_by_key(|device| std::cmp::Reverse(device.last_seen));
+        let pairing = self.devices.pairing().map(|PairStatus { role, phase, peer_confirmed, uploaded }| {
             let (phase, code) = match phase {
                 Phase::Waiting => (PairPhase::Waiting, None),
                 Phase::Compare(code) => (PairPhase::Compare, Some(code)),
@@ -498,16 +553,16 @@ impl Session {
                 Phase::Cancelled => (PairPhase::Cancelled, None),
                 Phase::Failed => (PairPhase::Failed, None),
             };
-            PairingView { role, phase, code }
+            PairingView { role, phase, code, peer_confirmed, uploaded }
         });
-        Ok(DevicesView { enabled, name, others, pairing })
+        Ok(DevicesView { name, others, pairing, own_history })
     }
 
     /// The name the profile's other devices show for this one; empty, the automatic one again. `InvalidInput` if it is
     /// longer than [`MAX_NAME`] bytes.
     pub async fn set_device_name(&self, name: String) -> Result<()> {
         let _op = self.enter("set_device_name")?;
-        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        let name = crate::mail::devices::shown_name(&name);
         let name = match name.trim() {
             "" => default_name(),
             name if name.len() > MAX_NAME => return Err(AppError::Core(CoreError::InvalidInput)),
@@ -529,6 +584,16 @@ impl Session {
         if known { Ok(()) } else { Err(AppError::Core(CoreError::NotFound)) }
     }
 
+    /// «Cerrar las demás sesiones»: every other installation of the profile is signed out, as [`Self::forget_device`]
+    /// does with one.
+    pub async fn forget_other_devices(&self) -> Result<()> {
+        let _op = self.enter("forget_other_devices")?;
+        self.require_boxes()?;
+        self.unless_locked(async { Ok(self.devices.forget_others().await?) }).await?;
+        self.copies.wake.notify_one();
+        Ok(())
+    }
+
     /// Starts pairing this device with another of the profile, as the one that gets the history or the one that has it.
     pub async fn start_pairing(&self, role: PairRole) -> Result<()> {
         let _op = self.enter("start_pairing")?;
@@ -542,10 +607,17 @@ impl Session {
         Ok(())
     }
 
-    /// The user says both screens show the same code. `NotFound` if there is nothing to compare any more.
-    pub fn confirm_pairing(&self) -> Result<()> {
+    /// The code being compared now and which of the two devices this one is. `NotFound` with nothing to compare.
+    pub fn pairing_to_confirm(&self) -> Result<(PairRole, String)> {
+        let _op = self.enter("pairing_to_confirm")?;
+        self.devices.pair_comparing().ok_or(AppError::Core(CoreError::NotFound))
+    }
+
+    /// The user says both screens show the same code, `code` ([`Self::pairing_to_confirm`]). `NotFound` if that is
+    /// not what is being compared any more.
+    pub fn confirm_pairing(&self, code: &str) -> Result<()> {
         let _op = self.enter("confirm_pairing")?;
-        if !self.devices.pair_confirm() {
+        if !self.devices.pair_confirm_code(code) {
             return Err(AppError::Core(CoreError::NotFound));
         }
         self.copies.wake.notify_one();
@@ -565,7 +637,7 @@ impl Session {
 
     /// After each round of the devices' channel: starts what the pairing needs now, and clears up after one that ended.
     pub(super) fn pair_turn(self: &Arc<Self>) {
-        let phase = self.devices.pairing().map(|(_, phase)| phase);
+        let phase = self.devices.pairing().map(|status| status.phase);
         if phase != Some(Phase::Copying) {
             if self.pair_job() {
                 // The other device gave up.
@@ -593,7 +665,11 @@ impl Session {
         let started = match self.devices.pair_work() {
             None => return,
             Some(PairWork::Send { secret }) => self.start_copy(CopyTask::PairSend, |session, progress| async move {
+                log::info!("pairing: uploading the history");
                 let sent = session.copies.packs.upload_paired(secret, &progress).await;
+                if let Err(error) = &sent {
+                    log::info!("pairing: the history could not be uploaded: {error:?}");
+                }
                 match &sent {
                     Ok(upload) => {
                         session.copies.state().paired = Some(upload.clone());
@@ -607,17 +683,30 @@ impl Session {
                 sent.map(|_| NO_MAIL)
             }),
             Some(PairWork::Fetch { secret, upload }) => self.start_copy(CopyTask::PairFetch, |session, progress| async move {
+                log::info!("pairing: bringing the history");
                 let joined = session.copies.packs.download(Some(&upload), Some(secret), &progress).await;
+                match &joined {
+                    Ok(joined) => log::info!("pairing: history joined ({} new, {} known)", joined.added, joined.known),
+                    Err(error) => log::info!("pairing: the history could not be brought: {error:?}"),
+                }
                 session.lists_changed(&joined);
-                if joined.is_ok() && session.copies.packs.delete(&upload).await.is_err() {
-                    // The history is here: the other device deletes it too once it knows.
-                    log::info!("copies: the copy of the pairing could not be deleted from here");
+                if joined.is_ok() {
+                    // The same history is whole in the other device: for this one's copy it counts as made today, so
+                    // what came does not show as mail without a copy.
+                    if session.copies.packs.note_paired().await.is_err() {
+                        log::warn!("copies: the date of the copy could not be kept");
+                    }
+                    if session.copies.packs.delete(&upload).await.is_err() {
+                        // The history is here: the other device deletes it too once it knows.
+                        log::info!("copies: the copy of the pairing could not be deleted from here");
+                    }
                 }
                 session.devices.pair_finished(joined.is_ok());
                 joined
             }),
         };
         if started.is_err() {
+            log::info!("pairing: another copy job is running; this pairing cannot go on");
             // Another job got in between: this pairing cannot go on.
             self.devices.pair_finished(false);
         }

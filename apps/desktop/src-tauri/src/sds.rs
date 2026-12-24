@@ -24,17 +24,26 @@
 //! acknowledged, logged or sent again, and are sent only when something received has not been acknowledged yet
 //! ([`State::owes_ack`]), so two participants never answer each other for ever.
 //!
-//! Wire format ([`Message::encode`]): `version (1) ‖ sender (16) ‖ id (16) ‖ lamport (8, BE) ‖ n (1) ‖ n × (id (16) ‖
-//! day (4, BE) ‖ index (4, BE)) ‖ bloom (512) ‖ length (2, BE) ‖ content`. At most [`OVERHEAD`] bytes around the
-//! content.
+//! **Who writes**. Every participant has a signing key of its own (Ed25519), drawn with its
+//! state and never told. Each message carries the public half and a signature over all of it, and the participant's
+//! id is a hash of that public key: nobody writes in another participant's name, whatever else they share with it, and
+//! there is no first use to trust. A message's id is a hash of what it says (key, clock, history, filter, content), so
+//! it cannot be worked out before the message exists, nor given to another message. A message that fails any of the
+//! three is not well formed ([`Message::decode`]).
+//!
+//! Wire format ([`Message::encode`]): `version (1) ‖ key (32) ‖ id (16) ‖ lamport (8, BE) ‖ n (1) ‖ n × (id (16) ‖
+//! day (4, BE) ‖ index (4, BE)) ‖ bloom (512) ‖ length (2, BE) ‖ content ‖ signature (64)`. At most [`OVERHEAD`] bytes
+//! around the content.
 
-use serde::{Deserialize, Serialize};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub type MessageId = [u8; 16];
-/// Who sends: a random id per participant (an installation).
+/// Who sends: a hash of the participant's public signing key ([`sender_of`]).
 pub type SenderId = [u8; 16];
+/// A participant's public signing key.
+pub type SenderKey = [u8; 32];
 
 /// Ids of the causal history in each message.
 pub const HISTORY: usize = 8;
@@ -42,12 +51,24 @@ pub const HISTORY: usize = 8;
 pub const BLOOM_BYTES: usize = 512;
 const BLOOM_BITS: usize = BLOOM_BYTES * 8;
 const BLOOM_HASHES: usize = 5;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HINT_ENTRY: usize = 16 + 4 + 4;
-const HEAD: usize = 1 + 16 + 16 + 8 + 1;
+const HEAD: usize = 1 + 32 + 16 + 8 + 1;
+const SIGNATURE: usize = 64;
 /// Most bytes a message adds to its content.
-pub const OVERHEAD: usize = HEAD + HISTORY * HINT_ENTRY + BLOOM_BYTES + 2;
-const ID_DOMAIN: &[u8] = b"nightmail/sds/id/v1";
+pub const OVERHEAD: usize = HEAD + HISTORY * HINT_ENTRY + BLOOM_BYTES + 2 + SIGNATURE;
+const ID_DOMAIN: &[u8] = b"nightmail/sds/id/v2";
+const SENDER_DOMAIN: &[u8] = b"nightmail/sds/sender/v2";
+const SIGN_DOMAIN: &[u8] = b"nightmail/sds/sign/v2";
+/// A Lamport clock is the time in milliseconds: one further ahead of this participant's time than this is not taken
+/// (a huge one would be every clock's value for ever).
+const LAMPORT_AHEAD: u64 = 24 * 3600 * 1000;
+
+/// The id of the participant that signs with `key`.
+pub fn sender_of(key: &SenderKey) -> SenderId {
+    let digest = Sha256::new().chain_update(SENDER_DOMAIN).chain_update(key).finalize();
+    digest[..16].try_into().expect("16 of 32 bytes")
+}
 const BLOOM_DOMAIN: &[u8] = b"nightmail/sds/bloom/v1";
 
 /// A message that is not well formed. It never says what is wrong.
@@ -55,7 +76,7 @@ const BLOOM_DOMAIN: &[u8] = b"nightmail/sds/bloom/v1";
 pub struct SdsError;
 
 /// Where a message can be read again: the day of the profile's channel and the box's position in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Hint {
     pub day: u32,
     pub index: u32,
@@ -98,20 +119,45 @@ impl Bloom {
 /// One message of the group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
+    /// Its sender's public key, and the id that follows from it.
+    pub key: SenderKey,
     pub sender: SenderId,
     pub id: MessageId,
     pub lamport: u64,
     pub history: Vec<(MessageId, Hint)>,
     pub bloom: Bloom,
     pub content: Zeroizing<Vec<u8>>,
+    /// Its sender's, over everything else.
+    pub signature: [u8; SIGNATURE],
 }
 
 impl Message {
-    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+    /// What the signature covers: all but the signature itself.
+    fn signed(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(OVERHEAD + self.content.len()));
         out.push(VERSION);
-        out.extend_from_slice(&self.sender);
+        out.extend_from_slice(&self.key);
         out.extend_from_slice(&self.id);
+        self.put_rest(&mut out);
+        out
+    }
+
+    /// The id its content gives it.
+    fn id_of(&self) -> MessageId {
+        let mut rest = Zeroizing::new(Vec::with_capacity(OVERHEAD + self.content.len()));
+        self.put_rest(&mut rest);
+        let digest = Sha256::new().chain_update(ID_DOMAIN).chain_update(self.key).chain_update(&*rest).finalize();
+        digest[..16].try_into().expect("16 of 32 bytes")
+    }
+
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = self.signed();
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    /// Everything after the id and before the signature.
+    fn put_rest(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.lamport.to_be_bytes());
         let history = &self.history[..self.history.len().min(HISTORY)];
         out.push(u8::try_from(history.len()).expect("at most HISTORY"));
@@ -124,10 +170,23 @@ impl Message {
         let length = u16::try_from(self.content.len()).expect("content checked by its builder");
         out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(&self.content);
-        out
     }
 
+    /// A message as its sender wrote it: well formed, with the id its content gives it and signed by the key it names.
     pub fn decode(bytes: &[u8]) -> Result<Self, SdsError> {
+        let message = Self::parse(bytes)?;
+        let key = VerifyingKey::from_bytes(&message.key).map_err(|_| SdsError)?;
+        let body = bytes.len().checked_sub(SIGNATURE).and_then(|end| bytes.get(..end)).ok_or(SdsError)?;
+        let signed = Zeroizing::new([SIGN_DOMAIN, body].concat());
+        key.verify_strict(&signed, &Signature::from_bytes(&message.signature)).map_err(|_| SdsError)?;
+        if message.id != message.id_of() {
+            return Err(SdsError);
+        }
+        Ok(message)
+    }
+
+    /// [`Self::decode`] without its checks: only for bytes that passed them before (the pending buffer).
+    fn parse(bytes: &[u8]) -> Result<Self, SdsError> {
         let mut rest = bytes;
         let mut take = |n: usize| -> Result<&[u8], SdsError> {
             let (head, tail) = rest.split_at_checked(n).ok_or(SdsError)?;
@@ -137,7 +196,7 @@ impl Message {
         if take(1)? != [VERSION] {
             return Err(SdsError);
         }
-        let sender: SenderId = take(16)?.try_into().map_err(|_| SdsError)?;
+        let key: SenderKey = take(32)?.try_into().map_err(|_| SdsError)?;
         let id: MessageId = take(16)?.try_into().map_err(|_| SdsError)?;
         let lamport = u64::from_be_bytes(take(8)?.try_into().map_err(|_| SdsError)?);
         let n = usize::from(take(1)?[0]);
@@ -155,10 +214,11 @@ impl Message {
         let bloom = Bloom(Box::new(take(BLOOM_BYTES)?.try_into().map_err(|_| SdsError)?));
         let length = usize::from(u16::from_be_bytes(take(2)?.try_into().map_err(|_| SdsError)?));
         let content = Zeroizing::new(take(length)?.to_vec());
+        let signature: [u8; SIGNATURE] = take(SIGNATURE)?.try_into().map_err(|_| SdsError)?;
         if !rest.is_empty() {
             return Err(SdsError);
         }
-        Ok(Self { sender, id, lamport, history, bloom, content })
+        Ok(Self { key, sender: sender_of(&key), id, lamport, history, bloom, content, signature })
     }
 }
 
@@ -198,55 +258,58 @@ impl Default for SdsConfig {
     }
 }
 
-/// Bytes kept in the store as hex.
-mod hex_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<zeroize::Zeroizing<Vec<u8>>, D::Error> {
-        let text = String::deserialize(d)?;
-        hex::decode(text).map(zeroize::Zeroizing::new).map_err(serde::de::Error::custom)
-    }
+/// A message in the log: delivered here, or ours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub id: MessageId,
+    pub sender: SenderId,
+    pub lamport: u64,
+    pub hint: Option<Hint>,
+    pub at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LogEntry {
-    id: MessageId,
-    sender: SenderId,
-    lamport: u64,
-    hint: Option<Hint>,
-    at: i64,
+/// A message held back until its history is here.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pending {
+    pub id: MessageId,
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub first_seen: i64,
+    pub hint: Option<Hint>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Pending {
-    #[serde(with = "hex_bytes")]
-    bytes: Zeroizing<Vec<u8>>,
-    first_seen: i64,
-    hint: Option<Hint>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Outgoing {
-    id: MessageId,
-    #[serde(with = "hex_bytes")]
-    bytes: Zeroizing<Vec<u8>>,
-    created_at: i64,
+/// A message of ours waiting to be acknowledged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Outgoing {
+    pub id: MessageId,
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub created_at: i64,
     /// `None` until a box holds it.
-    published_at: Option<i64>,
+    pub published_at: Option<i64>,
     /// Participants that surely have it.
-    acked_by: Vec<SenderId>,
+    pub acked_by: Vec<SenderId>,
     /// Messages of each participant whose filter held it.
-    bloom_hits: Vec<(SenderId, u8)>,
+    pub bloom_hits: Vec<(SenderId, u8)>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-struct Peer {
-    id: SenderId,
-    last_seen: i64,
+/// Another participant, and when it was last heard from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    pub id: SenderId,
+    pub last_seen: i64,
+}
+
+/// One participant's SDS state as it is kept between runs, piece by piece (`store::devices`, in tables of its own):
+/// [`State::saved`] and [`State::from_saved`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Saved {
+    /// This participant's signing key (the secret half): who it is.
+    pub key: Zeroizing<[u8; 32]>,
+    pub lamport: u64,
+    pub owes_ack: bool,
+    pub log: Vec<LogEntry>,
+    pub pending: Vec<Pending>,
+    pub outgoing: Vec<Outgoing>,
+    pub peers: Vec<Peer>,
 }
 
 /// A message ready for the application.
@@ -258,12 +321,12 @@ pub struct Delivered {
     pub content: Zeroizing<Vec<u8>>,
 }
 
-/// One participant's SDS state, kept between runs (`serde`).
-#[derive(Clone, Serialize, Deserialize)]
+/// One participant's SDS state, kept between runs ([`Saved`]).
+#[derive(Clone)]
 pub struct State {
+    key: Zeroizing<[u8; 32]>,
     me: SenderId,
     lamport: u64,
-    sequence: u64,
     log: Vec<LogEntry>,
     pending: Vec<Pending>,
     outgoing: Vec<Outgoing>,
@@ -272,17 +335,39 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(me: SenderId) -> Self {
+    /// A new participant that signs with the secret `key` (random).
+    pub fn new(key: [u8; 32]) -> Self {
+        let key = Zeroizing::new(key);
         Self {
-            me,
+            me: sender_of(&SigningKey::from_bytes(&key).verifying_key().to_bytes()),
+            key,
             lamport: 0,
-            sequence: 0,
             log: Vec::new(),
             pending: Vec::new(),
             outgoing: Vec::new(),
             peers: Vec::new(),
             owes_ack: false,
         }
+    }
+
+    /// The state as it is kept.
+    pub fn saved(&self) -> Saved {
+        Saved {
+            key: self.key.clone(),
+            lamport: self.lamport,
+            owes_ack: self.owes_ack,
+            log: self.log.clone(),
+            pending: self.pending.clone(),
+            outgoing: self.outgoing.clone(),
+            peers: self.peers.clone(),
+        }
+    }
+
+    /// The state kept by [`Self::saved`].
+    pub fn from_saved(saved: Saved) -> Self {
+        let Saved { key, lamport, owes_ack, log, pending, outgoing, peers } = saved;
+        let me = sender_of(&SigningKey::from_bytes(&key).verifying_key().to_bytes());
+        Self { key, me, lamport, log, pending, outgoing, peers, owes_ack }
     }
 
     pub fn me(&self) -> SenderId {
@@ -318,21 +403,22 @@ impl State {
     /// acknowledged; [`Self::published`] once a box holds it.
     pub fn create(&mut self, content: &[u8], now: i64, config: &SdsConfig) -> Message {
         self.lamport = self.next_lamport(now);
-        self.sequence += 1;
-        let digest = Sha256::new()
-            .chain_update(ID_DOMAIN)
-            .chain_update(self.me)
-            .chain_update(self.sequence.to_be_bytes())
-            .finalize();
-        let id: MessageId = digest[..16].try_into().expect("16 of 32 bytes");
-        let message = Message {
+        let signer = SigningKey::from_bytes(&self.key);
+        let mut message = Message {
+            key: signer.verifying_key().to_bytes(),
             sender: self.me,
-            id,
+            id: MessageId::default(),
             lamport: self.lamport,
             history: self.history(),
             bloom: self.bloom(now, config),
             content: Zeroizing::new(content.to_vec()),
+            signature: [0; SIGNATURE],
         };
+        // The clock goes up with every message, so no two of one participant say the same.
+        message.id = message.id_of();
+        let id = message.id;
+        let signed = Zeroizing::new([SIGN_DOMAIN, &message.signed()[..]].concat());
+        message.signature = signer.sign(&signed).to_bytes();
         if !content.is_empty() {
             self.outgoing.push(Outgoing {
                 id,
@@ -346,6 +432,13 @@ impl State {
         }
         self.owes_ack = false;
         message
+    }
+
+    /// Our message `id` goes once and is not kept: never sent again, nor named in a later one's history. The clock stays
+    /// past it.
+    pub fn once(&mut self, id: &MessageId) {
+        self.outgoing.retain(|out| &out.id != id);
+        self.log.retain(|entry| &entry.id != id);
     }
 
     /// A box at `hint` now holds our message `id` (new, or sent again).
@@ -362,6 +455,11 @@ impl State {
     /// deliverable (it, or pending ones it completed) comes back in causal order.
     pub fn receive(&mut self, bytes: &[u8], hint: Option<Hint>, now: i64, config: &SdsConfig) -> Result<Vec<Delivered>, SdsError> {
         let message = Message::decode(bytes)?;
+        let ahead = u64::try_from(now).unwrap_or(0).saturating_mul(1000).saturating_add(LAMPORT_AHEAD);
+        if message.lamport > ahead {
+            // A clock from far in the future: dropped whole, before it moves ours.
+            return Ok(Vec::new());
+        }
         if message.sender == self.me {
             // Ours, read back: where it is.
             if let (Some(hint), Some(entry)) = (hint, self.log.iter_mut().find(|e| e.id == message.id)) {
@@ -375,11 +473,10 @@ impl State {
         }
         self.take_acks(&message, now, config);
         self.lamport = self.lamport.max(message.lamport);
-        let pending = |p: &Pending| Message::decode(&p.bytes).is_ok_and(|m| m.id == message.id);
-        if message.content.is_empty() || self.known(&message.id) || self.pending.iter().any(pending) {
+        if message.content.is_empty() || self.known(&message.id) || self.pending.iter().any(|p| p.id == message.id) {
             return Ok(Vec::new());
         }
-        self.pending.push(Pending { bytes: Zeroizing::new(bytes.to_vec()), first_seen: now, hint });
+        self.pending.push(Pending { id: message.id, bytes: Zeroizing::new(bytes.to_vec()), first_seen: now, hint });
         Ok(self.release(now, config))
     }
 
@@ -415,13 +512,13 @@ impl State {
         let mut delivered = Vec::new();
         loop {
             let ready = self.pending.iter().position(|p| {
-                let Ok(m) = Message::decode(&p.bytes) else { return true };
+                let Ok(m) = Message::parse(&p.bytes) else { return true };
                 now.saturating_sub(p.first_seen) >= config.pending_max
                     || m.history.iter().all(|(id, _)| self.known(id) || id == &m.id)
             });
             let Some(at) = ready else { break };
             let pending = self.pending.swap_remove(at);
-            let Ok(m) = Message::decode(&pending.bytes) else { continue };
+            let Ok(m) = Message::parse(&pending.bytes) else { continue };
             if self.known(&m.id) {
                 continue;
             }
@@ -442,7 +539,7 @@ impl State {
     pub fn missing(&self) -> Vec<(MessageId, Hint)> {
         let mut missing = Vec::new();
         for pending in &self.pending {
-            let Ok(m) = Message::decode(&pending.bytes) else { continue };
+            let Ok(m) = Message::parse(&pending.bytes) else { continue };
             for (id, hint) in m.history {
                 if !self.known(&id) && !missing.iter().any(|(known, _)| known == &id) {
                     missing.push((id, hint));

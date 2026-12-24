@@ -1,6 +1,6 @@
-//! The profile's own channel (behind the experimental setting «Casilleros privados», like
-//! `super::channels`): the installations of one profile tell each other what they do, through private boxes
-//! (`crate::boxes`) only they can find, with SDS (`crate::sds`) to know what is missing.
+//! The profile's own channel (always on, like `super::channels`): the installations of one
+//! profile tell each other what they do, through private boxes (`crate::boxes`) only they can find, with SDS
+//! (`crate::sds`) to know what is missing.
 //!
 //! **The channel.** Its seed is `H(seed, "devices")` (`KeyManager::devices_seed`): only the profile's installations
 //! can work it out. Each day (UTC, local clock) has its own channel, `WriteCap::from_seed(HKDF(devices seed, day))`:
@@ -15,6 +15,16 @@
 //! deleted. What another installation did is applied here as the server's read marks are: never told to the server
 //! again. A mark for a mail not downloaded here yet waits for it. Marks are last-writer-wins by SDS's Lamport clock.
 //!
+//! **Who wrote what**. The channel's seed is every installation's, so it says nothing of
+//! which one wrote a message: each signs what it writes with a key of its own, and its id is that key's
+//! (`crate::sds`). Nobody writes in the name of another installation. A message of an installation signed out is
+//! dropped whole, whatever it says and whenever it was written ([`ProfileSync::signed_off_writes`]), and that
+//! installation is never listed again. What this cannot do: whoever holds the 24 words can still join as a new
+//! installation, which the others take as one more of the profile.
+//!
+//! **The state** of this installation (SDS's, where it reads each day, the others it knows) is kept in tables of its
+//! own (`crate::store::devices`, v32): each round loads it and writes back only what changed.
+//!
 //! **Reading.** At each round: today and yesterday from where this installation stopped, until a box is not there yet;
 //! at the first round of a session, the last [`DevicesConfig::window_days`] days. A message whose causal history is
 //! not all here is held back, and the missing one fetched at its retrieval hint (the box it was in). What another
@@ -23,9 +33,12 @@
 //!
 //! **Reading by the news of the boxes** (`super::box_news`; only while the cover traffic runs and the server
 //! has them): each day of the channel keeps the server's time at which it had nothing left to read. A day whose mark
-//! the news held reach back to asks nothing unless the tag of its next box is listed; any other day (a new one, the
-//! first round after a long while) is read box by box as before and marked. The mark moves only when the day was read
-//! to its end, and is kept with the rest of the round's state.
+//! the news held reach back to asks nothing unless the tag of its next box is listed, and then reads it by the group
+//! of 20 boxes the server put it in, asked for whole: the request names no box (`super::channels`). Any
+//! other day (a new one, the first round after a long while) is read box by box as before and marked. The mark moves
+//! only when the day was read to its end, and is kept with the rest of the round's state. Still by its id: a box
+//! the news cannot answer for, the steps of a pairing (written to be read before their round, when they are in no
+//! group yet) and a box this installation found taken when it went to write it.
 //!
 //! **Conversations through private boxes** (`super::channels`): each installation tells the others which ones it has,
 //! and each reads the mail in them by itself, receipts included. They tell each other which receipts they gave, so
@@ -42,39 +55,55 @@
 
 pub mod pairing;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hkdf::Hkdf;
-use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use self::pairing::{PairMessage, PairRole, PairWork, Pairing, Phase, Step};
-use super::box_news::Coverage;
+use super::box_news::{Coverage, Place};
 use super::client::{BoxAnswer, MailError, MailboxClient, local_now};
-use crate::transport::HttpResponse;
+use crate::transport::{HttpResponse, OwnPath};
 use crate::boxes::{self, Partial, ReadCap, WriteCap};
 use crate::crypto::random_bytes;
 use crate::sds::{self, Hint, SdsConfig, SenderId};
+pub use crate::store::DevicePeer;
 use crate::store::{
-    Boxed, Conversation, DeleteRule, LearnedFrom, LocalStore, NewSentMessage, SentMessage, SentRecipient, StoreError, Unit,
+    Boxed, Conversation, DeleteRule, DeviceDay, DeviceState, LearnedFrom, LocalStore, MarkKind, NewSentMessage, SentMessage,
+    SentRecipient, StoreError, Unit, WaitingMark,
 };
 
 const DAY: i64 = 24 * 3600;
 /// Mail leaves the server this long after its first download, whoever lacks it.
 pub const HELD_WAIT: i64 = 7 * DAY;
-/// An installation no longer heard, or taken off the list, still counts as one that may come back for this long after
+/// An installation no longer heard still counts as one that may come back for this long after
 /// it was last heard (what the server keeps a box): until then mail waits its week instead of going at once.
 const GHOST_FOR: i64 = 67 * DAY;
+/// Kept with an installation signed out (the store's `until`): it is remembered for good now (after
+/// this long a `Hello` of its would have listed it again), so nothing reads it.
+const SIGNED_OFF_FOR: i64 = GHOST_FOR;
+/// Asks answered from here in a day, from all: whoever holds the 24 words cannot keep this installation answering
+/// (and so going at once, outside the cover traffic) all day long.
+const ASKS_PER_DAY: usize = 24;
+/// Asks answered from here in [`pairing::LIFE`], from one device and from all: each one is one more guess at the code
+/// for whoever stands between two devices.
+const ASKS_PER_DEVICE: usize = 6;
+const ASKS_IN_ALL: usize = 12;
 /// Units told in one round, and in one event.
 const HAVE_PER_ROUND: u32 = 256;
 const HAVE_PER_EVENT: usize = 64;
+/// Boxes looked at past the first one missing ([`ProfileSync::look_past`]).
+const LOOK_PAST: u32 = 4;
 const DAY_DOMAIN: &[u8] = b"nightmail/devices/day/v1";
 /// The server's answer to a box written before.
 const BOX_EXISTS: &str = "box_exists";
+/// Store key (`meta`): another installation signed this one out. Kept so that an app closed before the profile was
+/// removed removes it at its next unlock.
+pub const SIGNED_OUT: &str = "devices.signed-out";
 
 /// When the channel is read and how far back. Provisional defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +123,11 @@ pub struct DevicesConfig {
     /// Between rounds while two devices are being paired, and once the history is on its way (it may take long).
     pub pair_poll: Duration,
     pub copy_poll: Duration,
+    /// Between rounds while the user looks at their devices ([`ProfileSync::watch`]): a new device asking to be
+    /// paired is answered at once, not at the next turn of the cover traffic.
+    pub watch_poll: Duration,
+    /// How long one look lasts.
+    pub watch_for: Duration,
     pub sds: SdsConfig,
 }
 
@@ -106,8 +140,13 @@ impl Default for DevicesConfig {
             max_conflicts: 16,
             hello_every: DAY,
             mark_wait: 7 * DAY,
-            pair_poll: Duration::from_secs(3),
-            copy_poll: Duration::from_secs(15),
+            // The user is in front of both screens: a round right after the other. What a round costs is what the
+            // pairing waits for (a Tor circuit for each box, and the server's proof of work for each write).
+            pair_poll: Duration::from_millis(500),
+            // No wait in a pairing either while the history goes.
+            copy_poll: Duration::from_secs(1),
+            watch_poll: Duration::from_secs(2),
+            watch_for: Duration::from_secs(15),
             sds: SdsConfig::default(),
         }
     }
@@ -146,7 +185,8 @@ pub enum DeviceEvent {
     Given { addr_key: [u8; 32], peer_key: [u8; 32], ids: Vec<[u8; 16]> },
     /// A mail sent was left in its recipient's private boxes.
     Boxed(Boxed),
-    /// The user took that installation off the list of their devices.
+    /// The user signed that installation out («Cerrar sesión»): the others take it off their list, and that one, on
+    /// hearing it, removes the profile from its computer ([`ProfileSync::signed_out`]).
     Forgotten { id: SenderId },
     /// This installation holds, stored and read back, those units the server has for our address `addr_key`
     /// (`crate::store::held`: `kind` and the 16 bytes that name each).
@@ -155,6 +195,9 @@ pub enum DeviceEvent {
     Flags { addr_key: [u8; 32], server_id: String, starred: Option<bool>, archived: Option<bool> },
     /// A step of a pairing ([`pairing`]).
     Pair(PairMessage),
+    /// This installation is being deleted (the profile removed from that computer): the others take it off their list
+    /// at once and no mail waits on the server for it any more ([`ProfileSync::farewell`]).
+    Leaving,
 }
 
 /// Leaves what was done out of logs.
@@ -174,6 +217,7 @@ impl std::fmt::Debug for DeviceEvent {
             Self::Have { .. } => "Have",
             Self::Flags { .. } => "Flags",
             Self::Pair(_) => "Pair",
+            Self::Leaving => "Leaving",
         })
     }
 }
@@ -193,7 +237,8 @@ const BOXED: u8 = 11;
 /// messages of their own.
 const HAVE: u8 = 12;
 const FLAGS: u8 = 13;
-const NEWER: [u8; 4] = [GIVEN, BOXED, HAVE, FLAGS];
+const LEAVING: u8 = 14;
+const NEWER: [u8; 5] = [GIVEN, BOXED, HAVE, FLAGS, LEAVING];
 /// Longest name of a device, in bytes.
 pub const MAX_NAME: usize = 64;
 
@@ -323,6 +368,7 @@ impl DeviceEvent {
                 out.push(PAIR);
                 message.encode(&mut out);
             }
+            Self::Leaving => out.push(LEAVING),
             Self::Given { addr_key, peer_key, ids } => {
                 out.push(GIVEN);
                 out.extend_from_slice(addr_key);
@@ -410,6 +456,7 @@ impl DeviceEvent {
                 NAME => Self::Name(r.short().filter(|name| name.len() <= MAX_NAME)?),
                 FORGOTTEN => Self::Forgotten { id: r.array()? },
                 PAIR => Self::Pair(PairMessage::decode(&mut r)?),
+                LEAVING => Self::Leaving,
                 GIVEN => {
                     let (addr_key, peer_key) = (r.array()?, r.array()?);
                     let count = r.byte()?;
@@ -472,57 +519,35 @@ pub fn content_room() -> usize {
 
 // ---------- This installation's state ----------
 
-/// Another installation, as this one knows it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DevicePeer {
-    pub lane: u8,
-    pub last_seen: i64,
-    /// Empty until it says it.
-    #[serde(default)]
-    pub name: String,
-}
-
-/// A mark for a mail not downloaded here yet.
-#[derive(Clone, Serialize, Deserialize)]
-struct WaitingMark {
-    addr_key: [u8; 32],
-    server_id: String,
-    is_read: Option<bool>,
-    deleted: bool,
-    at: i64,
-    #[serde(default)]
-    starred: Option<bool>,
-    #[serde(default)]
-    archived: Option<bool>,
-}
-
-/// Kept in the store between rounds (`device_sync`, as JSON).
-#[derive(Clone, Serialize, Deserialize)]
+/// This installation's state of the channel, for one round: loaded whole from the store and kept again at its end,
+/// where only what changed is written ([`LocalStore::save_device_state`], tables of their own since v32). The marks
+/// taken for each mail are not here: they are asked and kept one by one ([`LocalStore::device_mark_newer`]).
+#[derive(Clone)]
 struct Kept {
     sds: sds::State,
     /// The next box to read, per day.
     days: BTreeMap<u32, u32>,
     lane: u8,
-    /// Other installations by id (hex).
-    peers: BTreeMap<String, DevicePeer>,
-    waiting: Vec<WaitingMark>,
-    /// The Lamport clock and sender of the last mark taken for each mail (`addrKey` hex ‖ server id), and when.
-    marks: BTreeMap<String, (u64, SenderId, i64)>,
+    /// Other installations by id.
+    peers: BTreeMap<SenderId, DevicePeer>,
     /// Sent mails dated from here on are told to the others (when the channel was first used: not the old ones).
     sent_since: i64,
     announced: Vec<[u8; 16]>,
     hello_at: i64,
     /// When this installation last wrote something the server took.
-    #[serde(default)]
     wrote_at: i64,
-    /// Installations that went silent or were taken off the list, by id (hex), and until when (the mail server's
-    /// clock) each still counts as one that may come back ([`GHOST_FOR`]).
-    #[serde(default)]
-    ghosts: BTreeMap<String, i64>,
+    /// Installations that went silent, by id, and until when (the mail server's clock)
+    /// each still counts as one that may come back ([`GHOST_FOR`]).
+    ghosts: BTreeMap<SenderId, i64>,
+    /// Installations signed out, for good: nothing they write is taken ([`ProfileSync::signed_off_writes`]).
+    signed_off: BTreeMap<SenderId, i64>,
+    /// Signed-out installations told so again in this round (not kept).
+    told_again: HashSet<SenderId>,
     /// Per day, the mail server's time at which the day's channel had nothing left to read, as the news of the boxes
     /// told it (`super::box_news`).
-    #[serde(default)]
     clean: BTreeMap<u32, u64>,
+    /// As loaded (`None`: nothing kept yet): what is written is what changed since.
+    base: Option<DeviceState>,
 }
 
 impl Kept {
@@ -532,25 +557,59 @@ impl Kept {
             days: BTreeMap::new(),
             lane: 0,
             peers: BTreeMap::new(),
-            waiting: Vec::new(),
-            marks: BTreeMap::new(),
             sent_since: now,
             announced: Vec::new(),
             hello_at: 0,
             wrote_at: 0,
             ghosts: BTreeMap::new(),
+            signed_off: BTreeMap::new(),
+            told_again: HashSet::new(),
             clean: BTreeMap::new(),
+            base: None,
         }
     }
-}
 
-fn mark_key(addr_key: &[u8; 32], server_id: &str) -> String {
-    format!("{}{server_id}", hex::encode(addr_key))
-}
+    fn from_state(state: DeviceState) -> Self {
+        let days = state.days.iter().map(|d| (d.day, d.next)).collect();
+        let clean = state.days.iter().filter_map(|d| Some((d.day, d.clean?))).collect();
+        Self {
+            sds: sds::State::from_saved(state.sds.clone()),
+            days,
+            lane: state.lane,
+            peers: state.peers.iter().cloned().collect(),
+            sent_since: state.sent_since,
+            announced: state.announced.clone(),
+            hello_at: state.hello_at,
+            wrote_at: state.wrote_at,
+            ghosts: state.ghosts.iter().copied().collect(),
+            signed_off: state.signed_off.iter().copied().collect(),
+            told_again: HashSet::new(),
+            clean,
+            base: Some(state),
+        }
+    }
 
-/// [`mark_key`] for the star and the archive of a mail: they change apart from its read mark.
-fn flags_key(addr_key: &[u8; 32], server_id: &str) -> String {
-    format!("f{}", mark_key(addr_key, server_id))
+    fn state(&self) -> DeviceState {
+        let mut days: BTreeMap<u32, DeviceDay> = BTreeMap::new();
+        for (&day, &next) in &self.days {
+            days.insert(day, DeviceDay { day, next, clean: None });
+        }
+        for (&day, &clean) in &self.clean {
+            days.entry(day).or_insert(DeviceDay { day, next: 0, clean: None }).clean = Some(clean);
+        }
+        DeviceState {
+            sds: self.sds.saved(),
+            lane: self.lane,
+            sent_since: self.sent_since,
+            hello_at: self.hello_at,
+            wrote_at: self.wrote_at,
+            peers: self.peers.iter().map(|(id, peer)| (*id, peer.clone())).collect(),
+            ghosts: self.ghosts.iter().map(|(id, until)| (*id, *until)).collect(),
+            signed_off: self.signed_off.iter().map(|(id, until)| (*id, *until)).collect(),
+            days: days.into_values().collect(),
+            announced: self.announced.clone(),
+        }
+    }
 }
 
 /// What this installation is called until the user names it. Never the computer's own name: the user may not know the
@@ -565,6 +624,53 @@ pub fn default_name() -> String {
     system.to_owned()
 }
 
+/// A device's name as it is shown: without controls nor the characters that change how a text looks without being
+/// seen (the marks that turn it around, the invisible spaces and operators, the tags). The joiners
+/// (U+200C, U+200D) stay: scripts and emoji need them, and they neither reorder nor hide.
+pub fn shown_name(name: &str) -> String {
+    let hidden = |c: char| {
+        matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+    };
+    name.chars().filter(|c| !c.is_control() && !hidden(*c)).collect()
+}
+
+/// For the log.
+fn phase_name(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Waiting => "waiting",
+        Phase::Compare(_) => "comparing codes",
+        Phase::Copying => "confirmed here",
+        Phase::Done => "done",
+        Phase::Cancelled => "cancelled",
+        Phase::Failed => "failed",
+    }
+}
+
+/// How a pairing goes ([`ProfileSync::pairing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairStatus {
+    pub role: PairRole,
+    pub phase: Phase,
+    /// The other device's user said the codes are the same.
+    pub peer_confirmed: bool,
+    /// The history is on the server.
+    pub uploaded: bool,
+}
+
 /// What a round did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Round {
@@ -576,6 +682,8 @@ pub struct Round {
     pub written: usize,
     /// Positions found taken by another installation when writing.
     pub conflicts: usize,
+    /// What other installations said they hold ([`DeviceEvent::Have`]), taken: some mail may leave the server now.
+    pub held: usize,
 }
 
 /// The profile's own channel, for the open profile.
@@ -597,6 +705,11 @@ pub struct ProfileSync {
     pairing: Mutex<Option<Pairing>>,
     /// The last device that asked to be paired, for one that starts after it asked.
     asked: Mutex<Option<(SenderId, PairMessage)>>,
+    /// This round's writes carry a pairing: readable at once ([`Self::write_box`]).
+    pair_write: AtomicBool,
+    /// The steps of pairings taken in this session (a hash of each, with its sender): each only once, whether read
+    /// at once ([`Self::pair_steps_now`]) or delivered later in causal order.
+    pair_seen: Mutex<HashSet<[u8; 32]>>,
     /// What this installation has to tell the others at the next round, besides what is queued in the store.
     outbox: Mutex<Vec<DeviceEvent>>,
     /// Two devices wait for each other: what a round still has to read or write goes at once, not at its turn of the
@@ -604,8 +717,45 @@ pub struct ProfileSync {
     urgent: tokio::sync::watch::Sender<bool>,
     /// A pairing is about to begin and waits for the round under way ([`Self::busy`]).
     starting: AtomicBool,
+    /// Until when the user looks at their devices (this installation's clock, seconds; [`Self::watch`]).
+    watching: AtomicI64,
+    /// The circuit the news of the boxes are downloaded on during one look ([`Self::watch`]); none between looks.
+    look: Mutex<Option<Arc<OwnPath>>>,
     /// Tests: seconds added to the clock.
     skew: AtomicI64,
+    /// What [`Self::delete_rule`] last said, for the log: a line only when it changes.
+    rule_said: Mutex<String>,
+    /// The farewell is being written ([`Self::farewell`]): at once, not at a turn of the cover traffic.
+    leaving: AtomicBool,
+    /// The farewell was sent, whether or not its answer came: this session writes nothing more (it is locked right
+    /// after; a new one, if the deletion fails, writes again), unless it stays after all ([`Self::stay`]).
+    left: AtomicBool,
+    /// The asks of new devices answered from here in the last day, by whom and when ([`ASKS_PER_DEVICE`],
+    /// [`ASKS_PER_DAY`]).
+    answered_asks: Mutex<Vec<(SenderId, i64)>>,
+    /// Devices not answered until then: they asked too often in one pairing ([`pairing::MAX_ASKS`]).
+    ask_quiet: Mutex<HashMap<SenderId, i64>>,
+    /// Another installation signed this one out ([`Self::signed_out`]). Shared with the app, which outlives the session.
+    signed_out: Arc<AtomicBool>,
+    /// The round under way tells the others of this installation for the first time ([`Self::write_box`]).
+    announcing: AtomicBool,
+    /// An unlock waits to know whether this installation was signed out ([`Self::settle_at_unlock`]): the
+    /// session's first round reads at once and not at the cover traffic's moments.
+    settling: AtomicBool,
+    /// Another installation was signed out here and has not been told yet: told at once ([`Self::write_box`]).
+    telling: AtomicBool,
+    /// Rounds ended in this session, and a wake when this installation hears it is signed out
+    /// ([`Self::settle_at_unlock`]).
+    rounds: tokio::sync::watch::Sender<u64>,
+}
+
+/// Ends a round, however it returns: [`ProfileSync::rounds`] counts it.
+struct RoundEnd<'a>(&'a tokio::sync::watch::Sender<u64>);
+
+impl Drop for RoundEnd<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_add(1));
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -632,11 +782,76 @@ impl ProfileSync {
             renamed: AtomicBool::new(false),
             pairing: Default::default(),
             asked: Default::default(),
+            pair_seen: Default::default(),
+            pair_write: AtomicBool::new(false),
             outbox: Default::default(),
             urgent: tokio::sync::watch::channel(false).0,
             starting: AtomicBool::new(false),
+            watching: AtomicI64::new(0),
+            look: Mutex::new(None),
             skew: AtomicI64::new(0),
+            rule_said: Default::default(),
+            leaving: AtomicBool::new(false),
+            left: AtomicBool::new(false),
+            answered_asks: Default::default(),
+            ask_quiet: Default::default(),
+            signed_out: Arc::default(),
+            announcing: AtomicBool::new(false),
+            settling: AtomicBool::new(false),
+            telling: AtomicBool::new(false),
+            rounds: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// Where [`Self::signed_out`] is told: a flag the app holds beyond the session.
+    #[must_use]
+    pub fn with_signed_out(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.signed_out = flag;
+        self
+    }
+
+    /// Whether another installation of the profile signed this one out («Cerrar sesión» there, [`Self::forget`]): the
+    /// profile is then removed from this computer (`commands::leave_signed_out`). Only a [`DeviceEvent::Forgotten`]
+    /// read in the profile's channel, written by another installation and naming exactly this one's id, says so. That
+    /// id is drawn anew with each new database: a profile restored here (24 words) is another installation, which an
+    /// older one never named.
+    pub fn signed_out(&self) -> bool {
+        self.signed_out.load(Ordering::SeqCst)
+    }
+
+    /// Reads whether this installation was signed out in an earlier session and the profile not removed yet (the app
+    /// closed first): [`Self::signed_out`] from the start.
+    pub async fn heard_signed_out(&self) -> bool {
+        if self.store.with(|s| s.get_meta(SIGNED_OUT)).await.is_ok_and(|kept| kept.is_some()) {
+            self.signed_out.store(true, Ordering::SeqCst);
+        }
+        self.signed_out()
+    }
+
+    /// At an unlock, before the user is let in: waits up to `wait` for the session's first round to end, or for a
+    /// word that another installation signed this one out. `true`: signed out, the user does not go in. A round that
+    /// takes longer goes on behind, and what it reads is applied as always. No wait with no other installation known:
+    /// none could have signed this one out.
+    ///
+    /// Meanwhile the boxes the news list are asked for at once, not each at a moment of its own (2 to 15 seconds): the
+    /// user is in front of the screen. The price: the server sees a group asked for right after somebody took the
+    /// list. What the round writes keeps its turn.
+    pub async fn settle_at_unlock(&self, wait: Duration) -> bool {
+        if !self.enabled() || self.signed_out() {
+            return self.signed_out();
+        }
+        let others = self.store.with(|s| s.device_overview()).await.map_or(true, |seen| !seen.peers.is_empty() || seen.ghosts > 0);
+        if !others {
+            return false;
+        }
+        if !self.first_done.load(Ordering::SeqCst) {
+            self.settling.store(true, Ordering::SeqCst);
+            // A round already waiting for its moment goes on at once.
+            self.urgent.send_replace(true);
+        }
+        let mut rounds = self.rounds.subscribe();
+        let _ = tokio::time::timeout(wait, rounds.wait_for(|&n| n > 0 || self.signed_out())).await;
+        self.signed_out()
     }
 
     pub fn enabled(&self) -> bool {
@@ -684,14 +899,32 @@ impl ProfileSync {
 
     async fn load(&self) -> Result<Kept, StoreError> {
         let now = self.now();
-        let bytes = self.store.with(|s| s.device_sync_state()).await?;
-        Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| Kept::new(now)))
+        let state = self.store.with(|s| s.device_state()).await?;
+        Ok(state.map_or_else(|| Kept::new(now), Kept::from_state))
     }
 
-    /// Saves the state and forgets the queued events up to `taken` (they are in it now), in one transaction.
-    async fn save(&self, kept: &Kept, taken: Option<i64>) -> Result<(), StoreError> {
-        let bytes = Zeroizing::new(serde_json::to_vec(kept).map_err(|_| StoreError::Db)?);
-        self.store.with(move |s| s.save_device_sync(&bytes, taken)).await
+    /// Saves what changed of the state and, in one transaction, forgets the queued events up to `taken` (they are in
+    /// it now) and the marks taken before `marks_before`. What is written becomes the state as loaded.
+    async fn save(&self, kept: &mut Kept, taken: Option<i64>, marks_before: Option<i64>) -> Result<(), StoreError> {
+        let (old, new) = (kept.base.take(), kept.state());
+        let saved = self
+            .store
+            .with(move |s| {
+                let written = s.save_device_state(old.as_ref(), &new, taken, marks_before);
+                Ok((written, old, new))
+            })
+            .await;
+        match saved {
+            Ok((Ok(()), _, new)) => {
+                kept.base = Some(new);
+                Ok(())
+            }
+            Ok((Err(e), old, _)) => {
+                kept.base = old;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Queues what the user did here to received mail (`ids`): read or unread, deleted, starred or archived (or not).
@@ -744,13 +977,34 @@ impl ProfileSync {
 
     /// The other installations of the profile this one knows, by id (hex), and this one's lane.
     pub async fn peers(&self) -> Result<(u8, BTreeMap<String, DevicePeer>), StoreError> {
-        let kept = self.load().await?;
-        Ok((kept.lane, kept.peers))
+        let seen = self.store.with(|s| s.device_overview()).await?;
+        Ok((seen.lane, seen.peers.into_iter().map(|(id, peer)| (hex::encode(id), peer)).collect()))
+    }
+
+    /// Whether something done here still waits to be told to another installation of the profile (the question when
+    /// the window is closed, `lib::ask_before_exit`). Only with the setting on and another installation known: with
+    /// none, nobody is waiting for it.
+    pub async fn waiting_to_tell(&self) -> bool {
+        if !self.enabled() || !self.store.with(|s| s.device_overview()).await.is_ok_and(|seen| !seen.peers.is_empty()) {
+            return false;
+        }
+        !lock(&self.outbox).is_empty() || self.store.with(|s| s.device_queue(1)).await.is_ok_and(|q| !q.is_empty())
+    }
+
+    /// Whether this installation came from the 24 words and has never written in the channel: the others do not know of
+    /// it yet. A lock right after signing in tells them before the session closes (`app::tell_at_lock`). A profile
+    /// created here has no others to tell.
+    pub async fn unannounced(&self) -> bool {
+        if !self.enabled() || self.signed_out() {
+            return false;
+        }
+        let read = |s: &LocalStore| Ok(s.restored_at()?.is_some() && s.device_overview()?.wrote_at == 0);
+        self.store.with(read).await.unwrap_or(false)
     }
 
     /// Whether this is the profile's only installation, as far as the channel can tell; `None` until it has been read
     /// in this session. Anything it cannot rule out is `Some(false)`: the setting off (the others may be there and say
-    /// nothing), a channel this installation cannot write in, another one known or being paired, or a profile restored
+    /// nothing), a channel this installation cannot write in, another one known, gone silent or being paired, or a profile restored
     /// here not long ago (one switched off since before the restore has not been heard yet).
     pub async fn alone(&self) -> Option<bool> {
         if !self.enabled() {
@@ -759,12 +1013,18 @@ impl ProfileSync {
         if !self.first_done.load(Ordering::SeqCst) {
             return None;
         }
-        let Ok(kept) = self.load().await else { return Some(false) };
-        let Ok(restored) = self.store.with(|s| s.restored_at()).await else { return Some(false) };
+        let Ok((seen, restored)) = self.store.with(|s| Ok((s.device_overview()?, s.restored_at()?))).await else {
+            return Some(false);
+        };
         let ago = |at: i64| self.now().saturating_sub(at);
-        let heard = ago(kept.wrote_at) < 2 * self.config.hello_every;
+        let heard = ago(seen.wrote_at) < 2 * self.config.hello_every;
         let settled = restored.is_none_or(|at| ago(at) >= self.config.sds.keep_log);
-        Some(heard && settled && kept.peers.is_empty() && !self.pairing_active())
+        Some(heard && settled && seen.peers.is_empty() && seen.ghosts == 0 && !self.pairing_active())
+    }
+
+    /// Whether the channel has been read whole once in this session.
+    pub fn first_read(&self) -> bool {
+        self.first_done.load(Ordering::SeqCst)
     }
 
     /// The mail server's time, if it was heard lately and this computer's clock is within a day of it. Everything that
@@ -781,8 +1041,8 @@ impl ProfileSync {
         self.client.clock.heard(u64::try_from(self.now()).unwrap_or(0));
     }
 
-    /// `id` (hex), last heard at `last_seen`, is off the list: it still counts as one that may come back.
-    fn haunt(&self, kept: &mut Kept, id: String, last_seen: i64) {
+    /// `id`, last heard at `last_seen`, went silent and is off the list: it still counts as one that may come back.
+    fn haunt(&self, kept: &mut Kept, id: SenderId, last_seen: i64) {
         let until = last_seen.saturating_add(GHOST_FOR).max(self.now().saturating_add(HELD_WAIT));
         let ghost = kept.ghosts.entry(id).or_insert(until);
         *ghost = until.max(*ghost);
@@ -794,25 +1054,45 @@ impl ProfileSync {
     ///
     /// `everyone` is only given when nothing says another installation may be there unheard: this one wrote to the
     /// channel lately, the profile was not restored here in the last [`SdsConfig::keep_log`], and none went silent
-    /// or was taken off the list in the last [`GHOST_FOR`]. Otherwise only the week counts.
+    /// in the last [`GHOST_FOR`]. Otherwise only the week counts.
     pub async fn delete_rule(&self) -> Option<DeleteRule> {
-        if !self.enabled() || !self.first_done.load(Ordering::SeqCst) || self.pairing_active() {
-            return None;
+        let (rule, said) = self.delete_rule_said().await;
+        // Diagnosis (window.log): why mail is or is not deleted from the server, a line each time that changes.
+        let mut last = lock(&self.rule_said);
+        if *last != said {
+            log::info!("profile: deleting from the server (received mail and copies of «Enviados»): {said}");
+            *last = said;
         }
-        let now = self.sane_now()?;
-        let (on, restored) = self.store.with(|s| Ok((s.holding_enabled()?, s.restored_at()?))).await.ok()?;
+        rule
+    }
+
+    /// [`Self::delete_rule`], and why, in words for the log (counts only).
+    async fn delete_rule_said(&self) -> (Option<DeleteRule>, String) {
+        let not = |why: &str| (None, format!("not now ({why})"));
+        if !self.enabled() {
+            return not("setting off");
+        }
+        if !self.first_done.load(Ordering::SeqCst) {
+            return not("the channel not read yet");
+        }
+        if self.pairing_agreed() {
+            return not("pairing");
+        }
+        let Some(now) = self.sane_now() else { return not("no server time, or the clock far from it") };
+        let read = |s: &LocalStore| Ok((s.holding_enabled()?, s.restored_at()?, s.device_overview()?));
+        let Ok((on, restored, seen)) = self.store.with(read).await else { return not("store error") };
         if !on {
-            return None;
+            return not("setting off");
         }
-        let kept = self.load().await.ok()?;
         let ago = |at: i64| self.now().saturating_sub(at);
-        let heard = (0..2 * self.config.hello_every).contains(&ago(kept.wrote_at));
+        let heard = (0..2 * self.config.hello_every).contains(&ago(seen.wrote_at));
         let settled = restored.is_none_or(|at| ago(at) >= self.config.sds.keep_log);
-        let peers = || -> Option<Vec<SenderId>> {
-            kept.peers.keys().map(|id| hex::decode(id).ok()?.try_into().ok()).collect()
+        let everyone = (heard && settled && seen.ghosts == 0).then(|| seen.peers.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        let said = match &everyone {
+            Some(peers) => format!("once read by everyone ({} other installation(s))", peers.len()),
+            None => format!("after a week only (heard {heard}, settled {settled}, {} ghost(s))", seen.ghosts),
         };
-        let everyone = if heard && settled && kept.ghosts.is_empty() { peers() } else { None };
-        Some(DeleteRule { everyone, before: now.saturating_sub(HELD_WAIT) })
+        (Some(DeleteRule { everyone, before: now.saturating_sub(HELD_WAIT) }), said)
     }
 
     /// The name the others show for this installation changed ([`LocalStore::set_device_name`]).
@@ -820,17 +1100,92 @@ impl ProfileSync {
         self.renamed.store(true, Ordering::SeqCst);
     }
 
-    /// Takes installation `id` off the list, here and in the others. It does not keep it out: one that still has the
-    /// 24 words comes back the next time it is used. `false`: there was no such one.
+    /// «Cerrar sesión» of installation `id`: off the list, here and in the others, for good, and no mail waits on the
+    /// server for it any more, as with its farewell. That installation, on reading it, removes the profile from its
+    /// computer ([`Self::signed_out`]): it only comes back restored with the 24 words, as a new one. `false`: there was
+    /// no such one (this installation itself is never one).
     pub async fn forget(&self, id: &SenderId) -> Result<bool, StoreError> {
+        // The round under way does not hold this until its turns come.
+        self.urgent.send_replace(true);
         let _one = self.busy.lock().await;
         let mut kept = self.load().await?;
-        let Some(gone) = kept.peers.remove(&hex::encode(id)) else { return Ok(false) };
-        self.haunt(&mut kept, hex::encode(id), gone.last_seen);
-        kept.sds.forget(id);
-        self.save(&kept, None).await?;
-        lock(&self.outbox).push(DeviceEvent::Forgotten { id: *id });
+        // Never this one: it is not on its own list.
+        if *id == kept.sds.me() || kept.peers.remove(id).is_none() {
+            return Ok(false);
+        }
+        self.sign_out(&mut kept, &[*id]).await?;
         Ok(true)
+    }
+
+    /// «Cerrar las demás sesiones»: [`Self::forget`] for every other installation, listed or gone silent. How many
+    /// were listed.
+    pub async fn forget_others(&self) -> Result<usize, StoreError> {
+        self.urgent.send_replace(true);
+        let _one = self.busy.lock().await;
+        let mut kept = self.load().await?;
+        let me = kept.sds.me();
+        let listed = std::mem::take(&mut kept.peers);
+        let ids: Vec<SenderId> = listed.keys().chain(kept.ghosts.keys()).copied().filter(|id| *id != me).collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.sign_out(&mut kept, &ids).await?;
+        Ok(listed.len())
+    }
+
+    /// Takes `ids` (already off `kept.peers`) off for good and tells them they are signed out.
+    async fn sign_out(&self, kept: &mut Kept, ids: &[SenderId]) -> Result<(), StoreError> {
+        let until = self.now().saturating_add(SIGNED_OFF_FOR);
+        for id in ids {
+            kept.ghosts.remove(id);
+            kept.sds.forget(id);
+            kept.signed_off.insert(*id, until);
+        }
+        self.save(kept, None, None).await?;
+        // Told from the store's queue, so that an app closed before the next round still tells it at the next opening.
+        let events: Vec<_> = ids.iter().filter_map(|id| DeviceEvent::Forgotten { id: *id }.encode()).collect();
+        self.store.with(move |s| s.queue_device_events(&events)).await?;
+        self.telling.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// This installation is about to be deleted: tells the other installations of the profile, in one message of the
+    /// channel written once, that it is gone for good ([`DeviceEvent::Leaving`]), so that they take it off their list
+    /// and stop keeping mail on the server for it. Nothing with the setting off or with no other installation known.
+    /// Written at once and not at a turn of the cover traffic: the installation leaves the traffic for good right
+    /// after, which says more than the moment of this one write. The caller bounds the wait (a round under way holds
+    /// the channel). `true` if the server took it; otherwise the others go on taking it for silent, as before.
+    pub async fn farewell(&self) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let _one = self.busy.lock().await;
+        let Ok(mut kept) = self.load().await else { return false };
+        if kept.peers.is_empty() {
+            return false;
+        }
+        let Some(content) = DeviceEvent::Leaving.encode() else { return false };
+        let message = kept.sds.create(&content, self.now(), &self.config.sds);
+        // Only the clock past it is kept: the farewell written again later would take this installation off their lists.
+        kept.sds.once(&message.id);
+        // If the deletion fails after all, this installation is still in use: the others hear from it again at once.
+        // Kept before the farewell goes: its answer may be lost, or the caller's wait over, with the others told.
+        kept.hello_at = 0;
+        let _ = self.save(&mut kept, None, None).await;
+        // Nothing after it from this session, taken or not: a round waiting for the channel would write a `Hello` past
+        // it. Dropped in the middle (the caller's wait is over), both stay so.
+        self.leaving.store(true, Ordering::SeqCst);
+        self.left.store(true, Ordering::SeqCst);
+        let taken = self.publish(&mut kept, &message.encode(), &mut Round::default()).await.is_some();
+        self.leaving.store(false, Ordering::SeqCst);
+        taken
+    }
+
+    /// The deletion that [`Self::farewell`] was for did not go on, and this session does: it writes again, first of
+    /// all that it is here.
+    pub fn stay(&self) {
+        self.leaving.store(false, Ordering::SeqCst);
+        self.left.store(false, Ordering::SeqCst);
     }
 
     /// Starts a pairing here, in place of any other.
@@ -840,11 +1195,12 @@ impl ProfileSync {
         self.urgent.send_replace(true);
         let _one = self.busy.lock().await;
         self.starting.store(false, Ordering::SeqCst);
-        let kept = self.load().await?;
+        let mut kept = self.load().await?;
         // The state may be new: kept, so that this installation goes on being who it says now.
-        self.save(&kept, None).await?;
+        self.save(&mut kept, None, None).await?;
         let now = self.now();
         let (mut pairing, mut step) = Pairing::start(role, kept.sds.me(), now);
+        log::info!("pairing: started here as the {} device", if role == PairRole::New { "new" } else { "old" });
         // Once: an ask already answered is of a pairing that ended.
         if role == PairRole::Old && let Some((from, ask)) = lock(&self.asked).take() {
             step = pairing.receive(from, &ask, now);
@@ -856,39 +1212,109 @@ impl ProfileSync {
 
     fn say(&self, pairing: &Pairing, step: Option<Step>) {
         if let Some(step) = step {
+            log::info!("pairing: step «{}» to be written", step.name());
             lock(&self.outbox).push(DeviceEvent::Pair(pairing.message(step, self.now())));
         }
     }
 
-    /// How the pairing goes, if there is or was one.
-    pub fn pairing(&self) -> Option<(PairRole, Phase)> {
-        let mut pairing = lock(&self.pairing);
-        let pairing = pairing.as_mut()?;
+    /// How the pairing goes, if there is or was one. One this installation answered by itself and that ended before
+    /// there was a code is no longer there: its user was never shown it.
+    pub fn pairing(&self) -> Option<PairStatus> {
+        let mut kept = lock(&self.pairing);
+        let pairing = kept.as_mut()?;
         pairing.expire(self.now());
-        Some((pairing.role(), pairing.phase().clone()))
+        if pairing.role() == PairRole::Old && pairing.over() && !pairing.compared() {
+            kept.take();
+            return None;
+        }
+        Some(PairStatus {
+            role: pairing.role(),
+            phase: pairing.phase().clone(),
+            peer_confirmed: pairing.peer_confirmed(),
+            uploaded: pairing.uploaded(),
+        })
     }
 
     /// Whether a pairing is under way, or something about one still has to be told: the rounds go fast meanwhile.
     pub fn pairing_active(&self) -> bool {
-        self.pairing().is_some_and(|(_, phase)| !matches!(phase, Phase::Done | Phase::Cancelled | Phase::Failed))
+        self.pairing().is_some_and(|status| !matches!(status.phase, Phase::Done | Phase::Cancelled | Phase::Failed))
             || lock(&self.outbox).iter().any(|event| matches!(event, DeviceEvent::Pair(_)))
     }
 
-    /// How long until the next round while a pairing is under way; `None`: at the usual moments.
-    pub fn pair_poll(&self) -> Option<Duration> {
-        let copying = matches!(self.pairing(), Some((_, Phase::Copying)));
-        self.pairing_active().then_some(if copying { self.config.copy_poll } else { self.config.pair_poll })
+    /// Whether a pairing under way is one a user stands behind: started here by hand (the new device), or with its
+    /// code worked out. An ask answered by itself is not yet (whoever holds the 24 words can send asks
+    /// all day, and that must not keep mail on the server).
+    fn pairing_agreed(&self) -> bool {
+        let agreed = lock(&self.pairing).as_ref().is_some_and(|p| p.role() == PairRole::New || p.compared());
+        agreed && self.pairing_active()
     }
 
-    /// The user says the codes are the same.
+    /// The user looks at their devices: for [`DevicesConfig::watch_for`], there is a round every
+    /// [`DevicesConfig::watch_poll`], at once and not at the turns of the cover traffic, so that a new device that
+    /// asks to be paired gets its code here without waiting.
+    ///
+    /// With the news of the boxes, such a round downloads the recent tranche (the same bytes for everybody, on one
+    /// circuit for the whole look) and asks for the channel's next box only once its tag is listed: the
+    /// server sees that somebody takes the list every couple of seconds, and no box asked for again and again. A
+    /// pairing's boxes are listed as soon as they are written (`apps/server/src/boxes/news.ts`), so the ask is seen as
+    /// soon as before. Once a pairing is under way ([`Self::pairing_active`]) its boxes are asked for directly, as
+    /// they were. A server without the news is still asked box by box.
+    /// `true` if it was not looking: the loop has to be woken.
+    pub fn watch(&self) -> bool {
+        let until = self.now().saturating_add(i64::try_from(self.config.watch_for.as_secs()).unwrap_or(0));
+        let before = self.watching.swap(until, Ordering::SeqCst);
+        let woken = before < self.now();
+        if woken {
+            // A round already waiting for its turn of the cover traffic goes at once.
+            self.urgent.send_replace(true);
+        }
+        woken
+    }
+
+    fn watched(&self) -> bool {
+        self.watching.load(Ordering::SeqCst) >= self.now()
+    }
+
+    /// How long until the next round while a pairing is under way or the user looks at their devices; `None`: at the
+    /// usual moments.
+    pub fn pair_poll(&self) -> Option<Duration> {
+        let copying = matches!(self.pairing(), Some(PairStatus { phase: Phase::Copying, .. }));
+        if self.pairing_active() {
+            return Some(if copying { self.config.copy_poll } else { self.config.pair_poll });
+        }
+        self.watched().then_some(self.config.watch_poll)
+    }
+
+    /// The code the user is comparing now, and as which of the two devices; `None` with nothing to compare.
+    pub fn pair_comparing(&self) -> Option<(PairRole, String)> {
+        match self.pairing()? {
+            PairStatus { role, phase: Phase::Compare(code), .. } => Some((role, code)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::pair_confirm`] only if the code being compared is still `code`: the one the user was shown when asked
+    /// (another pairing may have taken this one's place while the system's question was open).
+    pub fn pair_confirm_code(&self, code: &str) -> bool {
+        self.pair_comparing().is_some_and(|(_, now)| now == code) && self.pair_confirm()
+    }
+
+    /// The user says the codes are the same; the other device is told.
     pub fn pair_confirm(&self) -> bool {
-        lock(&self.pairing).as_mut().is_some_and(Pairing::confirm)
+        let mut pairing = lock(&self.pairing);
+        let Some(pairing) = pairing.as_mut() else { return false };
+        let step = pairing.confirm();
+        let confirmed = step.is_some();
+        log::info!("pairing: the user says the codes match (taken: {confirmed})");
+        self.say(pairing, step);
+        confirmed
     }
 
     /// The user cancels the pairing, or closes the one that ended.
     pub fn pair_cancel(&self) {
         let ended = lock(&self.pairing).take();
         if let Some(mut pairing) = ended {
+            log::info!("pairing: closed or cancelled here ({})", phase_name(pairing.phase()));
             let step = pairing.cancel();
             self.say(&pairing, step);
         }
@@ -901,6 +1327,7 @@ impl ProfileSync {
 
     /// That work is done: the old device's, with the pack's name; the new one's, whether it has it all.
     pub fn pair_sent(&self, upload: [u8; 16]) {
+        log::info!("pairing: the history is on the server");
         if let Some(pairing) = lock(&self.pairing).as_mut() {
             let step = pairing.ready(upload);
             self.say(pairing, step);
@@ -908,6 +1335,7 @@ impl ProfileSync {
     }
 
     pub fn pair_finished(&self, whole: bool) {
+        log::info!("pairing: finished here (whole: {whole})");
         if let Some(pairing) = lock(&self.pairing).as_mut() {
             let step = pairing.finished(whole);
             self.say(pairing, step);
@@ -928,9 +1356,41 @@ impl ProfileSync {
         }
     }
 
+    /// Reads a box the news of the boxes list (`news`): by the group the server put it in, asked for whole, so that
+    /// the request names no box; at its turn of the cover traffic, or at once while the user looks at
+    /// their devices or two of them wait for each other. Only then is a box listed before its round, which is in no
+    /// group yet (a step of a pairing), read by its id; otherwise it waits for its round.
+    async fn read_listed(&self, news: &Coverage, cap: &ReadCap) -> Result<BoxAnswer, MailError> {
+        tokio::select! {
+            biased;
+            () = self.hurried() => self.client.box_read_listed_now(news, cap).await,
+            answer = self.client.box_read_listed(news, cap, false) => answer,
+        }
+    }
+
     /// The same for a write. One that was already going when the pairing began may be written twice: the second time
     /// the box is taken, by us ([`Self::publish`]).
+    ///
+    /// While a pairing goes on, it is written to be read at once and not after the server's round (`/now`): each step
+    /// would otherwise wait for one (30 s by default) on each side. The price: for those boxes the server sees the read
+    /// come seconds after the write, so it can tell the two connections are the two ends of one channel, and that
+    /// someone wanted them fast. A server without that route answers 404, and the box is written as always.
+    ///
+    /// A sign out is written the same way: whoever opens that installation is told at once, not after the round.
+    ///
+    /// The first word of an installation the others do not know goes at once too, not at a turn of the cover traffic
+    /// (20 s away on average): the user has just signed in and expects to see it on their other devices.
     async fn write_box(&self, id: &[u8; 32], record: bytes::Bytes) -> Option<HttpResponse> {
+        if self.leaving.load(Ordering::SeqCst) || self.announcing.load(Ordering::SeqCst) {
+            return self.client.box_write_now(id, record, None).await.ok();
+        }
+        if self.pair_write.load(Ordering::SeqCst) {
+            match self.client.box_write_readable_now(id, record.clone()).await {
+                Ok(answer) if answer.status != 404 => return Some(answer),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
         let answer = tokio::select! {
             biased;
             () = self.hurried() => self.client.box_write_now(id, record, None).await,
@@ -949,44 +1409,93 @@ impl ProfileSync {
     /// to write again, or to acknowledge). Nothing with the setting off.
     pub async fn round(&self) -> Round {
         let mut round = Round::default();
-        if !self.enabled() {
+        let _end = RoundEnd(&self.rounds);
+        if !self.enabled() || self.signed_out() {
             return round;
         }
         let _one = self.busy.lock().await;
-        let urgent = self.starting.load(Ordering::SeqCst) || self.pairing_active();
+        if self.left.load(Ordering::SeqCst) || self.signed_out() {
+            return round;
+        }
+        // Two devices wait for each other (or the session starts): the boxes are asked for directly, one round after
+        // the other. The user only looks at their devices: as fast, but by the news of the boxes.
+        let direct = self.starting.load(Ordering::SeqCst) || self.pairing_active();
+        let looking = !direct && self.watched();
+        // An unlock waits for this round, or an installation signed out here is to be told: at once too, by the news.
+        let settling = self.settling.swap(false, Ordering::SeqCst) && !self.first_done.load(Ordering::SeqCst);
+        let telling = self.telling.load(Ordering::SeqCst);
+        let urgent = direct || looking || settling || telling;
         self.urgent.send_replace(urgent);
+        let look = looking.then(|| Arc::clone(lock(&self.look).get_or_insert_with(|| Arc::new(self.client.news_circuit()))));
+        if !looking {
+            lock(&self.look).take();
+        }
         let Ok(mut kept) = self.load().await else { return round };
+        // A new state is kept before anything is written with it, as in [`Self::pair`]: a round cut short (a lock, the
+        // app closed) would leave the others with an installation that is no more, and this one would be another at the
+        // next round. It still counts as not announced ([`Self::unannounced`], `hello_at`): nothing was written yet.
+        if kept.base.is_none() && self.save(&mut kept, None, None).await.is_err() {
+            log::warn!("devices: the profile channel's state could not be kept");
+            return round;
+        }
         let now = self.now();
         let today = self.today();
-        let back = if self.first_done.load(Ordering::SeqCst) { 1 } else { self.config.window_days };
+        // Rounds one after the other: yesterday only if a step of a pairing can still be there.
+        let back = match (self.first_done.load(Ordering::SeqCst), urgent) {
+            (false, _) => self.config.window_days,
+            (true, true) if now.rem_euclid(DAY) > pairing::LIFE => 0,
+            (true, _) => 1,
+        };
         let mut whole = true;
         let days = today.saturating_sub(back)..=today;
         // The news of the boxes, taken before anything is asked, back to the oldest mark of the days to read.
         let need = days.clone().filter_map(|day| kept.clean.get(&day).copied()).min().unwrap_or(0);
         // Not while two devices wait for each other: their rounds go one after the other, faster than the news come.
-        let coverage = if urgent { None } else { self.client.box_coverage(need).await };
+        let coverage = match &look {
+            _ if direct => None,
+            Some(look) => self.client.box_coverage_now(need, look).await,
+            None => self.client.box_coverage(need).await,
+        };
+        // Not at the usual moments, and the news could not be had: nothing is asked this round (as any round without its news), or whoever runs the server would get the channel's next box asked every two seconds by failing them.
+        let blind = urgent && !direct && coverage.is_none() && self.client.box_news_down();
         for day in days {
+            if blind {
+                whole = false;
+                break;
+            }
             if self.read_day(&mut kept, day, &mut round, coverage.as_deref()).await.is_err() {
                 log::warn!("devices: the profile's channel could not be read; tried again later");
                 whole = false;
                 break;
             }
         }
-        self.fetch_missing(&mut kept, &mut round).await;
+        self.fetch_missing(&mut kept, &mut round, coverage.as_deref()).await;
         let late = kept.sds.release_due(now, &self.config.sds);
         self.apply(&mut kept, late, &mut round).await;
-        self.retry_waiting(&mut kept, now).await;
+        // Signed out by what was just read: not a word more (a `Hello` would put it back on the others' lists).
+        if self.signed_out() {
+            return round;
+        }
+        // What a signed-out one still writes does not make it a participant again. It stays signed out for good.
+        for id in kept.signed_off.keys() {
+            kept.sds.forget(id);
+        }
+        self.retry_waiting(now).await;
         self.choose_lane(&mut kept);
+        if settling && !(direct || looking || telling) && !self.pairing_active() {
+            // Only the reading was in a hurry.
+            self.urgent.send_replace(false);
+        }
+        self.announcing.store(kept.hello_at == 0, Ordering::SeqCst);
         let (taken, told, had) = self.write(&mut kept, now, &mut round).await;
+        self.announcing.store(false, Ordering::SeqCst);
         kept.sds.prune(now, &self.config.sds);
         let oldest = today.saturating_sub(self.config.window_days + 1);
         kept.days.retain(|&day, _| day >= oldest);
         kept.clean.retain(|&day, _| day >= oldest);
-        kept.marks.retain(|_, (_, _, at)| now.saturating_sub(*at) < self.config.sds.keep_log);
-        kept.waiting.retain(|w| now.saturating_sub(w.at) < self.config.mark_wait);
         let silent = |p: &DevicePeer| now.saturating_sub(p.last_seen) >= self.config.sds.keep_log;
-        let gone: Vec<(String, i64)> =
-            kept.peers.iter().filter(|(_, p)| silent(p)).map(|(id, p)| (id.clone(), p.last_seen)).collect();
+        let gone: Vec<(SenderId, i64)> =
+            kept.peers.iter().filter(|(_, p)| silent(p)).map(|(id, p)| (*id, p.last_seen)).collect();
         for (id, last_seen) in gone {
             // Silent for long is not gone for good: it may be back before the server drops what waits for it.
             self.haunt(&mut kept, id, last_seen);
@@ -996,7 +1505,9 @@ impl ProfileSync {
         if let Some(sane) = self.sane_now() {
             kept.ghosts.retain(|_, until| *until > sane);
         }
-        if self.save(&kept, taken).await.is_err() {
+        // The marks taken for each mail are forgotten after as long as SDS remembers what it delivered.
+        let marks_before = now.saturating_sub(self.config.sds.keep_log);
+        if self.save(&mut kept, taken, Some(marks_before)).await.is_err() {
             log::warn!("devices: the profile channel's state could not be kept");
             return round;
         }
@@ -1026,12 +1537,19 @@ impl ProfileSync {
                 whole = true;
                 break;
             }
-            match self.read_box(&cap.box_id()).await.map_err(|_| ())? {
+            // Announced: by its group, never by its id. Not answered for by the news: box by box.
+            let answer = match announced {
+                Some(news) => self.read_listed(news, &cap).await,
+                None => self.read_box(&cap.box_id()).await,
+            };
+            match answer.map_err(|_| ())? {
                 BoxAnswer::Absent => {
                     whole = true;
                     break;
                 }
-                BoxAnswer::Gone => {}
+                // Gone on the server's word alone: nothing moves, it is asked for again.
+                BoxAnswer::Gone(proof) if !cap.gone(&proof) => return Err(()),
+                BoxAnswer::Gone(_) => {}
                 BoxAnswer::Record(record) => {
                     round.read += 1;
                     self.take(kept, &cap, &record, Hint { day, index }, round).await;
@@ -1043,8 +1561,30 @@ impl ProfileSync {
         }
         if let (true, Some(news)) = (whole, news) {
             kept.clean.insert(day, news.until);
+            self.look_past(kept, day, index, news).await;
         }
         Ok(())
+    }
+
+    /// A box readable before its round (a sign out, a step of a pairing) may come after one that still waits for it,
+    /// where the reading stops. The news say so without a request: such a box within [`LOOK_PAST`] of `index`, the
+    /// first one missing, is read for what does not wait ([`Self::steps_now`]). It is read again in its turn.
+    async fn look_past(&self, kept: &Kept, day: u32, index: u32, news: &Coverage) {
+        for index in index + 1..=index + LOOK_PAST {
+            if self.signed_out() {
+                return;
+            }
+            let cap = self.cap(day, index).read_cap();
+            if news.place(&cap.box_id()) != Some(Place::Early) {
+                continue;
+            }
+            let Ok(BoxAnswer::Record(record)) = self.read_listed(news, &cap).await else { continue };
+            let Ok(opened) = cap.open(&record) else { continue };
+            let Some(bytes) = Partial::default().push(&opened.plaintext, boxes::room_in(1)) else { continue };
+            if self.steps_now(kept, &bytes, Hint { day, index }) {
+                let _ = self.hear_signed_out().await;
+            }
+        }
     }
 
     /// A box of the channel read at `hint`: its message to SDS, and what that delivers applied.
@@ -1052,18 +1592,81 @@ impl ProfileSync {
         // Not what an installation of ours wrote (changed on the way, or not a message): skipped.
         let Ok(opened) = cap.open(record) else { return };
         let Some(bytes) = Partial::default().push(&opened.plaintext, boxes::room_in(1)) else { return };
+        if self.steps_now(kept, &bytes, hint) {
+            let _ = self.hear_signed_out().await;
+        }
         let Ok(delivered) = kept.sds.receive(&bytes, Some(hint), self.now(), &self.config.sds) else { return };
         self.apply(kept, delivered, round).await;
     }
 
-    /// Reads, once a session, the boxes where the messages pending ones wait for were.
-    async fn fetch_missing(&self, kept: &mut Kept, round: &mut Round) {
+    /// The steps of a pairing in a message, taken as soon as its box is read: they do not wait for the message's causal
+    /// history like the rest. Two devices wait for each other on them, and a message held back for a missing one (of an
+    /// installation the other never heard, or a box that could not be read once) would stop the pairing for up to
+    /// [`SdsConfig::pending_max`] (an hour). Each step is taken once, whichever way it comes first. Likewise a sign out
+    /// of this installation by another one: `true` if there is one. Nothing of an installation signed out: neither
+    /// its steps nor its sign outs.
+    fn steps_now(&self, kept: &Kept, bytes: &[u8], hint: Hint) -> bool {
+        // Signed by the installation it names, or not a message.
+        let Ok(message) = sds::Message::decode(bytes) else { return false };
+        let me = kept.sds.me();
+        if message.sender == me || kept.signed_off.contains_key(&message.sender) {
+            return false;
+        }
+        let Some(events) = DeviceEvent::decode_all(&message.content) else { return false };
+        let mut signed_out = false;
+        for event in events {
+            match event {
+                DeviceEvent::Pair(step) => {
+                    log::info!("pairing: read a step in box {}/{}", hint.day, hint.index);
+                    self.pair_step(me, message.sender, step, self.now());
+                }
+                DeviceEvent::Forgotten { id } if id == me => signed_out = true,
+                _ => {}
+            }
+        }
+        signed_out
+    }
+
+    /// Another installation signed this one out: kept first, then acted on.
+    async fn hear_signed_out(&self) -> Result<(), StoreError> {
+        if self.signed_out() {
+            return Ok(());
+        }
+        let kept_mark = self.store.with(|s| s.set_meta(SIGNED_OUT, b"1")).await;
+        self.signed_out.store(true, Ordering::SeqCst);
+        // An unlock waiting for this ([`Self::settle_at_unlock`]) hears it now.
+        self.rounds.send_modify(|_| {});
+        log::info!("devices: another installation signed this one out");
+        kept_mark
+    }
+
+    /// `id` was signed out and still writes: nothing of it is taken, and it is told again once a round.
+    async fn signed_off_writes(&self, kept: &mut Kept, id: SenderId) -> bool {
+        if !kept.signed_off.contains_key(&id) {
+            return false;
+        }
+        if kept.told_again.insert(id) {
+            let events: Vec<_> = DeviceEvent::Forgotten { id }.encode().into_iter().collect();
+            if self.store.with(move |s| s.queue_device_events(&events)).await.is_err() {
+                log::warn!("devices: a sign out could not be queued again");
+            }
+        }
+        true
+    }
+
+    /// Reads, once a session, the boxes where the messages pending ones wait for were: by its group one the news
+    /// held (`news`) list, by its id one they do not.
+    async fn fetch_missing(&self, kept: &mut Kept, round: &mut Round, news: Option<&Coverage>) {
         for (_, hint) in kept.sds.missing() {
             if !self.tried.lock().unwrap_or_else(|e| e.into_inner()).insert(hint) {
                 continue;
             }
             let cap = self.cap(hint.day, hint.index).read_cap();
-            if let Ok(BoxAnswer::Record(record)) = self.read_box(&cap.box_id()).await {
+            let answer = match news.filter(|news| news.grouped(&cap.box_id())) {
+                Some(news) => self.read_listed(news, &cap).await,
+                None => self.read_box(&cap.box_id()).await,
+            };
+            if let Ok(BoxAnswer::Record(record)) = answer {
                 round.read += 1;
                 self.take(kept, &cap, &record, hint, round).await;
             }
@@ -1074,11 +1677,15 @@ impl ProfileSync {
     async fn apply(&self, kept: &mut Kept, delivered: Vec<sds::Delivered>, round: &mut Round) {
         let now = self.now();
         for message in delivered {
+            // The whole message, whatever it says: a deletion, a sent mail, a sign out of another one.
+            if self.signed_off_writes(kept, message.sender).await {
+                continue;
+            }
             let Some(events) = DeviceEvent::decode_all(&message.content) else { continue };
             for event in events {
                 let applied = match event {
                     DeviceEvent::Hello { lane } => {
-                        let id = hex::encode(message.sender);
+                        let id = message.sender;
                         kept.ghosts.remove(&id);
                         if !kept.peers.contains_key(&id) {
                             // It has heard nothing of what is held here.
@@ -1091,45 +1698,72 @@ impl ProfileSync {
                     DeviceEvent::Have { kind, addr_key, ids } => {
                         let (device, at) = (message.sender, self.sane_now());
                         let held = move |s: &LocalStore| s.held_by(kind, &addr_key, &ids, &device, at, now);
-                        self.store.with(held).await.map(|()| false)
+                        let taken = self.store.with(held).await;
+                        round.held += usize::from(taken.is_ok());
+                        taken.map(|()| false)
                     }
                     DeviceEvent::Flags { addr_key, server_id, starred, archived } => {
-                        self.flag(kept, (message.lamport, message.sender), addr_key, server_id, (starred, archived)).await
+                        self.flag((message.lamport, message.sender), addr_key, server_id, (starred, archived)).await
                     }
                     DeviceEvent::Name(name) => {
-                        let peer = kept.peers.entry(hex::encode(message.sender)).or_default();
+                        let peer = kept.peers.entry(message.sender).or_default();
                         // Shown as it is: nothing that could pass for something else.
-                        (peer.name, peer.last_seen) = (name.chars().filter(|c| !c.is_control()).collect(), now);
+                        (peer.name, peer.last_seen) = (shown_name(&name), now);
                         Ok(true)
                     }
                     DeviceEvent::Forgotten { id } => {
-                        // This one, still in use: the others hear from it again.
                         if id == kept.sds.me() {
-                            kept.hello_at = 0;
-                            Ok(false)
+                            // Signed out by another installation (never by itself): kept first, then acted on.
+                            if message.sender == id { Ok(false) } else { self.hear_signed_out().await.map(|()| false) }
                         } else {
+                            // For good, as here ([`Self::forget`]).
                             kept.sds.forget(&id);
-                            let gone = kept.peers.remove(&hex::encode(id));
-                            if let Some(gone) = &gone {
-                                self.haunt(kept, hex::encode(id), gone.last_seen);
-                            }
-                            Ok(gone.is_some())
+                            kept.ghosts.remove(&id);
+                            kept.signed_off.insert(id, now.saturating_add(SIGNED_OFF_FOR));
+                            Ok(kept.peers.remove(&id).is_some())
                         }
                     }
                     DeviceEvent::Pair(step) => {
-                        self.pair_step(message.sender, step, now);
+                        self.pair_step(kept.sds.me(), message.sender, step, now);
                         Ok(false)
                     }
+                    DeviceEvent::Leaving => {
+                        // Gone for good, as its own last word: not one that may come back (no ghost), so nothing
+                        // waits for it any more.
+                        let id = message.sender;
+                        if id == kept.sds.me() {
+                            Ok(false)
+                        } else {
+                            kept.sds.forget(&id);
+                            kept.ghosts.remove(&id);
+                            let gone = kept.peers.remove(&id).is_some();
+                            if gone {
+                                log::info!("devices: another installation of the profile was deleted; no longer waited for");
+                            }
+                            Ok(gone)
+                        }
+                    }
                     DeviceEvent::Read { addr_key, server_id, is_read } => {
-                        self.mark(kept, (message.lamport, message.sender), addr_key, server_id, (Some(is_read), false)).await
+                        self.mark((message.lamport, message.sender), addr_key, server_id, (Some(is_read), false)).await
                     }
                     DeviceEvent::Deleted { addr_key, server_id } => {
-                        self.mark(kept, (message.lamport, message.sender), addr_key, server_id, (None, true)).await
+                        self.mark((message.lamport, message.sender), addr_key, server_id, (None, true)).await
                     }
                     DeviceEvent::Sent(sent) => {
                         let SentEvent { mail, to_addr_key, others } = *sent;
                         kept.announced.push(mail.message_id);
-                        self.store.with(move |s| s.device_sent(&mail, to_addr_key.as_ref(), &others)).await
+                        // A profile restored here starts from what the server still has, received and sent alike: a
+                        // mail sent before the restore comes back only by its copy on the server or a history passed
+                        // here, never from what the channel still remembers of the days before.
+                        let sent_at = mail.sent_at;
+                        self.store
+                            .with(move |s| {
+                                if s.restored_at()?.is_some_and(|at| sent_at < at) {
+                                    return Ok(false);
+                                }
+                                s.device_sent(&mail, to_addr_key.as_ref(), &others)
+                            })
+                            .await
                     }
                     DeviceEvent::SentDeleted { message_id, addr_key } => {
                         self.store.with(move |s| s.device_sent_deleted(&message_id, &addr_key, now, now)).await
@@ -1152,40 +1786,98 @@ impl ProfileSync {
         }
     }
 
-    fn pair_step(&self, from: SenderId, message: PairMessage, now: i64) {
-        if matches!(message.step, Step::Ask { .. }) && message.fresh(now) {
-            *lock(&self.asked) = Some((from, message.clone()));
+    /// A step of another installation's pairing. A new device's ask is answered by itself if no pairing goes on here:
+    /// only the new device's user starts one. A thief with the 24 words gets no more by asking than a code the user of
+    /// this one would have to see on the thief's screen too.
+    fn pair_step(&self, me: SenderId, from: SenderId, message: PairMessage, now: i64) {
+        let mut encoded = from.to_vec();
+        message.encode(&mut encoded);
+        let seen: [u8; 32] = sha2::Digest::finalize(<Sha256 as sha2::Digest>::new_with_prefix(&encoded)).into();
+        if !lock(&self.pair_seen).insert(seen) {
+            return;
         }
-        if let Some(pairing) = lock(&self.pairing).as_mut() {
+        let asks = matches!(message.step, Step::Ask { .. }) && message.fresh(now);
+        if asks {
+            *lock(&self.asked) = Some((from, message.clone()));
+        } else if message.step == Step::Cancel {
+            // It gave up before anybody answered it.
+            lock(&self.asked).take_if(|(asker, ask)| *asker == from && ask.id == message.id);
+        }
+        let mut pairing = lock(&self.pairing);
+        let free = pairing.as_mut().is_none_or(|going| {
+            going.expire(now);
+            going.over()
+        });
+        let refused = asks && free && self.ask_refused(from, now);
+        if refused {
+            log::info!("pairing: a device asked too often lately; not answered for now");
+        }
+        if asks && free && !refused {
+            log::info!("pairing: a new device asks, answered from here");
+            let (answering, _) = Pairing::start(PairRole::Old, me, now);
+            *pairing = Some(answering);
+            lock(&self.asked).take();
+            // From here on the round under way goes at once too, its writes included (the answer).
+            self.urgent.send_replace(true);
+        }
+        if let Some(pairing) = pairing.as_mut() {
+            let before = pairing.phase().clone();
             let answer = pairing.receive(from, &message, now);
+            if matches!(answer, Some(Step::Offer { .. })) {
+                lock(&self.answered_asks).push((from, now));
+            }
+            if pairing.asked_too_often() && before != Phase::Failed {
+                lock(&self.ask_quiet).insert(from, now.saturating_add(pairing::LIFE));
+            }
+            // An earlier try's steps are told apart by their pairing's id, and left alone.
+            log::info!("pairing: step «{}» from another device ({})", message.step.name(), match pairing.owns(&message) {
+                true => "of this pairing",
+                false => "of another try, left alone",
+            });
+            if *pairing.phase() != before {
+                log::info!("pairing: now {}", phase_name(pairing.phase()));
+            }
             self.say(pairing, answer);
         }
+    }
+
+    /// Whether an ask of `from` goes unanswered: it asked too often in a pairing, or too many asks were answered
+    /// lately or in the last day.
+    fn ask_refused(&self, from: SenderId, now: i64) -> bool {
+        let mut quiet = lock(&self.ask_quiet);
+        quiet.retain(|_, until| *until > now);
+        let mut answered = lock(&self.answered_asks);
+        answered.retain(|(_, at)| now.saturating_sub(*at) < DAY);
+        let lately = |(_, at): &&(SenderId, i64)| now.saturating_sub(*at) < pairing::LIFE;
+        let by_it = answered.iter().filter(lately).filter(|(id, _)| *id == from).count();
+        let in_all = answered.iter().filter(lately).count();
+        quiet.contains_key(&from) || by_it >= ASKS_PER_DEVICE || in_all >= ASKS_IN_ALL || answered.len() >= ASKS_PER_DAY
     }
 
     /// A read mark or a deletion from another installation, if newer than the last one taken for that mail.
     async fn mark(
         &self,
-        kept: &mut Kept,
         (lamport, sender): (u64, SenderId),
         addr_key: [u8; 32],
         server_id: String,
         (is_read, deleted): (Option<bool>, bool),
     ) -> Result<bool, StoreError> {
         let now = self.now();
-        let key = mark_key(&addr_key, &server_id);
-        // One from the same message as the last taken comes after it in that message: it counts too.
-        let newer = kept.marks.get(&key).is_none_or(|&(l, s, _)| (lamport, sender) >= (l, s));
+        let sid = server_id.clone();
+        // One from the same message as the last taken comes after it in that message: it counts too (and is taken).
+        let newer = move |s: &LocalStore| s.device_mark_newer(&addr_key, &sid, MarkKind::Read, (lamport, &sender), now);
+        let newer = self.store.with(newer).await?;
         // A deletion always counts: nothing undeletes from another installation.
         if !newer && !deleted {
             return Ok(false);
         }
-        if newer {
-            kept.marks.insert(key, (lamport, sender, now));
-        }
+        // An older one that deletes: only the deletion counts.
+        let is_read = is_read.filter(|_| newer);
         let sid = server_id.clone();
         let found = self.store.with(move |s| s.device_mark(&addr_key, &sid, is_read, deleted)).await?;
         if !found {
-            kept.waiting.push(WaitingMark { addr_key, server_id, is_read, deleted, at: now, starred: None, archived: None });
+            let mark = WaitingMark { is_read, deleted, ..WaitingMark::default() };
+            self.store.with(move |s| s.device_wait(&addr_key, &server_id, mark, now)).await?;
         }
         Ok(found)
     }
@@ -1193,7 +1885,6 @@ impl ProfileSync {
     /// A star or an archiving from another installation, if newer than the last one taken for that mail.
     async fn flag(
         &self,
-        kept: &mut Kept,
         (lamport, sender): (u64, SenderId),
         addr_key: [u8; 32],
         server_id: String,
@@ -1201,51 +1892,41 @@ impl ProfileSync {
     ) -> Result<bool, StoreError> {
         let now = self.now();
         // Each of the two on its own, and one from the same message as the last taken (it comes after it) counts.
-        let mut newer = |flag: Option<bool>, which: char| {
-            let key = format!("{which}{}", flags_key(&addr_key, &server_id));
-            let newer = flag.is_some() && kept.marks.get(&key).is_none_or(|&(l, s, _)| (lamport, sender) >= (l, s));
-            if newer {
-                kept.marks.insert(key, (lamport, sender, now));
-            }
-            flag.filter(|_| newer)
+        let sid = server_id.clone();
+        let newer = move |s: &LocalStore| {
+            let newer = |flag: Option<bool>, kind: MarkKind| -> Result<Option<bool>, StoreError> {
+                let taken = flag.is_some() && s.device_mark_newer(&addr_key, &sid, kind, (lamport, &sender), now)?;
+                Ok(flag.filter(|_| taken))
+            };
+            Ok((newer(starred, MarkKind::Starred)?, newer(archived, MarkKind::Archived)?))
         };
-        let (starred, archived) = (newer(starred, 's'), newer(archived, 'a'));
+        let (starred, archived) = self.store.with(newer).await?;
         if starred.is_none() && archived.is_none() {
             return Ok(false);
         }
         let sid = server_id.clone();
         let found = self.store.with(move |s| s.device_flags(&addr_key, &sid, starred, archived)).await?;
         if !found {
-            kept.waiting.push(WaitingMark { addr_key, server_id, is_read: None, deleted: false, at: now, starred, archived });
+            let mark = WaitingMark { starred, archived, ..WaitingMark::default() };
+            self.store.with(move |s| s.device_wait(&addr_key, &server_id, mark, now)).await?;
         }
         Ok(found)
     }
 
-    /// The marks for mails not here before: applied to those downloaded since.
-    async fn retry_waiting(&self, kept: &mut Kept, now: i64) {
-        let waiting = std::mem::take(&mut kept.waiting);
-        for mark in waiting {
-            let (addr_key, sid) = (mark.addr_key, mark.server_id.clone());
-            let (is_read, deleted, flags) = (mark.is_read, mark.deleted, (mark.starred, mark.archived));
-            let apply = move |s: &LocalStore| {
-                if flags.0.is_some() || flags.1.is_some() {
-                    s.device_flags(&addr_key, &sid, flags.0, flags.1)
-                } else {
-                    s.device_mark(&addr_key, &sid, is_read, deleted)
-                }
-            };
-            match self.store.with(apply).await {
-                Ok(true) => {}
-                _ if now.saturating_sub(mark.at) < self.config.mark_wait => kept.waiting.push(mark),
-                _ => {}
-            }
+    /// The marks for mails not here before, kept in the store: applied to those stored since by a way that did not
+    /// take them already (the mail is stored with them, `store::devices`), and forgotten after
+    /// [`DevicesConfig::mark_wait`].
+    async fn retry_waiting(&self, now: i64) {
+        let forget_before = now.saturating_sub(self.config.mark_wait);
+        if self.store.with(move |s| s.device_waiting_retry(forget_before)).await.is_err() {
+            log::warn!("devices: the marks waiting for their mail could not be applied; tried again later");
         }
     }
 
     /// A bono lane for this installation: one no other installation announced. Of two that chose the same, the
     /// one with the higher id chooses again (nothing uses the lane yet, so it can).
     fn choose_lane(&self, kept: &mut Kept) {
-        let me = hex::encode(kept.sds.me());
+        let me = kept.sds.me();
         let clash = kept.peers.iter().any(|(id, p)| p.lane == kept.lane && *id < me);
         if kept.lane != 0 && !clash {
             return;
@@ -1266,6 +1947,9 @@ impl ProfileSync {
     /// Returns the last queued event taken (forgotten from the queue when the state is saved) and the conversations
     /// told (marked so then).
     async fn write(&self, kept: &mut Kept, now: i64, round: &mut Round) -> (Option<i64>, Vec<Conversation>, Vec<Unit>) {
+        // Before the steps leave the outbox: the last one of a pairing (its end) goes at once too.
+        // And a sign out, until it is written.
+        self.pair_write.store(self.pairing_active() || self.telling.load(Ordering::SeqCst), Ordering::SeqCst);
         let mut published_any = false;
         for (id, bytes) in kept.sds.due(now, &self.config.sds) {
             match self.publish(kept, &bytes, round).await {
@@ -1328,7 +2012,7 @@ impl ProfileSync {
                 .peek()
                 .is_none_or(|next| content.len() + next.len() > content_room() || newer(next) != newer(&event));
             if full {
-                self.note_own_marks(kept, &content, now);
+                self.note_own_marks(kept, &content, now).await;
                 let message = kept.sds.create(&content, now, &self.config.sds);
                 content = Zeroizing::new(Vec::new());
                 // Not written now: SDS has it as not yet published, and it goes at the next round.
@@ -1338,6 +2022,9 @@ impl ProfileSync {
                 }
             }
         }
+        if published_any {
+            self.telling.store(false, Ordering::SeqCst);
+        }
         if kept.sds.owes_ack() && !published_any {
             let sync = kept.sds.create(&[], now, &self.config.sds);
             let _ = self.publish(kept, &sync.encode(), round).await;
@@ -1346,20 +2033,28 @@ impl ProfileSync {
     }
 
     /// Our own marks in a message about to be created: an older one from another installation does not undo them.
-    fn note_own_marks(&self, kept: &mut Kept, content: &[u8], now: i64) {
+    async fn note_own_marks(&self, kept: &Kept, content: &[u8], now: i64) {
         let (lamport, me) = (kept.sds.next_lamport(now), kept.sds.me());
+        let mut marks = Vec::new();
         for event in DeviceEvent::decode_all(content).unwrap_or_default() {
             match event {
                 DeviceEvent::Read { addr_key, server_id, .. } | DeviceEvent::Deleted { addr_key, server_id } => {
-                    kept.marks.insert(mark_key(&addr_key, &server_id), (lamport, me, now));
+                    marks.push((addr_key, server_id, MarkKind::Read));
                 }
                 DeviceEvent::Flags { addr_key, server_id, starred, archived } => {
-                    for (_, which) in [(starred, 's'), (archived, 'a')].into_iter().filter(|(flag, _)| flag.is_some()) {
-                        kept.marks.insert(format!("{which}{}", flags_key(&addr_key, &server_id)), (lamport, me, now));
+                    let kinds = [(starred, MarkKind::Starred), (archived, MarkKind::Archived)];
+                    for (_, kind) in kinds.into_iter().filter(|(flag, _)| flag.is_some()) {
+                        marks.push((addr_key, server_id.clone(), kind));
                     }
                 }
                 _ => {}
             }
+        }
+        if marks.is_empty() {
+            return;
+        }
+        if self.store.with(move |s| s.device_marks_own(&marks, (lamport, &me), now)).await.is_err() {
+            log::warn!("devices: the marks made here could not be kept");
         }
     }
 
@@ -1372,12 +2067,25 @@ impl ProfileSync {
         let mut index = kept.days.get(&day).copied().unwrap_or(0);
         let mut cap = self.cap(day, index);
         for _ in 0..self.config.max_conflicts {
+            // Never after the farewell, nor once signed out (a taken box read below may say so).
+            let left = self.left.load(Ordering::SeqCst) && !self.leaving.load(Ordering::SeqCst);
+            if left || self.signed_out() {
+                return None;
+            }
             let sealed = cap.seal(&random_bytes(), piece).ok()?;
             let record = bytes::Bytes::from(sealed.record);
-            let answer = self.write_box(&sealed.id, record).await?;
+            let Some(answer) = self.write_box(&sealed.id, record).await else {
+                if self.pairing_active() {
+                    log::info!("pairing: box {day}/{index} could not be written; tried again at the next round");
+                }
+                return None;
+            };
             let exists = answer.status == 409
                 && serde_json::from_slice::<serde_json::Value>(&answer.body).is_ok_and(|v| v["error"] == BOX_EXISTS);
             let hint = Hint { day, index };
+            if self.pairing_active() {
+                log::info!("pairing: box {day}/{index} written, answer {}", answer.status);
+            }
             if answer.status == 200 {
                 round.written += 1;
                 kept.wrote_at = self.now();
@@ -1389,14 +2097,27 @@ impl ProfileSync {
             }
             // Taken: ours from an earlier try whose answer was lost, or another installation's.
             let read = cap.read_cap();
-            if let Ok(BoxAnswer::Record(record)) = self.read_box(&sealed.id).await {
-                if read.open(&record).is_ok_and(|opened| opened.plaintext.as_slice() == piece.as_slice()) {
-                    kept.days.insert(day, index + 1);
-                    return Some(hint);
+            match self.read_box(&sealed.id).await {
+                Ok(BoxAnswer::Record(record)) => {
+                    if read.open(&record).is_ok_and(|opened| opened.plaintext.as_slice() == piece.as_slice()) {
+                        kept.days.insert(day, index + 1);
+                        return Some(hint);
+                    }
+                    round.read += 1;
+                    round.conflicts += 1;
+                    self.take(kept, &read, &record, hint, round).await;
                 }
-                round.read += 1;
-                round.conflicts += 1;
-                self.take(kept, &read, &record, hint, round).await;
+                Ok(BoxAnswer::Gone(proof)) if read.gone(&proof) => {}
+                // Taken, and not readable yet (it waits for the server's round) or not now: it is not skipped, or what
+                // the other installation wrote there would never be read here (the old
+                // device's «ready» lost so). Read and written again at the next round.
+                // Or said to be gone without proof.
+                Ok(BoxAnswer::Absent | BoxAnswer::Gone(_)) | Err(_) => {
+                    if self.pairing_active() {
+                        log::info!("pairing: box {day}/{index} taken and not readable yet; read at the next round");
+                    }
+                    return None;
+                }
             }
             index += 1;
             cap.advance();

@@ -25,6 +25,7 @@ import { NightOpening, useOpeningShown } from '../nightOpening.ts';
 import { useQuietEntry, useSwitchedIn, type NextStep } from '../profileSwitch.ts';
 import { progressParts } from '../progress.ts';
 import { phraseProblem } from '../seedCheck.ts';
+import { leaveSignedOut } from '../signedOut.ts';
 import { domSloganClock, rotateSlogans, sloganMemory } from '../slogans.ts';
 import type { CoreEvents } from '../useCoreEvents.ts';
 import { AccountChooser, NewProfile } from './Accounts.tsx';
@@ -157,6 +158,12 @@ function Unlock({ onDone, onAccounts }: { onDone: () => void; onAccounts: () => 
     setPassword('');
     if (ok) onDone();
   }
+  // Signed out from another device while locked: the mailbox never shows, the profile goes (`signedOut.ts`) and the
+  // next screen says why.
+  const leaving = code === 'signedOut';
+  useEffect(() => {
+    if (leaving) void leaveSignedOut();
+  }, [leaving]);
   // A wrong password belongs to the field; any other error (store, files) goes apart and does not mark the field.
   const fieldError = code === 'wrongPassword' ? error : null;
   const s = t().onboarding.welcome.unlock;
@@ -168,11 +175,11 @@ function Unlock({ onDone, onAccounts }: { onDone: () => void; onAccounts: () => 
       <p>{s.text}</p>
       <form className="nm-pila nm-pila--l" onSubmit={onSubmitWith(() => ready && void submit())}>
         <Campo label={s.password} type="password" value={password} onChange={setPassword} error={fieldError} shake={wrongPasswordShake(code, failures)} autoFocus />
-        <button type="submit" className={PRIMARY} disabled={!ready}>
-          {busy ? s.busy : s.submit}
+        <button type="submit" className={PRIMARY} disabled={!ready || leaving}>
+          {busy || leaving ? s.busy : s.submit}
         </button>
       </form>
-      <ErrorAviso message={fieldError ? null : error} />
+      <ErrorAviso message={fieldError || leaving ? null : error} />
     </Portada>
   );
 }

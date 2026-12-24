@@ -10,6 +10,7 @@ import type { MessageDetail } from '../bindings/MessageDetail.ts';
 import type { ThreadView } from '../bindings/ThreadView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
+import { InfoTip } from '../components/InfoTip.tsx';
 import { replyAllTargets, replyBlockedText, replySubject, replyTarget, type ReplySeed, type ReplyTarget } from '../compose.ts';
 import { formatReceived, senderAddress, signedFarFromArrival } from '../format.ts';
 import { t } from '../i18n/index.ts';
@@ -424,25 +425,31 @@ function SealNote({ live, domain }: { live: MessageDetail['summary'] | null; dom
 
 /** The mark glued to the sender's address, in the app's own header and never inside the sender's paper, so
  *  a mail cannot draw one that looks like it next to its body: end to end with the sender checked, still checking, or
- *  arrived unencrypted (SMTP mail from outside NightMail: the server could read it). Nothing for the
- *  serious cases, which have their notice under the header (`SealNote`). */
+ *  from outside NightMail (SMTP mail, not end to end: a mark that always says it arrived unencrypted, and an «i» that explains it). Nothing
+ *  for the serious cases, which have their notice under the header (`SealNote`). */
 function SenderMark({ live, domain }: { live: MessageDetail['summary'] | null; domain: string | null }) {
   const words = t().screensMail.reader;
   if (live === null) return null;
   const seal = senderSeal(live, domain);
+  if (seal === 'none') {
+    return (
+      <span className="nm-lector__sello nm-lector__sello--claro">
+        <span>{words.sealPlainShort}</span>
+        <InfoTip label={words.sealPlainInfo} text={words.sealPlain} />
+      </span>
+    );
+  }
   const mark =
     seal === 'verified'
       ? { icon: 'checkmark-circle' as const, text: words.sealVerified }
       : seal === 'checking'
         ? { icon: 'espera' as const, text: words.sealChecking }
-        : seal === 'none'
-          ? { icon: 'info-circle' as const, text: words.sealPlain }
-          : seal === 'unchecked'
-            ? { icon: 'exclamation-circle' as const, text: words.sealUnchecked }
-            : null;
+        : seal === 'unchecked'
+          ? { icon: 'exclamation-circle' as const, text: words.sealUnchecked }
+          : null;
   if (mark === null) return null;
   return (
-    <span className={seal === 'none' || seal === 'unchecked' ? 'nm-lector__sello nm-lector__sello--claro' : 'nm-lector__sello'}>
+    <span className={seal === 'unchecked' ? 'nm-lector__sello nm-lector__sello--claro' : 'nm-lector__sello'}>
       <Icon name={mark.icon} className="nm-ic" />
       <span>{mark.text}</span>
     </span>
@@ -462,8 +469,10 @@ function Header({ detail, live, domain }: { detail: MessageDetail; live: Message
       <dl className="nm-meta">
         <dt>{words.from}</dt>
         <dd>
-          <span className="text-monospace">{senderAddress(from)}</span>
-          <SenderMark live={live} domain={domain} />
+          <span className="nm-lector__remite">
+            <span className="text-monospace">{senderAddress(from)}</span>
+            <SenderMark live={live} domain={domain} />
+          </span>
         </dd>
         {detail.to.length > 0 && (
           <>

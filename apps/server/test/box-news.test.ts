@@ -10,13 +10,14 @@ import { type ApiDeps, createApiServer } from '../src/api/mailbox-api.ts';
 import { Boxes, parseBoxRoute } from '../src/api/boxes.ts';
 import { SINK_HEX, Sink } from '../src/api/sink.ts';
 import { BOX_RECORD_BYTES, collectTagFor } from '../src/boxes/format.ts';
-import { BoxNews, type BoxNewsOptions, boxNewsTag, NEWS_HEADER_BYTES, NEWS_TAG_BYTES, padForRound } from '../src/boxes/news.ts';
-import { BoxStore, DEFAULT_BOX_RETENTION_S } from '../src/boxes/store.ts';
+import { BoxNews, type BoxNewsOptions, boxNewsGroup, boxNewsTag, DEFAULT_BOX_NEWS, maxTagsFor, NEWS_ENTRY_BYTES, NEWS_HEADER_BYTES, NEWS_TAG_BYTES, padForRound } from '../src/boxes/news.ts';
+import { BoxStore, DEFAULT_BOX_RETENTION_S, DEFAULT_MAX_BOXES } from '../src/boxes/store.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { type Database, MEMORY, openDatabase } from '../src/storage/db.ts';
 import { silentLogger } from '../src/log.ts';
-import { cheapPow } from './pow-helpers.ts';
+import type { PowChallenge } from '../src/pow.ts';
+import { cheapPow, powHeader } from './pow-helpers.ts';
 import { tempDir } from './temp-dir.ts';
 
 const HOST = 'mail.nightmail.test';
@@ -43,20 +44,28 @@ type Tranche = { now: number; from: number; until: number; tags: string[] };
 
 function parse(body: Buffer | undefined): Tranche {
   assert.ok(body);
-  assert.equal(body.subarray(0, 4).toString('latin1'), 'NMC1');
+  assert.equal(body.subarray(0, 4).toString('latin1'), 'NMC2');
   const count = body.readUInt32BE(28);
-  assert.equal(body.length, NEWS_HEADER_BYTES + count * NEWS_TAG_BYTES);
-  const tags = Array.from({ length: count }, (_, i) => body.subarray(NEWS_HEADER_BYTES + i * NEWS_TAG_BYTES, NEWS_HEADER_BYTES + (i + 1) * NEWS_TAG_BYTES).toString('hex'));
+  assert.equal(body.length, NEWS_HEADER_BYTES + count * NEWS_ENTRY_BYTES);
+  const tags = Array.from({ length: count }, (_, i) => body.subarray(NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES, NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES + NEWS_TAG_BYTES).toString('hex'));
   assert.deepEqual(tags, [...tags].sort(), 'sorted by their bytes');
   return { now: Number(body.readBigUInt64BE(4)), from: Number(body.readBigUInt64BE(12)), until: Number(body.readBigUInt64BE(20)), tags };
 }
 
 const tagOf = (box: TestBox) => boxNewsTag(box.id).toString('hex');
+
+/** The group the tranche `body` gives for `box`, as whoever knows its id reads it; undefined if it is not listed. */
+function groupOf(body: Buffer, box: TestBox): number | undefined {
+  for (let at = NEWS_HEADER_BYTES; at < body.length; at += NEWS_ENTRY_BYTES) {
+    if (body.subarray(at, at + NEWS_TAG_BYTES).equals(boxNewsTag(box.id))) return boxNewsGroup(box.id, body.readUIntBE(at + NEWS_TAG_BYTES, 3));
+  }
+  return undefined;
+}
 const has = (tranche: Tranche, box: TestBox) => tranche.tags.includes(tagOf(box));
 
 /** A store with rounds and its news; without padding unless asked, so that the tests can count. */
 function open(db: Database, nowSeconds: number, options: BoxNewsOptions = {}, maxBoxes = 1000) {
-  const store = new BoxStore(db, { held: true, maxBoxes });
+  const store = new BoxStore(db, { held: true, maxBoxes, maxGapS: Number.MAX_SAFE_INTEGER }); // the tests jump days at once
   const news = new BoxNews(db, store, nowSeconds, { padTo: 0, cacheMs: 0, ...options });
   return { store, news };
 }
@@ -70,6 +79,8 @@ function publishAt(at: number, store: BoxStore, news: BoxNews, howMany: number):
 }
 
 // ---------- The round ----------
+
+const tombstoneOf = (box: TestBox) => sign(null, Buffer.concat([Buffer.from('nightmail/box-tombstone/v1'), box.id]), box.key);
 
 test('round: a box is listed when its round makes it readable, never when it is received; no order, no hour', () => {
   const db = openDatabase(MEMORY);
@@ -110,7 +121,7 @@ test('round: each one adds a multiple of the padding, also an empty one, so the 
   assert.equal(size(T0 + 1200), 40, 'the next step');
   assert.ok(has(parse(news.serve((T0 + 1200) * 1000)), one[0]!));
   assert.equal(news.size, 40);
-  assert.deepEqual([padForRound(10), padForRound(60), padForRound(300), padForRound(3600)], [1, 1, 8, 8]);
+  assert.deepEqual([padForRound(10), padForRound(30), padForRound(299), padForRound(300), padForRound(3600)], [4, 4, 4, 8, 8]);
   db.close();
 });
 
@@ -180,10 +191,20 @@ async function call(api: Api, target: string, method = 'GET', body?: Uint8Array)
   return { status: res.status, body: Buffer.from(await res.arrayBuffer()), type: res.headers.get('content-type') };
 }
 
+/** A box write without a stamp, with the proof of work the server asks for (always). */
+async function paidWrite(api: Api, box: TestBox): Promise<number> {
+  const { pow } = JSON.parse((await call(api, '/v1/boxes/pow')).body.toString()) as { pow: PowChallenge };
+  const res = await fetch(`http://127.0.0.1:${api.port}/v1/boxes/${box.id.toString('hex')}`, {
+    method: 'POST', headers: { 'content-type': 'application/octet-stream', 'nightmail-pow': powHeader(pow) }, body: Buffer.from(recordOf(box)),
+  });
+  await res.arrayBuffer();
+  return res.status;
+}
+
 test('a fake box (the sink) is never listed; a real one is, and the list opens no box', async () => {
   const api = await apiWith({ rounds: true });
   const real = newBox();
-  assert.equal((await call(api, `/v1/boxes/${real.id.toString('hex')}`, 'POST', recordOf(real))).status, 200);
+  assert.equal(await paidWrite(api, real), 200);
   for (let n = 0; n < 5; n++) assert.equal((await call(api, `/v1/boxes/${SINK_HEX}`, 'POST', randomBytes(BOX_RECORD_BYTES))).status, 200);
   api.news!.publish(T0 + 300);
   const listed = await call(api, '/v1/boxes/news');
@@ -219,11 +240,13 @@ test('tranches: the same bytes for whoever asks, with nothing to sign; recent an
   assert.deepEqual(parseBoxRoute(`/v1/boxes/news/${DAY}`), { kind: 'news', day: DAY });
 });
 
-test('tranches: a cap from everyone on the downloads', async () => {
+test('tranches: a cap from everyone on the downloads, and past it the proof of work', async () => {
   const api = await apiWith({ rounds: true, newsLimit: 2 });
   assert.equal((await call(api, '/v1/boxes/news')).status, 200);
   assert.equal((await call(api, `/v1/boxes/news/${DAY}`)).status, 200);
-  assert.equal((await call(api, '/v1/boxes/news')).status, 429);
+  const asked = await call(api, '/v1/boxes/news');
+  assert.equal(asked.status, 428);
+  assert.equal((JSON.parse(asked.body.toString()) as { error: string }).error, 'pow_required');
 });
 
 test('/v1/time tells the length of the round; a server without rounds tells nothing and has no news', async () => {
@@ -235,7 +258,7 @@ test('/v1/time tells the length of the round; a server without rounds tells noth
   assert.equal((await call(without, `/v1/boxes/news/${DAY}`)).status, 404);
   // Its boxes work as before: readable at once.
   const box = newBox();
-  assert.equal((await call(without, `/v1/boxes/${box.id.toString('hex')}`, 'POST', recordOf(box))).status, 200);
+  assert.equal(await paidWrite(without, box), 200);
   assert.equal((await call(without, `/v1/boxes/${box.id.toString('hex')}`)).status, 200);
 });
 
@@ -294,17 +317,17 @@ test('deletion: a box collected or taken back stays listed (another device must 
   for (const box of [collected, tombstoned]) store.write(box.id, recordOf(box), T0);
   news.publish(T0 + 300);
   assert.equal(store.collect(collected.id, collected.secret), 'gone');
-  assert.equal(store.tombstone(tombstoned.id), 'gone');
+  assert.equal(store.tombstone(tombstoned.id, tombstoneOf(tombstoned)), 'gone');
   let recent = parse(news.serve((T0 + 310) * 1000));
   assert.deepEqual(recent.tags, [collected, tombstoned].map(tagOf).sort(), 'deleting moves nothing in the list');
 
   store.write(early.id, recordOf(early), T0 + 320);
-  assert.equal(store.tombstone(early.id), 'gone');
+  assert.equal(store.tombstone(early.id, tombstoneOf(early)), 'gone');
   assert.ok(!has(parse(news.serve((T0 + 330) * 1000)), early), 'not before its round');
   assert.equal(news.publish(T0 + 600), 0, 'nothing became readable');
   recent = parse(news.serve((T0 + 600) * 1000));
   assert.ok(has(recent, early), 'listed, so that a reader finds it gone and goes on');
-  assert.deepEqual(store.read(early.id), { kind: 'gone' });
+  assert.deepEqual(store.read(early.id), { kind: 'gone', proof: new Uint8Array(tombstoneOf(early)) }, 'with its tombstone');
   db.close();
 });
 
@@ -341,5 +364,159 @@ test('a clock that steps back over the edge of an hour does not file a box under
   assert.ok(has(next, late[0]!));
   const hour = (db.prepare('SELECT stored_hour FROM private_box WHERE id = ?').get(late[0]!.id) as { stored_hour: number }).stored_hour;
   assert.ok(hour * HOUR_S >= told.until - (told.until % HOUR_S), 'within the hour a reader of the earlier list asks again');
+  db.close();
+});
+
+// ---------- What the news keep and hold ----------
+
+test('a day already over is built once and served with the time of each request; it changes only when its first hours go', () => {
+  const db = openDatabase(MEMORY);
+  const { store, news } = open(db, T0, { padTo: 0 });
+  const boxes = publishAt(T0 + 5 * HOUR_S, store, news, 3);
+  const at = T0 + 2 * 86_400;
+  const first = news.serve(at * 1000, DAY)!;
+  // Twenty days asked in turn, more than the old cache held: the day is still the one built, now at its new time.
+  for (let day = DAY - 20; day < DAY; day++) news.serve(at * 1000, day);
+  const again = news.serve((at + 7) * 1000, DAY)!;
+  assert.deepEqual(parse(again), { ...parse(first), now: at + 7 });
+  assert.deepEqual(parse(again).tags, boxes.map(tagOf).sort());
+  assert.notEqual(again, news.serve((at + 7) * 1000, DAY), 'each answer is a copy: the time of one never changes another');
+  // A round adds nothing to a day over.
+  publishAt(at, store, news, 2);
+  assert.deepEqual(parse(news.serve((at + 8) * 1000, DAY)!).tags, boxes.map(tagOf).sort());
+  // Once its first hours are no longer held, the day is built again from where it holds.
+  const late = T0 + DEFAULT_BOX_RETENTION_S + 3 * HOUR_S;
+  store.prune(late);
+  const cut = parse(news.serve(late * 1000, DAY)!);
+  assert.equal(cut.from, T0 + 3 * HOUR_S);
+  assert.deepEqual(cut.tags, boxes.map(tagOf).sort());
+  db.close();
+});
+
+test('the news hold every box of a full store and the padding of every round, also with short rounds', () => {
+  assert.equal(maxTagsFor(30), DEFAULT_BOX_NEWS.maxTags, 'with rounds of 30 s the default holds it');
+  const rounds = Math.ceil((DEFAULT_BOX_RETENTION_S + 2 * 86_400) / 10);
+  assert.equal(maxTagsFor(10), DEFAULT_MAX_BOXES + rounds * padForRound(10));
+  assert.ok(maxTagsFor(10) > DEFAULT_BOX_NEWS.maxTags);
+  assert.equal(maxTagsFor(300, 5_000_000), 5_000_000 + Math.ceil((DEFAULT_BOX_RETENTION_S + 2 * 86_400) / 300) * 8);
+});
+
+// ---------- Boxes to be read at once ----------
+
+test('a box written to be read at once is listed at once, in the recent tranche and today\'s, and once from its round on', async (t) => {
+  const file = path.join(tempDir(t), 'now.sqlite');
+  let db = openDatabase(file);
+  let { store, news } = open(db, T0, { cacheMs: 60_000 });
+  const [now, later] = [newBox(), newBox()];
+  const cached = news.serve((T0 + 10) * 1000);
+  assert.equal(store.write(now.id, recordOf(now), T0 + 20, undefined, true), 'stored');
+  news.listNow(now.id);
+  assert.equal(store.write(later.id, recordOf(later), T0 + 20), 'stored');
+  // No wait for the built tranche to grow old: whoever looks at their devices downloads it every couple of seconds.
+  const recent = parse(news.serve((T0 + 21) * 1000));
+  assert.notDeepEqual(news.serve((T0 + 21) * 1000), cached);
+  assert.deepEqual(recent.tags, [tagOf(now)], 'the one readable now, and not the one that waits for its round');
+  assert.deepEqual(parse(news.serve((T0 + 21) * 1000, T0 / 86_400)).tags, [tagOf(now)], 'today\'s too');
+  // A server stopped before the round still lists it when it starts again.
+  db.close();
+  db = openDatabase(file);
+  ({ store, news } = open(db, T0 + 30));
+  assert.deepEqual(parse(news.serve((T0 + 31) * 1000)).tags, [tagOf(now)]);
+  // Its round lists it with the rest: once.
+  assert.equal(news.publish(T0 + 300), 2);
+  assert.deepEqual(parse(news.serve((T0 + 301) * 1000)).tags, [now, later].map(tagOf).sort());
+  db.close();
+});
+
+test('API: a box written at /now is in the news at once; one written as always, at its round', async () => {
+  const api = await apiWith({ rounds: true });
+  const [now, later] = [newBox(), newBox()];
+  const { pow } = JSON.parse((await call(api, '/v1/boxes/pow')).body.toString()) as { pow: PowChallenge };
+  const res = await fetch(`http://127.0.0.1:${api.port}/v1/boxes/${now.id.toString('hex')}/now`, {
+    method: 'POST', headers: { 'content-type': 'application/octet-stream', 'nightmail-pow': powHeader(pow) }, body: Buffer.from(recordOf(now)),
+  });
+  await res.arrayBuffer();
+  assert.equal(res.status, 200);
+  assert.equal(await paidWrite(api, later), 200);
+  assert.deepEqual(parse((await call(api, '/v1/boxes/news')).body).tags, [tagOf(now)]);
+  api.news!.publish(T0 + 300);
+  assert.deepEqual(parse((await call(api, '/v1/boxes/news')).body).tags, [now, later].map(tagOf).sort());
+});
+
+// ---------- The group of each box ----------
+
+test('group: each tag brings its box\'s group, readable only with the id; a made-up tag brings 3 bytes like any other', () => {
+  const db = openDatabase(MEMORY);
+  const { store, news } = open(db, T0, { padTo: 8 });
+  const first = publishAt(T0 + 30, store, news, 20);
+  const second = publishAt(T0 + 60, store, news, 3);
+  const body = news.serve((T0 + 61) * 1000)!;
+  assert.equal(parse(body).tags.length, 24 + 8, 'each round padded to a multiple of 8');
+  const [one, two] = [groupOf(body, first[0]!)!, groupOf(body, second[0]!)!];
+  assert.notEqual(one, two);
+  assert.deepEqual([store.group(one).length, store.group(two).length], [20, 3], 'the numbers of the store');
+  for (const box of first) assert.equal(groupOf(body, box), one);
+  for (const box of second) assert.equal(groupOf(body, box), two);
+  // With another id the same 3 bytes say another group: the list does not tell which boxes go together.
+  const read = new Set(first.map((box, i) => boxNewsGroup(first[(i + 1) % 20]!.id, boxNewsGroup(box.id, one))));
+  assert.ok(read.size > 15, 'as many groups as boxes, to whoever lacks their ids');
+  // The same after a restart, made-up tags and all.
+  const again = new BoxNews(db, store, T0 + 61, { padTo: 8, cacheMs: 0 });
+  assert.deepEqual(again.serve((T0 + 61) * 1000), body);
+  db.close();
+});
+
+test('group: a box readable before its round is listed with no group, and with its own from its round on', () => {
+  const db = openDatabase(MEMORY);
+  const { store, news } = open(db, T0);
+  const now = newBox();
+  assert.equal(store.write(now.id, recordOf(now), T0 + 1, undefined, true), 'stored');
+  news.listNow(now.id);
+  assert.equal(groupOf(news.serve((T0 + 2) * 1000)!, now), 0);
+  news.publish(T0 + 30);
+  const grp = groupOf(news.serve((T0 + 31) * 1000)!, now)!;
+  assert.ok(Buffer.from(store.group(grp)[0]!.id).equals(now.id));
+  db.close();
+});
+
+// ---------- A clock that is ahead and is put right ----------
+
+const BAD = 100 * 86_400;
+
+test('clock ahead and put right: the news go on holding what the store holds, asked before a round or after it, and from never in the future', () => {
+  const db = openDatabase(MEMORY);
+  const store = new BoxStore(db, { held: true }); // the gap a server has
+  const news = new BoxNews(db, store, T0, { padTo: 0, cacheMs: 0 });
+  const [old] = publishAt(T0 + 30, store, news, 1);
+  // A request between two rounds, the clock 100 days ahead: nothing has expired, though no tick has seen the jump.
+  news.serve((T0 + 40 + BAD) * 1000);
+  assert.equal(news.size, 1, 'nothing let go');
+  let recent = parse(news.serve((T0 + 50) * 1000));
+  assert.ok(has(recent, old!));
+  assert.ok(recent.from <= recent.until && recent.until <= recent.now);
+  // And with a round in the bad hours as well.
+  const [ahead] = publishAt(T0 + 60 + BAD, store, news, 1);
+  const [later] = publishAt(T0 + 120, store, news, 1);
+  recent = parse(news.serve((T0 + 121) * 1000));
+  assert.ok(recent.from <= recent.until && recent.until <= recent.now);
+  for (const box of [old!, ahead!, later!]) assert.ok(has(recent, box));
+  db.close();
+});
+
+test('a server first started with its clock ahead lists what comes once the clock is right, with no restart and one new reading of the store', () => {
+  const db = openDatabase(MEMORY);
+  const store = new BoxStore(db, { held: true });
+  const news = new BoxNews(db, store, T0 + BAD, { padTo: 0, cacheMs: 0 });
+  const [ahead] = publishAt(T0 + BAD, store, news, 1);
+  const [box] = publishAt(T0 + 30, store, news, 1);
+  let read = 0;
+  const load = (news as unknown as { load: (from: number) => void }).load.bind(news);
+  (news as unknown as { load: (from: number) => void }).load = (from) => { read += 1; load(from); };
+  const recent = parse(news.serve((T0 + 31) * 1000));
+  assert.ok(recent.from <= recent.until && recent.until === T0 + 31);
+  assert.ok(has(recent, box!) && has(recent, ahead!));
+  assert.ok(has(parse(news.serve((T0 + 31) * 1000, DAY)), box!));
+  for (let n = 32; n < 60; n++) news.serve((T0 + n) * 1000);
+  assert.equal(read, 0, 'the round put it right: no request reads the store again');
   db.close();
 });

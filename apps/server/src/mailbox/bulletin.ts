@@ -14,17 +14,28 @@
 //   Without the key a tag is noise: nobody else can tell whose it is, nor that two tags (two minutes) are one mailbox's.
 //   Two messages to one mailbox in one minute give one tag.
 // - **The bulletin** (`GET /v1/bulletin`: the last `recentS`, 2 hours; `GET /v1/bulletin/full`: the last `windowS`,
-//   7 days), `application/octet-stream`:
+//   7 days; `GET /v1/bulletin?from=<s>`: only from `s` on, what an app already following it needs), `application/octet-stream`:
 //
 //       "NMB1" ‖ id (8) ‖ now (8, big-endian Unix seconds) ‖ from (8, same) ‖ count (4, big-endian) ‖ count × tag (8)
 //
 //   `id` names the secret (the app's keys are for that one: another id means asking for them again), `from` is a
 //   whole minute: the bulletin holds every tag of that minute and later ones. Tags go sorted by their bytes, so
 //   neither the arrival order nor the minute of each shows.
+// - **The operator's notice** (detour.ts), when there is one: its 90 bytes after the tags, in every bulletin alike. It
+//   goes here because every app downloads this all the time, whatever it has waiting, and without the store of boxes.
+//
+// - **Only what is new** (`from`): an app that read a bulletin a moment ago needs only the minutes since, not the
+//   2 hours again (with 10,000 tags in 2 hours, every 20 s: ~230 MB a day of the same tags). `from` must be a whole
+//   multiple of `FROM_STEP_S` (5 minutes since 1970), so the apps online at one time all ask for the same one or two
+//   values and a request does not tell when that app read the one before: what it asks for is the last such moment
+//   before the minute it had read up to. A `from` older than `recentS` gets the short bulletin (the same one, from
+//   the same cache), one ahead of the clock the bulletin from this moment's step; so there are some 25 values, each
+//   built once and served to everybody for `cacheMs`.
 //
 // Nothing new is stored but the secret: the tags are worked out from `message` (mailbox and minute, which it already
 // holds) at start, and from each delivery afterwards, and kept in memory. A deleted message's tag stays until it is
-// `windowS` old or the server restarts; it only costs its owner one read that finds nothing.
+// `windowS` old or the server restarts; it only costs its owner one read that finds nothing. A clock that was ahead and
+// is put right has them worked out again from `message`, once (`prune`).
 import { createHmac, randomBytes } from 'node:crypto';
 import type { Database } from '../storage/db.ts';
 
@@ -33,6 +44,8 @@ export const BULLETIN_HEADER_BYTES = 32;
 export const TAG_BYTES = 8;
 const SECRET_BYTES = 32;
 const MINUTE_S = 60;
+/** A `from` (`GET /v1/bulletin?from=`) is a whole multiple of this many seconds. */
+export const FROM_STEP_S = 300;
 const KEY_LABEL = Buffer.from('nightmail/bulletin/key/v1', 'utf8');
 const TAG_LABEL = Buffer.from('nightmail/bulletin/tag/v1', 'utf8');
 const ID_LABEL = Buffer.from('nightmail/bulletin/id/v1', 'utf8');
@@ -75,6 +88,7 @@ export function bulletinTag(key: Uint8Array, minute: number): Buffer {
 type Built = { at: number; body: Buffer };
 
 export class Bulletin {
+  private readonly db: Database;
   private readonly secret: Buffer;
   /** Names the secret: 16 hex digits. */
   readonly id: string;
@@ -84,10 +98,15 @@ export class Bulletin {
   private count = 0;
   /** Minutes before this one are no longer held (dropped for `maxTags`). */
   private heldFrom = 0;
-  private built: { recent?: Built; full?: Built } = {};
+  /** Where the window began at the last look (`prune`). */
+  private windowFrom = 0;
+  /** Built bulletins by what they were asked for: `full`, `recent` or a `from` in seconds. */
+  private built = new Map<string, Built>();
+  private notice: Buffer | undefined;
 
   /** Reads (or creates) the secret and works out the tags of the mail stored in the last `windowS`. */
   constructor(db: Database, nowSeconds: number, options: BulletinOptions = {}) {
+    this.db = db;
     this.options = { ...DEFAULT_BULLETIN, ...options };
     const { windowS, recentS, maxTags } = this.options;
     if (!(windowS >= recentS && recentS >= MINUTE_S) || !(maxTags >= 1)) throw new RangeError('bulletin: invalid options');
@@ -95,11 +114,16 @@ export class Bulletin {
     db.prepare('INSERT OR IGNORE INTO bulletin_secret (one, secret) VALUES (1, ?)').run(randomBytes(SECRET_BYTES));
     this.secret = Buffer.from((db.prepare('SELECT secret FROM bulletin_secret WHERE one = 1').get() as { secret: Uint8Array }).secret);
     this.id = hmac(this.secret, ID_LABEL).subarray(0, 8).toString('hex');
-    const rows = db
-      .prepare('SELECT DISTINCT addr_key, received_at FROM message WHERE received_at >= ?')
-      .iterate(nowSeconds - windowS - MINUTE_S) as Iterable<{ addr_key: Uint8Array; received_at: number }>;
-    for (const row of rows) this.add(row.addr_key, row.received_at);
+    this.load(nowSeconds);
     this.prune(nowSeconds);
+  }
+
+  /** The tags of the mail stored in the last `windowS`. */
+  private load(nowSeconds: number): void {
+    const rows = this.db
+      .prepare('SELECT DISTINCT addr_key, received_at FROM message WHERE received_at >= ?')
+      .iterate(nowSeconds - this.options.windowS - MINUTE_S) as Iterable<{ addr_key: Uint8Array; received_at: number }>;
+    for (const row of rows) this.add(row.addr_key, row.received_at);
   }
 
   /** The tag key of a mailbox, in hex: only for its owner. */
@@ -122,12 +146,32 @@ export class Bulletin {
   /** A message for `addrKey` was stored with that `received_at` (Unix seconds). */
   delivered(addrKey: Uint8Array, receivedAt: number): void {
     this.add(addrKey, receivedAt);
-    this.built = {};
+    this.built.clear();
   }
 
-  /** Forgets what is older than the window, and the oldest minutes while there are more than `maxTags`. */
+  /** The operator's notice (detour.ts) goes with every bulletin from now on; `undefined`: none does. */
+  carry(notice: Buffer | undefined): void {
+    if (notice === this.notice || (notice && this.notice?.equals(notice))) return;
+    this.notice = notice;
+    this.built.clear();
+  }
+
+  /**
+   * Forgets what is older than the window, and the oldest minutes while there are more than `maxTags`. A window that
+   * begins over an hour before it did at the last look is a clock that was ahead and is put right: what
+   * went, and what came since for a minute "no longer held", is in `message` still, so the tags are worked out again,
+   * once.
+   */
   private prune(nowSeconds: number): void {
     const first = Math.floor((nowSeconds - this.options.windowS) / MINUTE_S);
+    if (first < this.windowFrom - 60) {
+      this.minutes.clear();
+      this.built.clear();
+      this.count = 0;
+      this.heldFrom = 0;
+      this.load(nowSeconds);
+    }
+    this.windowFrom = first;
     for (const [minute, tags] of this.minutes) {
       if (minute < first) {
         this.count -= tags.size;
@@ -144,9 +188,10 @@ export class Bulletin {
     }
   }
 
-  private build(nowSeconds: number, spanS: number): Buffer {
+  private build(nowSeconds: number, spanS: number, fromS?: number): Buffer {
     this.prune(nowSeconds);
-    const from = Math.max(this.heldFrom, Math.floor((nowSeconds - spanS) / MINUTE_S));
+    let from = Math.max(this.heldFrom, Math.floor((nowSeconds - spanS) / MINUTE_S));
+    if (fromS !== undefined) from = Math.max(from, Math.min(Math.floor(fromS / MINUTE_S), Math.floor(nowSeconds / MINUTE_S)));
     const tags: bigint[] = [];
     for (const [minute, ofMinute] of this.minutes) if (minute >= from) tags.push(...ofMinute);
     const sorted = BigUint64Array.from(tags).sort();
@@ -157,16 +202,28 @@ export class Bulletin {
     body.writeBigUInt64BE(BigInt(from * MINUTE_S), 20);
     body.writeUInt32BE(sorted.length, 28);
     sorted.forEach((tag, i) => body.writeBigUInt64BE(tag, BULLETIN_HEADER_BYTES + i * TAG_BYTES));
-    return body;
+    return this.notice ? Buffer.concat([body, this.notice]) : body;
   }
 
-  /** The bulletin at `nowMs`: the whole window (`full`) or the last `recentS`. */
-  serve(nowMs: number, full: boolean): Buffer {
-    const which = full ? 'full' : 'recent';
-    const cached = this.built[which];
-    if (cached && nowMs >= cached.at && nowMs - cached.at < this.options.cacheMs) return cached.body;
-    const body = this.build(Math.floor(nowMs / 1000), full ? this.options.windowS : this.options.recentS);
-    this.built[which] = { at: nowMs, body };
+  /**
+   * The bulletin at `nowMs`: the whole window (`full`), or the last `recentS`, from `fromS` on if given (Unix seconds,
+   * a whole multiple of `FROM_STEP_S`: the API refuses any other).
+   */
+  serve(nowMs: number, full: boolean, fromS?: number): Buffer {
+    const nowSeconds = Math.floor(nowMs / 1000);
+    // A `from` older than `recentS` is the recent bulletin, and one ahead of the clock is this step's: some 25
+    // values in all, so nobody can make the server build (and keep) a bulletin per request.
+    let from = fromS;
+    if (from !== undefined && from <= nowSeconds - this.options.recentS) from = undefined;
+    if (from !== undefined && from > nowSeconds) from = Math.floor(nowSeconds / FROM_STEP_S) * FROM_STEP_S;
+    const which = full ? 'full' : from === undefined ? 'recent' : String(from);
+    for (const [key, built] of this.built) {
+      if (nowMs < built.at || nowMs - built.at >= this.options.cacheMs) this.built.delete(key);
+    }
+    const cached = this.built.get(which);
+    if (cached) return cached.body;
+    const body = this.build(nowSeconds, full ? this.options.windowS : this.options.recentS, full ? undefined : from);
+    this.built.set(which, { at: nowMs, body });
     return body;
   }
 }

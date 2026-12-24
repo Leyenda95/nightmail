@@ -257,7 +257,10 @@ export function AddressesSection({ events, onLoaded, reloadKey, onNav, onChanged
             )}
             {addresses.length > 0 && <p className="nm-suave">{abandonNote()}</p>}
             <ErrorAviso message={error} />
-            <ErrorAviso message={abandonAction.error} />
+            <ErrorAviso
+              message={abandonAction.error}
+              onHide={abandonAction.code === 'declined' ? () => abandonAction.setError(null) : undefined}
+            />
           </section>
         </div>
         <div className="nm-col">

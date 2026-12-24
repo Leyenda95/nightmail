@@ -333,6 +333,31 @@ async fn behind_the_lock_what_waited_goes_spread_out_and_an_unlock_leaves_the_re
     assert_eq!(p.envelopes(), 3);
 }
 
+/// «Enviar ahora y cerrar»: behind the lock screen every recipient still waiting goes
+/// at once, also one put off a little after a try that could not begin; each is tried once, and one that fails again
+/// keeps its place for the next opening.
+#[tokio::test]
+async fn send_now_sends_every_recipient_waiting_also_one_put_off_each_tried_once() {
+    let p = paced(every(60_000), true).await;
+    let World { book, alice, .. } = &p.w;
+    let both = p.send(&[BOB, CAROL], "dos").await;
+    let put_off = p.send(&[BOB], "aplazado").await;
+    alice.store.set_recipient_due(put_off, 0, local_now() + 3600).unwrap();
+    p.stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(10), alice.outbox.deliver_all_now(book)).await.unwrap();
+    assert_eq!(p.states(both), [SentState::Sent; 2]);
+    assert_eq!(p.states(put_off), [SentState::Sent]);
+    assert_eq!(p.envelopes(), 3, "each recipient once");
+    // Refused: tried once, not again.
+    let refused = p.send(&[BOB], "llena").await;
+    p.door.answers.lock().unwrap().push_back(Reply::new(507));
+    tokio::time::timeout(Duration::from_secs(10), alice.outbox.deliver_all_now(book)).await.unwrap();
+    assert_eq!(p.states(refused), [SentState::Failed(SendFailure::MailboxFull)]);
+    assert_eq!(p.envelopes(), 4);
+    assert!(alice.store.next_delivery_due().unwrap().is_none());
+}
+
 #[tokio::test]
 async fn with_the_setting_off_mail_goes_as_without_any_of_this() {
     let p = paced(every(60_000), false).await;

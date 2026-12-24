@@ -1,10 +1,10 @@
 // Rounds (NIGHTMAIL_ROUNDS=on): what the server receives is published in fixed rounds, every
-// `roundS` seconds (5 minutes by default), instead of at once.
+// `roundS` seconds (30 seconds by default), instead of at once.
 //
 // Why: with mail visible the instant it is stored, whoever watches when an envelope (or a private box) is written and
 // when it is first read can pair sender and reader by their times. Within a round every arrival is held back and
 // they all appear together at the round's end, under the same minute, in an order that says nothing of the order they
-// came in: the times only say "some time in those five minutes".
+// came in: the times only say "some time in that round".
 //
 // - **Held envelopes** (`HeldMailboxes`): a delivery (API or SMTP) is checked exactly as before (deliver.ts, smtp/
 //   ingress.ts: stamps, caps, the box's limits and its quota) and answered as before, but stored in `held_envelope`
@@ -19,20 +19,35 @@
 //   the middle of a round shows what waits, never when it came nor in which order. Both tables are empty right after
 //   each round and exist only with the switch on.
 // - The rounds are aligned on multiples of `roundS` since 1970 (so a restart does not move them), and the first one
-//   runs at start: what was held when the server stopped is published then.
+//   runs at start: what was held when the server stopped is published then. A server started with the rounds off
+//   publishes then what was held, once (mail-server.ts).
+// - The server publishes the envelopes a few at a time (`flushInTurns`): a round with a thousand of
+//   them, or hundreds of MiB from SMTP, would otherwise hold it for seconds. The order is drawn before, so what is
+//   published in one turn says nothing either.
+// - **What a copy taken in the middle of a round shows**: the tables, no order. The journal of the
+//   database (WAL) does keep, until it is folded into the file, the pages in the order they were written, so a copy
+//   of both files shows in which order what waits in this round came (never when). After each round the server folds
+//   it and empties it (mail-server.ts, `PRAGMA wal_checkpoint(TRUNCATE)`), so it holds no more than the current
+//   round's.
 import { randomBytes, randomInt } from 'node:crypto';
 import { bucketOfEnvelope } from '@nightmail/core-ts';
 import { errorKind, type Logger } from '../log.ts';
 import { type Database, inTransaction } from '../storage/db.ts';
 import { type Delivery, type MailboxStore, QuotaExceeded } from './store.ts';
 
-/** Default length of a round (NIGHTMAIL_ROUND_S). */
-export const DEFAULT_ROUND_S = 300;
+/**
+ * Default length of a round (NIGHTMAIL_ROUND_S): short enough that a reply in a conversation by boxes arrives in
+ * about a minute and a half (the apps read every round and write on a pace of 20 s on average, mail/cover.rs).
+ */
+export const DEFAULT_ROUND_S = 30;
 /** Shortest and longest round accepted. */
 export const MIN_ROUND_S = 10;
 export const MAX_ROUND_S = 3600;
 
 const ID_BYTES = 16;
+/** Envelopes, and bytes, published per turn of the event loop at most by `flushInTurns` (but one, if larger). */
+export const FLUSH_TURN_ENVELOPES = 64;
+export const FLUSH_TURN_BYTES = 8 * 1024 * 1024;
 const ADDR_KEY_BYTES = 32;
 
 const SCHEMA = `
@@ -103,31 +118,62 @@ export class HeldMailboxes implements MailboxParts {
     });
   }
 
+  /** The ids held, in a random order: the order of publication. */
+  private drawn(): Uint8Array[] {
+    return shuffled((this.db.prepare('SELECT id FROM held_envelope').all() as { id: Uint8Array }[]).map((row) => row.id));
+  }
+
+  /** Moves one held envelope to its mailbox, in its own transaction. Its length (0: it was not there any more). */
+  private publishOne(id: Uint8Array, nowSeconds: number, counts: { published: number; dropped: number }): number {
+    const row = this.db.prepare('SELECT addr_key, envelope, origin FROM held_envelope WHERE id = ?').get(id) as HeldRow | undefined;
+    if (!row) return 0;
+    const remove = () => this.db.prepare('DELETE FROM held_envelope WHERE id = ?').run(id);
+    const delivery: Delivery = { addrKey: row.addr_key, envelope: row.envelope, ...(row.origin === 'smtp' && { origin: 'smtp' as const }) };
+    try {
+      this.inner.deliver([delivery], nowSeconds, remove);
+      counts.published += 1;
+    } catch (error) {
+      if (!(error instanceof QuotaExceeded)) throw error;
+      remove();
+      counts.dropped += 1;
+    }
+    return row.envelope.length;
+  }
+
   /**
    * Publishes everything held: each envelope moves to the mailbox in its own transaction, in a random order, with
    * `nowSeconds` as its time (rounded to the minute by the store). Returns how many were published and how many
-   * dropped for want of room.
+   * dropped for want of room. All in one go: for a server's start with the rounds off; the rounds use `flushInTurns`.
    */
   flush(nowSeconds: number): { published: number; dropped: number } {
-    const ids = shuffled((this.db.prepare('SELECT id FROM held_envelope').all() as { id: Uint8Array }[]).map((row) => row.id));
-    const take = this.db.prepare('SELECT addr_key, envelope, origin FROM held_envelope WHERE id = ?');
-    const remove = this.db.prepare('DELETE FROM held_envelope WHERE id = ?');
-    let published = 0;
-    let dropped = 0;
-    for (const id of ids) {
-      const row = take.get(id) as HeldRow | undefined;
-      if (!row) continue;
-      const delivery: Delivery = { addrKey: row.addr_key, envelope: row.envelope, ...(row.origin === 'smtp' && { origin: 'smtp' as const }) };
-      try {
-        this.inner.deliver([delivery], nowSeconds, () => remove.run(id));
-        published += 1;
-      } catch (error) {
-        if (!(error instanceof QuotaExceeded)) throw error;
-        remove.run(id);
-        dropped += 1;
+    const counts = { published: 0, dropped: 0 };
+    for (const id of this.drawn()) this.publishOne(id, nowSeconds, counts);
+    return counts;
+  }
+
+  /**
+   * `flush`, a few at a time: up to `envelopes` envelopes or `bytes` bytes per turn of the event loop, the order drawn
+   * before the first. What comes meanwhile waits for the next round. `nowSeconds` is asked at each turn:
+   * a round of many envelopes may go over the edge of a minute, and one stored under the minute already over would be
+   * in no bulletin its reader looks at again (store.ts `deliver`). Nobody is served inside a turn.
+   */
+  async flushInTurns(
+    nowSeconds: () => number, { envelopes = FLUSH_TURN_ENVELOPES, bytes = FLUSH_TURN_BYTES }: { envelopes?: number; bytes?: number } = {},
+  ): Promise<{ published: number; dropped: number }> {
+    const counts = { published: 0, dropped: 0 };
+    const ids = this.drawn();
+    let at = 0;
+    while (at < ids.length) {
+      const seconds = nowSeconds();
+      let [n, size] = [0, 0];
+      while (at < ids.length && n < envelopes && size < bytes) {
+        size += this.publishOne(ids[at]!, seconds, counts);
+        at += 1;
+        n += 1;
       }
+      if (at < ids.length) await new Promise((resolve) => setImmediate(resolve));
     }
-    return { published, dropped };
+    return counts;
   }
 
   list(...args: Parameters<MailboxStore['list']>) {

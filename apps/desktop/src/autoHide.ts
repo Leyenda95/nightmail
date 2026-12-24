@@ -1,11 +1,27 @@
 // Event notices hide themselves after a few seconds. The timer stops while the pointer is over the notice or the focus is
 // inside it (the person may be reading it or about to press a button) and starts again, in full, when both are gone.
 // When the time is up the notice fades out (app.css, `.nm-aviso--sale`) and only then is it removed.
-import { useEffect, useRef, useState, type AnimationEvent } from 'react';
+import { isValidElement, useEffect, useRef, useState, type AnimationEvent, type ReactNode } from 'react';
 import { onceOrAfter } from './motion.ts';
+import { STILL_ATTR } from './stillness.ts';
 
 /** How long an event notice stays before it hides itself. */
 export const NOTICE_HIDE_MS = 5000;
+/** Long phrases need longer to be read. */
+export const NOTICE_LONG_HIDE_MS = 8000;
+/** From this many characters on a notice counts as a long phrase. */
+export const NOTICE_LONG_CHARS = 40;
+
+/** How long a notice with `text` stays: `NOTICE_HIDE_MS`, or `NOTICE_LONG_HIDE_MS` for a long phrase. */
+export const noticeHideMs = (text: string): number => (text.length > NOTICE_LONG_CHARS ? NOTICE_LONG_HIDE_MS : NOTICE_HIDE_MS);
+
+/** The plain text of a notice's content (what a person reads), to measure it. */
+export function textOf(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join(' ');
+  if (isValidElement<{ children?: ReactNode }>(node)) return textOf(node.props.children);
+  return '';
+}
 /** How long its fade-out lasts (app.css, `.nm-aviso--sale`, the same time as the sent card's). */
 export const NOTICE_LEAVE_MS = 180;
 /** The fade-out's animation: its end is when the notice is removed. */
@@ -17,15 +33,19 @@ export interface AutoHide {
   /** Pointer over the notice (or gone) / focus inside it (or gone). */
   setPointer: (inside: boolean) => void;
   setFocus: (inside: boolean) => void;
+  /** The window is still (hidden or unfocused, `data-quieto`): nobody sees the notice, so its time does not run; in front
+   *  again, it counts in full from there. */
+  setStill: (still: boolean) => void;
   /** Stops for good (unmount, or the notice was replaced). */
   stop: () => void;
 }
 
 /** Starts the countdown. `onHide` runs once, `ms` after the last moment the notice was neither hovered nor focused. */
-export function startAutoHide(onHide: () => void, ms: number = NOTICE_HIDE_MS): AutoHide {
+export function startAutoHide(onHide: () => void, ms: number = NOTICE_HIDE_MS, startStill = false): AutoHide {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pointer = false;
   let focus = false;
+  let still = startStill;
   let done = false;
   const clear = () => {
     if (timer !== null) clearTimeout(timer);
@@ -33,7 +53,7 @@ export function startAutoHide(onHide: () => void, ms: number = NOTICE_HIDE_MS): 
   };
   const arm = () => {
     clear();
-    if (done || pointer || focus) return;
+    if (done || pointer || focus || still) return;
     timer = setTimeout(() => {
       timer = null;
       done = true;
@@ -48,6 +68,11 @@ export function startAutoHide(onHide: () => void, ms: number = NOTICE_HIDE_MS): 
     },
     setFocus: (inside) => {
       focus = inside;
+      arm();
+    },
+    setStill: (value) => {
+      if (value === still) return;
+      still = value;
       arm();
     },
     stop: () => {
@@ -74,7 +99,7 @@ export function startLeave(onGone: () => void, ms: number = NOTICE_LEAVE_MS + LE
 /** For a component: with `onHide`, the countdown runs while mounted (a new `restartKey` restarts it; a new function
  *  identity does not, the latest one is called). When the time is up, `leaving` turns true (the notice fades out) and
  *  `onHide` runs when the fade ends. Returns `leaving` and the handlers to put on the notice's element. */
-export function useAutoHide(onHide: (() => void) | undefined, restartKey?: unknown) {
+export function useAutoHide(onHide: (() => void) | undefined, restartKey?: unknown, ms: number = NOTICE_HIDE_MS) {
   const controller = useRef<AutoHide | null>(null);
   const leave = useRef<Leave | null>(null);
   const latest = useRef(onHide);
@@ -93,18 +118,26 @@ export function useAutoHide(onHide: (() => void) | undefined, restartKey?: unkno
   }
   useEffect(() => {
     if (!enabled) return undefined;
-    const c = startAutoHide(() => {
-      setLeft({ key: restartKey });
-      leave.current = startLeave(() => latest.current?.());
-    });
+    const root = document.documentElement;
+    const c = startAutoHide(
+      () => {
+        setLeft({ key: restartKey });
+        leave.current = startLeave(() => latest.current?.());
+      },
+      ms,
+      root.hasAttribute(STILL_ATTR),
+    );
     controller.current = c;
+    const watch = new MutationObserver(() => c.setStill(root.hasAttribute(STILL_ATTR)));
+    watch.observe(root, { attributes: true, attributeFilter: [STILL_ATTR] });
     return () => {
+      watch.disconnect();
       c.stop();
       leave.current?.stop();
       controller.current = null;
       leave.current = null;
     };
-  }, [enabled, restartKey]);
+  }, [enabled, restartKey, ms]);
   const leaving = enabled && wasEnabled && left !== null && Object.is(left.key, restartKey);
   const handlers = {
     onPointerEnter: () => controller.current?.setPointer(true),

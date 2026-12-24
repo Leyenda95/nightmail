@@ -600,9 +600,8 @@ mod tests {
 
     #[tokio::test]
     async fn network_failure_is_unreachable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = BaseUrl::parse(&format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).unwrap();
-        drop(listener);
+        // A port nobody listens on, rather than one just freed: another test's server may be given that one meanwhile.
+        let base = BaseUrl::parse("http://127.0.0.1:9").unwrap();
         assert_eq!(HttpIssuer::new(transport(), base.clone()).status("aa").await, Err(IssuerError::Unreachable));
         assert!(!HttpRelayer::new(transport(), base.clone()).reachable().await);
         assert_eq!(HttpRelayer::new(transport(), base).submit("aa").await, Err(RelayError::Unreachable));

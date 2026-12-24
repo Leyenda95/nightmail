@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-forget-other-devices"
+description = "Enables the forget_other_devices command without any pre-configured scope."
+commands.allow = ["forget_other_devices"]
+
+[[permission]]
+identifier = "deny-forget-other-devices"
+description = "Denies the forget_other_devices command without any pre-configured scope."
+commands.deny = ["forget_other_devices"]

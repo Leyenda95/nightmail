@@ -9,11 +9,13 @@ import { ResolutionIndex } from '@nightmail/midnight';
 import { Lists, parseListRoute } from '../src/api/lists.ts';
 import { createApiServer } from '../src/api/mailbox-api.ts';
 import { LIST_RECORD_BYTES, ListStore, signedRevision } from '../src/boxes/lists.ts';
+import { levelForFill, type PowAdmission } from '../src/api/admission.ts';
 import { silentLogger } from '../src/log.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
 import { MEMORY, openDatabase } from '../src/storage/db.ts';
-import { cheapPow } from './pow-helpers.ts';
+import type { PowChallenge } from '../src/pow.ts';
+import { CHEAP_EFFORTS, cheapPow, powHeader } from './pow-helpers.ts';
 
 const T0 = 1_794_873_600;
 const DAY = 86_400;
@@ -120,4 +122,70 @@ test('routes: a list is written, read by whoever knows its id, and replaced only
     }
     db.close();
   }
+});
+
+test('a list written by an id of small order is refused: anyone can sign for it', () => {
+  const neutral = Buffer.concat([Buffer.of(1), Buffer.alloc(31)]);
+  const record = randomBytes(LIST_RECORD_BYTES);
+  record.writeBigUInt64BE(1n, 0);
+  Buffer.concat([neutral, Buffer.alloc(32)]).copy(record, 8);
+  assert.equal(signedRevision(neutral, record), null);
+});
+
+test('routes: every list write pays the proof of work, level 1 at least', async () => {
+  const db = openDatabase(MEMORY);
+  const now = () => T0 * 1000;
+  const pow = cheapPow('mail', { minLevel: 0, maxLevel: 2 }, silentLogger);
+  const server = createApiServer({
+    hosts: () => ['mail.nightmail.test'], directory: new AddressDirectory(new ResolutionIndex()), store: new MailboxStore(db),
+    nonceStore: new MemoryNonceStore(T0 - 10_000), log: silentLogger, now, pow,
+    lists: new Lists({ store: new ListStore(db), log: silentLogger, now, pow }),
+  });
+  const post = (path: string, body: Buffer, headers: Record<string, string> = {}) =>
+    new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+      const all = { 'content-type': 'application/octet-stream', 'content-length': String(body.length), ...headers };
+      const req = http.request({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, path, method: 'POST', agent: false, headers: all }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode!, body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const owner = newOwner();
+    const path = `/v1/lists/${owner.id.toString('hex')}`;
+    const first = recordOf(owner, 1);
+    const asked = await post(path, first);
+    assert.equal(asked.status, 428, 'the very first write');
+    const { pow: challenge } = JSON.parse(asked.body.toString()) as { pow: PowChallenge };
+    assert.equal(challenge.effort, 1);
+    assert.equal((await post(path, first, { 'nightmail-pow': powHeader(challenge) })).status, 200);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  }
+});
+
+test('the work a new list costs grows as the table fills; below a half it is what an empty one asks', () => {
+  const db = openDatabase(MEMORY);
+  const store = new ListStore(db, { maxLists: 10 });
+  const now = () => T0 * 1000;
+  const pow = cheapPow('mail', { minLevel: 0, maxLevel: 4 }, silentLogger);
+  const lists = new Lists({ store, log: silentLogger, now, pow });
+  const admission = (lists as unknown as { admission: PowAdmission }).admission;
+  const asked: number[] = [];
+  for (let n = 0; n <= 10; n++) {
+    asked.push(admission.challenge(now())!.effort);
+    const owner = newOwner();
+    assert.equal(store.write(owner.id, 1, recordOf(owner, 1), T0), n < 10 ? 'stored' : 'full');
+  }
+  assert.deepEqual(asked, [0, 0, 0, 0, 0, 0.5, 0.5, 0.5, 0.8, 0.9, 1].map((fill) => CHEAP_EFFORTS[levelForFill(fill)]!));
+  // What expires gives the room back, and the table is counted again.
+  assert.equal(store.prune(T0 + 500 * 86_400), 10);
+  assert.equal(store.fill(), 0);
+  assert.equal(new ListStore(db).fill(), 0);
+  db.close();
 });

@@ -59,9 +59,15 @@ test('the list gives a random 16-byte id, bucketed size and rounded date, never 
 
 test('a date on an exact minute does not change and one second earlier falls in the previous minute', () => {
   const store = storeWith();
-  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW + 59);
   store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW - 1);
-  assert.deepEqual(store.list(key(1), 0, 10).messages.map((m) => m.receivedAt), [NOW, NOW - 60]);
+  store.deliver([{ addrKey: key(1), envelope: envelope() }], NOW + 59);
+  assert.deepEqual(store.list(key(1), 0, 10).messages.map((m) => m.receivedAt), [NOW - 60, NOW]);
+});
+
+test('a clock that steps back over the edge of a minute does not store under the minute already over; one further back is followed', () => {
+  const store = storeWith();
+  for (const at of [NOW, NOW - 1, NOW - 61, NOW + 5]) store.deliver([{ addrKey: key(1), envelope: envelope() }], at);
+  assert.deepEqual(store.list(key(1), 0, 10).messages.map((m) => m.receivedAt), [NOW, NOW, NOW - 120, NOW]);
 });
 
 test('the ids are distinct and do not come from a counter', () => {

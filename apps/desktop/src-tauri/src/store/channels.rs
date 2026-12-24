@@ -1,13 +1,11 @@
 //! Conversations through private boxes (migration v21, `crate::boxes`, `mail::channels`): the
-//! experimental setting, the conversations of the profile's addresses and how far each is read and written.
+//! setting of their fake writes, the conversations of the profile's addresses and how far each is read and written.
 
 use rusqlite::params;
 use zeroize::Zeroizing;
 
 use super::{Bytes32, LocalStore, Result, StoreError};
 
-/// `meta` key of the experimental setting «Casilleros privados»: present (`1`) when on.
-pub const BOXES_SETTING_KEY: &str = "experimental.boxes";
 /// `meta` key of the experimental setting of the fake writes of the cover traffic: present (`1`) when on.
 pub const COVER_WRITES_KEY: &str = "experimental.cover_writes";
 /// `meta` key: when (Unix seconds, text) this installation last had its list of conversations as the server does.
@@ -67,19 +65,6 @@ fn conversation(r: Row<'_>) -> rusqlite::Result<Conversation> {
 }
 
 impl LocalStore {
-    /// Whether the experimental setting «Casilleros privados» is on (off unless set).
-    pub fn boxes_enabled(&self) -> Result<bool> {
-        Ok(self.get_meta(BOXES_SETTING_KEY)?.as_deref() == Some(b"1"))
-    }
-
-    pub fn set_boxes_enabled(&self, on: bool) -> Result<()> {
-        if on {
-            self.set_meta(BOXES_SETTING_KEY, b"1")
-        } else {
-            self.exec("DELETE FROM meta WHERE key = ?1", [BOXES_SETTING_KEY])
-        }
-    }
-
     /// Whether the fake writes of the cover traffic are on (`mail::cover`; off unless set).
     pub fn cover_writes(&self) -> Result<bool> {
         Ok(self.get_meta(COVER_WRITES_KEY)?.as_deref() == Some(b"1"))
@@ -265,11 +250,22 @@ impl LocalStore {
         since: i64,
         oldest_period: u32,
     ) -> Result<()> {
+        self.conversations_read_until(&[(*addr_key, *peer_key)], since, oldest_period)
+    }
+
+    /// [`Self::conversation_read_until`] for several conversations, in one transaction: a round that read them all
+    /// writes the disk once, not once for each (with 200 conversations, 200 synced writes every round).
+    pub fn conversations_read_until(&self, conversations: &[(Bytes32, Bytes32)], since: i64, oldest_period: u32) -> Result<()> {
+        if conversations.is_empty() {
+            return Ok(());
+        }
         self.write(|tx| {
-            let sql = "UPDATE conversations SET read_since = ?3 WHERE addr_key = ?1 AND peer_key = ?2";
-            tx.execute(sql, params![addr_key, peer_key, since])?;
-            let sql = "DELETE FROM conversation_reads WHERE addr_key = ?1 AND peer_key = ?2 AND period < ?3";
-            tx.execute(sql, params![addr_key, peer_key, oldest_period])?;
+            for (addr_key, peer_key) in conversations {
+                let sql = "UPDATE conversations SET read_since = ?3 WHERE addr_key = ?1 AND peer_key = ?2";
+                tx.execute(sql, params![addr_key, peer_key, since])?;
+                let sql = "DELETE FROM conversation_reads WHERE addr_key = ?1 AND peer_key = ?2 AND period < ?3";
+                tx.execute(sql, params![addr_key, peer_key, oldest_period])?;
+            }
             Ok(())
         })
     }
@@ -323,27 +319,10 @@ mod tests {
     }
 
     #[test]
-    fn the_setting_is_off_until_turned_on_and_survives_reopening() {
-        let (dir, s) = store();
-        assert!(!s.boxes_enabled().unwrap());
-        s.set_boxes_enabled(true).unwrap();
-        assert!(s.boxes_enabled().unwrap());
-        drop(s);
-        let scope = StoreScope { network: "devnet".into(), contract: "c1".into() };
-        let s = LocalStore::open(&dir.path().join("db"), &[7; 32], &scope).unwrap();
-        assert!(s.boxes_enabled().unwrap());
-        s.set_boxes_enabled(false).unwrap();
-        assert!(!s.boxes_enabled().unwrap());
-    }
-
-    #[test]
-    fn the_fake_writes_are_off_until_turned_on_apart_from_the_boxes() {
+    fn the_fake_writes_are_off_until_turned_on() {
         let (_d, s) = store();
-        s.set_boxes_enabled(true).unwrap();
-        assert!(!s.cover_writes().unwrap(), "turning the boxes on does not turn them on");
+        assert!(!s.cover_writes().unwrap());
         s.set_cover_writes(true).unwrap();
-        assert!(s.cover_writes().unwrap());
-        s.set_boxes_enabled(false).unwrap();
         assert!(s.cover_writes().unwrap());
         s.set_cover_writes(false).unwrap();
         assert!(!s.cover_writes().unwrap());

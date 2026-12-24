@@ -24,7 +24,24 @@
 // is as long as the commonest delivery. They do not hold the same: a box carries 4002 bytes of its writer's (3997 of
 // mail and its wrapper in the first box of a message), that envelope 2984, because 1108 of its bytes are its
 // post-quantum key exchange and its commitment (packages/core-ts/src/mailbox-v2.ts).
-import { createHash, createPublicKey, verify } from 'node:crypto';
+//
+// **A group of boxes, as it is read** (`GET /v1/boxes/group/<n>`; which boxes make a group: store.ts).
+// Whoever wants one box asks for the group it is in and gets all of it, so the request does not say which one:
+//
+//   "NMG1" ‖ nonce (16) ‖ GROUP_SLOTS × slot (GROUP_SLOT_BYTES)                    always GROUP_BYTES bytes
+//   slot = ChaCha20-Poly1305(key, 12 zero bytes, no associated data; kind (1) ‖ content (BOX_RECORD_BYTES)) ‖ tag (16)
+//   key  = SHA-256("nightmail/box-group/v1" ‖ id ‖ nonce)
+//   kind 1: the record. kind 2: the box is gone; content = length (1: 0, 32 or 64) ‖ what deleted it ‖ zeros.
+//
+// - Each slot is sealed under its own box's id, with a nonce drawn for every answer: whoever knows an id opens that
+//   slot and no other, and finds in it exactly what `GET /v1/boxes/<id>` would give (the record, or what deleted the
+//   box). So an answer gives nobody an id, nor a record to whoever lacks its id: the id is still what
+//   opens a box.
+// - The slots go in an order drawn for every answer, and the ones no box takes (a group still filling, boxes
+//   expired, a number no group has) are random bytes: an answer is 20 slots that look alike and are new each time.
+//   Whoever has no id cannot tell how many boxes a group holds, whether it exists, nor that a box came or went.
+import { createCipheriv, createHash, createPublicKey, randomBytes, randomInt, verify } from 'node:crypto';
+import { isUsableAuthPublicKey } from '@nightmail/core-ts';
 
 export const BOX_ID_BYTES = 32;
 export const BOX_RECORD_BYTES = 4158;
@@ -41,8 +58,13 @@ const COLLECT_DOMAIN = Buffer.from('nightmail/box-collect/v1', 'utf8');
 /** DER prefix of an Ed25519 SubjectPublicKeyInfo: the 32 raw key bytes follow. */
 const ED25519_SPKI = Buffer.from('302a300506032b6570032100', 'hex');
 
-/** Ed25519 by the key whose raw bytes are `id`; false for a key or a signature that is not one. */
-function signedBy(id: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+/**
+ * Ed25519 by the key whose raw bytes are `id`; false for a key or a signature that is not one. A key of small order
+ * (or not in canonical form) is refused: anyone can make a signature that such a key accepts, and no
+ * real key is one. Also for the conversation lists and the backpacks (boxes/lists.ts, boxes/packs.ts).
+ */
+export function signedBy(id: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+  if (!isUsableAuthPublicKey(id)) return false;
   try {
     const key = createPublicKey({ key: Buffer.concat([ED25519_SPKI, id]), format: 'der', type: 'spki' });
     return verify(null, message, key, signature);
@@ -104,4 +126,50 @@ export function isStampFor(eph: Uint8Array, id: Uint8Array, proof: Uint8Array): 
 /** The collect tag `secret` opens for box `id`. */
 export function collectTagFor(id: Uint8Array, secret: Uint8Array): Buffer {
   return createHash('sha256').update(COLLECT_DOMAIN).update(id).update(secret).digest();
+}
+
+export const GROUP_SLOTS = 20;
+export const GROUP_NONCE_BYTES = 16;
+const GROUP_TAG_BYTES = 16;
+export const GROUP_SLOT_BYTES = 1 + BOX_RECORD_BYTES + GROUP_TAG_BYTES;
+export const GROUP_MAGIC = Buffer.from('NMG1', 'latin1');
+export const GROUP_BYTES = GROUP_MAGIC.length + GROUP_NONCE_BYTES + GROUP_SLOTS * GROUP_SLOT_BYTES;
+const GROUP_DOMAIN = Buffer.from('nightmail/box-group/v1', 'utf8');
+const GROUP_RECORD = 1;
+const GROUP_GONE = 2;
+const NO_NONCE = Buffer.alloc(12);
+
+/** A box of a group: its record, or (gone) what deleted it, null for a row from before that was kept. */
+export type GroupBox = { id: Uint8Array; record: Uint8Array | null; proof: Uint8Array | null };
+
+/** The slot of `box` in an answer with `nonce`. */
+export function groupSlot(box: GroupBox, nonce: Uint8Array): Buffer {
+  const plain = Buffer.alloc(1 + BOX_RECORD_BYTES);
+  if (box.record) {
+    plain[0] = GROUP_RECORD;
+    plain.set(box.record, 1);
+  } else {
+    plain[0] = GROUP_GONE;
+    plain[1] = box.proof?.length ?? 0;
+    if (box.proof) plain.set(box.proof, 2);
+  }
+  const key = createHash('sha256').update(GROUP_DOMAIN).update(box.id).update(nonce).digest();
+  const cipher = createCipheriv('chacha20-poly1305', key, NO_NONCE, { authTagLength: GROUP_TAG_BYTES });
+  return Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+}
+
+/**
+ * The answer for a group that holds `boxes` (at most GROUP_SLOTS; none: a group with nothing, or no group at all):
+ * see the header. Built anew for every request, so no two answers have a byte in common.
+ */
+export function groupAnswer(boxes: readonly GroupBox[]): Buffer {
+  if (boxes.length > GROUP_SLOTS) throw new RangeError('boxes: a group of more boxes than slots');
+  const nonce = randomBytes(GROUP_NONCE_BYTES);
+  const slots = boxes.map((box) => groupSlot(box, nonce));
+  while (slots.length < GROUP_SLOTS) slots.push(randomBytes(GROUP_SLOT_BYTES));
+  for (let i = slots.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [slots[i], slots[j]] = [slots[j]!, slots[i]!];
+  }
+  return Buffer.concat([GROUP_MAGIC, nonce, ...slots]);
 }

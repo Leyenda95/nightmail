@@ -1,28 +1,34 @@
 // Conversation lists API (only with NIGHTMAIL_BOXES=on; boxes/lists.ts). Anonymous, like the
 // private boxes: the list's id is all a request names.
 //
-//   GET  /v1/lists/<id>   200 the record, as stored; 404 not_found.
+//   GET  /v1/lists/<id>   200 the record, as stored; 404 not_found; 428 past the cap on reads (admission.ts
+//                         `FreeFirstAdmission`: the same request with the proof of work).
 //   POST /v1/lists/<id>   body `application/octet-stream`, exactly LIST_RECORD_BYTES, signed by the key `<id>`.
 //                         200 `{"status":"stored"}`; 400 bad_request (length, revision, signature); 409 list_changed
-//                         (another device wrote meanwhile: read it again); 428 the proof of work, if asked;
+//                         (another device wrote meanwhile: read it again); 428 the proof of work, always asked
+//                         (at least level 1, admission.ts WRITE_BASE_LEVEL: a free write let anybody fill the table
+//                         for 400 days), and more under heavy use and as the table fills
+//                         (admission.ts `levelForFill`, level 2 past a half, 3 past three quarters, 4 past nine tenths);
 //                         429 rate_limited | busy; 507 lists_full.
 //
-// No send stamp: it would tie the write to a day's quota of mail. Pending for a product: one list per plan, shown with
+// No send stamp: it would tie the write to a day's quota of mail. So no part of the table can be kept for whoever
+// brings one, as with the boxes (boxes.ts): a full table takes no new list, but still the next revision of those it
+// has. Pending for a product: one list per plan, shown with
 // a zero-knowledge proof, so that nobody fills the table with lists of their own.
 import type { IncomingMessage } from 'node:http';
 import { GlobalCap, type RateLimit } from '../limits.ts';
 import type { Logger } from '../log.ts';
 import type { PowService } from '../pow.ts';
 import { LIST_RECORD_BYTES, type ListStore, signedRevision } from '../boxes/lists.ts';
-import { admitThrough, PowAdmission } from './admission.ts';
+import { admitThrough, FreeFirstAdmission, levelForFill, type OpenLimit, PowAdmission, WRITE_BASE_LEVEL } from './admission.ts';
 import { exactBody } from './boxes.ts';
 import { json, NOT_FOUND, rateLimited, type Reply } from './reply.ts';
 
 export type ListLimits = {
   /** Writes from everyone, counted once admitted. */
   writes: RateLimit;
-  /** Reads from everyone. */
-  reads: RateLimit;
+  /** Reads from everyone; past it, with the proof of work (admission.ts `FreeFirstAdmission`). */
+  reads: OpenLimit;
   bodyTimeoutMs: number;
   pruneEveryMs: number;
 };
@@ -31,7 +37,7 @@ const HOUR_MS = 3_600_000;
 
 export const DEFAULT_LIST_LIMITS: ListLimits = {
   writes: { limit: 1200, windowMs: HOUR_MS },
-  reads: { limit: 600, windowMs: 60_000 },
+  reads: { limit: 600, windowMs: 60_000, paid: 60 },
   // 64 KiB over Tor.
   bodyTimeoutMs: 60_000,
   pruneEveryMs: HOUR_MS,
@@ -48,6 +54,8 @@ export type ListDeps = {
   log: Logger;
   now: () => number;
   pow: PowService;
+  /** The proof of work of the reads past their cap (default: `pow`). */
+  readPow?: PowService;
   limits?: Partial<ListLimits>;
 };
 
@@ -61,7 +69,7 @@ export class Lists {
   private readonly deps: ListDeps;
   private readonly limits: ListLimits;
   private readonly writes: GlobalCap;
-  private readonly reads: GlobalCap;
+  private readonly reads: FreeFirstAdmission;
   private readonly admission: PowAdmission;
   private prunedAt = Number.NEGATIVE_INFINITY;
 
@@ -69,8 +77,8 @@ export class Lists {
     this.deps = deps;
     this.limits = { ...DEFAULT_LIST_LIMITS, ...deps.limits };
     this.writes = new GlobalCap('list-writes', this.limits.writes, deps.log);
-    this.reads = new GlobalCap('list-reads', this.limits.reads, deps.log);
-    this.admission = new PowAdmission(deps.pow, 'list-write', [this.writes]);
+    this.reads = new FreeFirstAdmission(deps.readPow ?? deps.pow, 'list-reads', this.limits.reads, deps.log);
+    this.admission = new PowAdmission(deps.pow, 'list-write', [this.writes], { base: WRITE_BASE_LEVEL, floor: () => levelForFill(deps.store.fill()) });
   }
 
   handle(req: IncomingMessage, idHex: string, time: number): Reply | Promise<Reply | null> {
@@ -80,7 +88,8 @@ export class Lists {
     }
     const id = Buffer.from(idHex, 'hex');
     if (req.method === 'GET') {
-      if (!this.reads.hit(time)) return rateLimited(this.limits.reads);
+      const refused = this.reads.check(req.headers, time);
+      if (refused) return refused;
       const record = this.deps.store.read(id);
       return record ? { status: 200, type: 'application/octet-stream', body: record } : NOT_FOUND;
     }

@@ -37,6 +37,8 @@ const CONFIG: DevicesConfig = DevicesConfig {
     mark_wait: 7 * DAY,
     pair_poll: Duration::ZERO,
     copy_poll: Duration::ZERO,
+    watch_poll: Duration::from_secs(1),
+    watch_for: Duration::from_secs(15),
     sds: SdsConfig {
         pending_max: 3600,
         resend_after: 3 * DAY,
@@ -60,9 +62,51 @@ pub(crate) struct BoxServer {
     news: std::sync::atomic::AtomicBool,
     /// Boxes asked for (`GET`), whether they were there or not.
     asked: Mutex<Vec<[u8; 32]>>,
+    /// The boxes that have had their round, in the order they had it: 20 after 20, they are the groups
+    /// (`apps/server/src/boxes/store.ts`). One written at `/now` on a server with rounds is in none until then.
+    grouped: Mutex<Vec<[u8; 32]>>,
+    /// Groups asked for (`GET /v1/boxes/group/<n>`).
+    groups_asked: Mutex<Vec<u32>>,
+    /// A server with rounds: a box written as always waits here, unreadable, until [`Self::round`]; one written at
+    /// `/now` does not.
+    held: std::sync::atomic::AtomicBool,
+    waiting: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+    /// Boxes written at `/now`.
+    now_writes: AtomicUsize,
+    /// Every box written is taken, and its answer never comes.
+    answers_lost: std::sync::atomic::AtomicBool,
 }
 
 impl BoxServer {
+    /// The server's round: what waited can be read.
+    fn round(&self) {
+        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap());
+        let mut boxes = self.boxes.lock().unwrap();
+        boxes.extend(waiting);
+        // Every box readable has now had its round: the ones read before it too.
+        let mut grouped = self.grouped.lock().unwrap();
+        let mut new: Vec<[u8; 32]> = boxes.keys().filter(|id| !grouped.contains(id)).copied().collect();
+        new.sort_unstable();
+        grouped.extend(new);
+    }
+
+    /// The group of a box that has had its round, from 1; 0 for one that has not.
+    fn group_of(&self, id: &[u8; 32]) -> u32 {
+        let at = self.grouped.lock().unwrap().iter().position(|grouped| grouped == id);
+        at.map_or(0, |at| 1 + u32::try_from(at / boxes::GROUP_SLOTS).unwrap())
+    }
+
+    fn written(&self) -> std::collections::HashSet<[u8; 32]> {
+        self.boxes.lock().unwrap().keys().copied().collect()
+    }
+
+    /// The box can no longer be opened by whoever reads it now (its place stays taken).
+    fn lose(&self, id: &[u8; 32]) {
+        if let Some(record) = self.boxes.lock().unwrap().get_mut(id) {
+            record.iter_mut().for_each(|byte| *byte ^= 0x5a);
+        }
+    }
+
     fn answer(&self, fake: &FakeMailbox, request: &Request) -> Option<Reply> {
         if request.target == "/v1/pow" {
             return Some(Reply::new(200).body(r#"{"pow":null}"#));
@@ -85,28 +129,51 @@ impl BoxServer {
         if rest == "news" && self.news.load(Ordering::SeqCst) {
             // The recent tranche; everything here was written in the last moments.
             let now = u64::try_from(local_now()).unwrap();
-            let mut body = b"NMC1".to_vec();
-            for number in [now, now - now % 3600 - 3600, now] {
-                body.extend_from_slice(&number.to_be_bytes());
-            }
-            let boxes = self.boxes.lock().unwrap();
-            body.extend_from_slice(&u32::try_from(boxes.len()).unwrap().to_be_bytes());
-            boxes.keys().for_each(|id| body.extend_from_slice(&crate::mail::box_news::tag(id).to_be_bytes()));
+            let listed: Vec<([u8; 32], u32)> = self.boxes.lock().unwrap().keys().map(|id| (*id, self.group_of(id))).collect();
+            let body = crate::mail::box_news::Tranche::body(now, now - now % 3600 - 3600, now, &listed);
             return Some(Reply::new(200).body(body));
         }
+        if let Some(group) = rest.strip_prefix("group/").filter(|_| self.news.load(Ordering::SeqCst)) {
+            // The group whole, each box sealed under its id (`apps/server/src/api/boxes.ts`).
+            let group: u32 = group.parse().ok()?;
+            self.groups_asked.lock().unwrap().push(group);
+            let boxes = self.boxes.lock().unwrap();
+            let held = boxes.iter().filter(|(id, _)| self.group_of(id) == group);
+            let held: Vec<_> = held.map(|(id, record)| (*id, boxes::Found::Record(record.clone()))).collect();
+            return Some(Reply::new(200).body(boxes::Group::answer(&held)));
+        }
+        let (rest, now) = match rest.strip_suffix("/now") {
+            Some(rest) => (rest, true),
+            None => (rest, false),
+        };
         let id: [u8; 32] = hex::decode(rest).ok()?.try_into().ok()?;
+        if now {
+            self.now_writes.fetch_add(1, Ordering::SeqCst);
+        }
         if request.method == "GET" {
             self.asked.lock().unwrap().push(id);
         }
         let mut boxes = self.boxes.lock().unwrap();
+        let mut waiting = self.waiting.lock().unwrap();
         Some(match request.method.as_str() {
-            "GET" => match boxes.get(&id) {
+            "GET" if !now => match boxes.get(&id) {
                 Some(record) => Reply::new(200).body(record.clone()),
                 None => Reply::new(404),
             },
-            "POST" if boxes.contains_key(&id) => Reply::new(409).body(r#"{"error":"box_exists"}"#),
+            "POST" if boxes.contains_key(&id) || waiting.contains_key(&id) => Reply::new(409).body(r#"{"error":"box_exists"}"#),
             "POST" if request.body.len() == boxes::RECORD_LENGTH => {
-                boxes.insert(id, request.body.clone());
+                if self.held.load(Ordering::SeqCst) && !now {
+                    waiting.insert(id, request.body.clone());
+                } else {
+                    boxes.insert(id, request.body.clone());
+                    // Without rounds a box is in its group as it is written; with them, one read at once is in none yet.
+                    if !self.held.load(Ordering::SeqCst) {
+                        self.grouped.lock().unwrap().push(id);
+                    }
+                }
+                if self.answers_lost.load(Ordering::SeqCst) {
+                    return Some(Reply::hang());
+                }
                 Reply::new(200).body(r#"{"status":"stored"}"#)
             }
             _ => Reply::new(400),
@@ -175,10 +242,19 @@ fn device(base: &BaseUrl, keys: &TestBox, address: &'static str, seed: [u8; 32],
         created_at: 1,
     };
     store.insert_address(&own).unwrap();
+    // Each test turns on what it looks at: the app always keeps the marks here and deletes what is held.
+    store.set_marks_local(false).unwrap();
+    store.set_holding_enabled(false).unwrap();
     let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
     let client = || MailboxClient::new(transport.clone(), base.clone(), NO_PACE);
     let devices = Arc::new(ProfileSync::new(store.clone(), client(), Zeroizing::new(seed), CONFIG, on));
-    let outbox = Outbox::new(client(), store.clone());
+    // As in the app: with the profile's only installation, the copies of «Enviados» do not go up.
+    let lone = devices.clone();
+    let alone: crate::mail::send::Alone = Arc::new(move || {
+        let devices = lone.clone();
+        Box::pin(async move { devices.alone().await })
+    });
+    let outbox = Outbox::new(client(), store.clone()).with_alone(alone);
     let sync = session(base, &store, &devices);
     Device { _dir: dir, me, address, store, outbox, sync, devices, base: base.clone() }
 }
@@ -354,6 +430,7 @@ fn every_event_goes_through_its_bytes_untouched() {
         DeviceEvent::Conversation(Conversation { addr_key: [1; 32], peer_key: [2; 32], peer_offer: Some(offer(9)) }),
         DeviceEvent::Name("Portátil de casa".into()),
         DeviceEvent::Forgotten { id: [7; 16] },
+        DeviceEvent::Leaving,
         DeviceEvent::Pair(PairMessage { id: [8; 16], at: 1_800_000_000, step: Step::Ready { upload: [6; 16] } }),
         DeviceEvent::Given { addr_key: [1; 32], peer_key: [2; 32], ids: vec![[3; 16]; 200] },
         DeviceEvent::Boxed(Boxed {
@@ -441,20 +518,133 @@ async fn what_one_installation_does_the_other_sees_without_the_mailbox() {
     }
 }
 
+/// The question when the window is closed counts what another installation is still to be told, only while there is
+/// one: alone, nobody waits for it. A round tells it.
 #[tokio::test]
-async fn a_mark_for_a_mail_not_downloaded_yet_waits_for_it() {
+async fn what_is_still_to_be_told_counts_only_with_another_installation() {
     let w = world(true).await;
-    w.bob.send(&w.book, ALICE, "tarde").await;
-    assert_eq!(w.laptop.fetch(&w.book).await, 1);
-    let ids = w.laptop.message_ids();
-    w.laptop.flags(ids, READ).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    w.bob.send(&w.book, ALICE, "uno").await;
+    assert_eq!(laptop.fetch(&w.book).await, 1);
+    let ids = laptop.message_ids();
+    laptop.flags(ids.clone(), READ).await;
+    assert!(!laptop.devices.waiting_to_tell().await, "alone: nobody to tell");
+    laptop.devices.round().await;
+    desktop.devices.round().await;
+    laptop.devices.round().await;
+    laptop.flags(ids.clone(), DELETE).await;
+    assert!(laptop.devices.waiting_to_tell().await, "the desktop is to be told");
+    laptop.devices.round().await;
+    assert!(!laptop.devices.waiting_to_tell().await, "told");
+    laptop.flags(ids, READ).await;
+    laptop.devices.set_enabled(false);
+    assert!(!laptop.devices.waiting_to_tell().await, "with the setting off nothing is told");
+}
+
+/// An installation the others do not know yet has something to say at a lock, but nothing to ask about when closing.
+#[tokio::test]
+async fn a_new_installation_is_unannounced_until_its_first_round() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    assert!(!laptop.devices.unannounced().await, "created here: no others to tell");
+    laptop.store.mark_restored(local_now()).unwrap();
+    desktop.store.mark_restored(local_now()).unwrap();
+    assert!(laptop.devices.unannounced().await && !laptop.devices.waiting_to_tell().await);
+    laptop.devices.round().await;
+    assert!(!laptop.devices.unannounced().await);
+    desktop.devices.set_enabled(false);
+    assert!(!desktop.devices.unannounced().await);
+}
+
+/// Just restored, and its first round cut (a lock, the app closed) once the server had its `Hello`: the next one comes
+/// from the same installation, not from another, and until something of it is known to have been written it still has
+/// to be announced.
+#[tokio::test]
+async fn a_first_round_cut_after_its_write_does_not_leave_the_installation_twice_on_the_others_lists() {
+    let w = world(true).await;
+    let (restored, desktop) = (&w.laptop, &w.desktop);
+    restored.store.mark_restored(local_now()).unwrap();
+    w.boxes.answers_lost.store(true, Ordering::SeqCst);
+    let cut = tokio::time::timeout(Duration::from_millis(500), restored.devices.round()).await;
+    assert!(cut.is_err() && w.boxes.held().len() == 1, "the server has it, and the round did not end");
+    assert!(restored.devices.unannounced().await, "kept, but not as announced");
+    w.boxes.answers_lost.store(false, Ordering::SeqCst);
+    assert!(restored.devices.round().await.written > 0);
+    assert!(!restored.devices.unannounced().await);
+    desktop.devices.round().await;
+    let (_, known) = desktop.devices.peers().await.unwrap();
+    let me = hex::encode(restored.devices.load().await.unwrap().sds.me());
+    assert_eq!(known.into_keys().collect::<Vec<_>>(), [me], "one, and the one it goes on being");
+}
+
+#[tokio::test]
+async fn a_mark_for_a_mail_not_downloaded_yet_waits_for_it_and_the_mail_comes_in_with_it() {
+    let w = world(true).await;
+    // The desktop is caught up with its mailbox: what it stores from now on is new mail.
+    assert_eq!(w.desktop.fetch(&w.book).await, 0);
+    // They know each other: a star is only told while there is another installation.
     w.laptop.devices.round().await;
-    // The desktop reads the channel before it downloads the mail.
-    assert_eq!(w.desktop.devices.round().await.applied, 2, "only the hello and the name");
-    assert_eq!(w.desktop.fetch(&w.book).await, 1);
-    assert_eq!(w.desktop.inbox(), vec![("tarde".to_string(), false, false)]);
     w.desktop.devices.round().await;
-    assert_eq!(w.desktop.inbox(), vec![("tarde".to_string(), true, false)]);
+    w.laptop.devices.round().await;
+    w.bob.send(&w.book, ALICE, "tarde").await;
+    w.bob.send(&w.book, ALICE, "sin leer").await;
+    assert_eq!(w.laptop.fetch(&w.book).await, 2);
+    let ids = w.laptop.message_ids();
+    w.laptop.flags(vec![ids[0]], MessageFlags { starred: Some(true), ..READ }).await;
+    w.laptop.devices.round().await;
+    // The desktop reads the channel before it downloads the mail: the marks are kept for it.
+    assert_eq!(w.desktop.devices.round().await.applied, 0, "nothing here to apply it to");
+    assert_eq!(w.desktop.store.device_waiting_count().unwrap(), 1, "the read mark and the star, kept together");
+    let target = SyncTarget { addr_key: w.desktop.me.addr_key, address: ALICE.into(), keys: w.desktop.me.keys() };
+    let report = w.desktop.sync.sync_one(&target, &w.book).await.unwrap().report;
+    assert_eq!((report.stored, report.fresh), (2, 1), "the one read on the laptop is not new mail here");
+    assert_eq!(
+        w.desktop.inbox(),
+        vec![("tarde".to_string(), true, false), ("sin leer".to_string(), false, false)],
+        "stored already read, without waiting for the next round"
+    );
+    let starred = w.desktop.store.list_messages(&MessageFilter::default()).unwrap();
+    assert!(starred.iter().any(|m| m.starred), "the star came with it");
+    assert_eq!(w.desktop.store.device_waiting_count().unwrap(), 0, "nothing kept once applied");
+    // Nothing of it waits for the server: the laptop tells it itself.
+    assert!(w.desktop.store.pending_read_marks(&w.desktop.me.addr_key, i64::MAX, 10).unwrap().is_empty());
+    w.desktop.devices.round().await;
+    assert_eq!(w.desktop.inbox()[0], ("tarde".to_string(), true, false));
+}
+
+#[tokio::test]
+async fn a_mark_kept_for_a_mail_that_never_comes_is_forgotten_after_its_wait() {
+    let w = world(true).await;
+    w.bob.send(&w.book, ALICE, "nunca").await;
+    w.laptop.fetch(&w.book).await;
+    w.laptop.flags(w.laptop.message_ids(), READ).await;
+    w.laptop.devices.round().await;
+    w.desktop.devices.round().await;
+    assert_eq!(w.desktop.store.device_waiting_count().unwrap(), 1);
+    w.desktop.devices.skew(CONFIG.mark_wait + 60);
+    w.desktop.devices.round().await;
+    assert_eq!(w.desktop.store.device_waiting_count().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_mark_kept_for_a_mail_stored_another_way_is_applied_at_the_next_round() {
+    let w = world(true).await;
+    w.desktop.devices.round().await;
+    let (addr_key, server_id) = (w.desktop.me.addr_key, "0123456789abcdef0123456789abcdef");
+    let mark = crate::store::WaitingMark { is_read: Some(true), ..Default::default() };
+    w.desktop.store.device_wait(&addr_key, server_id, mark, local_now()).unwrap();
+    // Taken when the mail is stored, whatever the way.
+    let message = crate::store::NewMessage {
+        addr_key,
+        server_id: server_id.into(),
+        received_at: local_now(),
+        size_bucket: 4096,
+        raw: b"Subject: hola\r\n\r\ncuerpo".to_vec(),
+        parsed: crate::store::ParsedFields { subject: Some("hola".into()), ..Default::default() },
+    };
+    w.desktop.store.insert_message(&message).unwrap().unwrap();
+    assert_eq!(w.desktop.inbox(), vec![("hola".to_string(), true, false)]);
+    assert_eq!(w.desktop.store.device_waiting_count().unwrap(), 0);
 }
 
 #[tokio::test]
@@ -560,7 +750,7 @@ async fn with_the_setting_off_nothing_is_asked_of_the_server_nor_kept() {
     assert_eq!(w.laptop.devices.round().await, Round::default());
     assert_eq!(w.desktop.devices.round().await, Round::default());
     assert_eq!(w.boxes.requests.load(Ordering::SeqCst), 0, "no box was read or written");
-    assert!(w.laptop.store.device_sync_state().unwrap().is_none());
+    assert!(w.laptop.store.device_state().unwrap().is_none());
     assert!(w.laptop.store.device_queue(10).unwrap().is_empty(), "nothing queued either");
 }
 
@@ -589,70 +779,178 @@ async fn talk(w: &World) {
 }
 
 fn shown_code(device: &Device) -> String {
-    let Some((_, Phase::Compare(code))) = device.devices.pairing() else { panic!("{:?}", device.devices.pairing()) };
+    let Some(PairStatus { phase: Phase::Compare(code), .. }) = device.devices.pairing() else {
+        panic!("{:?}", device.devices.pairing())
+    };
     code
+}
+
+fn phase(devices: &ProfileSync) -> Phase {
+    devices.pairing().expect("a pairing").phase
 }
 
 #[tokio::test]
 async fn a_new_device_is_paired_through_the_board_and_gets_the_secret_of_the_history() {
     let w = world(true).await;
     let (old, new) = (&w.laptop.devices, &w.desktop.devices);
-    // The new one first: the old one finds its question when it starts.
+    talk(&w).await;
+    // Only the new one is touched: the old one answers by itself, and its user sees the code.
     new.pair(PairRole::New).await.unwrap();
     assert!(new.pairing_active() && new.pair_poll().is_some() && !old.pairing_active());
     talk(&w).await;
-    assert!(old.pairing().is_none(), "nothing happens without the user");
-    old.pair(PairRole::Old).await.unwrap();
-    talk(&w).await;
+    assert_eq!(old.pairing().unwrap().role, PairRole::Old);
     assert_eq!(shown_code(&w.laptop), shown_code(&w.desktop));
 
     assert!(new.pair_confirm() && new.pair_work().is_none(), "nothing to bring yet");
+    assert!(!new.pairing().unwrap().peer_confirmed);
+    talk(&w).await;
+    assert!(old.pairing().unwrap().peer_confirmed, "told that the other user said so");
     assert!(old.pair_confirm());
     let Some(PairWork::Send { secret }) = old.pair_work() else { panic!() };
     talk(&w).await;
+    let status = new.pairing().unwrap();
+    assert!(status.peer_confirmed && !status.uploaded, "both said so, and it is still going up");
     assert!(new.pair_work().is_none());
     old.pair_sent([6; 16]);
+    assert!(old.pairing().unwrap().uploaded);
     talk(&w).await;
+    assert!(new.pairing().unwrap().uploaded);
     let Some(PairWork::Fetch { secret: theirs, upload }) = new.pair_work() else { panic!() };
     assert_eq!((theirs, upload), (secret, hex::encode([6; 16])));
-    assert_eq!(old.pairing().unwrap().1, Phase::Copying);
+    assert_eq!(phase(old), Phase::Copying);
     new.pair_finished(true);
     talk(&w).await;
-    assert_eq!((old.pairing().unwrap().1, new.pairing().unwrap().1), (Phase::Done, Phase::Done));
+    assert_eq!((phase(old), phase(new)), (Phase::Done, Phase::Done));
     assert!(!old.pairing_active() && !new.pairing_active() && old.pair_poll().is_none());
+    // A pairing makes no device more: each one still knows only the other.
+    assert_eq!((old.peers().await.unwrap().1.len(), new.peers().await.unwrap().1.len()), (1, 1));
 }
 
 #[tokio::test]
 async fn a_pairing_given_up_on_one_screen_ends_on_the_other_and_can_begin_again() {
     let w = world(true).await;
     let (old, new) = (&w.laptop.devices, &w.desktop.devices);
-    old.pair(PairRole::Old).await.unwrap();
     new.pair(PairRole::New).await.unwrap();
     talk(&w).await;
     let first = shown_code(&w.laptop);
     new.pair_cancel();
     assert!(new.pairing().is_none() && new.pairing_active(), "the other one has to be told");
     talk(&w).await;
-    assert_eq!(old.pairing().unwrap().1, Phase::Cancelled);
+    assert_eq!(phase(old), Phase::Cancelled, "its user saw the code: told why it went");
     assert!(!new.pairing_active());
-    // Again, the old one first: it does not answer the question of before.
-    old.pair(PairRole::Old).await.unwrap();
-    talk(&w).await;
-    assert_eq!(old.pairing().unwrap().1, Phase::Waiting);
-    // The new one starts, changes its mind before anyone answers, and starts once more.
+    // The new one starts, changes its mind before anyone answers, and starts once more: the answer to the first ask
+    // ends without its user seeing anything.
     new.pair(PairRole::New).await.unwrap();
     new.round().await;
     new.pair(PairRole::New).await.unwrap();
     talk(&w).await;
     assert_eq!(shown_code(&w.laptop), shown_code(&w.desktop));
     assert_ne!(shown_code(&w.laptop), first);
+    // Given up after the answer and before going on: the answer is forgotten here without a word.
+    new.pair_cancel();
+    talk(&w).await;
+    assert_eq!(phase(old), Phase::Cancelled);
+    old.pair_cancel();
+    new.pair(PairRole::New).await.unwrap();
+    new.round().await;
+    old.round().await;
+    assert!(old.pairing().is_some_and(|status| status.phase == Phase::Waiting) && old.pairing_active());
+    new.pair_cancel();
+    new.round().await;
+    old.round().await;
+    assert!(old.pairing().is_none() && !old.pairing_active());
     // With the setting off there is nothing left of it.
+    new.pair(PairRole::New).await.unwrap();
+    talk(&w).await;
     old.set_enabled(false);
     assert!(old.pairing().is_none() && !old.pairing_active());
 }
 
+/// The old device had heard a third installation of the profile whose message the
+/// new one could not read, so every message of the old one after it waited for it (an hour, `pending_max`) and the new
+/// one stayed in «Esperando la confirmación». The steps of a pairing do not wait for that.
 #[tokio::test]
-async fn names_are_seen_on_the_other_and_one_forgotten_comes_back_only_if_it_is_used() {
+async fn a_pairing_goes_on_though_the_other_device_heard_one_this_one_cannot_read() {
+    let w = world(true).await;
+    let (old, new) = (&w.laptop.devices, &w.desktop.devices);
+    talk(&w).await;
+    let third = device(&w._server.base, &w.laptop.me, ALICE, PROFILE_SEED, true);
+    let before = w.boxes.written();
+    third.devices.round().await;
+    let its: Vec<_> = w.boxes.written().difference(&before).copied().collect();
+    assert!(!its.is_empty());
+    old.round().await;
+    its.iter().for_each(|id| w.boxes.lose(id));
+
+    new.pair(PairRole::New).await.unwrap();
+    talk(&w).await;
+    assert_eq!(shown_code(&w.laptop), shown_code(&w.desktop));
+    assert!(new.pair_confirm() && old.pair_confirm());
+    let Some(PairWork::Send { .. }) = old.pair_work() else { panic!() };
+    talk(&w).await;
+    assert!(new.pairing().unwrap().peer_confirmed, "the old one's confirmation came");
+    old.pair_sent([6; 16]);
+    talk(&w).await;
+    assert!(matches!(new.pair_work(), Some(PairWork::Fetch { .. })), "and so did the history's name");
+    new.pair_finished(true);
+    talk(&w).await;
+    assert_eq!((phase(old), phase(new)), (Phase::Done, Phase::Done));
+}
+
+/// On a server with rounds: every step waited for one (30 s), and a box another
+/// installation had taken but the server did not show yet was skipped, so what was written there was never read.
+#[tokio::test]
+async fn with_rounds_a_pairing_waits_for_none_and_a_box_not_shown_yet_is_not_skipped() {
+    let w = world(true).await;
+    let (old, new) = (&w.laptop.devices, &w.desktop.devices);
+    talk(&w).await;
+    w.boxes.held.store(true, Ordering::SeqCst);
+    // Never a round of the server: the whole pairing goes through boxes readable at once.
+    new.pair(PairRole::New).await.unwrap();
+    talk(&w).await;
+    assert_eq!(shown_code(&w.laptop), shown_code(&w.desktop));
+    assert!(new.pair_confirm() && old.pair_confirm());
+    let Some(PairWork::Send { .. }) = old.pair_work() else { panic!() };
+    old.pair_sent([6; 16]);
+    talk(&w).await;
+    assert!(matches!(new.pair_work(), Some(PairWork::Fetch { .. })));
+    assert!(w.boxes.now_writes.load(Ordering::SeqCst) > 0);
+    new.pair_finished(true);
+    talk(&w).await;
+    assert_eq!((phase(old), phase(new)), (Phase::Done, Phase::Done));
+    old.pair_cancel();
+    new.pair_cancel();
+    talk(&w).await;
+    w.boxes.round();
+
+    // Out of a pairing, the laptop's name waits for the round; the desktop, writing its own, finds the place taken.
+    w.laptop.store.set_device_name("Portátil").unwrap();
+    old.renamed();
+    old.round().await;
+    w.desktop.store.set_device_name("Sobremesa").unwrap();
+    new.renamed();
+    new.round().await;
+    new.round().await;
+    w.boxes.round();
+    new.round().await;
+    let names: Vec<String> = new.peers().await.unwrap().1.into_values().map(|peer| peer.name).collect();
+    assert_eq!(names, ["Portátil"], "what was in the taken place was read once shown");
+}
+
+#[tokio::test]
+async fn looking_at_the_devices_reads_the_channel_at_once_for_a_while() {
+    let w = world(true).await;
+    let old = &w.laptop.devices;
+    assert!(old.pair_poll().is_none());
+    assert!(old.watch());
+    assert!(!old.watch(), "already looking");
+    assert_eq!(old.pair_poll(), Some(old.config().watch_poll));
+    old.skew(i64::try_from(old.config().watch_for.as_secs()).unwrap() + 1);
+    assert!(old.pair_poll().is_none());
+}
+
+#[tokio::test]
+async fn names_are_seen_on_the_other_and_one_signed_out_leaves_for_good() {
     let w = world(true).await;
     let (laptop, desktop) = (&w.laptop, &w.desktop);
     talk(&w).await;
@@ -666,13 +964,296 @@ async fn names_are_seen_on_the_other_and_one_forgotten_comes_back_only_if_it_is_
     let id: SenderId = hex::decode(id).unwrap().try_into().unwrap();
     assert!(desktop.devices.forget(&id).await.unwrap());
     assert!(!desktop.devices.forget(&id).await.unwrap(), "already");
-    // While the laptop is not used it stays away, whatever the desktop does.
-    desktop.devices.round().await;
     desktop.devices.round().await;
     assert!(of(desktop).await.is_none());
+    assert!(!laptop.devices.signed_out());
+    // The laptop reads it: it is signed out, kept for its next opening, and says nothing more.
+    laptop.devices.round().await;
+    assert!(laptop.devices.signed_out());
+    assert!(!desktop.devices.signed_out());
+    assert!(laptop.store.get_meta(SIGNED_OUT).unwrap().is_some());
+    assert_eq!(laptop.devices.round().await, Round::default());
+    desktop.devices.round().await;
+    assert!(of(desktop).await.is_none(), "it does not come back");
+}
+
+/// Signed out while switched off for more than a day, its next round reads the sign out and would also
+/// write its due `Hello`: it writes nothing, and the other does not take it back.
+#[tokio::test]
+async fn one_signed_out_with_a_hello_due_writes_nothing_and_does_not_come_back() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    let id: SenderId = hex::decode(desktop.devices.peers().await.unwrap().1.into_keys().next().unwrap()).unwrap().try_into().unwrap();
+    assert!(desktop.devices.forget(&id).await.unwrap());
+    desktop.devices.round().await;
+    // A day later: its `Hello` is due.
+    laptop.devices.skew(DAY);
+    let round = laptop.devices.round().await;
+    assert!(laptop.devices.signed_out());
+    assert_eq!(round.written, 0, "not a word after reading it");
+    desktop.devices.skew(DAY);
+    desktop.devices.round().await;
+    assert!(desktop.devices.peers().await.unwrap().1.is_empty(), "it does not come back");
+}
+
+/// One signed out that writes before hearing it (the sign out was lost on the way) is not taken back, and
+/// is told again.
+#[tokio::test]
+async fn a_hello_of_one_signed_out_is_not_taken_and_the_sign_out_is_told_again() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    let id: SenderId = laptop.devices.load().await.unwrap().sds.me();
+    assert!(desktop.devices.forget(&id).await.unwrap());
+    let before = w.boxes.written();
+    desktop.devices.round().await;
+    w.boxes.written().difference(&before).for_each(|id| w.boxes.lose(id));
+    laptop.devices.skew(DAY);
+    assert!(laptop.devices.round().await.written > 0, "its `Hello`");
+    assert!(!laptop.devices.signed_out());
+    desktop.devices.skew(DAY);
+    desktop.devices.round().await;
+    assert!(desktop.devices.peers().await.unwrap().1.is_empty(), "its `Hello` is not taken");
+    assert!(desktop.devices.load().await.unwrap().signed_off.contains_key(&id), "remembered");
+    laptop.devices.round().await;
+    assert!(laptop.devices.signed_out(), "told again");
+    desktop.devices.round().await;
+    assert!(desktop.devices.peers().await.unwrap().1.is_empty());
+}
+
+/// The sign out is taken as soon as its box is read, without waiting for its causal history.
+#[tokio::test]
+async fn a_sign_out_is_heard_at_once_though_its_history_is_missing() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    // A third installation the laptop cannot read: whatever the desktop writes after hearing it waits for it.
+    let third = device(&w._server.base, &w.laptop.me, ALICE, PROFILE_SEED, true);
+    let before = w.boxes.written();
+    third.devices.round().await;
+    let its: Vec<_> = w.boxes.written().difference(&before).copied().collect();
+    desktop.devices.round().await;
+    its.iter().for_each(|id| w.boxes.lose(id));
+    let id: SenderId = laptop.devices.load().await.unwrap().sds.me();
+    assert!(desktop.devices.forget(&id).await.unwrap());
+    desktop.devices.round().await;
+    assert_eq!(laptop.devices.round().await.written, 0);
+    assert!(laptop.devices.signed_out());
+}
+
+/// A device that asks again and again in one pairing draws no number after the second ask, and is not
+/// answered for a while; nor is any device past a few asks.
+#[tokio::test]
+async fn a_device_that_asks_too_often_is_not_answered_for_a_while() {
+    let w = world(true).await;
+    let old = &w.laptop.devices;
+    let (me, thief, now) = ([7; 16], [3; 16], local_now());
+    let ask = |at: i64| {
+        let (asking, step) = Pairing::start(PairRole::New, thief, at);
+        asking.message(step.unwrap(), at)
+    };
+    // Asks, and keeps the pairing that asked.
+    let ask_with = |at: i64| {
+        let (asking, step) = Pairing::start(PairRole::New, thief, at);
+        old.pair_step(me, thief, asking.message(step.unwrap(), at), at);
+        asking
+    };
+    // An old device's pairing that failed before any code is not shown: `None`.
+    let waiting = || old.pairing().is_some_and(|status| status.phase == Phase::Waiting);
+    old.pair_step(me, thief, ask(now), now);
+    old.pair_step(me, thief, ask(now), now);
+    assert!(waiting(), "asked again once: answered");
+    old.pair_step(me, thief, ask(now), now);
+    assert!(old.pairing().is_none(), "a third time: no more numbers");
+    old.pair_step(me, thief, ask(now), now);
+    assert!(old.pairing().is_none(), "and not answered for a while");
+    old.skew(pairing::LIFE + 1);
+    let later = now + pairing::LIFE + 1;
+    // Asks given up one after the other, each with its cancel: only a few are answered.
+    let mut asking = ask_with(later);
+    assert!(waiting(), "answered again after a while");
+    let mut answered = 1;
+    for _ in 0..ASKS_PER_DEVICE + 2 {
+        old.pair_step(me, thief, asking.message(Step::Cancel, later), later);
+        asking = ask_with(later);
+        answered += usize::from(waiting());
+    }
+    assert_eq!(answered, ASKS_PER_DEVICE);
+}
+
+/// Signed out while locked: the unlock waits for the first round (or the word itself) before letting the user in, and
+/// only for a short while if the channel does not answer.
+#[tokio::test]
+async fn an_unlock_hears_a_sign_out_before_the_mailbox_shows() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    let short = Duration::from_millis(50);
+    // Nothing read in this wait: in, as before.
+    assert!(!laptop.devices.settle_at_unlock(short).await);
+    let id: SenderId = hex::decode(desktop.devices.peers().await.unwrap().1.into_keys().next().unwrap()).unwrap().try_into().unwrap();
+    assert!(desktop.devices.forget(&id).await.unwrap());
+    desktop.devices.round().await;
+    // A round that ends without the word lets the wait go at once, signed in.
+    let quiet = device(&w._server.base, &TestBox::new(0xb2), ALICE, PROFILE_SEED, true);
+    let (heard, _) = tokio::join!(quiet.devices.settle_at_unlock(Duration::from_secs(60)), quiet.devices.round());
+    assert!(!heard);
+    // The laptop unlocks (a new session over its store): its first round brings it, and the user is not let in.
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let client = MailboxClient::new(transport, laptop.base.clone(), NO_PACE);
+    let unlocked = ProfileSync::new(laptop.store.clone(), client, Zeroizing::new(PROFILE_SEED), CONFIG, true);
+    let (heard, _) = tokio::join!(unlocked.settle_at_unlock(Duration::from_secs(60)), unlocked.round());
+    assert!(heard);
+    assert!(unlocked.settle_at_unlock(short).await, "known at once from then on");
+}
+
+/// A sign out waited for the server's round (30 s) to be readable, and the unlock then
+/// for a random moment of the cover traffic (2 to 15 s) to read it. Both go at once, also with a box before the sign out
+/// that still waits for its round.
+#[tokio::test]
+async fn an_unlock_hears_at_once_a_sign_out_written_a_moment_before() {
+    use crate::mail::cover::{Cover, CoverConfig};
+    let w = world(true).await;
+    w.boxes.news.store(true, Ordering::SeqCst);
+    w.boxes.held.store(true, Ordering::SeqCst);
+    let alice = TestBox::new(0xa1);
+    let (laptop, laptop_cover, stop_laptop) = covered(&w._server.base, &alice);
+    let (desktop, desktop_cover, _stop_desktop) = covered(&w._server.base, &alice);
+    for _ in 0..4 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+        w.boxes.round();
+    }
+    // The laptop locks. The desktop writes something of its own, which waits for the server's round...
+    stop_laptop.send(true).unwrap();
+    desktop.store.set_device_name("Sobremesa").unwrap();
+    desktop.devices.renamed();
+    assert_eq!(turn(&desktop, &desktop_cover).await.written, 1);
+    assert_eq!(w.boxes.waiting.lock().unwrap().len(), 1);
+    // ... and signs the laptop out, which does not.
+    let id: SenderId = laptop.devices.load().await.unwrap().sds.me();
+    let before = w.boxes.now_writes.load(Ordering::SeqCst);
+    assert!(desktop.devices.forget(&id).await.unwrap());
+    turn(&desktop, &desktop_cover).await;
+    assert_eq!(w.boxes.now_writes.load(Ordering::SeqCst), before + 1);
+    // What comes after it waits as always.
+    desktop.devices.renamed();
+    turn(&desktop, &desktop_cover).await;
+    assert_eq!(w.boxes.now_writes.load(Ordering::SeqCst), before + 1);
+
+    // The laptop unlocks, with rounds as long as the real ones, and no round of the server in between.
+    let unlock = || {
+        let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+        let pace = CoverConfig { round: Duration::from_secs(30), write_mean: Duration::from_secs(20), ..CoverConfig::default() };
+        let raw = MailboxClient::new(transport.clone(), w._server.base.clone(), NO_PACE);
+        let cover = Arc::new(Cover::new(raw, pace, true));
+        let client = MailboxClient::new(transport, w._server.base.clone(), NO_PACE).with_cover(cover.clone());
+        let devices = ProfileSync::new(laptop.store.clone(), client, Zeroizing::new(PROFILE_SEED), CONFIG, true);
+        (cover, devices)
+    };
+    let (cover, devices) = unlock();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let mut opened = cover.hurried();
+    tokio::spawn(cover.clone().run(stopped));
+    opened.changed().await.unwrap();
+    let started = std::time::Instant::now();
+    let (heard, _) = tokio::join!(devices.settle_at_unlock(Duration::from_secs(60)), devices.round());
+    assert!(heard);
+    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+}
+
+/// The same with the sign out already in its group: the group is asked for at once, not at a moment of its own.
+#[tokio::test]
+async fn an_unlock_reads_at_once_a_sign_out_from_before() {
+    let w = world(true).await;
+    w.boxes.news.store(true, Ordering::SeqCst);
+    let alice = TestBox::new(0xa1);
+    let (laptop, laptop_cover, _stop_laptop) = covered(&w._server.base, &alice);
+    let (desktop, desktop_cover, _stop_desktop) = covered(&w._server.base, &alice);
+    for _ in 0..4 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+    }
+    let id: SenderId = laptop.devices.load().await.unwrap().sds.me();
+    assert!(desktop.devices.forget(&id).await.unwrap());
+    turn(&desktop, &desktop_cover).await;
+    // A new session over the laptop's store.
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let client = MailboxClient::new(transport, w._server.base.clone(), NO_PACE).with_cover(laptop_cover.clone());
+    let devices = ProfileSync::new(laptop.store.clone(), client, Zeroizing::new(PROFILE_SEED), CONFIG, true);
+    let real = laptop_cover.counts().real_reads;
+    let mut rounds = laptop_cover.rounds();
+    rounds.borrow_and_update();
+    rounds.changed().await.unwrap();
+    let (heard, _) = tokio::join!(devices.settle_at_unlock(Duration::from_secs(60)), devices.round());
+    assert!(heard);
+    assert_eq!(laptop_cover.counts().real_reads, real, "none at a moment of the cover traffic");
+}
+
+/// Restored with the 24 words, an installation starts from what the server still has: the mail sent before the restore
+/// that the channel still remembers does not come back to «Enviados», and one sent after does.
+#[tokio::test]
+async fn a_restored_installation_gets_no_mail_sent_before_its_restore_from_the_channel() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    laptop.send(&w.book, BOB, "antes").await;
+    laptop.devices.round().await;
+    desktop.store.mark_restored(local_now() + 120).unwrap();
+    desktop.devices.round().await;
+    assert!(desktop.sent_subjects().is_empty(), "sent before the restore");
+    desktop.store.mark_restored(local_now() - 120).unwrap();
+    laptop.send(&w.book, BOB, "después").await;
     laptop.devices.round().await;
     desktop.devices.round().await;
-    assert_eq!(of(desktop).await.unwrap().1.name, "Portátil");
+    assert_eq!(desktop.sent_subjects(), vec!["después".to_string()]);
+}
+
+/// Signed out in a session that ended before the profile was removed: the next opening knows it before anything.
+#[tokio::test]
+async fn a_sign_out_heard_once_is_known_again_at_the_next_opening() {
+    let w = world(true).await;
+    assert!(!w.laptop.devices.heard_signed_out().await);
+    w.laptop.store.set_meta(SIGNED_OUT, b"1").unwrap();
+    assert!(!w.laptop.devices.signed_out());
+    assert!(w.laptop.devices.heard_signed_out().await);
+    assert!(w.laptop.devices.signed_out());
+    assert_eq!(w.laptop.devices.round().await, Round::default(), "nothing more from it");
+}
+
+/// «Cerrar las demás sesiones»: every other one is signed out, and this one never signs itself out.
+#[tokio::test]
+async fn signing_out_the_others_signs_out_every_other_and_never_this_one() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    let me = laptop.devices.load().await.unwrap().sds.me();
+    assert!(!laptop.devices.forget(&me).await.unwrap(), "not itself");
+    assert_eq!(laptop.devices.forget_others().await.unwrap(), 1);
+    assert_eq!(laptop.devices.forget_others().await.unwrap(), 0, "nobody left");
+    laptop.devices.round().await;
+    desktop.devices.round().await;
+    assert!(desktop.devices.signed_out());
+    laptop.devices.round().await;
+    assert!(!laptop.devices.signed_out(), "its own message does not sign it out");
+    assert!(laptop.devices.peers().await.unwrap().1.is_empty());
+}
+
+/// A sign out that names this installation but was written by itself (or names another): nothing happens here.
+#[tokio::test]
+async fn a_sign_out_written_by_itself_or_for_another_does_nothing() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    let me = laptop.devices.load().await.unwrap().sds.me();
+    let event = DeviceEvent::Forgotten { id: me }.encode().unwrap();
+    laptop.store.queue_device_events(&[event]).unwrap();
+    let other = DeviceEvent::Forgotten { id: [9; 16] }.encode().unwrap();
+    desktop.store.queue_device_events(&[other]).unwrap();
+    talk(&w).await;
+    talk(&w).await;
+    assert!(!laptop.devices.signed_out() && !desktop.devices.signed_out());
 }
 
 #[tokio::test]
@@ -701,6 +1282,21 @@ async fn it_is_the_only_one_once_the_channel_says_so_and_never_while_anything_is
     assert_eq!(w.laptop.devices.alone().await, Some(false));
     w.laptop.devices.set_enabled(false);
     assert_eq!(w.laptop.devices.alone().await, Some(false));
+}
+
+/// One gone silent (and not signed out) may come back, so this one is not the only one.
+#[tokio::test]
+async fn one_gone_silent_still_counts_as_another_installation() {
+    let w = world(true).await;
+    talk(&w).await;
+    w.laptop.devices.skew(46 * DAY);
+    w.laptop.devices.round().await;
+    let seen = w.laptop.store.device_overview().unwrap();
+    assert_eq!((seen.peers.len(), seen.ghosts), (0, 1));
+    assert_eq!(w.laptop.devices.alone().await, Some(false), "one gone silent may come back");
+    w.laptop.devices.forget_others().await.unwrap();
+    w.laptop.devices.round().await;
+    assert_eq!(w.laptop.devices.alone().await, Some(true));
 }
 
 #[tokio::test]
@@ -771,13 +1367,16 @@ async fn with_the_news_the_profiles_channel_asks_only_for_the_boxes_announced() 
     }
     assert_eq!(w.boxes.asked.lock().unwrap().len(), 0);
 
-    // The laptop tells of a conversation: the desktop asks for that box, which is there, and for no other.
+    // The laptop tells of a conversation: the desktop downloads the group that box is in, and names no box.
+    // (The laptop looked by id for where to write: `Devices::publish`.)
     laptop.store.conversation_open(&me, &peer, 1).unwrap();
     assert_eq!(turn(&laptop, &laptop_cover).await.written, 1);
+    w.boxes.asked.lock().unwrap().clear();
+    w.boxes.groups_asked.lock().unwrap().clear();
     let round = turn(&desktop, &desktop_cover).await;
     assert_eq!((round.read, known(&desktop)), (1, 1));
-    let asked = w.boxes.asked.lock().unwrap().clone();
-    assert!(!asked.is_empty() && asked.iter().all(|id| w.boxes.boxes.lock().unwrap().contains_key(id)), "{}", asked.len());
+    assert_eq!(w.boxes.asked.lock().unwrap().len(), 0);
+    assert_eq!(w.boxes.groups_asked.lock().unwrap().len(), 1);
     for cover in [&laptop_cover, &desktop_cover] {
         assert!(cover.with_news() && cover.counts().decoy_reads == 0);
     }
@@ -814,4 +1413,135 @@ async fn with_the_news_two_installations_that_write_at_the_same_place_still_hear
     turn(&laptop, &laptop_cover).await;
     turn(&desktop, &desktop_cover).await;
     assert_eq!(w.boxes.asked.lock().unwrap().len(), 0);
+}
+
+/// Nothing an installation signed out writes is taken, a sign out of another one least of all.
+#[tokio::test]
+async fn nothing_one_signed_out_writes_is_taken_not_even_a_sign_out() {
+    let w = world(true).await;
+    let World { laptop, desktop, bob, book, .. } = &w;
+    talk(&w).await;
+    bob.send(book, ALICE, "uno").await;
+    assert_eq!((laptop.fetch(book).await, desktop.fetch(book).await), (1, 1));
+    let (stolen, mine) = (laptop.devices.load().await.unwrap().sds.me(), desktop.devices.load().await.unwrap().sds.me());
+    assert!(desktop.devices.forget(&stolen).await.unwrap());
+    // The sign out never reaches the stolen one (as an app changed not to obey it).
+    let before = w.boxes.written();
+    desktop.devices.round().await;
+    w.boxes.written().difference(&before).for_each(|id| w.boxes.lose(id));
+    // It signs the desktop out, deletes the mail and says it sent one.
+    let (addr_key, server_id) = laptop.store.message_keys(&laptop.message_ids()).unwrap().remove(0);
+    let events = [DeviceEvent::Forgotten { id: mine }, DeviceEvent::Deleted { addr_key, server_id }];
+    laptop.store.queue_device_events(&events.iter().filter_map(DeviceEvent::encode).collect::<Vec<_>>()).unwrap();
+    assert!(laptop.devices.round().await.written > 0);
+    let round = desktop.devices.round().await;
+    assert!(round.read > 0 && round.applied == 0, "{round:?}");
+    assert!(!desktop.devices.signed_out(), "the desktop keeps its profile");
+    assert_eq!(desktop.store.list_messages(&MessageFilter::default()).unwrap().len(), 1, "and its mail");
+    // Nor is it listed again once the old term is over.
+    laptop.devices.skew(70 * DAY);
+    desktop.devices.skew(70 * DAY);
+    w.boxes.written().iter().for_each(|id| w.boxes.lose(id));
+    assert!(laptop.devices.round().await.written > 0, "its `Hello`");
+    desktop.devices.round().await;
+    assert!(desktop.devices.peers().await.unwrap().1.is_empty(), "not back on the list");
+    assert!(desktop.devices.load().await.unwrap().signed_off.contains_key(&stolen), "signed out for good");
+}
+
+/// What is in the channel under another installation's name, not signed by its key, is not a message.
+#[tokio::test]
+async fn a_message_in_the_name_of_another_installation_is_not_taken() {
+    let w = world(true).await;
+    let (laptop, desktop) = (&w.laptop, &w.desktop);
+    talk(&w).await;
+    let mine = desktop.devices.load().await.unwrap().sds.me();
+    // Whoever holds the 24 words writes in the channel, with a key of their own, as if the laptop signed the desktop out.
+    let mut thief = sds::State::new([0x66; 32]);
+    let mut forged = thief.create(&DeviceEvent::Forgotten { id: mine }.encode().unwrap(), local_now(), &SdsConfig::default());
+    forged.sender = laptop.devices.load().await.unwrap().sds.me();
+    let mut kept = desktop.devices.load().await.unwrap();
+    let bytes = forged.encode();
+    assert_eq!(sds::Message::decode(&bytes).unwrap().sender, thief.me(), "its sender is its key's, whatever it says");
+    let mut changed = bytes.to_vec();
+    changed[20] ^= 1;
+    for bytes in [&changed[..], &bytes[..bytes.len() - 1]] {
+        assert!(!desktop.devices.steps_now(&kept, bytes, Hint::default()), "not signed: not a message");
+        assert!(kept.sds.receive(bytes, None, local_now(), &SdsConfig::default()).is_err());
+    }
+    assert!(!desktop.devices.signed_out());
+}
+
+/// A device's name is shown without what would turn it around or hide part of it.
+#[test]
+fn a_devices_name_is_shown_without_hidden_characters() {
+    assert_eq!(shown_name("Port\u{202e}átil\u{200b}\u{feff}\u{2066}\n\u{ad}\u{e0041}"), "Portátil");
+    assert_eq!(shown_name("👨\u{200d}💻 سلام"), "👨\u{200d}💻 سلام", "joiners and other scripts stay");
+}
+
+/// Asks are answered only so many times a day.
+#[tokio::test]
+async fn only_so_many_asks_are_answered_in_a_day() {
+    let w = world(true).await;
+    let old = &w.laptop.devices;
+    let now = local_now();
+    // Spread over the day, each from another device: never too many at once.
+    let earlier = (0..ASKS_PER_DAY).map(|n| ([n as u8; 16], now - 2 * pairing::LIFE - n as i64 * 60));
+    lock(&old.answered_asks).extend(earlier);
+    assert!(old.ask_refused([0xee; 16], now), "the day's asks are spent");
+    assert!(!old.ask_refused([0xee; 16], now + DAY), "answered again the day after");
+}
+
+/// With the devices' screen open, the channel is followed by the news of the boxes, not by asking for its
+/// next box round after round; and a pairing's ask is still heard at the very next round.
+#[tokio::test]
+async fn looking_at_the_devices_follows_the_news_and_asks_for_a_box_only_once_it_is_listed() {
+    let w = world(true).await;
+    w.boxes.news.store(true, Ordering::SeqCst);
+    w.boxes.held.store(true, Ordering::SeqCst);
+    let alice = TestBox::new(0xa1);
+    let (laptop, laptop_cover, _stop_laptop) = covered(&w._server.base, &alice);
+    let (desktop, desktop_cover, _stop_desktop) = covered(&w._server.base, &alice);
+    let (old, new) = (&laptop.devices, &desktop.devices);
+    for _ in 0..3 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+        w.boxes.round();
+    }
+    for _ in 0..2 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+    }
+    // The user looks at their devices on the old one: rounds one after the other, and not a box asked for.
+    w.boxes.asked.lock().unwrap().clear();
+    assert!(old.watch());
+    let from = w._server.requests().len();
+    for _ in 0..4 {
+        assert_eq!(old.round().await.read, 0);
+    }
+    assert_eq!(w.boxes.asked.lock().unwrap().len(), 0, "no box asked for while nothing is listed");
+    let news = |from: usize| w._server.requests()[from..].iter().filter(|r| r.target == "/v1/boxes/news").count();
+    assert!(news(from) >= 4, "each of those rounds took the list itself");
+
+    // The list cannot be had: nothing is asked box by box instead.
+    w.boxes.down.store(true, Ordering::SeqCst);
+    let from = w._server.requests().len();
+    old.round().await;
+    assert!(w._server.requests()[from..].iter().all(|r| r.target == "/v1/boxes/news"), "only the list was asked for");
+    w.boxes.down.store(false, Ordering::SeqCst);
+
+    // The new device asks to be paired: its box can be read at once and is listed at once, so the old one's very next
+    // round reads it, with no round of the server or of the cover traffic in between.
+    new.pair(PairRole::New).await.unwrap();
+    new.round().await;
+    assert!(!old.pairing_active());
+    old.round().await;
+    assert!(old.pairing_active(), "the ask was read while looking");
+    let asked = w.boxes.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|id| w.boxes.boxes.lock().unwrap().contains_key(id)), "and only boxes that were there");
+    // From here on the pairing asks for its boxes directly, as before.
+    new.round().await;
+    old.round().await;
+    new.round().await;
+    assert_eq!(old.pairing().unwrap().role, PairRole::Old);
+    assert_eq!(shown_code(&laptop), shown_code(&desktop));
 }

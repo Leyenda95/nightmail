@@ -293,14 +293,12 @@ test('deleting: a wrong or empty password goes to the field, the rest has its ow
   assert.equal(deleteProfileError(null), null);
 });
 
-test('the delete texts, in both languages: this computer only, nothing on Midnight, the 24 words', () => {
+test('the delete texts, in both languages: this computer only and the 24 words', () => {
   const es = t().onboarding.deleteProfile;
   assert.equal(es.title, 'Eliminar perfil de este ordenador');
   assert.equal(es.cardButton, 'Eliminar perfil de este ordenador');
   assert.equal(es.submit, 'Eliminar perfil');
-  assert.match(es.device, /claves.*correo.*nombre/);
-  assert.match(es.chain, /^En Midnight no se borra nada\. Las direcciones que registraste siguen existiendo/);
-  assert.match(es.words, /24 palabras.*para siempre\.$/);
+  assert.equal(es.words, 'Si no tienes apuntadas las 24 palabras, perderás este perfil para siempre y toda su información.');
   assert.equal(es.which('Perfil 2'), 'Perfil: Perfil 2');
   assert.equal(es.inUse, 'Este perfil está abierto en otra ventana de NightMail. Cierra esa ventana y vuelve a intentarlo.');
   prefs.setLocale('en');
@@ -309,8 +307,7 @@ test('the delete texts, in both languages: this computer only, nothing on Midnig
     assert.equal(en.title, 'Delete profile from this computer');
     assert.equal(en.cardButton, 'Delete profile from this computer');
     assert.equal(en.submit, 'Delete profile');
-    assert.match(en.chain, /^Nothing is erased on Midnight\. The addresses you registered still exist/);
-    assert.match(en.words, /24 words.*forever\.$/);
+    assert.equal(en.words, 'If you have not written down the 24 words, you will lose this profile and all its information for good.');
     assert.equal(en.deleted('Profile 2'), 'Profile deleted: Profile 2.');
   } finally {
     prefs.setLocale('es');

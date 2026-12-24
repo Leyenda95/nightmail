@@ -693,7 +693,7 @@ fn sent_batch_vectors_are_reproduced_and_open_whole_at_their_own_address() {
         assert_eq!(opened.as_slice(), plaintext.as_slice(), "{name}");
         assert!(is_sent_batch(&opened) && !is_sent_copy(&opened) && is_e2e_mail(&opened), "{name}");
         let batch = open_sent_batch(&opened, &array(&v["me"]), &auth_public).unwrap();
-        let expected = SentBatch { mails: mails.iter().map(|m| m.received(None)).collect(), opaque: false };
+        let expected = SentBatch { mails: mails.iter().map(|m| m.received(None)).collect(), parcels: Vec::new(), opaque: false };
         assert!(batch == expected, "{name}: mails");
         // An app that only knows mails and single copies sets it aside as unparseable, and never as MIME.
         assert_eq!(declared_sender(&opened).err(), Some(MailOpenError::Invalid), "{name}");
@@ -803,4 +803,40 @@ fn a_batch_is_built_only_from_our_own_mails_and_within_one_envelope() {
     assert_eq!(seal_sent_batch(&seed, &me, &[0; 32], &own).err(), Some(SentBatchBuildError::OwnKey));
     assert!(seal_sent_batch(&seed, &me, &kem_key, &own).is_ok());
     assert_eq!(SentBatchBuildError::Entry.to_string(), "invalid sent batch entry");
+}
+
+/// A long sent mail rides its batch as a parcel's ticket, under the batch's signature; its mail, fetched
+/// from the parcel, is taken only if it is ours and its own signature checks out.
+#[test]
+fn a_batch_carries_the_tickets_of_long_mails_and_their_mail_is_checked_when_fetched() {
+    let (data, seed, _) = sample();
+    let auth_public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let mail = sign_mail(&seed, &data.mail()).unwrap();
+    let me = data.mail().sender.addr_key;
+    let ticket = crate::parcel::Ticket::new(40_000).unwrap().to_bytes();
+    let id = [0x4d; 16];
+    let plaintext = sign_sent_batch_with(&seed, &me, &[&mail[..]], &[(id, &ticket[..])]).unwrap();
+    assert_eq!(plaintext.len(), sent_batch_length([mail.len(), SENT_PARCEL_ENTRY]));
+    let batch = open_sent_batch(&plaintext, &me, &auth_public).unwrap();
+    assert_eq!((batch.mails.len(), batch.opaque), (1, false));
+    assert_eq!(batch.parcels, [SentParcel { message_id: id, ticket: Zeroizing::new(ticket.to_vec()) }]);
+    // A batch of nothing but tickets is a batch too; a ticket of the wrong length is not built.
+    let only = sign_sent_batch_with::<&[u8]>(&seed, &me, &[], &[(id, &ticket[..])]).unwrap();
+    assert_eq!(open_sent_batch(&only, &me, &auth_public).unwrap().parcels.len(), 1);
+    assert_eq!(sign_sent_batch_with(&seed, &me, &[&mail[..]], &[(id, &ticket[..10])]).err(), Some(SentBatchBuildError::Entry));
+    // A ticket this app cannot read (another version) is skipped, and the batch kept as it is (opaque).
+    let mut other = ticket.to_vec();
+    other[0] ^= 0xff;
+    let odd = sign_sent_batch_with(&seed, &me, &[&mail[..]], &[(id, &other[..])]).unwrap();
+    let batch = open_sent_batch(&odd, &me, &auth_public).unwrap();
+    assert!(batch.parcels.is_empty() && batch.opaque && batch.mails.len() == 1);
+    // The mail in the parcel: ours, signed by us; anything else is not taken.
+    assert_eq!(open_own_mail(&mail, &me, &auth_public).map(|m| m.message_id), Some(data.mail().message_id));
+    assert!(open_own_mail(&mail, &[9; 32], &auth_public).is_none(), "not sent from this address");
+    let stranger = SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes();
+    assert!(open_own_mail(&mail, &me, &stranger).is_none(), "not our signature");
+    let mut changed = mail.to_vec();
+    let last = changed.len() - 1;
+    changed[last] ^= 1;
+    assert!(open_own_mail(&changed, &me, &auth_public).is_none());
 }

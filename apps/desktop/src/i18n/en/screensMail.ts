@@ -21,7 +21,8 @@ export default {
     syncing: 'Syncing…',
     syncAgain: 'Sync again',
     exitDeferred: 'A payment wallet operation is under way. The app will close on its own when it finishes.',
-    // screens/ExitDialog.tsx: closing the window while the wallet is busy (`exitAsk.ts`).
+    exitDeferredSending: 'Sending the pending mail. The app will close on its own when it finishes.',
+    // screens/ExitDialog.tsx: closing the window while the wallet is busy or with mail not sent yet (`exitAsk.ts`).
     exitAsk: {
       title: 'Close NightMail?',
       sync: [
@@ -32,9 +33,15 @@ export default {
         'A payment or a plan is under way. If you close now, it stays unfinished. When you open NightMail again it checks whether it went through, and if not, you will have to repeat it.',
         "It's safer to wait. The app will close on its own when it finishes.",
       ],
+      sending: [
+        'Some mail or notices to your other devices have not gone out yet: if you send them now, they all go together, without waiting for their turn.',
+      ],
       stay: 'Keep waiting',
       close: 'Close',
       closeAnyway: 'Close anyway',
+      keepOpen: 'Keep the app open',
+      closeUnsent: 'Close without sending',
+      sendNow: 'Send now and close',
     },
     // components/Campo.tsx: the eye button of the password fields.
     showPassword: 'Show password',
@@ -66,6 +73,9 @@ export default {
     emptyText: 'When someone writes to you, the message will appear here.',
     restoringTitle: "The restore isn't finished yet",
     restoringText: "When it finishes, you'll see your addresses here, along with any mail that arrives from now on.",
+    // Just restored with the 24 words, while the mailboxes are fetched for the first time (`restaurando`).
+    fetchingTitle: 'Looking for new mail…',
+    fetchingText: 'Bringing in the mail waiting for you on the server. Your earlier history can be brought from a copy or from another device, in Settings.',
     firstTitle: 'Create your first address',
     firstIntro: "You don't have any yet. It takes two steps:",
     firstStep1: "Choose a plan. There's a free one, with 1 mailbox and 2 aliases.",
@@ -151,8 +161,11 @@ export default {
     replyExternal: 'You can only reply to NightMail addresses.',
     replyUnknown: "You can't reply because the sender's address is unknown.",
     replyForged: "You can't reply because this message is not authentic.",
-    /** SMTP mail from outside NightMail: next to the sender, always. */
-    sealPlain: 'Arrived unencrypted from outside NightMail: the server could read it.',
+    /** SMTP mail from outside NightMail: next to the sender, always, with an «i» that explains it. */
+    sealPlainShort: 'External sender · Arrived unencrypted',
+    sealPlainInfo: 'What this means',
+    sealPlain:
+      'This mail comes from a provider other than NightMail and arrived unencrypted: it is not end-to-end encrypted, though it has been stored encrypted since it arrived.',
     sealUnchecked:
       "Sender not checked: it didn't arrive end-to-end encrypted and nobody has checked who sent it. Anyone can write that address as the sender.",
     sealUncheckedShort: 'Sender not checked',
@@ -206,7 +219,10 @@ export default {
     discardYes: 'Discard',
     replaceYes: 'Discard and reply',
     sent: 'Message sent.',
-    waitsTurn: 'Message queued. It will go out by itself in a few minutes: you can follow its status in Sent.',
+    waitsTurn: 'To protect your privacy, your email will be sent shortly.',
+    waitsTurnInfo: 'When the email goes out',
+    waitsTurnWhen: (minutes: number): string =>
+      `It doesn't go out the instant you press Send but at a random moment, so nobody can tell when you wrote it. It usually goes out in under ${plural(minutes, { one: '1 minute', other: `${minutes} minutes` }, 'en')}. With several recipients, each one goes out in its turn and it can take a little longer.`,
     dismiss: 'Dismiss notice',
   },
   // screens/Sent.tsx
@@ -217,9 +233,7 @@ export default {
     capped: (n: number): string => `Showing the ${n} most recent.`,
     empty: "You haven't sent any messages yet.",
     emptyRestoredTitle: 'There are no sent messages yet.',
-    emptyRestored:
-      'Sent messages still on the server come back little by little as the mail is fetched. The latest ones can take a little longer. ' +
-      "If they don't show up, bring the history from another device or from a file, in Settings.",
+    emptyRestored: 'Your earlier history can be brought from a copy or from another device, in Settings.',
     refresh: 'Refresh the list',
     toSr: 'To ',
     noSubject: '(no subject)',
@@ -250,7 +264,7 @@ export default {
       rateLimited: "You've sent many messages in a short time and the server asks you to wait.",
       tooLarge: "The NightMail server doesn't accept a message this large.",
       network: "The NightMail server didn't respond.",
-      chainUnavailable: "The server can't handle this send right now: it couldn't check the recipient's address or store the message.",
+      chainUnavailable: "The recipient's address couldn't be checked right now.",
       failed: "The NightMail server didn't accept the message.",
       dailyLimit: 'Daily sending limit reached.',
       keyUnavailable:
@@ -259,15 +273,15 @@ export default {
       keyMismatch:
         "The NightMail server has provided, to encrypt the message, data that doesn't belong to the recipient's address. " +
         "The message hasn't been sent.",
+      cannotStore: "It couldn't be delivered right now. NightMail tried again several times without success.",
     },
     retryLater: 'You can try again with the Retry button.',
     retryAtTime: (time: string): string => `You can retry from ${time}.`,
     retryAtDate: (date: string): string => `You can retry from ${date}.`,
     queuedNote: "This message hasn't gone out yet. If it stays like this for a while, press Retry.",
     spreadNote: 'It goes to each recipient separately, within a minute of the first, so they do not leave together.',
-    turnNote:
-      'This message is waiting for its turn and will go out by itself. Mail goes out one at a time, about a minute apart, so that the ' +
-      'moment does not tell when you write. If you close the app first, it will go out when you open it again.',
+    serverNote: "The server can't take it right now. It will go out by itself as soon as it can.",
+    turnNote: 'It will go out by itself shortly, at a random moment to protect your privacy.',
     retry: 'Retry',
     retrying: 'Retrying…',
     retried: 'Message sent.',
@@ -301,6 +315,7 @@ export default {
     logOut: 'Log out',
   },
   // screens/NewMailNotice.tsx
+  detour: "Because of an outage, your mail now goes through the address's mailbox.",
   queueFailed: {
     title: (n: number): string =>
       plural(n, { one: "A queued message couldn't be sent.", other: `${n} queued messages couldn't be sent.` }, 'en'),

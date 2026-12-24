@@ -65,98 +65,30 @@ export default {
     failed: 'No se ha podido guardar el nombre del perfil. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer el nombre del perfil. Vuelve a abrir Ajustes.',
   },
-  // The "Casilleros privados" card (Settings.tsx, `get_private_boxes` and `set_private_boxes`): experimental, off by
-  // default.
-  privateBoxes: {
-    legend: 'Casilleros privados (experimental)',
-    text:
-      'Después del primer correo con otra dirección de NightMail, los siguientes, empezando por la respuesta, ' +
-      'viajan por casilleros que el servidor no puede relacionar con ninguna dirección ni entre sí: deja de ver que la conversación continúa.',
-    off: {
-      title: 'Desactivados',
-      text:
-        'Tu correo va al buzón de cada dirección, como siempre. Se siguen leyendo las conversaciones que ya usaban casilleros.',
-    },
-    on: {
-      title: 'Activados',
-      text:
-        'Solo se usan con quien también los tenga activados. Con los demás, el correo va a su buzón. Lo que envías ' +
-        'espera su turno y sale solo: cerca de un minuto por destinatario, y más si hay otros envíos antes.',
-    },
-    note:
-      'Función en pruebas. Solo cambia este perfil en este equipo. El servidor guarda una lista cifrada de tus ' +
-      'conversaciones, sin mensajes. Con tus 24 palabras recuperas tus direcciones, esas conversaciones y el correo que siga en el servidor, no el historial. Quien te escribe por casilleros ' +
-      'recibe una confirmación cuando su correo llega a uno de tus equipos, pero no sabe si lo has leído.',
-    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
-    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
-  },
   // «Relleno de escrituras» (Settings.tsx, `get_cover_writes` and `set_cover_writes`):
   // experimental, off by default. The figures are the ones `what_the_cover_costs_in_data` measures (mail::cover).
   coverWrites: {
     legend: 'Relleno de escrituras (experimental)',
     text:
-      'Con «Casilleros privados (experimental)» activados, lo que escribes en un casillero no sale al momento: espera ' +
-      'su turno, más o menos uno por minuto. Con el relleno, los turnos en los que no tienes nada que escribir envían ' +
+      'Lo que escribes en un casillero no sale al momento: espera su turno, más o menos uno cada 20 segundos. Con el relleno, los turnos en los que no tienes nada que escribir envían ' +
       'un casillero falso, que el servidor tira.',
     off: {
       title: 'Desactivado',
       text:
         'Solo sale un casillero cuando hay algo que escribir. Quien vigile tu conexión puede ver cuándo ocurre, con ' +
-        'cerca de un minuto de retraso, y cuántos casilleros son. No ve a quién escribes ni qué.',
+        'unos 20 segundos de retraso, y cuántos casilleros son. No ve a quién escribes ni qué.',
     },
     on: {
       title: 'Activado',
       text:
-        'Sale un casillero por minuto, escribas o no: quien vigile tu conexión no distingue los de verdad. ' +
+        'Sale un casillero cada 20 segundos más o menos, escribas o no: quien vigile tu conexión no distingue los de verdad. ' +
         'Los correos largos sí se distinguen, por su tamaño, vayan a un buzón o aparte en trozos. ' +
-        'Gasta unos 13 MB de subida al día por equipo (medido, y unos 14 MB por Tor), con la app abierta.',
+        'Gasta unos 37 MB de subida al día por equipo (medido, y unos 41 MB por Tor), con la app abierta.',
     },
     note:
-      'Función en pruebas. Solo cambia este perfil en este equipo y no hace nada sin «Casilleros privados (experimental)». ' +
+      'Función en pruebas. Solo cambia este perfil en este equipo. ' +
       'El servidor sí distingue el relleno: frente a él protegen el turno y que los casilleros no llevan remitente. ' +
       'Si el servidor no admite relleno, se deja de enviar hasta que vuelvas a abrir la app.',
-    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
-    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
-  },
-  // «Marcas solo entre tus equipos» and «Borrar del servidor lo que ya tienen tus equipos» (Settings.tsx): experimental, off by default.
-  localMarks: {
-    legend: 'Marcas solo entre tus equipos (experimental)',
-    text:
-      'Lo que marcas como leído deja de subir al servidor. Tus equipos se lo cuentan entre sí, junto con lo que borras, ' +
-      'destacas o archivas, por los casilleros privados.',
-    off: {
-      title: 'Desactivado',
-      text: 'Las marcas de leído suben al servidor, como siempre.',
-    },
-    on: {
-      title: 'Activado',
-      text: 'El servidor deja de saber qué has leído. Necesita «Casilleros privados (experimental)» activados en todos tus equipos.',
-    },
-    note:
-      'Función en pruebas. Solo cambia este perfil en este equipo. Si restauras el perfil con tus 24 palabras, el correo ' +
-      'que siga en el servidor aparecerá como no leído. Un equipo sin «Casilleros privados (experimental)» no se entera de las marcas de los demás.',
-    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
-    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
-  },
-  deleteWhenHeld: {
-    legend: 'Borrar del servidor lo que ya tienen tus equipos (experimental)',
-    text:
-      'Cada equipo guarda el correo, comprueba que está bien guardado y avisa a los demás. Cuando lo tienen todos, se ' +
-      'borra del servidor. Si falta alguno, se borra a los 7 días de la primera descarga. Con un solo equipo, se borra ' +
-      'en cuanto lo ha guardado bien.',
-    off: {
-      title: 'Desactivado',
-      text: 'El correo se queda en el servidor hasta que lo borras o se cumple su plazo.',
-    },
-    on: {
-      title: 'Activado',
-      text: 'El correo se borra del servidor según esa regla. Solo funciona con «Casilleros privados (experimental)» activados.',
-    },
-    note:
-      'Función en pruebas: no la actives sin una copia del historial. Un equipo que pase más de 7 días sin abrirse, o sin ' +
-      '«Casilleros privados (experimental)», puede quedarse sin el correo que los demás ya han descargado. Las 24 ' +
-      'palabras no recuperan el correo que ya se ha borrado del servidor ni el historial: ese viene de otro equipo, de una ' +
-      'copia reciente o de un archivo. Si solo usas un equipo y acabas de restaurar el perfil, el correo espera esos 7 días.',
     failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
   },
@@ -168,56 +100,58 @@ export default {
       'Los equipos en los que has abierto este perfil con sus 24 palabras. Se avisan entre sí de lo que lees, borras, ' +
       'destacas, archivas y envías, y de qué correo ha guardado cada uno. No se pasan por sí solos el historial que ya ' +
       'tenían: para eso sirve Pasar el historial a un equipo nuevo o una copia.',
-    name: 'Nombre de este equipo',
-    nameHelp: 'Así lo ven tus otros equipos. Si lo dejas vacío, se usa el de su sistema.',
-    save: 'Guardar el nombre del equipo',
-    saved: 'Nombre del equipo guardado.',
-    nameFailed: 'No se ha podido guardar el nombre. Prueba con uno más corto.',
-    needsBoxes:
-      'Para ver tus otros equipos, pasarles el historial o dejar una copia en el servidor, activa antes ' +
-      '«Casilleros privados (experimental)» en todos ellos.',
     none: 'Todavía no se ha visto ningún otro equipo.',
     unnamed: 'Equipo sin nombre',
     seen: (when: string): string => `Visto por última vez: ${when}`,
-    forget: 'Olvidar',
-    forgetLabel: (name: string): string => `Olvidar ${name}`,
-    forgetTitle: '¿Olvidar este equipo?',
-    forgetText:
-      'Desaparece de la lista en todos tus equipos. Si alguien vuelve a usarlo, aparecerá otra vez.',
-    forgetWarning: 'Esto no echa a un ladrón. Para eso hay que cambiar las claves, que es otra cosa y todavía no se puede hacer desde aquí.',
+    thisDevice: 'Este equipo',
+    signOut: 'Cerrar sesión',
+    signOutLabel: (name: string): string => `Cerrar la sesión de ${name}`,
+    signOutTitle: (name: string): string => `¿Cerrar la sesión de ${name}?`,
+    signOutText: 'Ese equipo borrará el perfil y su correo cuando se conecte, pero si está en otras manos esto no lo protege.',
+    signOutOthers: 'Cerrar las demás sesiones',
+    signOutOthersTitle: '¿Cerrar todas las demás sesiones?',
+    signOutOthersText: 'Esos equipos borrarán el perfil y su correo cuando se conecten, pero si alguno está en otras manos esto no lo protege.',
+    signOutBusy: 'Cerrando…',
+    signOutOthersYes: 'Cerrar sesiones',
     cancel: 'Cancelar',
     loadFailed: 'No se ha podido leer el estado de tus equipos. Vuelve a abrir Ajustes.',
     pair: {
       title: 'Pasar el historial a un equipo nuevo',
       text:
-        'El equipo nuevo ya debe tener este perfil, restaurado con sus 24 palabras, que no traen el historial. Deja los dos desbloqueados y ' +
-        'elige en cada uno cuál es. El historial viaja cifrado por el servidor y se borra de allí al llegar. Si ' +
-        'tenías otra copia en el servidor, esta la sustituye.',
+        'Pulsa el botón en el equipo nuevo, con el perfil ya restaurado. El código aparecerá en el otro, que debe tener el ' +
+        'perfil abierto. Sustituye a la copia que tengas en el servidor.',
       isNew: 'Este es el equipo nuevo',
-      isOld: 'Este tiene el correo',
-      waitingNew: 'Esperando al otro equipo. Abre allí Ajustes y pulsa Este tiene el correo. Puede tardar un minuto.',
-      waitingOld: 'Esperando al otro equipo. Abre allí Ajustes y pulsa Este es el equipo nuevo. Puede tardar un minuto.',
+      waitingNew: 'Esperando al otro equipo. Allí aparecerá el código por sí solo, al momento si tiene Ajustes abierto.',
       compare: 'Comprueba que los dos equipos muestran el mismo código.',
       codeLabel: 'Código para comparar',
       same: 'Coinciden',
       different: 'No coinciden',
       differentNote: 'Si no coinciden, alguien más podría tener tus 24 palabras.',
-      copyingNew: 'Esperando el historial. Puede tardar mucho si es grande. No bloquees ninguno de los dos equipos.',
-      copyingOld: 'Enviando el historial. Puede tardar mucho si es grande. No bloquees ninguno de los dos equipos.',
-      waitingArrival: 'El historial ya está en el servidor. Falta que el otro equipo lo reciba.',
+      waitingConfirm: 'Esperando la confirmación en el otro equipo.',
+      waitingUpload: 'Esperando el historial. El otro equipo lo está subiendo.',
+      fetching: 'Trayendo el historial…',
+      uploading: 'Subiendo el historial…',
+      uploadedWaiting: 'El historial está en el servidor. Esperando la confirmación en el otro equipo.',
+      uploadedArrival: 'El historial está en el servidor. Falta que el otro equipo lo reciba.',
+      keepOpen: 'No bloquees ninguno de los dos equipos hasta que termine.',
       doneNew: 'Este equipo ya tiene el historial.',
       doneOld: 'El otro equipo ya tiene el historial.',
-      cancelled: 'El otro equipo ha cancelado. Puedes empezar otra vez en los dos.',
-      failed: 'No se ha podido terminar. Empieza otra vez en los dos equipos.',
+      cancelled: 'El otro equipo ha cancelado.',
+      failed: 'No se ha podido terminar. Empieza otra vez desde el equipo nuevo.',
       cancel: 'Cancelar',
       close: 'Cerrar',
+      // The «X» of how it ended, in the new device's card.
+      dismiss: 'Cerrar este aviso',
+      // The dialog of the device that has the mail (PairingDialog.tsx), which answers by itself.
+      dialogTitle: 'Pasar el historial a otro equipo',
+      dialogText: 'Otro equipo con tu perfil quiere recibir tu historial. Pulsa Coinciden solo si lo tienes delante y muestra el mismo código.',
     },
   },
   copies: {
     title: 'Copia del historial',
     text:
-      'Las 24 palabras recuperan tus direcciones y el correo que siga en el servidor, no tu historial. Guarda una copia para no perderlo si ' +
-      'este equipo se rompe o lo pierdes. Va siempre cifrada y solo se abre con este perfil.',
+      'Las 24 palabras no recuperan tu historial: guarda una copia por si pierdes este equipo. Se abre con esas palabras, ' +
+      'así que no la guardes junto a ellas.',
     never: 'Todavía no has hecho ninguna copia.',
     today: 'Última copia: hoy.',
     daysAgo: (days: number): string => `Última copia: hace ${days === 1 ? '1 día' : `${days} días`}.`,
@@ -227,25 +161,30 @@ export default {
     remindDismiss: 'Cerrar este aviso',
     fileTitle: 'En un archivo',
     fileText: 'Guárdalo fuera de este equipo, por ejemplo en un USB. No caduca.',
-    export: 'Guardar en un archivo',
-    import: 'Traer de un archivo',
+    export: 'Crear una copia',
+    import: 'Restaurar una copia',
     serverTitle: 'En el servidor',
     serverText:
       'Se borra sola a los 7 días. Sirve para cambiar de equipo, no para guardarla. El servidor no puede leerla, ' +
       'pero ve que la subes o la bajas y su tamaño aproximado.',
     upload: 'Subir una copia',
-    check: 'Ver si hay una copia',
-    checking: 'Preguntando al servidor…',
-    noneThere: 'No hay ninguna copia tuya en el servidor.',
-    there: (size: string, until: string): string => `Hay una copia de ${size}. Se borrará el ${until}.`,
-    download: 'Traer la copia',
+    asking: 'Preguntando al servidor…',
+    serverNone: 'No hay copia en el servidor.',
+    serverSince: (when: string): string => `Hay una copia desde el ${when}.`,
+    serverUntil: (size: string, until: string): string => `Ocupa ${size}. Se borrará sola el ${until}.`,
+    serverFailed: 'No se ha podido preguntar al servidor si hay una copia.',
+    download: 'Restaurar esta copia',
+    // After restoring with the 24 words (ServerCopyOffer.tsx), if there is a copy on the server.
+    offer: (when: string): string => `Hay una copia de tu historial en el servidor, desde el ${when}.`,
+    offerBring: 'Restaurarla',
+    offerDismiss: 'Ahora no',
     delete: 'Borrar la copia',
     deleteTitle: '¿Borrar la copia del servidor?',
     deleteText: 'El correo de este equipo se queda como está.',
     unfinished: 'Hay una subida sin terminar.',
     goOn: 'Seguir con la subida',
     discard: 'Descartarla',
-    makeFile: 'Guardar una copia en un archivo',
+    makeFile: 'Crear una copia en un archivo',
     makeServer: 'Subir una copia al servidor',
     measuring: 'Calculando el tamaño…',
     whole: (size: string): string => `Con archivos adjuntos (${size})`,
@@ -258,8 +197,8 @@ export default {
     cancel: 'Cancelar',
     stop: 'Parar',
     running: {
-      export: 'Guardando la copia…',
-      import: 'Añadiendo la copia a este equipo…',
+      export: 'Creando la copia…',
+      import: 'Restaurando la copia…',
       upload: 'Preparando la copia…',
       download: 'Trayendo la copia…',
       pairSend: 'Preparando el historial…',
@@ -272,6 +211,8 @@ export default {
     uploaded: 'La copia está en el servidor. Se borrará en 7 días.',
     joined: (added: number): string =>
       added === 0 ? 'Este equipo ya tenía todo el correo de la copia.' : added === 1 ? 'Se ha añadido 1 mensaje.' : `Se han añadido ${added} mensajes.`,
+    // The date sealed in the copy itself, never the one the server gives.
+    joinedMade: (when: string): string => `La copia se hizo el ${when}.`,
     noAddress: (count: number): string =>
       `${count === 1 ? 'Ha quedado fuera 1 mensaje' : `Han quedado fuera ${count} mensajes`} de direcciones que este equipo todavía no tiene. ` +
       'Cuando aparezcan en «Direcciones», vuelve a traer el historial.',
@@ -282,8 +223,8 @@ export default {
   privacy: {
     legend: 'Privacidad',
     text:
-      'NightMail guarda en el servidor una copia cifrada de tus mensajes enviados y le indica qué correos has leído ' +
-      'o borrado. Así puedes restaurar tu perfil en otro equipo. Aquí eliges cuánto espera antes de hacerlo.',
+      'NightMail sube al servidor una copia cifrada de tus mensajes enviados, para tus otros equipos, y le indica qué ' +
+      'correos has borrado. Lo que ya tienen todos tus equipos se borra del servidor. Aquí eliges cuánto espera antes de subirlo.',
     private: {
       title: 'Privado (recomendado)',
       text: 'Sube tus cambios en pocos minutos, agrupados y nunca en el momento en que actúas.',
@@ -301,15 +242,15 @@ export default {
     // of the next minute. The state line comes from `uploadLine` (screens/settings.ts).
     upload: {
       text:
-        'Antes de cambiar de equipo, puedes subir ya todo lo pendiente, sin las esperas de siempre. Tarda alrededor ' +
-        'de un minuto.',
+        'Puedes subir ya todo lo pendiente, sin las esperas de siempre, para que llegue antes a tus otros equipos. Tarda ' +
+        'alrededor de un minuto. No sirve para cambiar de equipo: para eso, usa una copia o Pasar el historial.',
       button: 'Subir todo ahora',
       nothing: 'Todo está en el servidor.',
-      /** "Faltan por subir 20 mensajes enviados y 35 avisos de leído o borrado, de 8 direcciones." Either count may be 0, never both. */
+      /** "Faltan por subir 20 mensajes enviados y 35 avisos de borrado, de 8 direcciones." Either count may be 0, never both. */
       waiting: (sent: number, changes: number, addresses: number): string => {
         const parts = [
           sent > 0 ? (sent === 1 ? '1 mensaje enviado' : `${sent} mensajes enviados`) : '',
-          changes > 0 ? (changes === 1 ? '1 aviso de leído o borrado' : `${changes} avisos de leído o borrado`) : '',
+          changes > 0 ? (changes === 1 ? '1 aviso de borrado' : `${changes} avisos de borrado`) : '',
         ].filter(Boolean);
         const where = addresses === 1 ? '1 dirección' : `${addresses} direcciones`;
         const lead = sent + changes === 1 ? 'Falta por subir' : 'Faltan por subir';
@@ -318,7 +259,7 @@ export default {
       /** While the first address's moment has not come yet. */
       preparing: 'Preparando la subida…',
       progress: (current: number, total: number): string => `Subiendo. Dirección ${current} de ${total}.`,
-      done: 'Copia completa. Lo que estaba pendiente ya está en el servidor. Las 24 palabras no traen el historial: para eso, usa una copia o Pasar el historial.',
+      done: 'Listo. Lo que estaba pendiente ya está en el servidor. Las 24 palabras no traen el historial: para eso, usa una copia o Pasar el historial.',
       /** After an upload that could not take everything up. */
       partial: (addresses: number): string =>
         `No se ha podido subir todo. ${addresses === 1 ? 'Queda pendiente 1 dirección' : `Quedan pendientes ${addresses} direcciones`}. ` +
@@ -368,14 +309,23 @@ export default {
   },
   // screens/SecurityCards.tsx: keeping the window out of screenshots.
   capture: {
-    title: 'Capturas de pantalla',
+    legend: 'Capturas de pantalla',
     text:
-      'NightMail impide que su ventana salga en capturas, grabaciones de pantalla y en Recall de Windows, para que tu ' +
-      'correo y tus 24 palabras no acaben guardados fuera de la app. Vale para todo este equipo.',
-    label: 'Proteger la ventana frente a capturas',
-    offWarning:
-      'Sin esta protección, otros programas pueden guardar imágenes de tu correo y de tus 24 palabras. Desactívala ' +
-      'solo si lo necesitas, por ejemplo para una asistencia remota.',
+      'NightMail puede impedir que su ventana salga en capturas, grabaciones de pantalla y en Recall de Windows, para ' +
+      'que tu correo y tus 24 palabras no acaben guardados fuera de la app.',
+    off: {
+      title: 'Desactivado',
+      text:
+        'Otros programas pueden guardar imágenes de tu correo y de tus 24 palabras. Úsalo solo si lo necesitas, por ' +
+        'ejemplo para una asistencia remota.',
+    },
+    on: {
+      title: 'Activado',
+      text: 'La ventana no sale en capturas ni en grabaciones. Es lo recomendado.',
+    },
+    note: 'Vale para todo este equipo, en todos sus perfiles.',
+    failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
+    loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
   },
   version: 'Versión de NightMail',
 };

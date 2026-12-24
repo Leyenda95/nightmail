@@ -28,7 +28,17 @@ export function send(res: ServerResponse, reply: Reply, timeoutMs: number): void
     Connection: 'close',
     ...reply.headers,
   });
-  res.end(body);
+  // A reply sent before the request body was read (413 on Content-Length): the body is discarded and the
+  // connection is closed only once it is over (or at the deadline); closing with unread data resets it and the
+  // client would never read the reply.
+  const req = res.req;
+  if (req.complete || req.destroyed) res.end(body);
+  else {
+    res.write(body);
+    req.once('end', () => res.end());
+    req.once('close', () => res.end());
+    req.resume();
+  }
 }
 
 const INTERNAL_ERROR = fail(500, 'internal');

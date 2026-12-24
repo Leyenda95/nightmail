@@ -5,8 +5,11 @@
 //! installations tell each other which ones were given (`mail::devices`).
 //!
 //! **How it goes.** In the room left over in the last box of the next mail to that correspondent
-//! (`boxes::split_with`): no box more, nothing for the server to see. If no mail goes for days
-//! ([`ChannelConfig::receipt_alone`], drawn at random when the first one is owed), in a box of its own, like any other.
+//! (`boxes::split_with`): no box more, no stamp more, nothing for the server to see. If no mail goes for days
+//! ([`ChannelConfig::receipt_alone`]: 2 to 5, drawn at random when the first one is owed), in a box of its own, like any
+//! other, which spends a stamp. What does not fit in a mail keeps that moment (a receipt
+//! waits for the next mail rather than spend a stamp of its own), and one whose moment comes while a mail to that
+//! correspondent waits for its turn waits for that mail (`Outbox::deliver_receipts`).
 //! One on its own goes only to a correspondent we have written to: whoever writes to us for the first time learns
 //! nothing until we answer. It is not a mail: no receipt is owed for it. With the setting off it still goes, for what
 //! still comes by boxes: its writer, whose app was told to expect receipts, would be shown the mail as undelivered.
@@ -22,6 +25,7 @@
 //! the correspondent wrote read. Even then it is «undelivered» only if its app was known to send receipts when the
 //! mail went. A receipt that comes later still counts.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -46,7 +50,11 @@ pub(crate) const IDS_PER_EVENT: usize = 100;
 /// A receipt of its own this long (seconds) past its moment waited for an app that was closed: it does not go as soon
 /// as the app opens.
 const OVERDUE: i64 = 3600;
+/// Times the wait of one the server does not take doubles: 32 minutes to 8 hours in the end.
+const LATE_DOUBLINGS: u32 = 4;
 
+/// Failed tries in a row, by conversation: our address and the correspondent.
+pub(super) type Fails = HashMap<([u8; 32], [u8; 32]), u32>;
 pub(crate) type MailId = [u8; MESSAGE_ID_LENGTH];
 
 /// A receipt as read, its signature not checked yet.
@@ -120,7 +128,7 @@ pub(crate) struct Ready {
     pub ids: Vec<MailId>,
 }
 
-fn seconds(duration: Duration) -> i64 {
+pub(super) fn seconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
 }
 
@@ -143,19 +151,19 @@ impl Channels {
 
     /// `peer` has been told of those mails: noted, and told to the profile's other installations.
     pub(crate) async fn receipt_given(&self, me: [u8; 32], peer: [u8; 32], ids: Vec<MailId>) {
+        self.receipt_fails().remove(&(me, peer));
         if ids.is_empty() {
             return;
         }
         let now = self.now();
-        // What did not fit goes soon, if it goes on its own.
-        let rest_due = now.saturating_add(seconds(random_between(self.config.receipt_late.0, self.config.receipt_late.1)));
         let given = |ids: &[MailId]| DeviceEvent::Given { addr_key: me, peer_key: peer, ids: ids.to_vec() }.encode();
         let tell: Vec<_> =
             if self.enabled() { ids.chunks(IDS_PER_EVENT).filter_map(given).collect() } else { Vec::new() };
         let noted = self
             .store
             .with(move |s| {
-                s.receipts_given(&me, &peer, &ids, Some(rest_due), now)?;
+                // What did not fit keeps its moment: it rides the next mail too, or goes alone at that moment.
+                s.receipts_given(&me, &peer, &ids, None, now)?;
                 s.queue_device_events(&tell)
             })
             .await;
@@ -193,9 +201,30 @@ impl Channels {
 
     /// That receipt could not go now: another moment, soon.
     pub(crate) async fn receipt_later(&self, me: [u8; 32], peer: [u8; 32]) {
+        self.receipt_in(me, peer, 1).await;
+    }
+
+    /// The server did not take that receipt, alone: another moment, twice as far as the last time ([`LATE_DOUBLINGS`]).
+    /// Each try may spend a stamp of the day, which mail needs, and a receipt is in no hurry: it has waited for days
+    /// already, and the next mail to that correspondent takes it whatever its moment. Counted for the session only.
+    pub(crate) async fn receipt_failed(&self, me: [u8; 32], peer: [u8; 32]) {
+        let before = {
+            let mut fails = self.receipt_fails();
+            let fails = fails.entry((me, peer)).or_insert(0);
+            std::mem::replace(fails, fails.saturating_add(1))
+        };
+        self.receipt_in(me, peer, 1 << before.min(LATE_DOUBLINGS)).await;
+    }
+
+    /// That receipt goes at a random moment of [`ChannelConfig::receipt_late`], `times` as long.
+    async fn receipt_in(&self, me: [u8; 32], peer: [u8; 32], times: u32) {
         let (min, max) = self.config.receipt_late;
-        let due = self.now().saturating_add(seconds(random_between(min, max)));
+        let due = self.now().saturating_add(seconds(random_between(min * times, max * times)));
         let _ = self.store.with(move |s| s.set_receipt_due(&me, &peer, due)).await;
+    }
+
+    fn receipt_fails(&self) -> std::sync::MutexGuard<'_, Fails> {
+        self.receipt_fails.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // ---------- What we sent ----------

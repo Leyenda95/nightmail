@@ -151,7 +151,7 @@ export default {
     abandon: {
       title: 'Abandon this address?',
       body: [
-        "This operation can't be undone.",
+        'You will lose all the mail of this address and it will stop receiving new mail. This cannot be undone.',
         "The slot in your plan isn't freed, and no one will be able to register this address again, not even you.",
       ],
       yes: 'Abandon address',
@@ -267,8 +267,6 @@ export default {
   // tor.ts
   tor: {
     title: 'Tor',
-    connecting: (percent: string): string => `Connecting to Tor… (${percent})`,
-    connectingAnnounce: 'Connecting to Tor…',
     slowTitle: 'Tor is taking a while to connect.',
     slowText: 'NightMail keeps trying. Until then, this profile connects to no server, so that it never does so without Tor.',
     failedTitle: 'Cannot connect to Tor.',
@@ -314,7 +312,6 @@ export default {
     words: {
       connected: 'connected',
       noInternet: 'no internet',
-      connecting: (percent: string): string => `connecting (${percent})`,
       failed: 'not connecting',
       slow: 'taking too long',
       unavailable: 'cannot start',

@@ -29,7 +29,11 @@ failure: SentFailureView | null,
  */
 retryAt: number | null, 
 /**
- * With «Casilleros privados» on: nothing is wrong, some recipient waits for its turn to go (`mail::send::paced`),
+ * Nothing is wrong, some recipient waits for its turn to go (`mail::send::paced`),
  * and will without anybody retrying.
  */
-waitingTurn: boolean, };
+waitingTurn: boolean, 
+/**
+ * Of those waiting, one does because the server does not take it now (`mail::send::held`). It goes by itself.
+ */
+waitingServer: boolean, };

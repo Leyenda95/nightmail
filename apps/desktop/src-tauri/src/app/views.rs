@@ -69,6 +69,9 @@ pub enum CoreError {
     Declined,
     /// The open profile is in maximum privacy: it never connects without Tor.
     NeverWithoutTor,
+    /// Another installation of the profile signed this one out (`AppEvent::SignedOut`): the unlock does not let the
+    /// user in, and the profile is removed from this computer (`commands::leave_signed_out`).
+    SignedOut,
     Internal,
 }
 
@@ -798,6 +801,12 @@ pub enum AppEvent {
     /// The core locked the open profile by itself: the computer slept or its clock went back. The UI
     /// goes to the lock screen, as after «Bloquear».
     Locked,
+    /// A pairing began here (a new device of the profile asked and this one answered by itself) or how one goes
+    /// changed: the UI reads `get_devices` again, and shows the code to compare wherever the user is.
+    Pairing,
+    /// Another installation of the profile signed this one out: the UI asks for the profile to be removed from this
+    /// computer (`leave_signed_out`) and starts again from the profile list, or the welcome screen.
+    SignedOut,
 }
 
 #[cfg(test)]
@@ -1021,4 +1030,18 @@ mod tests {
         let f: FlagsInput = serde_json::from_str(r#"{"isRead": true}"#).unwrap();
         assert_eq!(MessageFlags::from(f), MessageFlags { is_read: Some(true), ..Default::default() });
     }
+}
+
+/// Whether the open profile was restored with its 24 words (its sent mail from other devices is not here) and, if so,
+/// whether its mailboxes are still being fetched for the first time after the restore: the lists say «Restaurando…»
+/// instead of looking empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub enum ProfileRestore {
+    /// Created here.
+    NotRestored,
+    /// Restored a short while ago and not every mailbox has been fetched yet in this opening.
+    Restoring,
+    Restored,
 }

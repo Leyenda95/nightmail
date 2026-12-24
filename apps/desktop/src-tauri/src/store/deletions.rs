@@ -192,17 +192,22 @@ impl LocalStore {
             for server_id in server_ids {
                 let args = params![addr_key, server_id];
                 tx.execute("DELETE FROM delete_marks WHERE addr_key = ?1 AND server_id = ?2", args)?;
-                if let Some(unit) = super::held::Unit::named(super::held::MAIL, *addr_key, server_id) {
-                    super::held::forget(tx, &unit)?;
+                for kind in [super::held::MAIL, super::held::SENT] {
+                    if let Some(unit) = super::held::Unit::named(kind, *addr_key, server_id) {
+                        super::held::forget(tx, &unit)?;
+                    }
                 }
                 tx.execute("DELETE FROM copy_envelopes WHERE addr_key = ?1 AND server_id = ?2", args)?;
+                super::parcels::copy_envelope_gone(tx, addr_key, server_id)?;
                 tx.execute("DELETE FROM repack_waits WHERE addr_key = ?1 AND server_id = ?2", args)?;
                 tx.execute("DELETE FROM copy_read_marks WHERE addr_key = ?1 AND server_id = ?2", args)?;
-                tx.execute(
-                    "DELETE FROM sender_checks WHERE message_id IN
-                       (SELECT id FROM messages WHERE addr_key = ?1 AND server_id = ?2 AND deleted = 1)",
-                    args,
-                )?;
+                for table in ["sender_checks", "sender_proofs"] {
+                    let sql = format!(
+                        "DELETE FROM {table} WHERE message_id IN
+                           (SELECT id FROM messages WHERE addr_key = ?1 AND server_id = ?2 AND deleted = 1)"
+                    );
+                    tx.execute(&sql, args)?;
+                }
                 tx.execute(
                     "UPDATE messages SET raw = X'', from_addr = NULL, subject = NULL, sent_at = NULL, preview = NULL
                      WHERE addr_key = ?1 AND server_id = ?2 AND deleted = 1",

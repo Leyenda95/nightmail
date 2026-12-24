@@ -11,4 +11,10 @@ upload: string, bytes: number,
 /**
  * When it goes (Unix seconds, the server's clock).
  */
-expires: number, };
+expires: number, 
+/**
+ * When it was put there: the time this device noted if it put it there, otherwise the start of the hour it was
+ * put there in (the server keeps one [`PACK_RETENTION`] from then and says only when it goes, rounded up to the
+ * hour), never later than it was.
+ */
+since: number, };

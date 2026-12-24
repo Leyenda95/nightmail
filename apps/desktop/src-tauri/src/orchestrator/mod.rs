@@ -137,26 +137,11 @@ impl RetryPolicy {
     }
 }
 
-/// Pacing, the same on every network (what is tested is what runs).
-///
-/// **First use of a bono leaf.** An address is proved against the registry's last checkpoint root (the
-/// tree of its first multiple of `checkpoint_leaves` leaves; the sidecar does it, `contract.proveCall`), never the
-/// root right after the leaf was issued, which would point at it. So a leaf pays for an address only once its group
-/// of leaves is complete (the server completes a quiet group after an hour with filler leaves), and then after a
-/// random wait of its own (`first_use_delay`), drawn once per leaf and kept in the store: the leaves of one group do
-/// not all register their first address at the moment their checkpoint appears.
+/// Pacing, the same on every network (what is tested is what runs). Address operations start at once: a bono pays
+/// for an address as soon as it is included, proved against the registry's current root (with any plan, paid by card
+/// or with shielded tokens), with no wait before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pacing {
-    /// Extra insertions after the leaf the tree must have before the leaf is spent, on top of the checkpoint rule.
-    /// 0: the checkpoint already hides the leaf among its group, and a fixed number could wait for ever on a quiet
-    /// network (the last leaf of a group has no later one until someone else joins).
-    pub later_issuances: u32,
-    /// The checkpoint step ([`crate::stamp`]'s, the sidecar's `CHECKPOINT_LEAVES`): a leaf at `position` is covered
-    /// when the tree has at least `(position / step + 1) * step` leaves. Tests of other things use 1 (covered at
-    /// once); the sidecar enforces the real one whatever this says.
-    pub checkpoint_leaves: u32,
-    /// The random wait, `[min, max]`, after the checkpoint first covers a leaf.
-    pub first_use_delay: (Duration, Duration),
     /// Polling interval (ticket, block time, issuance, block) and maximum polls per wait.
     pub poll: Duration,
     pub max_polls: u32,
@@ -164,13 +149,7 @@ pub struct Pacing {
 
 impl Default for Pacing {
     fn default() -> Self {
-        Self {
-            later_issuances: 0,
-            checkpoint_leaves: 16,
-            first_use_delay: (Duration::from_secs(60), Duration::from_secs(10 * 60)),
-            poll: Duration::from_secs(2),
-            max_polls: 150,
-        }
+        Self { poll: Duration::from_secs(2), max_polls: 150 }
     }
 }
 

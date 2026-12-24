@@ -117,16 +117,20 @@ export const cappedNote = (): string => t().mail.inbox.cappedNote(MESSAGE_PAGE_M
  *  can be handed out if only one is possible (the chosen one, or the only one) and it has a name.
  *  `archived`: what was there has been archived (it is not that nothing arrived). `recortada`: with the filter on and
  *  the read cut by the cap, having no rows does not prove there is no mail for that address.
+ *  `restaurando`: just restored with the 24 words, the mailboxes not fetched yet (`fetching`): mail may still come.
  *  `null`: there are messages, or the addresses are not known yet (no flicker between the two empty states). */
 export type EmptyState =
   | { kind: 'primer-uso' }
   | { kind: 'vacia'; address: AddressView | null; archived: boolean }
   | { kind: 'recortada'; address: AddressView | null }
-  | { kind: 'restauracion-pendiente' };
+  | { kind: 'restauracion-pendiente' }
+  | { kind: 'restaurando' };
 
 /** What is known about the whole read (before the filter) and the archive, so as not to claim what is untrue. */
 export interface EmptyContext {
   restoring?: boolean;
+  /** Just restored and the mailboxes not fetched yet (`profile_restored` answers `restoring`). */
+  fetching?: boolean;
   /** How many messages the Inbox read returned, across all addresses. */
   read?: number;
   /** The archived messages read (`null`/absent: not known yet). */
@@ -139,6 +143,7 @@ export function emptyState(shown: number, addresses: readonly AddressView[] | nu
   if (ctx.restoring) return { kind: 'restauracion-pendiente' };
   if (addresses === null) return null;
   if (addresses.length === 0) return { kind: 'primer-uso' };
+  if (ctx.fetching) return { kind: 'restaurando' };
   const one = addrKey === null ? (addresses.length === 1 ? addresses[0] : null) : addresses.find((a) => a.addrKey === addrKey);
   const address = one && one.display !== '' ? one : null;
   if (addrKey !== null && isCapped(ctx.read)) return { kind: 'recortada', address };

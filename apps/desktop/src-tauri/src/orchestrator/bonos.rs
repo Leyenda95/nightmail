@@ -9,8 +9,8 @@
 //!   before any external call; another method on the same leaf gets `StillPending`. Only inclusion or
 //!   `forget_pending_bono` release it. One bono operation at a time (`bono_lock`).
 //! - After issuance: `findBonos` → position and expiry → `mark_bono_included_and_raise` (marks it and raises the
-//!   ratchet with a backed value, in one transaction). It pays for stamps and addresses only once a checkpoint of
-//!   the registry covers its leaf ([`super::Pacing`]).
+//!   ratchet with a backed value, in one transaction). It pays for addresses at once, and for send stamps once a
+//!   checkpoint of the registry covers its leaf (`crate::stamp`).
 //! - A leaf is good until the registry period after the one it was issued in (`validUntil`, part of the leaf, read
 //!   back from the registry: `find_bono_leaves`). Addresses do not need a good leaf; send stamps do. A plan whose
 //!   leaf expired is renewed by asking for it again: the same bono's next leaf ([`pick_leaf`]). The plan's view says

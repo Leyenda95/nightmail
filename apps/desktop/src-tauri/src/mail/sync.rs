@@ -89,7 +89,7 @@ use super::sent_copies::copy_mark_delay;
 use crate::envelope::open_envelope;
 use crate::keys::AddressKeys;
 use crate::store::{
-    CopyEntry, DeleteRule, E2eInsert, EnvelopeInsert, LocalStore, NewMessage, NewSentMessage, PendingE2e, ReadMark,
+    CopyEntry, CopyParcel, DeleteRule, E2eInsert, EnvelopeInsert, LocalStore, NewMessage, NewSentMessage, PendingE2e, ReadMark,
     SeenEnvelope, SkipReason, StoreError, TRANCHE, Unit,
 };
 use crate::transport::TransportError;
@@ -515,36 +515,24 @@ fn keep_sent_copy(
     relink: bool,
 ) -> crate::store::Result<Kept> {
     let opened = if is_sent_batch(raw) {
-        open_sent_batch(raw, &addr_key, auth_public).map(|batch| (batch.mails, batch.opaque))
+        open_sent_batch(raw, &addr_key, auth_public).map(|batch| (batch.mails, batch.parcels, batch.opaque))
     } else {
-        open_sent_copy(raw, &addr_key, auth_public).map(|mail| (vec![mail], false))
+        open_sent_copy(raw, &addr_key, auth_public).map(|mail| (vec![mail], Vec::new(), false))
     };
-    let (mails, mut opaque) = match opened {
+    let (mails, parcels, mut opaque) = match opened {
         Ok(opened) => opened,
         Err(SentCopyError::Forged) => return Ok(Kept::Forged),
         Err(SentCopyError::Invalid) => return Ok(Kept::Unparseable),
     };
     let mut entries = Vec::with_capacity(mails.len());
     for mail in mails {
-        // A date the store cannot hold is a mail this app cannot read: never the case under `MAX_DATE`.
-        let Ok(sent_at) = i64::try_from(mail.date) else {
-            opaque = true;
-            continue;
-        };
-        let sent = NewSentMessage {
-            message_id: mail.message_id,
-            addr_key,
-            from_addr: mail.sender.address.clone(),
-            // The first recipient; the others go with the entry (`others`).
-            to_addr: mail.recipients[0].address.clone(),
-            subject: mail.subject.to_string(),
-            body: Zeroizing::new(mail.body.to_string()),
-            sent_at,
-            in_reply_to: mail.in_reply_to,
-        };
-        let others = mail.recipients[1..].iter().map(|r| (r.address.clone(), r.addr_key)).collect();
-        entries.push(CopyEntry { mail: sent, to_addr_key: mail.recipients[0].addr_key, others });
+        match copy_entry(&mail, addr_key) {
+            Some(entry) => entries.push(entry),
+            None => opaque = true,
+        }
     }
+    let parcels: Vec<CopyParcel> =
+        parcels.into_iter().map(|p| CopyParcel { message_id: p.message_id, ticket: p.ticket }).collect();
     if opaque {
         log::warn!("mail: a sent batch holds entries this app cannot read: the rest is kept, the envelope as it is");
     }
@@ -553,11 +541,30 @@ fn keep_sent_copy(
     let mark_at = (listed.read != Some(true)).then(|| mark_set_now().saturating_add(copies.mark_delay));
     // Mails of a repack ride the mailbox's next batch: at its moment, or a moment of their own (in the privacy mode's
     // window) if none waits.
-    let restored = match store.record_copy_envelope(&envelope, mark_at, now, copies.due_if_first)? {
+    let restored = match store.record_copy_envelope_with(&envelope, &parcels, mark_at, now, copies.due_if_first)? {
         EnvelopeInsert::Known => 0,
         EnvelopeInsert::Recorded { restored, .. } => restored.len(),
     };
     Ok(Kept::SentCopy { restored })
+}
+
+/// A sent mail of ours, taken from a copy, as «Enviados» keeps it. `None`: a date the store cannot hold, which makes
+/// it a mail this app cannot read (never the case under `MAX_DATE`).
+pub(crate) fn copy_entry(mail: &crate::mail::e2e::ReceivedMail, addr_key: [u8; 32]) -> Option<CopyEntry> {
+    let sent_at = i64::try_from(mail.date).ok()?;
+    let sent = NewSentMessage {
+        message_id: mail.message_id,
+        addr_key,
+        from_addr: mail.sender.address.clone(),
+        // The first recipient; the others go with the entry (`others`).
+        to_addr: mail.recipients[0].address.clone(),
+        subject: mail.subject.to_string(),
+        body: Zeroizing::new(mail.body.to_string()),
+        sent_at,
+        in_reply_to: mail.in_reply_to,
+    };
+    let others = mail.recipients[1..].iter().map(|r| (r.address.clone(), r.addr_key)).collect();
+    Some(CopyEntry { mail: sent, to_addr_key: mail.recipients[0].addr_key, others })
 }
 
 /// Whether a message that is not end-to-end mail names a sender at our mail `domain` or a subdomain of it. NightMail
@@ -737,15 +744,26 @@ impl MailSync {
         Ok(())
     }
 
-    /// Asks for the messages of the list that may leave the server to be deleted there, with the next batch of marks.
-    async fn release(&self, addr_key: [u8; 32]) -> Result<(), Halt> {
+    /// Asks for the messages of the list that may leave the server to be deleted there, with the next batch of marks:
+    /// received mail and copies of «Enviados». Run after each download of the mailbox, and by the app when another
+    /// installation said what it holds or the rule changed (the mailbox, with nothing new, is not downloaded again).
+    /// Returns how many were not waiting yet.
+    pub(crate) async fn release(&self, addr_key: [u8; 32]) -> Result<usize, StoreError> {
         if !self.holds().await {
-            return Ok(());
+            return Ok(0);
         }
-        let Some(rule) = self.rule().await else { return Ok(()) };
+        let Some(rule) = self.rule().await else { return Ok(0) };
         let at = super::read_marks::mark_set_now();
-        self.store.with(move |store| store.release_mail(&addr_key, &rule, at)).await?;
-        Ok(())
+        let released = self.store.with(move |store| Ok((store.release_mail(&addr_key, &rule, at)?, store.release_copies(&addr_key, &rule, at)?)));
+        let (mail, copies) = released.await?;
+        // Diagnosis (window.log): what leaves the server with the mailbox's next marks.
+        if mail > 0 {
+            log::info!("held: {mail} message(s) due to leave the server, with the next marks");
+        }
+        if copies > 0 {
+            log::info!("sent copies: {copies} copy envelope(s) due to leave the server, with the next marks");
+        }
+        Ok(mail + copies)
     }
 
     /// With the profile's conversations through private boxes.
@@ -803,6 +821,13 @@ impl MailSync {
     /// stuck).
     pub fn progress(&self, addr_key: &[u8; 32]) -> Option<Instant> {
         lock(&self.progress).get(addr_key).copied()
+    }
+
+    /// The bulletin of news says nothing reached `addr_key` since its last clean pass: its list is up to date, so it
+    /// counts as caught up, and what a later pass stores is new mail. Without this, an address that the bulletin keeps
+    /// quiet is never fetched, never caught up, and its first new mail of the session would pass for backlog.
+    pub fn quiet(&self, addr_key: [u8; 32]) {
+        lock(&self.caught_up).insert(addr_key);
     }
 
     fn progressed(&self, addr_key: [u8; 32]) {
@@ -999,9 +1024,9 @@ impl MailSync {
         Some(Fetched { report, verdicts, sent_restored, settled, unfinished })
     }
 
-    /// Downloads the server's bulletin of news ([`MailboxClient::bulletin`]).
-    pub async fn bulletin(&self, full: bool) -> Result<Option<super::bulletin::Bulletin>, MailError> {
-        self.client.bulletin(full).await
+    /// Downloads the server's bulletin of news ([`MailboxClient::bulletin_span`]).
+    pub async fn bulletin(&self, span: super::bulletin::Span) -> Result<Option<super::bulletin::Bulletin>, MailError> {
+        self.client.bulletin_span(span).await
     }
 
     /// The sender lookups of `target`'s end-to-end mail that are due ([`MailSync::retry_senders`]), without asking
@@ -1134,6 +1159,7 @@ impl MailSync {
         round: &Round<'_>,
         report: &mut SyncReport,
     ) -> Result<Reached, Halt> {
+        let (stored_before, fresh_before) = (report.stored, report.fresh);
         self.retry_senders(target, round, report).await?;
         let opening = self.client.open_session(&target.addr_key, &target.keys.auth_seed);
         let session = self.interruptible(round, opening).await?;
@@ -1152,6 +1178,11 @@ impl MailSync {
         }
         let relisted = lock(&self.relists).get(&target.addr_key) == Some(&Relist::Done);
         let emptied = self.empty_drawer(&mut pass).await?;
+        let (stored, fresh) = (pass.report.stored - stored_before, pass.report.fresh - fresh_before);
+        if stored > 0 {
+            // Diagnosis (how long a mail takes, in window.log). Nothing of which mailbox.
+            log::info!("sync: a mailbox collected {stored} new message(s), {fresh} of them new mail");
+        }
         self.release(target.addr_key).await?;
         Ok(Reached { settled: walked.end && walked.clean, complete: relisted && emptied })
     }
@@ -1289,7 +1320,10 @@ impl MailSync {
         let (addr_key, id) = (pass.addr_key(), mail.listed.id.clone());
         // With mail leaving the server once held, the tranche is only whole if each message reads back as stored.
         let held = self.holds().await;
-        let read_back = move |store: &LocalStore, id: &String| Ok(!held || store.verify_message(&addr_key, id)?);
+        // A copy of «Enviados» reads back once it is recorded with all its mails.
+        let read_back = move |store: &LocalStore, id: &String| {
+            Ok(!held || store.verify_message(&addr_key, id)? || store.copy_envelope_kept(&addr_key, id)?)
+        };
         let known = self.store.with(move |store| {
             let known = store.known_server_ids(&addr_key, std::slice::from_ref(&id))?.contains(&id);
             Ok(known.then_some(read_back(store, &id)?))
@@ -1565,7 +1599,12 @@ impl MailSync {
                     self.store.with(move |store| store.take_server_read_mark(&addr_key, &id, read)).await?;
                 }
                 pass.report.stored += usize::from(new);
-                pass.report.fresh += usize::from(new && pass.fresh);
+                // Already read or deleted on another installation of the profile: stored, but not new mail.
+                if new && pass.fresh {
+                    let (addr_key, id) = (pass.addr_key(), listed.id.clone());
+                    let unread = self.store.with(move |store| store.message_unread(&addr_key, &id)).await?;
+                    pass.report.fresh += usize::from(unread);
+                }
                 if !pass.from_drawer && self.holds().await {
                     self.hold_listed(pass, vec![listed.id.clone()]).await?;
                 }
@@ -1573,6 +1612,17 @@ impl MailSync {
             }
             Kept::SentCopy { restored } => {
                 pass.round.sent_restored.fetch_add(restored, Ordering::SeqCst);
+                // Held like received mail: it leaves the server once every installation has it, or after the week.
+                if !pass.from_drawer && self.holds().await {
+                    let (addr_key, id) = (pass.addr_key(), listed.id.clone());
+                    let (at, now) = (i64::try_from(pass.session.now()).ok(), self.now());
+                    let held = self.store.with(move |store| store.hold_copy_envelope(&addr_key, &id, at, now)).await?;
+                    // Diagnosis (window.log): a copy of «Enviados» downloaded, and whether it may leave the server.
+                    log::info!(
+                        "sent copies: a copy envelope downloaded ({restored} restored); {}",
+                        if held { "held here" } else { "not held (not all of it kept here): it stays on the server" }
+                    );
+                }
                 Ok(Outcome::Done)
             }
             Kept::Pending | Kept::Relinked | Kept::E2e { .. } => Ok(Outcome::Done),
@@ -1636,6 +1686,7 @@ impl MailSync {
                 continue;
             };
             let arrival = arrival(target, &pending.server_id, pending.received_at, pending.size_bucket);
+            let arrival_id = pending.server_id.clone();
             let Some(declared) = inbox::declared_sender(&pending.plaintext) else {
                 // It decoded when it arrived; if a newer app reads it differently, it is dropped rather than retried.
                 self.store.with(move |store| store.drop_e2e_pending(&addr_key, &arrival.server_id)).await?;
@@ -1646,9 +1697,13 @@ impl MailSync {
             let attempts = entry.attempts.saturating_add(1);
             let retry = (attempts, self.due_after(attempts));
             let retrying = move |store: &LocalStore| retry_e2e(store, &arrival, &pending, &declared, answer, retry);
+            let server_id = arrival_id.clone();
             if let Some(new) = self.store.with(retrying).await? {
                 report.stored += usize::from(new);
-                report.fresh += usize::from(new && fresh);
+                if new && fresh {
+                    let unread = self.store.with(move |store| store.message_unread(&addr_key, &server_id)).await?;
+                    report.fresh += usize::from(unread);
+                }
             }
             if unavailable {
                 break;

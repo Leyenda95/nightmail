@@ -9,8 +9,10 @@
 //! - A writes to B's mailbox and B answers through the private boxes;
 //! - a mail to nobody is refused, and one to C waits for its key, fails as `keyUnavailable` and goes with a retry by
 //!   hand once C has handed its key in;
-//! - B closes, gets a mail in its alias and another in its boxes, and a profile restored from its 24 words reads both,
-//!   the earlier ones and its sent copy.
+//! - B closes, gets a mail in its alias and another in its boxes, and a profile restored from its 24 words reads both
+//!   (what B had downloaded left the server once B had it, and B, with one installation, uploads no sent copies).
+//!
+//! Through Tor and the server's onion services: see [`super::e2e`] (`NIGHTMAIL_E2E_TOR`).
 //!
 //! Needs the devnet, the payer and the mail server with its Issuer and relayer running (`tools/dev/up.sh`,
 //! `NIGHTMAIL_NETWORK=undeployed`), the server with `NIGHTMAIL_STAMP=required`, its stamp verifier
@@ -32,7 +34,6 @@ use crate::envelope::{kem_key_hash, seal_envelope, seal_envelope_stamped, stamp_
 use crate::mail::client::{ClientConfig, MailboxClient};
 use crate::mail::send::{SendContext, SendError};
 use crate::orchestrator::AddressView;
-use crate::transport::TransportConfig;
 
 /// Deadline for each thing waited for: the app spaces out on purpose nearly all of them.
 const WAIT: Duration = Duration::from_secs(40 * 60);
@@ -191,8 +192,7 @@ async fn the_encryption_of_the_mail_from_the_registry_to_a_restored_profile_on_d
 
     // 3. The server takes nothing without a stamp, and a stamp only with the envelope it was made for, once.
     tokio::join!(stamps_ready("A", &a), stamps_ready("B", &b));
-    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
-    let client = MailboxClient::new(transport, app_a.config.mail_api.clone(), ClientConfig::default());
+    let client = MailboxClient::new(Arc::clone(&app_a.transport), app_a.config.mail_api.clone(), ClientConfig::default());
     let to = SendContext::resolve_recipient(a.as_ref(), &b1.display).await.unwrap();
     let key = crate::mail::kem::recipient_key(&client, &a.store, &to).await.unwrap();
     let plain = seal_envelope(&to.addr_key, &key, b"no stamp").unwrap();
@@ -209,8 +209,6 @@ async fn the_encryption_of_the_mail_from_the_registry_to_a_restored_profile_on_d
     assert_eq!(answer.status, 409, "used twice");
 
     // 4. A writes to B's mailbox, and B answers through the private boxes.
-    a.set_private_boxes(true).await.unwrap();
-    b.set_private_boxes(true).await.unwrap();
     let first = send(&a, &a1, &b1.display, "primero", "Hola, B.", None).await;
     sent_until(&a, first.id, went).await;
     let got = arrives(&b, "primero").await;
@@ -238,12 +236,9 @@ async fn the_encryption_of_the_mail_from_the_registry_to_a_restored_profile_on_d
     arrives(&c, "sin clave").await;
     app_c.shutdown().await;
 
-    // 6. B closes once its sent copy and its list of conversations are at the server, and mail waits for it in a
-    //    mailbox and in its boxes.
-    wait_until("B: sent copy at the server", Duration::from_secs(2), async || {
-        b.store.with(|s| s.pending_sent_copies()).await.unwrap().is_empty()
-    })
-    .await;
+    // 6. B closes once its list of conversations is at the server, and mail waits for it in a mailbox and in its
+    //    boxes. With one installation its sent copies never go up: the copy on its computer is the one to restore.
+    assert!(b.store.with(|s| s.pending_sent_copies()).await.unwrap().is_empty(), "no sent copy to upload");
     wait_until("B: list of conversations at the server", Duration::from_secs(2), async || {
         !b.store.with(|s| s.conversations_unlisted()).await.unwrap()
     })
@@ -261,14 +256,57 @@ async fn the_encryption_of_the_mail_from_the_registry_to_a_restored_profile_on_d
     let report = app_r.recover(9).await.unwrap();
     assert_eq!((report.addresses, report.conflicts), (2, 0));
     let r = app_r.session().await.unwrap();
-    r.set_private_boxes(true).await.unwrap();
-    for subject in ["primero", "pendiente buzón", "pendiente casillero"] {
+    // What came while B was closed is there. What B had downloaded leaves the server once its only installation has
+    // it, at the moment its delete mark goes (it may not have gone yet). B uploads no sent copies (one installation),
+    // but what it wrote through the boxes can be read back from them.
+    for subject in ["pendiente buzón", "pendiente casillero"] {
         arrives(&r, subject).await;
     }
-    wait_until("the sent copy back after the restore", Duration::from_secs(2), async || {
-        r.list_sent(SentQuery::default()).await.unwrap().iter().any(|m| m.subject == "respuesta")
-    })
-    .await;
+    let restored = r.messages(MessageQuery::default()).await.unwrap();
+    eprintln!("restored: {:?}", restored.iter().map(|m| (m.subject.clone(), m.e2e, m.from.clone())).collect::<Vec<_>>());
+    let sent = r.list_sent(SentQuery::default()).await.unwrap();
+    eprintln!("sent, restored: {:?}", sent.iter().map(|m| (m.subject.clone(), m.status)).collect::<Vec<_>>());
     app_r.shutdown().await;
     app_a.shutdown().await;
+}
+
+/// By hand, once the registry holds more than 100 addresses with their keys at the server
+/// (`NIGHTMAIL_MEASURE_ALIASES`: a JSON list of `{"address": …}`, written by whatever registered them): the key of one
+/// of them comes with those of its group of at least 50, all checked against the registry and kept. Prints the group,
+/// the time and what was kept. With `NIGHTMAIL_E2E_TOR`, through Tor.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the devnet, the server and a registry of over 100 addresses with keys (see the comment)"]
+async fn a_key_comes_with_its_group_of_at_least_50_on_devnet() {
+    #[derive(serde::Deserialize)]
+    struct Listed {
+        address: String,
+    }
+    let file = std::env::var("NIGHTMAIL_MEASURE_ALIASES").expect("NIGHTMAIL_MEASURE_ALIASES");
+    let listed: Vec<Listed> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let dir = private_tempdir();
+    let (app, _) = new_profile(real_app(dir.path())).await;
+    let session = app.session().await.unwrap();
+    let client = MailboxClient::new(Arc::clone(&app.transport), app.config.mail_api.clone(), ClientConfig::default());
+    for one in listed.iter().step_by(listed.len().div_ceil(3).max(1)).take(3) {
+        let started = Instant::now();
+        let to = SendContext::resolve_recipient(session.as_ref(), &one.address).await.unwrap();
+        let resolved = started.elapsed();
+        let before = session.store.with(|s| s.kem_key_count()).await.unwrap();
+        let started = Instant::now();
+        let key = crate::mail::kem::recipient_key(&client, &session.store, &to).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(kem_key_hash(&key).unwrap(), to.enc_pk, "the key the registry holds the hash of");
+        let after = session.store.with(|s| s.kem_key_count()).await.unwrap();
+        eprintln!(
+            "group of {} bits, {} member(s) in the registry: looked up in {resolved:.1?}, keys in {took:.1?} ({} kept now, \
+             {} before; about {} KB of keys)",
+            to.group.bits,
+            to.group.members.len(),
+            after,
+            before,
+            to.group.members.len() * 1216 / 1000
+        );
+        assert!(to.group.members.len() >= 50, "at least 50");
+    }
+    app.shutdown().await;
 }

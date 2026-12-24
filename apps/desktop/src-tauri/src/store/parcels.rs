@@ -10,6 +10,11 @@
 //!   secret that collects each, and (`parcel_piece`) the pieces already downloaded and opened, so a download goes on
 //!   where it was too. `state`: `0` its pieces are still wanted, `1` the mail it carried was handed on, `2` its pieces
 //!   are gone from the server.
+//! - **Copies of long sent mail** (migration v31): a batch of sent copies to our own address carries, for a
+//!   long mail, a parcel's ticket instead of the mail. Its row in `parcel_in` names the copy envelope (`copy_of`, its
+//!   server id) and stands in our own conversation (`peer_key` is our address); `first_box` is the envelope's unit
+//!   (16 bytes) and the mail's Message-ID. The installation that sent it notes it already handed on: nothing to
+//!   fetch. Once the envelope has left the server (`state` `3`), its pieces are erased and the row forgotten.
 
 use rusqlite::{OptionalExtension, params};
 use zeroize::Zeroizing;
@@ -22,6 +27,7 @@ const KEEP: i64 = 75 * 24 * 3600;
 const WANTED: i64 = 0;
 const HANDED_ON: i64 = 1;
 const LOST: i64 = 2;
+const TO_ERASE: i64 = 3;
 
 /// A parcel going up.
 pub struct ParcelOut {
@@ -50,6 +56,16 @@ pub struct ParcelIn {
     pub tries: u32,
     /// The pieces kept.
     pub have: Vec<u32>,
+    /// The server id of the copy envelope whose batch holds this ticket, for the copy of a long sent mail.
+    pub copy_of: Option<String>,
+}
+
+impl ParcelIn {
+    /// The Message-ID of the copy it carries ([`ParcelIn::copy_of`]).
+    pub fn copy_message_id(&self) -> Option<[u8; 16]> {
+        self.copy_of.as_ref()?;
+        self.first_box[16..].try_into().ok()
+    }
 }
 
 fn parcel_out(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParcelOut> {
@@ -160,7 +176,7 @@ impl LocalStore {
     pub fn parcels_wanted(&self, now: i64, limit: u32) -> Result<Vec<ParcelIn>> {
         let conn = self.conn();
         let mut rows = conn.prepare(
-            "SELECT id, addr_key, peer_key, first_box, ticket, run, server_at, tries FROM parcel_in
+            "SELECT id, addr_key, peer_key, first_box, ticket, run, server_at, tries, copy_of FROM parcel_in
              WHERE state = ?1 AND next_try <= ?2 ORDER BY id LIMIT ?3",
         )?;
         let mut have = conn.prepare("SELECT position FROM parcel_piece WHERE parcel = ?1 ORDER BY position")?;
@@ -175,6 +191,7 @@ impl LocalStore {
                 server_at: r.get(6)?,
                 tries: r.get(7)?,
                 have: Vec::new(),
+                copy_of: r.get(8)?,
             })
         })?;
         let mut parcels = found.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -231,10 +248,35 @@ impl LocalStore {
 
     /// The ticket that came at the box whose id begins with `unit` (a held unit's name), if its mail was handed on.
     pub fn parcel_of_unit(&self, addr_key: &Bytes32, unit: &[u8; 16]) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        let sql = "SELECT ticket FROM parcel_in WHERE addr_key = ?1 AND substr(first_box, 1, 16) = ?2 AND state = ?3";
+        let sql = "SELECT ticket FROM parcel_in
+                   WHERE addr_key = ?1 AND substr(first_box, 1, 16) = ?2 AND state = ?3 AND copy_of IS NULL";
         let found: Option<Vec<u8>> =
             self.conn().query_row(sql, params![addr_key, &unit[..], HANDED_ON], |r| r.get(0)).optional()?;
         Ok(found.map(Zeroizing::new))
+    }
+
+    // ---------- Copies of long sent mail ----------
+
+    /// Up to `limit` parcels of copy envelopes that left the server, whose pieces are to be erased: id and ticket.
+    pub fn copy_parcels_to_erase(&self, limit: u32) -> Result<Vec<(i64, Zeroizing<Vec<u8>>)>> {
+        let sql = "SELECT id, ticket FROM parcel_in WHERE state = ?1 ORDER BY id LIMIT ?2";
+        self.query_all(sql, params![TO_ERASE, limit], |r| Ok((r.get(0)?, Zeroizing::new(r.get(1)?))))
+    }
+
+    /// The pieces of that parcel are erased (or were gone): nothing more to remember of it.
+    pub fn copy_parcel_erased(&self, id: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM parcel_piece WHERE parcel = ?1", [id])?;
+            tx.execute("DELETE FROM parcel_in WHERE id = ?1 AND state = ?2", params![id, TO_ERASE])?;
+            Ok(())
+        })
+    }
+
+    /// Tests: the copy parcels noted, as (Message-ID, state), by envelope.
+    #[cfg(test)]
+    pub fn copy_parcels(&self, addr_key: &Bytes32, server_id: &str) -> Result<Vec<([u8; 16], i64)>> {
+        let sql = "SELECT substr(first_box, 17, 16), state FROM parcel_in WHERE addr_key = ?1 AND copy_of = ?2 ORDER BY id";
+        self.query_all(sql, params![addr_key, server_id], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
     /// Forgets the tickets noted longer ago than the server keeps anything, with what was kept of their pieces.
@@ -259,6 +301,35 @@ impl LocalStore {
             count("SELECT count(*) FROM parcel_piece")?,
         ))
     }
+}
+
+/// Notes the ticket of a copy envelope's parcel (inside the caller's transaction), `wanted` if its mail is not here.
+pub(super) fn note_copy(
+    tx: &rusqlite::Transaction<'_>,
+    unit: &super::held::Unit,
+    server_id: &str,
+    parcel: &super::CopyParcel,
+    wanted: bool,
+    now: i64,
+) -> Result<()> {
+    let first_box = [&unit.id[..], &parcel.message_id[..]].concat();
+    tx.execute(
+        "INSERT OR IGNORE INTO parcel_in (addr_key, peer_key, first_box, ticket, run, noted_at, state, copy_of)
+         VALUES (?1, ?1, ?2, ?3, X'', ?4, ?5, ?6)",
+        params![unit.addr_key, first_box, parcel.ticket.as_slice(), now, if wanted { WANTED } else { HANDED_ON }, server_id],
+    )?;
+    Ok(())
+}
+
+/// Copy envelope `server_id` of `addr_key` left the server (inside the caller's transaction): the pieces of its
+/// parcels are to be erased, and what was downloaded of them goes.
+pub(super) fn copy_envelope_gone(tx: &rusqlite::Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM parcel_piece WHERE parcel IN (SELECT id FROM parcel_in WHERE addr_key = ?1 AND copy_of = ?2)",
+        params![addr_key, server_id],
+    )?;
+    tx.execute("UPDATE parcel_in SET state = ?3 WHERE addr_key = ?1 AND copy_of = ?2", params![addr_key, server_id, TO_ERASE])?;
+    Ok(())
 }
 
 /// The parcel going up for that recipient is abandoned.

@@ -4,15 +4,23 @@
 //!
 //! **Why.** Without it an app that waits for mail asks for the next box of each of its conversations round after
 //! round, among decoys ([`super::cover`]): the server sees, per id, that somebody waits for it and since when. With
-//! it the app downloads the same bytes as everybody and only asks for a box whose tag is in them: the server sees
-//! reads of boxes it already held, some time after their round, not waits.
+//! it the app downloads the same bytes as everybody and only reads a box whose tag is in them: the server sees
+//! reads of what it already held, some time after its round, not waits.
+//!
+//! **And which group to ask for**. Beside each tag the list gives, masked so that only whoever knows
+//! the id reads it, the number of the group of 20 boxes the server put that box in ([`Place`]). The app asks for
+//! that group, whole (`crate::boxes::Group`), instead of for the box: at an opening the server no longer sees the
+//! ids of one person's boxes arrive together, only that somebody wanted something of each of those groups.
 //!
 //! **What is kept here** ([`News`], in memory, one per session): the tags of a stretch of the server's time with no
 //! hole in it ([`Coverage`]): every box made readable from `from` to `until` has its tag there. Each round the recent
 //! tranche is added to it if it continues it (its `from` is not later than the `until` held); if it does not (the app
 //! slept, or the list was cut for size) the stretch starts again at that tranche. Whoever needs to go further back
 //! ([`News::coverage`]) gets the days before, one by one, while each continues the next; a day the server does not
-//! have, one that starts later than it should, or a download that fails, ends the stretch there.
+//! have, or one that starts later than it should, ends the stretch there. A download that fails ends nothing: what
+//! is held stays, nothing is read by it that round ([`super::cover`]: nor box by box, since whoever runs
+//! the server could fail a download on purpose to see every conversation's next box asked for), and the next one
+//! goes on from it.
 //!
 //! **What it is good for.** A reader keeps, for each chain of boxes it follows, the server's time at which that chain
 //! had nothing left to read (`conversation_reads.news_until`, the profile's own channel in its state). A chain whose
@@ -27,37 +35,58 @@
 //! box that is not there (expired meanwhile, or one chance in 2^64) is the chain's end, as before; a tag that does not
 //! match is never a box of ours.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use super::client::{MailError, MailboxClient};
+use super::client::MailboxClient;
+use crate::transport::OwnPath;
 
-const MAGIC: &[u8; 4] = b"NMC1";
+const MAGIC: &[u8; 4] = b"NMC2";
 const HEADER: usize = 32;
+/// A tag (8) and the masked group of its box (3).
+const ENTRY: usize = 11;
+/// What 3 bytes hold: the group numbers go from 1 to this.
+const GROUP_MASK: u32 = 0x00ff_ffff;
 const TAG_LABEL: &[u8] = b"nightmail/box-news/v1";
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 /// Room for a tranche in an answer: the most tags the server keeps (2,000,000) and its header.
-pub(crate) const BODY_LIMIT: usize = HEADER + 8 * 2_000_000;
+pub(crate) const BODY_LIMIT: usize = HEADER + ENTRY * 2_000_000;
 /// Days asked for to go back: what the server keeps a box (67 days), and the edges.
 const MAX_DAYS: usize = 69;
 /// Past this many tags a stretch is not added to: it starts again at the recent tranche (a few MB of memory).
 const KEEP_TAGS: usize = 300_000;
 
-/// The tag of the box `id`, as the server lists it.
-pub fn tag(id: &[u8; 32]) -> u64 {
+/// The tag of the box `id`, as the server lists it, and what its group is masked with there.
+fn listing(id: &[u8; 32]) -> (u64, u32) {
     let digest = Sha256::new().chain_update(TAG_LABEL).chain_update(id).finalize();
-    u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"))
+    let tag = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+    (tag, u32::from_be_bytes([0, digest[8], digest[9], digest[10]]))
 }
 
-/// One download: the tags of every box made readable from `from` to `until` that the server still holds.
+/// The tag of the box `id`, as the server lists it.
+pub fn tag(id: &[u8; 32]) -> u64 {
+    listing(id).0
+}
+
+/// Where the server says a listed box is ([`Coverage::place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// In the group of this number: read with it, whole (`GET /v1/boxes/group/<n>`).
+    Group(u32),
+    /// In no group yet: a box readable before its round (a step of a pairing), which only its own path gives.
+    Early,
+}
+
+/// One download: the tag of every box made readable from `from` to `until` that the server still holds, each with
+/// its group as listed (masked).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tranche {
     pub from: u64,
     pub until: u64,
-    pub tags: Vec<u64>,
+    pub tags: Vec<(u64, u32)>,
 }
 
 impl Tranche {
@@ -67,12 +96,39 @@ impl Tranche {
         let number = |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().expect("8 bytes"));
         let (now, from, until) = (number(4), number(12), number(20));
         let count = usize::try_from(u32::from_be_bytes(header[28..32].try_into().expect("4 bytes"))).ok()?;
-        let whole = header.starts_with(MAGIC) && tags.len() == count.checked_mul(8)?;
+        let whole = header.starts_with(MAGIC) && tags.len() == count.checked_mul(ENTRY)?;
         if !whole || from % HOUR != 0 || from > until || until > now {
             return None;
         }
-        let tags = tags.chunks_exact(8).map(|tag| u64::from_be_bytes(tag.try_into().expect("8 bytes"))).collect();
-        Some(Self { from, until, tags })
+        let entry = |entry: &[u8]| {
+            let tag = u64::from_be_bytes(entry[..8].try_into().expect("8 bytes"));
+            (tag, u32::from_be_bytes([0, entry[8], entry[9], entry[10]]))
+        };
+        Some(Self { from, until, tags: tags.chunks_exact(ENTRY).map(entry).collect() })
+    }
+
+    /// Tests: the body of a tranche as a server writes it, listing each box of `boxes` with its group (0: none yet,
+    /// readable before its round).
+    #[cfg(test)]
+    pub(crate) fn body(now: u64, from: u64, until: u64, boxes: &[([u8; 32], u32)]) -> Vec<u8> {
+        let mut entries: Vec<(u64, u32)> = boxes.iter().map(|(id, group)| (listing(id).0, listing(id).1 ^ group)).collect();
+        entries.sort_unstable();
+        Self::body_of(now, from, until, &entries)
+    }
+
+    /// Tests: [`Self::body`] from the entries themselves (a tag, and what follows it).
+    #[cfg(test)]
+    pub(crate) fn body_of(now: u64, from: u64, until: u64, entries: &[(u64, u32)]) -> Vec<u8> {
+        let mut body = MAGIC.to_vec();
+        for number in [now, from, until] {
+            body.extend_from_slice(&number.to_be_bytes());
+        }
+        body.extend_from_slice(&u32::try_from(entries.len()).expect("a test's tranche").to_be_bytes());
+        for (tag, group) in entries {
+            body.extend_from_slice(&tag.to_be_bytes());
+            body.extend_from_slice(&group.to_be_bytes()[1..]);
+        }
+        body
     }
 }
 
@@ -82,7 +138,8 @@ pub struct Coverage {
     /// A whole hour, in Unix seconds.
     pub from: u64,
     pub until: u64,
-    tags: HashSet<u64>,
+    /// Each tag with the group listed beside it, still masked.
+    tags: HashMap<u64, u32>,
 }
 
 impl Coverage {
@@ -92,7 +149,20 @@ impl Coverage {
 
     /// Whether the box `id` may be on the server: its tag was listed.
     pub fn has(&self, id: &[u8; 32]) -> bool {
-        self.tags.contains(&tag(id))
+        self.tags.contains_key(&tag(id))
+    }
+
+    /// Whether the box `id` is listed in a group: it can be read with it ([`Self::place`]).
+    pub fn grouped(&self, id: &[u8; 32]) -> bool {
+        matches!(self.place(id), Some(Place::Group(_)))
+    }
+
+    /// Where the box `id` is, if its tag was listed: the group to ask for. Only whoever knows the id reads it. A tag
+    /// listed for another box (one chance in 2^64) gives a group that does not hold this one.
+    pub fn place(&self, id: &[u8; 32]) -> Option<Place> {
+        let (tag, mask) = listing(id);
+        let group = (self.tags.get(&tag)? ^ mask) & GROUP_MASK;
+        Some(if group == 0 { Place::Early } else { Place::Group(group) })
     }
 
     /// Whether everything made readable since `clean_at` (the server's time, as a tranche told it) is in the stretch.
@@ -113,6 +183,7 @@ impl Coverage {
         }
         self.from = self.from.min(tranche.from);
         self.until = tranche.until;
+        // The later word stands: a box listed before its round is in a group from its round on.
         self.tags.extend(tranche.tags);
         true
     }
@@ -123,7 +194,9 @@ impl Coverage {
             return false;
         }
         self.from = tranche.from;
-        self.tags.extend(tranche.tags);
+        for (tag, group) in tranche.tags {
+            self.tags.entry(tag).or_insert(group);
+        }
         true
     }
 
@@ -140,67 +213,94 @@ pub enum Refreshed {
     Here,
     /// The server has no news of the boxes (`404`: an older one, or one without rounds).
     Missing,
-    /// It could not be downloaded, or was not a tranche: nothing is known this round.
+    /// It could not be downloaded, or was not a tranche: nothing is known this round, and nothing is read by it.
     Failed,
 }
 
 /// The news of the boxes as this session holds them.
 #[derive(Default)]
 pub struct News {
-    held: tokio::sync::Mutex<Option<Arc<Coverage>>>,
+    /// Held through each download: one at a time, each going on from what the one before left.
+    downloading: tokio::sync::Mutex<()>,
+    held: Mutex<Option<Arc<Coverage>>>,
 }
 
 impl News {
-    /// Downloads the recent tranche and adds it to the stretch held, or starts the stretch again at it. After anything
-    /// but [`Refreshed::Here`] nothing is held: whoever reads does it box by box.
+    /// The stretch as it is now: nothing is downloaded, and a download under way is not waited for.
+    pub fn held(&self) -> Option<Arc<Coverage>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn keep(&self, stretch: Option<Arc<Coverage>>) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = stretch;
+    }
+
+    /// Downloads the recent tranche and adds it to the stretch held, or starts the stretch again at it. After
+    /// [`Refreshed::Missing`] nothing is held. After [`Refreshed::Failed`] what was held stays, for the next download
+    /// to go on from: whoever calls must not read by it meanwhile ([`super::cover::Cover::coverage`] gives none).
     pub async fn refresh(&self, client: &MailboxClient) -> Refreshed {
-        let mut held = self.held.lock().await;
-        let (tranche, outcome) = match client.box_news(None).await {
-            Ok(Some(tranche)) => (Some(tranche), Refreshed::Here),
-            Ok(None) => (None, Refreshed::Missing),
-            Err(_) => (None, Refreshed::Failed),
-        };
-        *held = tranche.map(|tranche| {
-            let fresh = Coverage::of(tranche.clone());
-            let mut longer = held.as_deref().filter(|kept| kept.tags.len() <= KEEP_TAGS).cloned();
-            match longer.as_mut().map(|kept| kept.extend(tranche)) {
-                Some(true) => Arc::new(longer.unwrap_or(fresh)),
-                _ => Arc::new(fresh),
+        self.refresh_on(client, None).await
+    }
+
+    /// [`Self::refresh`] on the circuit `on` (`None`: one of its own).
+    pub async fn refresh_on(&self, client: &MailboxClient, on: Option<&OwnPath>) -> Refreshed {
+        let _one = self.downloading.lock().await;
+        let tranche = match client.box_news_on(None, on).await {
+            Ok(Some(tranche)) => tranche,
+            Ok(None) => {
+                self.keep(None);
+                return Refreshed::Missing;
             }
-        });
-        outcome
+            Err(_) => return Refreshed::Failed,
+        };
+        let fresh = Coverage::of(tranche.clone());
+        let mut longer = self.held().as_deref().filter(|kept| kept.tags.len() <= KEEP_TAGS).cloned();
+        self.keep(Some(match longer.as_mut().map(|kept| kept.extend(tranche)) {
+            Some(true) => Arc::new(longer.unwrap_or(fresh)),
+            _ => Arc::new(fresh),
+        }));
+        Refreshed::Here
     }
 
     /// The stretch held, taken back to `need` (the oldest mark of whoever asks; 0: no further than it is) as far as
-    /// the server's days allow. `None`: nothing is held this round.
-    pub async fn coverage(&self, client: &MailboxClient, need: u64) -> Option<Arc<Coverage>> {
-        let mut held = self.held.lock().await;
-        let kept = held.as_ref()?;
+    /// the server's days allow. `Ok(None)`: nothing is held. `Err`: a day could not be downloaded (which is not the
+    /// server saying it has none of that day): how far back the stretch goes is not known this round, and what was
+    /// had of it is kept for the next.
+    pub async fn coverage(&self, client: &MailboxClient, need: u64) -> Result<Option<Arc<Coverage>>, DayFailed> {
+        let _one = self.downloading.lock().await;
+        let Some(kept) = self.held() else { return Ok(None) };
         if need == 0 || kept.from <= need || need > kept.until {
-            return Some(Arc::clone(kept));
+            return Ok(Some(kept));
         }
-        let mut longer = Coverage::clone(kept);
+        let mut longer = Coverage::clone(&kept);
+        let mut failed = false;
         for _ in 0..MAX_DAYS {
             if longer.from <= need {
                 break;
             }
             // The day of the second before the stretch: the one it begins in, or the one before at a day's start.
             let day = (longer.from - 1) / DAY;
-            let Some(tranche) = day_of(client, day).await else { break };
+            let tranche = match client.box_news(Some(day)).await {
+                Ok(Some(tranche)) => tranche,
+                Ok(None) => break,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            };
             if !longer.extend_back(tranche) {
                 break;
             }
         }
         let longer = Arc::new(longer);
-        *held = Some(Arc::clone(&longer));
-        Some(longer)
+        self.keep(Some(Arc::clone(&longer)));
+        if failed { Err(DayFailed) } else { Ok(Some(longer)) }
     }
 }
 
-async fn day_of(client: &MailboxClient, day: u64) -> Option<Tranche> {
-    let tranche: Result<Option<Tranche>, MailError> = client.box_news(Some(day)).await;
-    tranche.ok().flatten()
-}
+/// A day of the news could not be downloaded ([`News::coverage`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayFailed;
 
 #[cfg(test)]
 mod tests;

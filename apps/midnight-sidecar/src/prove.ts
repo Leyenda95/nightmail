@@ -6,11 +6,8 @@
 //   same for everyone they reveal nothing about the prover.
 // - The Merkle path is neither stored nor received. Each call reads the latest block's state, and the leaf to
 //   position index, the path and the local execution all come from that same state.
-// - The root the transaction publishes is a «checkpoint», as the send stamp's: the root the tree had with
-//   its first `m` leaves, `m` the largest multiple of CHECKPOINT_LEAVES not above its leaf count. The registry accepts
-//   any root its tree ever had, and the current one would point at the newest leaf: an address registered right
-//   after its bono was issued would name that bono. A leaf at position `m` or later gets CALL_REJECTED
-//   `checkpoint-pending` (the core waits until its group of leaves is complete).
+// - The path is against the tree's current root (the registry accepts any root its tree ever had): a bono pays for an
+//   address as soon as its leaf is in the tree, with no wait. Only send stamps use a checkpoint root (stamp.ts).
 // - Freshness: no proving against a state older than MAX_STATE_AGE_MS, nor with a block more than
 //   MAX_CLOCK_BEHIND_MS ahead of the local clock, nor with fewer bono leaves than the core has already seen
 //   (`minLeafCount`): STALE_STATE with the reason.
@@ -26,7 +23,6 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
-import { CompactTypeBytes, CompactTypeMerkleTreeDigest, CompactTypeMerkleTreePath } from '@midnight-ntwrk/compact-runtime';
 import { createUnprovenCallTxFromInitialStates } from '@midnight-ntwrk/midnight-js-contracts';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
 import {
@@ -34,8 +30,8 @@ import {
 } from '@midnight-ntwrk/midnight-js-types';
 import { Transaction } from '@midnightntwrk/ledger-v9';
 import {
-  bonoPositions, type CallStates, checkpointLeaves, Contract, ctx, fromHex, idK, leaf, ledger, nameBytes, type Plan,
-  REGISTRY_DIR, toHex, treeOfFirst, uint, type Witnesses,
+  bonoPositions, type CallStates, Contract, ctx, fromHex, idK, leaf, nameBytes, type Plan, REGISTRY_DIR, toHex, uint,
+  type Witnesses,
 } from '@nightmail/midnight';
 import { AppError, codes } from './codes.ts';
 import {
@@ -134,8 +130,8 @@ function wipe(seen: Uint8Array[]): void {
 
 // --- The contract ------------------------------------------------------------------------------------
 
-/** Private state of a call: the bono and the path of its leaf against the last checkpoint of the state read. */
-type PrivateState = { bono: Bono; path: unknown } | undefined;
+/** Private state of a call: the bono and the position of its leaf in the tree of the state read. */
+type PrivateState = { bono: Bono; position: bigint } | undefined;
 
 // Only called by a circuit that spends a slot, in which case there is a bono (see `build`).
 const bono = (p: PrivateState): Bono => p!.bono;
@@ -145,8 +141,8 @@ export const witnesses: Witnesses<PrivateState> = {
   bonoPlan: ({ privateState: p }) => [p, bono(p).plan],
   bonoValidUntil: ({ privateState: p }) => [p, bono(p).validUntil],
   slotIndex: ({ privateState: p }) => [p, bono(p).j],
-  // The path is computed from the state the circuit runs on (`checkpointPath`): it never comes from outside.
-  bonoPath: ({ privateState: p }) => [p, p!.path as never],
+  // The path is computed against the tree of the state the circuit runs on: it never comes from outside.
+  bonoPath: ({ privateState: p, ledger }, leafOfBono) => [p, ledger.bonos.pathForLeaf(p!.position, leafOfBono)],
   operatorSecret: () => {
     throw new Error('operatorSecret: the sidecar never acts as the operator');
   },
@@ -224,28 +220,12 @@ export function rejectionOf(error: unknown): AppError | undefined {
   return rejected(Object.hasOwn(PROBLEMS, failedAssert[1]) ? PROBLEMS[failedAssert[1]] : 'other');
 }
 
-const BYTES32 = new CompactTypeBytes(32);
-/** The registry's `bonos` tree is 20 levels high (contracts/src/NightMailRegistry.compact). */
-const PATH = new CompactTypeMerkleTreePath(20, BYTES32);
-
-/**
- * The path of the bono's leaf against the last checkpoint of the tree read (see the top of the file). If the leaf is
- * absent, it is not a bono (yet); at or past the checkpoint, `checkpoint-pending`. The checkpoint tree is rebuilt
- * from the leaves of the state read, and its root must be one the registry's tree had (else the proof would be
- * rejected on chain).
- */
-function checkpointPath(b: Bono, address: string, states: CallStates, positions: Map<string, number>, leafCount: number): unknown {
+/** Position of the bono's leaf in the tree (leaf to position index); if absent, it is not a bono (yet). */
+function positionOf(b: Bono, address: string, positions: Map<string, number>): bigint {
   const c = ctx(address);
-  const leafBytes = leaf(c, idK(c, b.s, b.k), b.plan, b.validUntil);
-  const position = positions.get(toHex(leafBytes));
+  const position = positions.get(toHex(leaf(c, idK(c, b.s, b.k), b.plan, b.validUntil)));
   if (position === undefined) throw rejected('not-a-bono');
-  const leaves = checkpointLeaves(leafCount);
-  if (position >= leaves) throw rejected('checkpoint-pending');
-  const tree = treeOfFirst(states.state, leaves);
-  const root = CompactTypeMerkleTreeDigest.fromValue(tree.root()!.value).field;
-  const history = [...(ledger(states.state.data).bonos.history() as unknown as Iterable<{ field: bigint }>)];
-  if (!history.some((r) => r.field === root)) throw new Error('bonos: the checkpoint root is not one of the tree');
-  return PATH.fromValue(tree.pathForLeaf(BigInt(position), { value: BYTES32.toValue(leafBytes), alignment: BYTES32.alignment() }).value);
+  return BigInt(position);
 }
 
 export const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, 'hex'));
@@ -285,7 +265,7 @@ async function build(network: string, address: string, circuit: string, call: Ca
   // The whole contract first (a circuit nobody announced), then the circuit that is about to be proved.
   requireTrustedRegistry(states, address, log);
   requireSameCircuit(states, circuit);
-  const privateState: PrivateState = call.bono && { bono: call.bono, path: checkpointPath(call.bono, address, states, positions, leafCount) };
+  const privateState: PrivateState = call.bono && { bono: call.bono, position: positionOf(call.bono, address, positions) };
   const spec: CallSpec = {
     contract: registryContract, address, circuit, args: call.args, coinPublicKey: NO_WALLET_KEY, encryptionPublicKey: NO_WALLET_KEY,
     privateState,

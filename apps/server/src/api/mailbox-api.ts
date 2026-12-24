@@ -11,12 +11,17 @@
 //                                                 delivery, on the same Tor path; a server without it answers 404.
 //   GET /v1/bulletin                              the bulletin of news (mailbox/bulletin.ts): the tags of the mailboxes
 //   GET /v1/bulletin/full                         that got mail in the last 2 hours, or (`/full`) the last 7 days.
+//   GET /v1/bulletin?from=<s>                     Or only from `s` on (Unix seconds, a whole multiple of 5 minutes;
+//                                                 any other `from` is 404): what an app that read one before needs.
 //                                                 Unsigned, the same bytes for everybody: the app downloads it whole
 //                                                 instead of asking each mailbox, and only reads a mailbox whose tag
 //                                                 is there, so the server does not see which mailboxes a reader cares
 //                                                 about nor when each one's owner is connected. A server without it
-//                                                 answers 404 and the app asks each mailbox as before. 429 past
-//                                                 `limits.bulletin` (from everyone).
+//                                                 answers 404 and the app asks each mailbox as before. Past
+//                                                 `limits.bulletin` (from everyone), 428 with a proof of work to
+//                                                 solve and send again (admission.ts), and 429 past its paid part.
+//                                                 It also carries the operator's signed notice «use the mailboxes for
+//                                                 now», when there is one (mailbox/detour.ts).
 //   POST /v1/kem/<addrKey>                        the X-Wing public keys mail is sealed to (kem.ts): uploading an address's
 //   GET /v1/kem?bits=<n>&prefix=<hex>             own, and reading them by groups of addresses. Both unsigned.
 //   GET /v1/box/<addrKey>/messages[?since=<n>]    ids, size buckets, dates and read marks (once set) after cursor `since`.
@@ -87,8 +92,10 @@
 // the slots, connections and quotas. Both caps count a request only once its signature has been checked and holds:
 // a forged request costs one Ed25519 check (tens of microseconds, about what accepting its connection and reading
 // its head already cost), so counting it earlier bounded nothing that matters, while it let anyone shut out every
-// mailbox with random signatures. Requests that fail authentication count in a cap of their own that refuses
-// nothing and only raises the operator's alarm. Cheap requests (`/v1/time`, unknown paths, a request without
+// mailbox with random signatures. Past the cap from everyone a signed request is served only with the proof of work
+// (428 with a challenge: admission.ts `FreeFirstAdmission`, like every anonymous read), so that whoever holds many
+// addresses cannot shut the others out for free. Requests that fail authentication count in a cap of their own that
+// refuses nothing and only raises the operator's alarm. Cheap requests (`/v1/time`, unknown paths, a request without
 // signature headers) count nowhere; deliveries have their own caps (deliver.ts). Reaching a global cap raises the
 // operator's alarm (limits.ts).
 //
@@ -102,7 +109,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { authenticateRequest, MAILBOX_API_VERSION, type NonceStore, parseAuthHeaders } from '@nightmail/core-ts';
 import { Alarm, GlobalCap, RateLimiter, type RateLimit, Slots } from '../limits.ts';
 import { errorKind, type Logger } from '../log.ts';
-import type { Bulletin } from '../mailbox/bulletin.ts';
+import { FROM_STEP_S, type Bulletin } from '../mailbox/bulletin.ts';
 import { type Drawer, MAX_TAKEN } from '../mailbox/drawer.ts';
 import { MAX_DELETES, MAX_READ_MARKS, type MailboxStore } from '../mailbox/store.ts';
 import type { AddressDirectory, DirectoryEntry } from '../registry/directory.ts';
@@ -111,17 +118,21 @@ import { parseBoxRoute } from './boxes.ts';
 import { type Lists, parseListRoute } from './lists.ts';
 import { type Packs, parsePackRoute } from './packs.ts';
 import { type Parcels, parseParcelRoute } from './parcels.ts';
-import { SINK_HEX, type Sink } from './sink.ts';
+import { SINK_HEX, type Sink, type WriteTimes } from './sink.ts';
 import { type Kem, parseKemRoute } from './kem.ts';
 import { type DeliverLimits, Deliveries, deliverLimitsOf } from './deliver.ts';
-import type { PowService } from '../pow.ts';
+import { POW_OFF, PowService } from '../pow.ts';
+import { FreeFirstAdmission, type OpenLimit } from './admission.ts';
 import type { StampService } from '../stamp/stamps.ts';
 import { BUSY, INTERNAL_ERROR, json, NOT_FOUND, rateLimited, type Reply, send } from './reply.ts';
 
 /** API limits. The defaults are provisional. */
 export type ApiLimits = {
-  /** Authenticated requests from everyone (counted once the signature holds): bounds the work of serving them. */
-  global: RateLimit;
+  /**
+   * Authenticated requests from everyone (counted once the signature holds): bounds the work of serving them. Past it,
+   * with the proof of work (admission.ts `FreeFirstAdmission`).
+   */
+  global: OpenLimit;
   /**
    * Signed requests that fail authentication, from everyone. Refuses nothing: past it, the operator's alarm goes off
    * (someone is sending forged or stale requests).
@@ -131,9 +142,9 @@ export type ApiLimits = {
   perAddress: RateLimit;
   /**
    * Bulletin downloads from everyone. They are unsigned and the full one can be large, so this bounds what serving
-   * them costs; past it they get 429 and the operator's alarm goes off.
+   * them costs; past it the proof of work is asked (428), and the operator's alarm goes off.
    */
-  bulletin: RateLimit;
+  bulletin: OpenLimit;
   /** Messages per listing page. */
   pageSize: number;
   /** From this envelope size on, a download holds a slot while it is sent. */
@@ -162,13 +173,13 @@ export type ApiLimits = {
 export const DEFAULT_API_LIMITS: ApiLimits = {
   // Ten times the old per-IP limit (600 a minute): a profile polls each mailbox every 10-30 s (two signed requests at
   // most), so this serves a few hundred mailboxes polling at once, while signature checks stay around 100 a second.
-  global: { limit: 6000, windowMs: 60_000 },
+  global: { limit: 6000, windowMs: 60_000, paid: 3000 },
   // An app's failures are rare (a clock far off, a request repeated after a lost answer).
   authFailures: { limit: 600, windowMs: 60_000 },
   perAddress: { limit: 120, windowMs: 60_000 },
-  // An app asks about once a minute (and the full one at each opening and every half hour or so): room for thousands
-  // of apps at once.
-  bulletin: { limit: 6000, windowMs: 60_000 },
+  // A profile asks every 20 s on average, 5 s at the least (and the full one at each opening and every half hour or so):
+  // room for 2000 profiles at once, and half as many again paying.
+  bulletin: { limit: 6000, windowMs: 60_000, paid: 3000 },
   pageSize: 500,
   largeDownloadBytes: 1024 * 1024,
   largeDownloadSlots: 4,
@@ -206,6 +217,8 @@ export type ApiDeps = {
   directoryHealthy?: () => boolean;
   /** The mail service's proof of work, for deliveries (default: off; the server's start passes the operator's). */
   pow?: PowService;
+  /** The proof of work of the reads past their caps (default: `pow`; the server's start gives them one of their own). */
+  readPow?: PowService;
   /** Send stamps on deliveries (default: none, as `NIGHTMAIL_STAMP=off`). */
   stamps?: StampService;
   /** The bulletin of news (default: none; its routes then answer 404, like a server older than it). */
@@ -228,6 +241,8 @@ export type ApiDeps = {
    * those are an unknown mailbox (404) and a box write with a bad signature (400), as before.
    */
   sink?: Pick<Sink, 'deliver' | 'box'>;
+  /** Where the time real deliveries take is noted, for the sink to answer as late (api/sink.ts; default: nowhere). */
+  writeTimes?: WriteTimes;
   /** The length of a round in seconds, told in `/v1/time` (with rounds; default: none, and nothing is told). */
   roundS?: number;
 };
@@ -235,7 +250,7 @@ export type ApiDeps = {
 export type Route =
   | { kind: 'time' }
   | { kind: 'pow' }
-  | { kind: 'bulletin'; full: boolean }
+  | { kind: 'bulletin'; full: boolean; from?: number }
   | { kind: 'list'; addrKey: string; since: number }
   | { kind: 'message'; addrKey: string; id: string }
   | { kind: 'flags'; addrKey: string; read: string[]; unread: string[] }
@@ -249,6 +264,7 @@ const TIME_PATH = '/v1/time';
 const POW_PATH = '/v1/pow';
 const BULLETIN_PATH = '/v1/bulletin';
 const BULLETIN_FULL_PATH = '/v1/bulletin/full';
+const BULLETIN_FROM_PATH = /^\/v1\/bulletin\?from=(0|[1-9][0-9]{0,11})$/;
 const LIST_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages(?:\?since=(0|[1-9][0-9]{0,14}))?$/;
 const MESSAGE_PATH = /^\/v1\/box\/([0-9a-f]{64})\/messages\/([0-9a-f]{32})$/;
 const FLAGS_PATH =
@@ -287,6 +303,11 @@ export function parseRoute(url: string | undefined): Route | undefined {
   if (url === POW_PATH) return { kind: 'pow' };
   if (url === BULLETIN_PATH) return { kind: 'bulletin', full: false };
   if (url === BULLETIN_FULL_PATH) return { kind: 'bulletin', full: true };
+  const bulletinFrom = BULLETIN_FROM_PATH.exec(url);
+  if (bulletinFrom) {
+    const from = Number(bulletinFrom[1]);
+    return from % FROM_STEP_S === 0 ? { kind: 'bulletin', full: false, from } : undefined;
+  }
   const list = LIST_PATH.exec(url);
   if (list) return { kind: 'list', addrKey: list[1]!, since: Number(list[2] ?? 0) };
   const message = MESSAGE_PATH.exec(url);
@@ -319,10 +340,10 @@ class MailboxApi {
   private readonly deps: ApiDeps;
   private readonly limits: ApiLimits;
   private readonly now: () => number;
-  private readonly global: GlobalCap;
+  private readonly global: FreeFirstAdmission;
   private readonly authFailures: GlobalCap;
   private readonly perAddress: RateLimiter;
-  private readonly bulletins: GlobalCap;
+  private readonly bulletins: FreeFirstAdmission;
   private readonly downloads: Slots;
   private readonly newAddressWaiters: Slots;
   private readonly waitersFull: Alarm;
@@ -334,10 +355,11 @@ class MailboxApi {
     this.deps = deps;
     this.limits = { ...DEFAULT_API_LIMITS, ...deps.limits };
     this.now = deps.now ?? Date.now;
-    this.global = new GlobalCap('api-requests', this.limits.global, deps.log);
+    const readPow = deps.readPow ?? deps.pow ?? new PowService('mail', POW_OFF, deps.log);
+    this.global = new FreeFirstAdmission(readPow, 'api-requests', this.limits.global, deps.log);
     this.authFailures = new GlobalCap('api-auth-failures', this.limits.authFailures, deps.log);
     this.perAddress = new RateLimiter(this.limits.perAddress);
-    this.bulletins = new GlobalCap('api-bulletins', this.limits.bulletin, deps.log);
+    this.bulletins = new FreeFirstAdmission(readPow, 'api-bulletins', this.limits.bulletin, deps.log);
     this.downloads = new Slots(this.limits.largeDownloadSlots);
     this.newAddressWaiters = new Slots(this.limits.newAddressWaiters);
     this.waitersFull = new Alarm(deps.log, 'new-address-waiters', `${this.limits.newAddressWaiters} at once`);
@@ -347,6 +369,7 @@ class MailboxApi {
       ...(deps.directoryHealthy && { directoryHealthy: deps.directoryHealthy }),
       ...(deps.pow && { pow: deps.pow }),
       ...(deps.stamps && { stamps: deps.stamps }),
+      ...(deps.writeTimes && { times: deps.writeTimes }),
     });
   }
 
@@ -385,9 +408,11 @@ class MailboxApi {
     }
     this.waitingByAddress.set(addrKeyHex, waiting + 1);
     try {
-      const deadline = Date.now() + newAddressWaitMs;
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, Math.min(newAddressPollMs, Math.max(0, deadline - Date.now()))).unref());
+      // Measured on the monotonic clock: a step of the wall clock (NTP, a VM resyncing its time) must neither cut the
+      // wait short nor stretch it.
+      const deadline = performance.now() + newAddressWaitMs;
+      while (performance.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(newAddressPollMs, Math.max(0, deadline - performance.now()))).unref());
         const box = this.deps.directory.box(addrKeyHex);
         if (box) return box;
       }
@@ -457,11 +482,12 @@ class MailboxApi {
   }
 
   /** The bulletin of news: the same bytes for whoever asks. */
-  private bulletin(full: boolean, time: number): Reply {
+  private bulletin(req: IncomingMessage, full: boolean, from: number | undefined, time: number): Reply {
     const { bulletin } = this.deps;
     if (!bulletin) return NOT_FOUND;
-    if (!this.bulletins.hit(time)) return rateLimited(this.limits.bulletin);
-    return { status: 200, type: 'application/octet-stream', body: bulletin.serve(time, full) };
+    const refused = this.bulletins.check(req.headers, time);
+    if (refused) return refused;
+    return { status: 200, type: 'application/octet-stream', body: bulletin.serve(time, full, from) };
   }
 
   /**
@@ -492,7 +518,8 @@ class MailboxApi {
       this.authFailures.hit(time);
       return UNAUTHORIZED;
     }
-    if (!this.global.hit(time)) return rateLimited(this.limits.global);
+    const refused = this.global.check(req.headers, time);
+    if (refused) return refused;
     if (!this.perAddress.hit(route.addrKey, time)) return rateLimited(this.limits.perAddress);
     return this.serve(box, route);
   }
@@ -522,7 +549,7 @@ class MailboxApi {
     if (req.method !== 'GET') return GET_ONLY;
     if (route.kind === 'time') return json(200, { time: Math.floor(time / 1000), ...(this.deps.roundS !== undefined && { round: this.deps.roundS }) });
     if (route.kind === 'pow') return json(200, { pow: this.deliveries.powChallenge(time) });
-    if (route.kind === 'bulletin') return this.bulletin(route.full, time);
+    if (route.kind === 'bulletin') return this.bulletin(req, route.full, route.from, time);
     return this.box(req, route, time);
   }
 

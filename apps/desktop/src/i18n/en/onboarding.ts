@@ -61,7 +61,8 @@ export default {
       title: 'Restore from your phrase',
       text:
         "Enter your 24 words in order, separated by spaces. They don't leave this device. You recover your addresses and the " +
-        'mail still on the server, not the history: that comes from another device, a recent copy or a file.',
+        'mail still on the server, not the history. Mail is deleted from the server once all your devices have it, or after a ' +
+        'week: that mail and the history come from another device, a recent copy or a file.',
       phrase: 'Recovery phrase',
       password: 'Password for this device',
       submit: 'Restore',
@@ -75,6 +76,9 @@ export default {
     repeatPassword: 'Repeat the password',
   },
   accounts: {
+    // Another device of the profile signed this one out: the profile is gone from here (`signedOut.ts`).
+    signedOut: 'Your session was closed from another device.',
+    signedOutOk: 'Got it',
     title: 'Choose a profile',
     text: 'These are the profiles saved on this device. Each one opens with its own password.',
     name: (n: number): string => `Profile ${n}`,
@@ -124,7 +128,8 @@ export default {
     later: 'You can also add the name later, in “Addresses”.',
     doneTitle: 'Restore complete',
     sentNote:
-      'Sent messages come back little by little as the mail is fetched. The latest ones can take a little longer.',
+      'Profile restored. New mail will keep arriving. Your earlier history can be brought from a copy or from ' +
+      'another device, in Settings.',
     continue: 'Continue',
     retry: 'Retry the restore',
     retrying: RETRYING,
@@ -165,10 +170,7 @@ export default {
     trashLabel: (name: string): string => `Delete ${name} from this computer`,
     title: 'Delete profile from this computer',
     which: (name: string): string => `Profile: ${name}`,
-    device: "This profile's keys, the mail saved here and its name will be erased from this computer.",
-    chain:
-      'Nothing is erased on Midnight. The addresses you registered still exist and you can recover them with the 24 words.',
-    words: "If you haven't written down this profile's 24 words, the profile and its balance will be lost forever.",
+    words: 'If you have not written down the 24 words, you will lose this profile and all its information for good.',
     password: "This profile's password",
     empty: "Enter this profile's password.",
     cancel: CANCEL,

@@ -9,6 +9,7 @@ import type { SenderProblemView } from '../src/bindings/SenderProblemView.ts';
 import type { SealFlags } from '../src/seal.ts';
 import {
   afterSend,
+  queuedNoticeAfter,
   bodyOk,
   canRetry,
   isOut,
@@ -214,7 +215,7 @@ test('every send error has its own text in Spanish and English, never the generi
 });
 
 test('every delivery failure and state has its text in both languages', () => {
-  assert.equal(FAILURES.length, 11, 'the binding was read');
+  assert.equal(FAILURES.length, 12, 'the binding was read');
   inBoth(() => {
     const texts = FAILURES.map((f) => sentFailureText(f as never));
     assert.equal(new Set(texts).size, texts.length, 'one different text per reason');
@@ -227,7 +228,9 @@ test('every delivery failure and state has its text in both languages', () => {
   assert.equal(sentFailureText('motivo-nuevo' as never), sentFailureText('failed'));
   assert.equal(sentFailureText(null), sentFailureText('failed'));
   assert.equal(sentFailureText('dailyLimit'), 'Límite diario de envíos alcanzado.');
-  assert.match(sentFailureText('chainUnavailable'), /guardar el mensaje/);
+  // «Could not check the address» and «could not keep it now» are told apart, and neither doubts the server.
+  assert.equal(sentFailureText('chainUnavailable'), 'No se ha podido comprobar ahora la dirección de destino.');
+  assert.equal(sentFailureText('cannotStore'), 'No se ha podido entregar ahora. NightMail lo ha reintentado varias veces sin éxito.');
   // The two ways the recipient's key can be missing say different things, and neither is the old generic one.
   assert.match(sentFailureText('keyUnavailable'), /existe, pero el servidor de NightMail no ha entregado/);
   assert.match(sentFailureText('keyMismatch'), /no corresponde a la dirección de destino/);
@@ -239,6 +242,8 @@ test('a recipient whose key the server has not handed out can be retried; a key 
   const failed = { status: 'failed' as const, retryAt: null };
   assert.equal(sentActionText({ ...failed, failure: 'keyUnavailable' }, now), 'Puedes volver a intentarlo con el botón Reintentar.');
   assert.equal(sentActionText({ ...failed, failure: 'keyMismatch' }, now), null);
+  // One the server could not keep now, after its own tries, can be retried by hand.
+  assert.equal(sentActionText({ ...failed, failure: 'cannotStore' }, now), 'Puedes volver a intentarlo con el botón Reintentar.');
 });
 
 test('states of the list: icon and word for each, and the subject when there is none', () => {
@@ -298,6 +303,20 @@ test('after sending: back to the list if it went out, to "Enviados" if not', () 
   assert.equal(afterSend({ status: 'queued', waitingTurn: false }), 'sent');
 });
 
+test('the notice of a mail waiting for its turn follows that mail: it stays while queued, says "sent" once it is out', () => {
+  assert.equal(queuedNoticeAfter({ status: 'queued' }), 'keep', 'still waiting (with several recipients, some still are)');
+  for (const status of ['sent', 'boxed', 'received', 'unconfirmed', 'undelivered'] as const) {
+    assert.equal(queuedNoticeAfter({ status }), 'sent', `${status}: it went out`);
+  }
+  assert.equal(queuedNoticeAfter({ status: 'failed' }), 'gone', '"Enviados" says why');
+  assert.equal(queuedNoticeAfter(undefined), 'gone', 'no longer there');
+  // Main.tsx re-reads it at each sync, and once out the notice says "sent" with its own time to hide.
+  const main = readFileSync(new URL('../src/screens/Main.tsx', import.meta.url), 'utf8');
+  assert.match(main, /queuedNoticeAfter\(list\.find\(\(m\) => m\.id === id\)\)/);
+  assert.match(main, /\[syncTick, waitingFor\?\.id, waitingFor\?\.addrKey\]/);
+  assert.match(main, /autoHide=\{composer\.notice\.waits \? undefined : composer\.dismissNotice\}/);
+});
+
 test('waiting for its turn: never "sent" before the server has it, and nothing to retry', () => {
   const now = new Date(2026, 10, 24, 12, 0);
   const view = { status: 'queued', failure: null, retryAt: null, waitingTurn: true, to: [{ dueAt: 1 }, { dueAt: 1 }] } as const;
@@ -306,6 +325,11 @@ test('waiting for its turn: never "sent" before the server has it, and nothing t
   assert.equal(sentActionText(view, now), DICTIONARIES.es.screensMail.sent.turnNote);
   assert.ok(!canRetry(view, now.getTime() / 1000));
   assert.doesNotMatch(DICTIONARIES.es.screensMail.compose.waitsTurn, /enviado\b/i);
+  // The server does not take it now: one sentence, and nothing to press either.
+  const held = { ...view, waitingServer: true };
+  for (const lang of ['es', 'en'] as const) assert.match(DICTIONARIES[lang].screensMail.sent.serverNote, /^[^.]+\.[^.]+\.$/);
+  assert.equal(sentActionText(held, now), DICTIONARIES.es.screensMail.sent.serverNote);
+  assert.ok(!canRetry(held, now.getTime() / 1000));
   // One of its recipients failed: the rest still go, and it can be retried once they have.
   const failed = { ...view, status: 'failed', failure: 'mailboxFull' } as const;
   assert.ok(canRetry(failed, now.getTime() / 1000));
@@ -519,4 +543,19 @@ test('"Enviados" with several: their addresses in one line, and waiting for thei
   const queued = { status: 'queued' as const, failure: null, retryAt: null };
   assert.equal(sentActionText({ ...queued, to: [{ dueAt: null }, { dueAt: 1_900_000_000 }] }, now), DICTIONARIES.es.screensMail.sent.spreadNote);
   assert.equal(sentActionText({ ...queued, to: [{ dueAt: null }] }, now), DICTIONARIES.es.screensMail.sent.queuedNote);
+});
+
+test('the notice while mail waits its turn: privacy first, and an "i" with the usual wait from sendWait.ts', async () => {
+  const { SEND_WAIT_MINUTES } = await import('../src/sendWait.ts');
+  const es = DICTIONARIES.es.screensMail.compose;
+  const en = DICTIONARIES.en.screensMail.compose;
+  assert.equal(es.waitsTurn, 'Para proteger tu privacidad, el correo se enviará en breve.');
+  assert.equal(en.waitsTurn, 'To protect your privacy, your email will be sent shortly.');
+  assert.match(es.waitsTurnWhen(SEND_WAIT_MINUTES), new RegExp(`menos de ${SEND_WAIT_MINUTES} minutos`));
+  assert.match(en.waitsTurnWhen(SEND_WAIT_MINUTES), new RegExp(`under ${SEND_WAIT_MINUTES} minutes`));
+  assert.match(es.waitsTurnWhen(1), /menos de 1 minuto\./);
+  assert.match(en.waitsTurnWhen(1), /under 1 minute\./);
+  for (const text of [es.waitsTurn, en.waitsTurn, es.waitsTurnInfo, en.waitsTurnInfo, es.waitsTurnWhen(2), en.waitsTurnWhen(2)]) {
+    assert.doesNotMatch(text, /servidor|server|;|—/i, text);
+  }
 });

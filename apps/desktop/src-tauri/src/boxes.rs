@@ -29,6 +29,11 @@
 //! - **Send stamp:** a box written with one names the stamp's key in the record and brings that key's signature
 //!   over the box's id ([`stamp_for`]): the stamp is good for that box only.
 //!
+//! - **Read by groups** ([`Group`], [`ReadCap::find_in`]): a box the server announces is not asked for
+//!   by its id but with the group of 20 the server put it in, whole. Each slot of the answer is sealed under its own
+//!   box's id, so a reader opens only its own, and gets there what the box's own path would give: the record, or
+//!   what deleted the box. The record is then opened as ever ([`ReadCap::open`]).
+//!
 //! Record layout and the server's side: `apps/server/src/boxes/format.ts`. Vectors:
 //! `packages/test-vectors/crypto/box.json` (written by the tests here, checked by the server's).
 
@@ -89,14 +94,20 @@ fn expand(state: &[u8; 32], root: &[u8; 32], label: &[u8], out: &mut [u8]) {
     Hkdf::<Sha256>::new(None, state).expand(&info, out).expect("an HKDF output of at most 64 bytes");
 }
 
-/// What a state gives for its box.
+/// What a state gives for its box. Its secrets are wiped when it is dropped: it is worked out again at
+/// every use of a capability, and each one would otherwise leave them behind in memory.
 struct Position {
     blind: Scalar,
     id: [u8; 32],
     key: Zeroizing<[u8; 32]>,
     nonce_key: Zeroizing<[u8; 32]>,
-    collect: [u8; 32],
-    next: Zeroizing<[u8; 32]>,
+    collect: Zeroizing<[u8; 32]>,
+}
+
+impl Drop for Position {
+    fn drop(&mut self) {
+        self.blind.zeroize();
+    }
 }
 
 fn position(root: &[u8; 32], state: &[u8; 32]) -> Result<Position, BoxError> {
@@ -106,13 +117,12 @@ fn position(root: &[u8; 32], state: &[u8; 32]) -> Result<Position, BoxError> {
     let mut wide = Zeroizing::new([0u8; 64]);
     expand(state, root, b"blind", wide.as_mut());
     let blind = Scalar::from_bytes_mod_order_wide(&wide);
-    let (mut key, mut nonce_key, mut next) = (Zeroizing::new([0; 32]), Zeroizing::new([0; 32]), Zeroizing::new([0; 32]));
-    let mut collect = [0u8; 32];
+    let (mut key, mut nonce_key) = (Zeroizing::new([0; 32]), Zeroizing::new([0; 32]));
+    let mut collect = Zeroizing::new([0u8; 32]);
     expand(state, root, b"key", key.as_mut());
     expand(state, root, b"nonce", nonce_key.as_mut());
-    expand(state, root, b"collect", &mut collect);
-    expand(state, root, b"next", next.as_mut());
-    Ok(Position { blind, id: (blind * point).compress().to_bytes(), key, nonce_key, collect, next })
+    expand(state, root, b"collect", collect.as_mut());
+    Ok(Position { blind, id: (blind * point).compress().to_bytes(), key, nonce_key, collect })
 }
 
 fn collect_tag(id: &[u8; 32], secret: &[u8; 32]) -> [u8; 32] {
@@ -138,7 +148,7 @@ pub struct OpenedBox {
     pub plaintext: Zeroizing<Vec<u8>>,
     /// What tells the server this reader has the box ([`ReadCap::collect_secret`]): sent once every installation of
     /// the reader has it (`crate::store::held`).
-    pub collect_secret: [u8; 32],
+    pub collect_secret: Zeroizing<[u8; 32]>,
 }
 
 impl ReadCap {
@@ -171,13 +181,31 @@ impl ReadCap {
     /// The collect secret of the box at the current position.
     #[cfg(test)]
     pub fn collect_secret(&self) -> [u8; 32] {
-        self.position().collect
+        *self.position().collect
     }
 
     /// Moves to the next box.
     pub fn advance(&mut self) {
-        let next = self.position().next;
+        // Only the next state. The id of the box left behind takes a point multiplication nobody needs here, and an
+        // unlock goes past hundreds of boxes (`mail::devices`).
+        let mut next = Zeroizing::new([0; 32]);
+        expand(&self.state, &self.root, b"next", next.as_mut());
         self.state = next;
+    }
+
+    /// Whether `proof` shows that the box at the current position was deleted: what the server gives with its "gone".
+    /// Either the writer's tombstone (64 bytes: its signature over the box's id, verified as the
+    /// server does, see [`Self::signed`]) or this box's collect secret (32 bytes), which only a reader of the channel
+    /// could have shown. Without it a "gone" is only the server's word, and nothing must move past the box.
+    pub fn gone(&self, proof: &[u8]) -> bool {
+        let at = self.position();
+        match proof.len() {
+            SIGNATURE_LENGTH => VerifyingKey::from_bytes(&at.id).ok().zip(Signature::from_slice(proof).ok()).is_some_and(
+                |(key, signature)| key.verify(&[TOMBSTONE_DOMAIN, &at.id[..]].concat(), &signature).is_ok(),
+            ),
+            32 => bool::from(at.collect.ct_eq(proof)),
+            _ => false,
+        }
     }
 
     /// Whether `record` is, byte for byte, what the writer of the box at the current position signed. One that is and
@@ -212,7 +240,129 @@ impl ReadCap {
         ChaCha20Poly1305::new(Key::from_slice(at.key.as_ref()))
             .decrypt_in_place_detached(nonce, &aad, plaintext.as_mut_slice(), tag)
             .map_err(|_| BoxError)?;
-        Ok(OpenedBox { plaintext, collect_secret: at.collect })
+        Ok(OpenedBox { plaintext, collect_secret: at.collect.clone() })
+    }
+}
+
+// ---------- A group of boxes, as the server answers it ----------
+
+/// Boxes in a group: what one read brings, whichever of them was wanted.
+pub const GROUP_SLOTS: usize = 20;
+const GROUP_MAGIC: &[u8; 4] = b"NMG1";
+const GROUP_NONCE_LENGTH: usize = 16;
+const GROUP_SLOT_LENGTH: usize = 1 + RECORD_LENGTH + TAG_LENGTH;
+/// Bytes of a group's answer, always: its header and [`GROUP_SLOTS`] slots.
+pub const GROUP_LENGTH: usize = GROUP_MAGIC.len() + GROUP_NONCE_LENGTH + GROUP_SLOTS * GROUP_SLOT_LENGTH;
+const GROUP_DOMAIN: &[u8] = b"nightmail/box-group/v1";
+const GROUP_RECORD: u8 = 1;
+const GROUP_GONE: u8 = 2;
+
+/// A group of boxes as the server gave it (`GET /v1/boxes/group/<n>`; the format: `apps/server/src/boxes/format.ts`):
+/// [`GROUP_SLOTS`] slots that look alike, each sealed under the id of its box, or random bytes where there is none.
+/// It names no box and gives nothing to whoever lacks an id; with one, [`ReadCap::find_in`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Group {
+    nonce: [u8; GROUP_NONCE_LENGTH],
+    slots: Vec<u8>,
+}
+
+/// Leaves its bytes out of logs.
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Group(…)")
+    }
+}
+
+/// What a group holds for one box ([`ReadCap::find_in`]): what its own path would have answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The record as the server holds it: not opened yet ([`ReadCap::open`]).
+    Record(Vec<u8>),
+    /// The box is gone, the server says, with what it gives as proof of it: not checked yet ([`ReadCap::gone`]).
+    Gone(Vec<u8>),
+    /// No slot of the group is this box's: it expired, or was never there.
+    Absent,
+}
+
+impl Group {
+    /// `None` for anything that is not a whole answer (one cut on the way included).
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        if body.len() != GROUP_LENGTH || !body.starts_with(GROUP_MAGIC) {
+            return None;
+        }
+        let (nonce, slots) = body[GROUP_MAGIC.len()..].split_at(GROUP_NONCE_LENGTH);
+        Some(Self { nonce: nonce.try_into().ok()?, slots: slots.to_vec() })
+    }
+
+    fn key(&self, id: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(Sha256::new().chain_update(GROUP_DOMAIN).chain_update(id).chain_update(self.nonce).finalize().into())
+    }
+
+    /// Tests: the slot a server makes for the box `id` in an answer with `nonce`, holding `held` of it.
+    #[cfg(test)]
+    pub fn slot(id: &[u8; 32], nonce: &[u8; GROUP_NONCE_LENGTH], held: &Found) -> Vec<u8> {
+        let mut plain = vec![0u8; 1 + RECORD_LENGTH];
+        match held {
+            Found::Record(record) => {
+                plain[0] = GROUP_RECORD;
+                plain[1..].copy_from_slice(record);
+            }
+            Found::Gone(proof) => {
+                plain[0] = GROUP_GONE;
+                plain[1] = u8::try_from(proof.len()).expect("a proof of 64 bytes at most");
+                plain[2..2 + proof.len()].copy_from_slice(proof);
+            }
+            Found::Absent => panic!("a slot holds a box"),
+        }
+        let key = Sha256::new().chain_update(GROUP_DOMAIN).chain_update(id).chain_update(nonce).finalize();
+        let tag = ChaCha20Poly1305::new(Key::from_slice(&key))
+            .encrypt_in_place_detached(Nonce::from_slice(&[0; NONCE_LENGTH]), &[], &mut plain)
+            .expect("a slot's length");
+        plain.extend_from_slice(&tag);
+        plain
+    }
+
+    /// Tests: the answer a server gives for a group that holds `boxes` (each its id and what the server has of it),
+    /// with random bytes in the slots left.
+    #[cfg(test)]
+    pub fn answer(boxes: &[([u8; 32], Found)]) -> Vec<u8> {
+        assert!(boxes.len() <= GROUP_SLOTS);
+        let mut nonce = [0u8; GROUP_NONCE_LENGTH];
+        fill_random(&mut nonce);
+        let mut body = [&GROUP_MAGIC[..], &nonce].concat();
+        for (id, held) in boxes {
+            body.extend_from_slice(&Self::slot(id, &nonce, held));
+        }
+        let mut rest = vec![0u8; GROUP_LENGTH - body.len()];
+        fill_random(&mut rest);
+        body.extend_from_slice(&rest);
+        body
+    }
+}
+
+impl ReadCap {
+    /// What `group` holds for the box at the current position: the one slot sealed under its id, if there is one.
+    /// What comes out is as much the server's word as the answer of the box's own path was: the record is opened
+    /// with [`Self::open`] and a "gone" checked with [`Self::gone`], as ever.
+    pub fn find_in(&self, group: &Group) -> Found {
+        let key = group.key(&self.position().id);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+        for slot in group.slots.chunks_exact(GROUP_SLOT_LENGTH) {
+            let (sealed, tag) = slot.split_at(1 + RECORD_LENGTH);
+            let mut plain = sealed.to_vec();
+            let opened =
+                cipher.decrypt_in_place_detached(Nonce::from_slice(&[0; NONCE_LENGTH]), &[], &mut plain, Tag::from_slice(tag));
+            if opened.is_err() {
+                continue;
+            }
+            let content = &plain[1..];
+            return match plain[0] {
+                GROUP_RECORD => Found::Record(content.to_vec()),
+                GROUP_GONE => Found::Gone(content.get(1..1 + usize::from(content[0])).unwrap_or_default().to_vec()),
+                _ => Found::Absent,
+            };
+        }
+        Found::Absent
     }
 }
 
@@ -249,11 +399,13 @@ fn sign_with(secret: &Scalar, public: &[u8; 32], nonce_key: &[u8], message: &[u8
     let mut wide = Zeroizing::new([0u8; 64]);
     let nonce_hash = Sha512::new().chain_update(SIGN_DOMAIN).chain_update(nonce_key).chain_update(public);
     wide.copy_from_slice(&nonce_hash.chain_update(message).finalize());
-    let r = Scalar::from_bytes_mod_order_wide(&wide);
+    let mut r = Scalar::from_bytes_mod_order_wide(&wide);
     let big_r = EdwardsPoint::mul_base(&r).compress().to_bytes();
     let mut challenge = [0u8; 64];
     challenge.copy_from_slice(&Sha512::new().chain_update(big_r).chain_update(public).chain_update(message).finalize());
     let s = r + Scalar::from_bytes_mod_order_wide(&challenge) * secret;
+    // Whoever read the nonce from memory, with the signature in hand, would have the key.
+    r.zeroize();
     let mut signature = [0u8; 64];
     signature[..32].copy_from_slice(&big_r);
     signature[32..].copy_from_slice(&s.to_bytes());
@@ -371,7 +523,6 @@ impl WriteCap {
     }
 
     /// The id of the box at the current position.
-    #[cfg(test)]
     pub fn box_id(&self) -> [u8; 32] {
         self.read.box_id()
     }
@@ -384,8 +535,12 @@ impl WriteCap {
     /// Ed25519 with the blinded secret `blind · a` (whose public key is `id`): `R ‖ S`, the nonce derived from the
     /// root secret and the message, so the same message always gets the same signature.
     fn sign(&self, at: &Position, message: &[u8]) -> [u8; 64] {
-        let root = Scalar::from_canonical_bytes(*self.secret).expect("a scalar checked when it was built");
-        sign_with(&(at.blind * root), &at.id, self.secret.as_ref(), message)
+        let mut root = Scalar::from_canonical_bytes(*self.secret).expect("a scalar checked when it was built");
+        let mut blinded = at.blind * root;
+        let signature = sign_with(&blinded, &at.id, self.secret.as_ref(), message);
+        root.zeroize();
+        blinded.zeroize();
+        signature
     }
 
     /// Seals `plaintext` (exactly [`BOX_PLAINTEXT`] bytes, already padded) in the box at the current position, bound

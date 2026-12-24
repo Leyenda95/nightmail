@@ -6,6 +6,18 @@
 //! knows how to finish (mail still going out, marks waiting for the server), nor addresses, plan or money: those come
 //! from the 24 words and the chain. Mail of abandoned addresses stays hidden here and does not travel.
 //!
+//! **A deleted mail travels as its tombstone only**: which mail of which mailbox it was and, for
+//! end-to-end mail, the sender's key and id that tell its other copies. Not when it came, its size, what it answered
+//! nor anything else, and a tombstone joined here is linked to no conversation.
+//!
+//! **Who sent an end-to-end mail is checked again where a copy is joined**. A pack opened with the 24
+//! words alone says nothing of who made it, so its word that a sender was verified is not taken: each such mail
+//! travels with its signed text (`sender_proofs`, or `sender_checks` while it is still being checked), is stored as
+//! not verified with a sender check, and becomes verified, and what its signed text says, only when the sync looks
+//! its sender up and the signature checks (`mail::inbox::recheck`). One that travels without its signed text (verified
+//! before they were kept) stays unverified. Only the pack of a pairing, which the device in front of the user sealed,
+//! is taken at its word ([`LocalStore::join_pack`]'s `trusted`).
+//!
 //! **Joining only adds.** What is here is never replaced nor undone: a mail known here keeps its own marks, one
 //! deleted here does not come back, and one deleted there is not stored. The one thing filled in is a mail that had
 //! come without its attachments. So an old pack does no harm, and one cut half way can be opened again.
@@ -229,6 +241,17 @@ impl LocalStore {
         Ok(self.query_opt(sql, [], |r| r.get(0))?.unwrap_or(false))
     }
 
+    /// Whether this installation has a history of its own, so that it is no new device waiting for one: the profile
+    /// was created here, a copy was made or a history brought here, or mail from before the restore is here.
+    pub fn has_own_history(&self) -> Result<bool> {
+        let Some(restored) = self.restored_at()? else { return Ok(true) };
+        if self.last_copy()?.is_some() {
+            return Ok(true);
+        }
+        let sql = "SELECT EXISTS(SELECT 1 FROM messages WHERE received_at < ?1)";
+        Ok(self.query_opt(sql, [restored], |r| r.get(0))?.unwrap_or(false))
+    }
+
     /// Everything that goes in a pack. What arrives while it is being made goes in the next one.
     pub fn pack_entries(&self) -> Result<Vec<PackEntry>> {
         let mut entries = Vec::new();
@@ -277,7 +300,8 @@ impl LocalStore {
         let sql = "SELECT addr_key, server_id, received_at, size_bucket, from_addr, subject, sent_at, preview, is_read,
                      starred, archived, deleted, e2e, sender_verified, sender_addr_key, sender_message_id, sender_date,
                      sender_problem, in_reply_to, via_smtp, trimmed, raw,
-                     (SELECT plaintext FROM sender_checks c WHERE c.message_id = messages.id)
+                     COALESCE((SELECT plaintext FROM sender_checks c WHERE c.message_id = messages.id),
+                              (SELECT plaintext FROM sender_proofs p WHERE p.message_id = messages.id))
                    FROM messages WHERE id = ?1";
         let map = |r: &Row<'_>| -> rusqlite::Result<(ReceivedFields, Vec<u8>, Option<Vec<u8>>)> {
             let fields = ReceivedFields {
@@ -308,9 +332,9 @@ impl LocalStore {
         };
         let Some((mut fields, mut raw, check)) = self.query_opt(sql, [id], map)? else { return Ok(None) };
         if fields.deleted {
-            // Only its tombstone: what was deleted is not copied anywhere.
+            // Only its tombstone: what was deleted is not copied anywhere, nor when it came, its size or whose it was.
             raw = Vec::new();
-            (fields.from_addr, fields.subject, fields.sent_at, fields.preview) = (None, None, None, None);
+            fields = fields.tombstone();
         } else if !fields.e2e
             && let Some(short) = trim.and_then(|trim| trim(&raw))
         {
@@ -366,14 +390,15 @@ impl LocalStore {
     }
 
     /// Joins some records of a pack with what is here, all or none (see the module). A kind this version does not know
-    /// is left aside; one badly formed is `OutOfRange`.
-    pub fn join_pack(&self, items: &[PackItem], now: i64) -> Result<Joined> {
+    /// is left aside; one badly formed is `OutOfRange`. `trusted`: the pack of a pairing, whose word that a sender was
+    /// verified is taken; any other pack's is not.
+    pub fn join_pack(&self, items: &[PackItem], trusted: bool, now: i64) -> Result<Joined> {
         let mut joined = Joined::default();
         let mut conversations = Vec::new();
         self.write(|tx| {
             for item in items {
                 match item.kind {
-                    RECEIVED => joined.add(join_received(tx, fields(item)?, &item.content, now)?),
+                    RECEIVED => joined.add(join_received(tx, fields(item)?, &item.content, trusted, now)?),
                     SENT => joined.add(join_sent(tx, &fields(item)?, &item.content, now)?),
                     SENT_DELETED => {
                         let f: SentDeletedFields = fields(item)?;
@@ -412,7 +437,29 @@ fn has_address(tx: &Transaction<'_>, addr_key: &Bytes32) -> Result<bool> {
     exists(tx, "SELECT 1 FROM addresses WHERE addr_key = ?1", [addr_key])
 }
 
-fn join_received(tx: &Transaction<'_>, f: ReceivedFields, content: &[u8], now: i64) -> Result<Joined> {
+impl ReceivedFields {
+    /// What travels of a deleted mail: which one it was, and for end-to-end mail what tells its other
+    /// copies. Everything else as if it had never been known.
+    fn tombstone(self) -> Self {
+        let e2e = self.e2e;
+        Self {
+            addr_key: self.addr_key,
+            server_id: self.server_id,
+            deleted: true,
+            e2e,
+            sender_addr_key: self.sender_addr_key.filter(|_| e2e),
+            sender_message_id: self.sender_message_id.filter(|_| e2e),
+            // The store wants one for end-to-end mail: none of its own.
+            sender_date: e2e.then_some(0),
+            ..Self::default()
+        }
+    }
+}
+
+fn join_received(tx: &Transaction<'_>, f: ReceivedFields, content: &[u8], trusted: bool, now: i64) -> Result<Joined> {
+    // A tombstone is taken for no more than one, whatever else its pack says of it.
+    let f = if f.deleted { ReceivedFields { raw_length: 0, ..f.tombstone() } } else { f };
+    let content = if f.deleted { &[][..] } else { content };
     let addr_key: Bytes32 = from_hex(&f.addr_key)?;
     if !has_address(tx, &addr_key)? {
         // A tombstone of an address that is not here hides nothing here either.
@@ -436,12 +483,21 @@ fn join_received(tx: &Transaction<'_>, f: ReceivedFields, content: &[u8], now: i
     let sender_addr_key = from_hex_opt::<32>(f.sender_addr_key.as_ref())?;
     let sender_message_id = from_hex_opt::<16>(f.sender_message_id.as_ref())?;
     let in_reply_to = from_hex_opt::<16>(f.in_reply_to.as_ref())?;
+    // Verified by the pack's word only if it is a pairing's; otherwise by its signed text, later (see the module).
+    let verified = f.e2e && f.verified && trusted;
+    let rechecked = f.e2e && !f.deleted && !verified && !check.is_empty();
+    // Said to be verified, with nothing to check it by: it stays unverified, as one whose sender was never found.
+    let unproven = f.e2e && f.verified && !verified && !rechecked;
+    let sender_problem = match (rechecked || unproven, f.sender_problem) {
+        (true, None) => Some("sender-not-found".to_owned()),
+        (_, problem) => problem.filter(|_| !verified),
+    };
     if let (true, Some(sender), Some(message)) = (f.e2e, sender_addr_key, sender_message_id) {
         let key = (addr_key, sender, message);
         if super::inbox::verified_exists(tx, &key)? {
             return Ok(known);
         }
-        if f.verified {
+        if verified {
             super::inbox::remove_unverified_copies(tx, &key, None)?;
         }
     }
@@ -469,22 +525,26 @@ fn join_received(tx: &Transaction<'_>, f: ReceivedFields, content: &[u8], now: i
             f.archived,
             f.deleted,
             f.e2e,
-            f.verified,
+            verified,
             sender_addr_key,
             sender_message_id,
             f.sender_date,
-            f.sender_problem,
+            sender_problem,
             in_reply_to,
             f.via_smtp,
             f.trimmed
         ],
     )?;
     let id = tx.last_insert_rowid();
-    if !check.is_empty() && f.e2e && !f.verified {
+    if rechecked {
         let sql = "INSERT INTO sender_checks (message_id, plaintext, attempts, next_at) VALUES (?1, ?2, 0, ?3)";
         tx.execute(sql, params![id, check, now])?;
+    } else if verified && !check.is_empty() {
+        super::inbox::keep_proof(tx, id, check)?;
     }
-    super::threads::link(tx, super::threads::Mail::Received(id))?;
+    if !f.deleted {
+        super::threads::link(tx, super::threads::Mail::Received(id))?;
+    }
     Ok(if f.deleted { Joined::default() } else { ADDED })
 }
 
@@ -626,6 +686,25 @@ mod tests {
         all
     }
 
+    /// Created here, or restored with a copy made, a history brought or mail from before the restore: no new device.
+    #[test]
+    fn only_a_restored_installation_with_nothing_from_before_has_no_history_of_its_own() {
+        let (_a, s) = store(&[ME]);
+        assert!(s.has_own_history().unwrap(), "created here");
+        s.mark_restored(NOW + 60).unwrap();
+        assert!(!s.has_own_history().unwrap(), "restored, nothing here");
+        let mut later = mail("later", b"MIME later");
+        later.received_at = NOW + 120;
+        s.insert_message(&later).unwrap();
+        assert!(!s.has_own_history().unwrap(), "only mail that came after the restore");
+        s.insert_message(&mail("before", b"MIME before")).unwrap();
+        assert!(s.has_own_history().unwrap(), "mail from before the restore");
+        let (_b, paired) = store(&[ME]);
+        paired.mark_restored(NOW).unwrap();
+        paired.set_last_copy(&LastCopy { at: NOW, kind: CopyKind::Paired }).unwrap();
+        assert!(paired.has_own_history().unwrap(), "the history was brought here");
+    }
+
     #[test]
     fn a_whole_history_arrives_with_its_marks_threads_and_tombstones() {
         use crate::mail::e2e::SenderProblem;
@@ -652,7 +731,7 @@ mod tests {
         let items = all_items(&old, None);
         assert!(items.iter().all(|i| !i.content.windows(6).any(|w| w == b"secret")), "what was deleted is not copied");
         let (_b, new) = store(&[ME]);
-        assert_eq!(new.join_pack(&items, NOW).unwrap(), Joined { added: 4, known: 0, no_address: 0 });
+        assert_eq!(new.join_pack(&items, true, NOW).unwrap(), Joined { added: 4, known: 0, no_address: 0 });
         assert_eq!(subjects(&new), ["s-new", "s-one", "s-reply"]);
         let messages = new.list_messages(&MessageFilter::default()).unwrap();
         let find = |id: &str| messages.iter().find(|m| m.server_id == id).unwrap();
@@ -671,7 +750,7 @@ mod tests {
         old.add_unchecked_receipt(&ME, &BOB, b"block", NOW).unwrap();
         old.settle_receipt(&old.unchecked_receipts().unwrap()[0], Some(&[[9; 16]]), NOW).unwrap();
         let later: Vec<_> = all_items(&old, None).into_iter().filter(|i| i.kind == SENT).collect();
-        assert_eq!(new.join_pack(&later, NOW).unwrap(), Joined { added: 0, known: 1, no_address: 0 });
+        assert_eq!(new.join_pack(&later, true, NOW).unwrap(), Joined { added: 0, known: 1, no_address: 0 });
         assert_eq!(delivery(&new), super::super::Delivery::Received);
         assert!(new.is_deleted_sent(&[11; 16]).unwrap());
         // The answer is in the conversation of what it answers.
@@ -682,7 +761,7 @@ mod tests {
         assert_eq!(new.conversations().unwrap(), old.conversations().unwrap());
         assert!(!new.has_read_marks(&ME, i64::MAX).unwrap(), "nothing to tell the server");
         // Again: nothing changes.
-        assert_eq!(new.join_pack(&items, NOW).unwrap(), Joined { added: 0, known: 4, no_address: 0 });
+        assert_eq!(new.join_pack(&items, true, NOW).unwrap(), Joined { added: 0, known: 4, no_address: 0 });
         assert_eq!(subjects(&new).len(), 3);
     }
 
@@ -696,19 +775,19 @@ mod tests {
         old.set_recipient_state(1, 0, SentState::Sent).unwrap();
         let items = all_items(&old, None);
         let (_b, here) = store(&[ME]);
-        assert_eq!(here.join_pack(&items, NOW).unwrap().added, 3);
+        assert_eq!(here.join_pack(&items, true, NOW).unwrap().added, 3);
         let id_of = |s: &str| here.list_messages(&MessageFilter::default()).unwrap().iter().find(|m| m.server_id == s).unwrap().id;
         here.set_flags(id_of("a"), &MessageFlags { is_read: Some(true), archived: Some(true), ..Default::default() }).unwrap();
         here.set_flags(id_of("b"), &MessageFlags { deleted: Some(true), ..Default::default() }).unwrap();
         here.device_sent_deleted(&[1; 16], &ME, NOW, NOW).unwrap();
-        assert_eq!(here.join_pack(&items, NOW).unwrap().added, 0);
+        assert_eq!(here.join_pack(&items, true, NOW).unwrap().added, 0);
         let left = here.list_messages(&MessageFilter::default()).unwrap();
         assert_eq!(left.len(), 1);
         assert!(left[0].is_read && left[0].archived);
         assert!(here.list_sent(&SentFilter::default()).unwrap().is_empty());
         // The other way round: deleted there, kept here.
         let theirs = all_items(&here, None);
-        assert_eq!(old.join_pack(&theirs, NOW).unwrap().added, 0);
+        assert_eq!(old.join_pack(&theirs, true, NOW).unwrap().added, 0);
         assert_eq!(subjects(&old), ["s-a", "s-b"]);
         assert_eq!(old.list_sent(&SentFilter::default()).unwrap().len(), 1);
     }
@@ -721,11 +800,11 @@ mod tests {
         let whole = all_items(&old, None);
         let (_b, new) = store(&[ME]);
         let raw = |s: &LocalStore| s.get_message(1).unwrap().unwrap().raw;
-        assert_eq!(new.join_pack(&short, NOW).unwrap().added, 1);
+        assert_eq!(new.join_pack(&short, true, NOW).unwrap().added, 1);
         assert_eq!(raw(&new), b"text");
-        assert_eq!(new.join_pack(&whole, NOW).unwrap().added, 1);
+        assert_eq!(new.join_pack(&whole, true, NOW).unwrap().added, 1);
         assert_eq!(raw(&new), b"text and attachment");
-        assert_eq!(new.join_pack(&short, NOW).unwrap().added, 0);
+        assert_eq!(new.join_pack(&short, true, NOW).unwrap().added, 0);
         assert_eq!(raw(&new), b"text and attachment");
     }
 
@@ -735,14 +814,119 @@ mod tests {
         old.insert_message(&mail("a", b"x")).unwrap();
         let mut items = all_items(&old, None);
         let (_b, new) = store(&[EVE]);
-        assert_eq!(new.join_pack(&items, NOW).unwrap(), Joined { added: 0, known: 0, no_address: 1 });
+        assert_eq!(new.join_pack(&items, true, NOW).unwrap(), Joined { added: 0, known: 0, no_address: 1 });
         let (_c, new) = store(&[ME]);
         // One of a later version is left aside; one that makes no sense undoes the whole batch.
         items.push(PackItem { kind: 200, fields: Zeroizing::new(b"?".to_vec()), content: Zeroizing::default() });
-        assert_eq!(new.join_pack(&items, NOW).unwrap().added, 1);
+        assert_eq!(new.join_pack(&items, true, NOW).unwrap().added, 1);
         let (_d, new) = store(&[ME]);
         items.push(PackItem { kind: RECEIVED, fields: Zeroizing::new(b"?".to_vec()), content: Zeroizing::default() });
-        assert!(new.join_pack(&items, NOW).is_err());
+        assert!(new.join_pack(&items, true, NOW).is_err());
         assert!(subjects(&new).is_empty());
+    }
+
+    /// A pack opened with the 24 words alone is not taken at its word on who sent a mail.
+    #[test]
+    fn a_copy_is_not_taken_at_its_word_that_a_sender_was_verified() {
+        let (_a, old) = store(&[ME]);
+        // One verified with its signed text kept, one verified before they were kept.
+        let super::super::E2eInsert::Stored { id: proven, .. } =
+            old.insert_e2e_message(&mail("proven", b"MIME proven"), &e2e(4, None, None)).unwrap()
+        else {
+            panic!("stored")
+        };
+        old.keep_sender_proof(proven, b"signed proven").unwrap();
+        old.insert_e2e_message(&mail("bare", b"MIME bare"), &e2e(5, None, None)).unwrap();
+        let mut items = all_items(&old, None);
+        // What someone with the 24 words could write: a mail said to be verified, with any text.
+        let forged = ReceivedFields {
+            addr_key: hex::encode(ME),
+            server_id: "forged".into(),
+            received_at: NOW,
+            size_bucket: 4096,
+            subject: Some("s-forged".into()),
+            e2e: true,
+            verified: true,
+            sender_addr_key: Some(hex::encode(BOB)),
+            sender_message_id: Some(hex::encode([6; 16])),
+            sender_date: Some(5),
+            raw_length: 4,
+            ..ReceivedFields::default()
+        };
+        items.push(item(RECEIVED, &forged, b"fake".to_vec()).unwrap());
+
+        let (_b, new) = store(&[ME]);
+        assert_eq!(new.join_pack(&items, false, NOW).unwrap().added, 3);
+        let messages = new.list_messages(&MessageFilter::default()).unwrap();
+        let find = |id: &str| messages.iter().find(|m| m.server_id == id).unwrap();
+        assert!(messages.iter().all(|m| !m.sender_verified), "none by the copy's word");
+        assert!(find("proven").sender_checking, "checked again, by its signed text");
+        assert_eq!(new.sender_check_plaintext(find("proven").id).unwrap().unwrap().as_slice(), b"signed proven");
+        for bare in ["bare", "forged"] {
+            assert!(!find(bare).sender_checking, "{bare}: nothing to check it by");
+            assert_eq!(find(bare).sender_problem, Some(crate::mail::e2e::SenderProblem::SenderNotFound), "{bare}");
+        }
+        // Its sender found and its signature good: it becomes what its signed text says, and that text is kept.
+        let id = find("proven").id;
+        let (says, signed_by) = (mail("proven", b"MIME as signed"), e2e(4, None, None));
+        let settled = new.settle_sender_check_as(id, b"signed proven", None, Some((&says, &signed_by))).unwrap();
+        assert_eq!(settled, super::super::SenderCheckSettled::Verified { replaced: 0 });
+        let now = new.get_message(id).unwrap().unwrap();
+        assert!(now.summary.sender_verified);
+        assert_eq!(now.raw, b"MIME as signed");
+        let again = all_items(&new, None);
+        assert!(again.iter().any(|i| i.content.ends_with(b"signed proven")), "it travels in the next copy");
+
+        // The pack of a pairing is taken at its word, and the signed text comes along.
+        let (_c, paired) = store(&[ME]);
+        assert_eq!(paired.join_pack(&all_items(&old, None), true, NOW).unwrap().added, 2);
+        assert!(paired.list_messages(&MessageFilter::default()).unwrap().iter().all(|m| m.sender_verified));
+        assert!(all_items(&paired, None).iter().any(|i| i.content.ends_with(b"signed proven")));
+    }
+
+    /// Of a deleted mail only what names it travels, and a tombstone joined is in no conversation.
+    #[test]
+    fn a_tombstone_travels_with_nothing_but_what_names_it() {
+        let (_a, old) = store(&[ME]);
+        let to = |address: &str, addr_key| NewRecipient { address: address.into(), addr_key, due_at: None, reply_hidden: false };
+        old.insert_sent_many(&sent(9), &[to("bob@nightmail.local", BOB)]).unwrap();
+        let super::super::E2eInsert::Stored { id, .. } =
+            old.insert_e2e_message(&mail("answer", b"MIME answer"), &e2e(4, None, Some(9))).unwrap()
+        else {
+            panic!("stored")
+        };
+        old.keep_sender_proof(id, b"signed answer").unwrap();
+        old.set_flags(id, &MessageFlags { deleted: Some(true), starred: Some(true), ..Default::default() }).unwrap();
+        let plain = old.insert_message(&mail("plain", b"MIME plain")).unwrap().unwrap();
+        old.set_flags(plain, &MessageFlags { deleted: Some(true), ..Default::default() }).unwrap();
+        let items: Vec<_> = all_items(&old, None).into_iter().filter(|i| i.kind == RECEIVED).collect();
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert!(item.content.is_empty(), "neither its text nor its signed text");
+            let f: serde_json::Value = serde_json::from_slice(&item.fields).unwrap();
+            let e2e = f["e2e"] == true;
+            for (field, value) in f.as_object().unwrap() {
+                let names = matches!(field.as_str(), "addr_key" | "server_id" | "deleted" | "e2e")
+                    || (e2e && matches!(field.as_str(), "sender_addr_key" | "sender_message_id"));
+                let empty = value.is_null() || value == false || value == 0;
+                assert!(names || empty, "{field} = {value}");
+            }
+        }
+        // Whatever a pack says of a deleted mail, only its tombstone is taken.
+        let mut loud: ReceivedFields = serde_json::from_slice(&items[0].fields).unwrap();
+        (loud.received_at, loud.size_bucket, loud.in_reply_to) = (NOW, 4096, Some(hex::encode([9; 16])));
+        (loud.subject, loud.raw_length) = (Some("s-loud".into()), 3);
+        let (_b, new) = store(&[ME]);
+        let loud = [item(RECEIVED, &loud, b"raw".to_vec()).unwrap()];
+        assert_eq!(new.join_pack(&loud, true, NOW).unwrap(), Joined::default());
+        assert_eq!(new.join_pack(&items, true, NOW).unwrap(), Joined::default());
+        let kept = "SELECT COUNT(*), SUM(length(raw)), SUM(received_at), SUM(size_bucket), COUNT(subject), COUNT(in_reply_to),
+                      SUM(starred), SUM(sender_date) FROM messages WHERE deleted = 1";
+        let row: (i64, i64, i64, i64, i64, i64, i64, i64) = new
+            .query_opt(kept, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row, (2, 0, 0, 0, 0, 0, 0, 0), "and with nothing it answers, it is in no conversation");
+        assert!(new.known_server_ids(&ME, &["answer".into(), "plain".into()]).unwrap().len() == 2, "not downloaded again");
     }
 }

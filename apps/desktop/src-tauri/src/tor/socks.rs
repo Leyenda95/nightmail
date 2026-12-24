@@ -727,11 +727,14 @@ pub(crate) mod tests {
     async fn clients_stuck_before_authenticating_cannot_take_more_than_their_share() {
         let engine = Arc::new(FakeEngine::default());
         let (port, _server) = bridge_with(Arc::clone(&engine), true, 2, IDLE_LIMIT).await;
-        // Two local programs that connect and never finish the greeting: they hold both negotiation permits.
+        // Two local programs that greet and never authenticate: they hold both negotiation permits. Each waits for the
+        // answer to its greeting, so it is known to be accepted: a connection that returned from `connect` may still be
+        // accepted after one made later, and the third could take a permit first.
         let mut stuck = Vec::new();
         for _ in 0..2 {
             let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            socket.write_all(&[VERSION]).await.unwrap();
+            socket.write_all(&[VERSION, 1, METHOD_PASSWORD]).await.unwrap();
+            assert_eq!(read_vec(&mut socket, 2).await.unwrap(), [VERSION, METHOD_PASSWORD]);
             stuck.push(socket);
         }
         // A third is not served while they hang...

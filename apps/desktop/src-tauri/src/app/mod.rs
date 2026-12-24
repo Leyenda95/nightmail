@@ -82,12 +82,27 @@ pub enum WalletClose {
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How often a locked session looks whether what was still running has finished ([`Session::wind_down`]).
 const WIND_DOWN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+/// The operations that may leave something to go out when they end: a mail being sent, sent again, or going behind
+/// the lock screen ([`App::unsent_pending`]).
+const SENDING_OPS: [&str; 3] = ["send_mail", "retry_sent", "deliver"];
+/// How long «Enviar ahora y cerrar» waits for a mail pressed a moment before to be stored ([`Session::send_all_now`]).
+const SEND_NOW_STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const SEND_NOW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// The longest a locked session keeps its keys for the work it was letting finish: then it closes as at
 /// exit, and what was left goes to the next opening (it is resumed there, as after closing the app).
 const LOCK_CLOSE_CAP: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 /// The same with a wallet operation (a payment) in flight: longer, since cutting it leaves it for the next opening,
 /// but never open-ended. Then the sidecar closes the wallet, saving its state ([`WalletClose::BySidecar`]).
 const LOCK_WALLET_CAP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// The longest a lock (or a profile switch) gives the round that tells the other installations what is still to be
+/// told ([`tell_at_lock`]); it runs behind the lock screen, never in the user's way.
+const TELL_AT_LOCK_CAP: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long an unlock waits for the profile's channel before letting the user in ([`App::unlock`]): enough for a word
+/// that another installation signed this one out to be heard first, short enough not to be a wait.
+const UNLOCK_CHECK: std::time::Duration = std::time::Duration::from_millis(3500);
+/// The longest deleting the profile waits for the farewell to the other installations ([`App::farewell`]): a short
+/// try, so that a deletion without network is not held up.
+const FAREWELL_CAP: std::time::Duration = std::time::Duration::from_secs(8);
 /// How often [`App::shutdown_released`] looks whether the database was released.
 const RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 /// Maximum wait for sync to release the store when the session closes. It only runs out if the round is inside a
@@ -102,6 +117,9 @@ const SYNC_STOP_WAIT: std::time::Duration = std::time::Duration::from_millis(300
 /// Deadline for asking the mail server's time when a profile is restored ([`App::restore_time`]). Through Tor, with
 /// room for Tor to finish connecting and for a first contact with the onion service (up to ~20 s seen).
 const RESTORE_TIME_WAIT: std::time::Duration = crate::deadlines::RESTORE_TIME_WAIT;
+/// After a restore, how long the lists may say «Restaurando…» while not every mailbox has been fetched once
+/// ([`Session::restored`]): past it they show what there is, even if a mailbox keeps failing (seconds).
+const RESTORING_WINDOW: i64 = 15 * 60;
 /// `meta` mark: the seed was restored and `recover` has not yet completed successfully.
 const RECOVERY_PENDING: &str = "app.recovery-pending";
 
@@ -163,6 +181,8 @@ pub struct App {
     /// The app is exiting or this profile is being closed for good ([`App::close_for_good`]): no session opens or
     /// comes back any more.
     ending: std::sync::atomic::AtomicBool,
+    /// Another installation of the profile signed this one out ([`App::signed_out`]).
+    signed_out: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A locked session still winding down. Only a weak reference: once closed, nothing here keeps its keys in memory.
@@ -213,7 +233,8 @@ impl Drop for OwnedOp {
     }
 }
 
-/// A lock's read marks and sent copies still going up ([`Session::behind_lock`]), counted from the moment it is made
+/// A lock's read marks and sent copies still going up, or the look for what the other installations are still to be
+/// told ([`Session::behind_lock`]), counted from the moment it is made
 /// until dropped (also when its task is aborted). Not an operation: it never makes the session busy (deleting the
 /// profile) nor keeps a profile switch or an exit waiting; only a lock that is left alone waits for it before closing.
 struct LockMarks(Arc<Session>);
@@ -262,7 +283,7 @@ pub struct Session {
     devices: Arc<crate::mail::devices::ProfileSync>,
     /// The copies of the history and the pairing of two devices ([`packs`]).
     copies: packs::Copies,
-    /// The cover traffic of the private boxes (same setting).
+    /// The cover traffic of the private boxes.
     cover: Arc<crate::mail::cover::Cover>,
     /// The send stamps kept ready for deliveries (`crate::stamp`), made by [`stamps::stamps_loop`] against what
     /// [`stamps::registry_loop`] reads.
@@ -272,6 +293,14 @@ pub struct Session {
     /// The opening (the count of comebacks, [`Session::opened`]) whose mailboxes have all been fetched once: its sent
     /// copies may go ([`sent_copies_loop`]).
     mail_first: watch::Sender<Option<u64>>,
+    /// The same for the private boxes: the opening whose boxes were read once after the places conversations are
+    /// learned from had been read (the sealed list, [`Session::list_tried`], and the profile's channel). Only kept
+    /// while restoring ([`Session::restored`]).
+    boxes_first: watch::Sender<Option<u64>>,
+    /// The sealed list of conversations has been asked for once in this session (or is not wanted).
+    list_tried: std::sync::atomic::AtomicBool,
+    /// Wakes the boxes loop while restoring: conversations may have been learned ([`boxes_loop`]).
+    boxes_wake: Notify,
     /// No sent copy goes before this (local Unix seconds): the gap after the last one, kept across the session's loop
     /// and the lock's work.
     copies_not_before: std::sync::atomic::AtomicI64,
@@ -293,6 +322,9 @@ pub struct Session {
     /// Tests: mail loops alive ([`MailLoopCount`]).
     #[cfg(test)]
     mail_loops: std::sync::atomic::AtomicUsize,
+    /// Tests: readings of the private boxes done by [`boxes_loop`].
+    #[cfg(test)]
+    box_polls: std::sync::atomic::AtomicUsize,
     tasks: std::sync::Mutex<Vec<(JoinHandle<()>, OnLock)>>,
     /// The UI's events. Silent once `stop` is set: a locked app shows nothing (results are saved and seen on unlock).
     sink: EventSink,
@@ -436,7 +468,21 @@ impl App {
             last_store: Default::default(),
             closing: Default::default(),
             ending: Default::default(),
+            signed_out: Arc::default(),
         }
+    }
+
+    /// Whether another installation of the profile signed this one out
+    /// ([`crate::mail::devices::ProfileSync::signed_out`]): the UI is told (`AppEvent::SignedOut`) and the profile is
+    /// removed from this computer (`commands::leave_signed_out`).
+    pub fn signed_out(&self) -> bool {
+        self.signed_out.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Tests: as if another installation had signed this one out.
+    #[cfg(test)]
+    pub fn mark_signed_out(&self) {
+        self.signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub async fn status(&self) -> AppStatus {
@@ -468,6 +514,23 @@ impl App {
             t.answers(&c.issuer, ISSUER_PING, SERVER_PING_WAIT),
         );
         ServerHealth { mailbox, relayer, issuer }
+    }
+
+    /// The profile is about to be deleted from this computer: its other installations are told it is gone for good
+    /// ([`crate::mail::devices::ProfileSync::farewell`]), so they stop waiting for it to delete mail from the server.
+    /// Through the open session, or the one still closing after a lock. A short try ([`FAREWELL_CAP`]): never an error,
+    /// a deletion goes on whatever happens here.
+    pub async fn farewell(&self) {
+        let open = self.session.lock().await.clone();
+        let Some(session) = open.or_else(|| self.closing_session()) else { return };
+        if !session.devices.enabled() {
+            return;
+        }
+        match tokio::time::timeout(FAREWELL_CAP, session.devices.farewell()).await {
+            Ok(true) => log::info!("devices: the other installations were told this one is deleted"),
+            Ok(false) => log::info!("devices: no farewell written (no other installation known, or the server did not take it)"),
+            Err(_) => log::info!("devices: the farewell did not go in time; the others take this one for silent"),
+        }
     }
 
     /// Open session, or `NotUnlocked`.
@@ -575,6 +638,9 @@ impl App {
             self.put(&mut slot, session);
             // Only once it is back in the slot: `busy_kind` sees a payment in flight all along.
             *self.closing_slot() = None;
+            if self.signed_out() {
+                return Err(AppError::Core(CoreError::SignedOut));
+            }
             return Ok(());
         }
         if self.closing_session().is_some() {
@@ -582,8 +648,14 @@ impl App {
             slot = self.unlocked_slot().await?;
         }
         let session = self.open(keys, Opening::Unlock).await?;
+        // Signed out from another installation while this one was locked: told before the mailbox shows, if the
+        // channel answers in time (otherwise it is applied once read, as in an open session).
+        let signed_out = session.devices.settle_at_unlock(UNLOCK_CHECK).await;
         self.forget_draft();
         self.put(&mut slot, session);
+        if signed_out {
+            return Err(AppError::Core(CoreError::SignedOut));
+        }
         Ok(())
     }
 
@@ -642,7 +714,34 @@ impl App {
     /// for the close ([`App::wait_closed`]).
     pub async fn lock(&self) -> Result<()> {
         let mut slot = self.session.lock().await;
-        let Some(session) = slot.as_ref().map(Arc::clone) else { return Ok(()) };
+        if let Some(session) = slot.as_ref().map(Arc::clone) {
+            self.lock_now(&mut slot, session, true);
+        }
+        Ok(())
+    }
+
+    /// [`App::lock`] to delete the profile (`commands::delete_with`). Refused (`sessionBusy`) while something the user
+    /// started is running, and then the session stays open as it was: looked at in the same step that stops new
+    /// operations, so none gets in between, and the UI is never left in the mailbox with the app locked behind it. A
+    /// farewell already said is taken back ([`crate::mail::devices::ProfileSync::stay`]). Nothing is started behind the
+    /// lock screen ([`Session::behind_lock`]): the profile closes and its files go right after, and with them the mail
+    /// still waiting for its turn, which is not an operation.
+    pub async fn lock_to_delete(&self) -> Result<()> {
+        let mut slot = self.session.lock().await;
+        let Some(session) = slot.as_ref().map(Arc::clone) else {
+            // Locked meanwhile by something else (the computer slept): what goes on behind that lock counts, as always.
+            return if self.session_busy() { Err(AppError::Core(CoreError::SessionBusy)) } else { Ok(()) };
+        };
+        if !session.close_if_idle() {
+            session.devices.stay();
+            return Err(AppError::Core(CoreError::SessionBusy));
+        }
+        self.lock_now(&mut slot, session, false);
+        Ok(())
+    }
+
+    /// Locks `session`, taken out of its `slot`; `behind`: with what goes on behind the lock screen.
+    fn lock_now(&self, slot: &mut Option<Arc<Session>>, session: Arc<Session>, behind: bool) {
         // Recorded as closing before it leaves the slot: `busy_kind` (the exit check) never misses a payment.
         *self.closing_slot() = Some(Closing { session: Arc::downgrade(&session), done: session.done.subscribe() });
         *slot = None;
@@ -654,10 +753,11 @@ impl App {
             let (count, names) = (running.len(), running.join(", "));
             log::info!("[app] locked, {count} still running ({names}): the session closes when they end");
         }
-        session.behind_lock();
+        if behind {
+            session.behind_lock();
+        }
         let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(session.wind_down(started, opened));
-        Ok(())
     }
 
     fn closing_slot(&self) -> std::sync::MutexGuard<'_, Option<Closing>> {
@@ -698,7 +798,8 @@ impl App {
     }
 
     /// An operation or payment in flight, in the open session or in one still closing after a lock? Then deleting the
-    /// open profile answers `sessionBusy`. Non-blocking: during an unlock in progress, only the closing one counts.
+    /// open profile answers `sessionBusy` ([`App::lock_to_delete`] looks once more as it locks). Non-blocking: during an
+    /// unlock in progress, only the closing one counts.
     pub fn session_busy(&self) -> bool {
         let open = self.session.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(|s| s.user_work_running()));
         open || self.closing_session().is_some_and(|s| s.user_work_running())
@@ -711,6 +812,38 @@ impl App {
     pub fn busy_kind(&self) -> Option<BusyKind> {
         let open = self.session.try_lock().ok().and_then(|slot| slot.as_ref().and_then(|s| s.busy_kind()));
         open.or_else(|| self.closing_session().and_then(|s| s.busy_kind()))
+    }
+
+    /// What has not gone out yet, in the open session or in one locked a moment ago and still finishing: mail
+    /// waiting for its turn or put off a little after a failed try, a mail being sent right now, copies of «Enviados»
+    /// and what the other installations are still to be told. Closing the window asks first (`lib::ask_before_exit`).
+    pub async fn unsent_pending(&self) -> bool {
+        let open = self.session.lock().await.as_ref().map(Arc::clone);
+        match open.or_else(|| self.closing_session()) {
+            Some(session) => session.unsent_pending().await,
+            None => false,
+        }
+    }
+
+    /// «Enviar ahora y cerrar»: the open session locks (`on_locked` is told), which stops the pace, and everything that
+    /// has not gone out goes now, without waiting for turns ([`Session::send_all_now`]); returns once done. The same
+    /// for a session locked a moment ago and still finishing. Whatever cannot go keeps its place for the next opening.
+    pub async fn send_now(&self, on_locked: impl FnOnce()) {
+        let open = self.session.lock().await.as_ref().map(Arc::clone);
+        let session = match open {
+            Some(session) => {
+                // Counted before the lock: the session does not close under it.
+                let op = OwnedOp::new(&session, "deliver");
+                if self.lock().await.is_ok() {
+                    on_locked();
+                }
+                Some((session, op))
+            }
+            None => self.closing_session().and_then(|session| session.keep_open("deliver").map(|op| (session, op))),
+        };
+        if let Some((session, _op)) = session {
+            session.send_all_now().await;
+        }
     }
 
     /// [`App::shutdown_with`] the usual way (the tests).
@@ -898,18 +1031,25 @@ impl App {
             }
         });
         let stamps = Arc::new(crate::stamp::StampReserve::default());
-        // The conversations through private boxes (experimental, off unless the profile turned them on): with them
-        // off nothing here is ever asked of the server, and mail goes and comes as always.
-        let boxes_on = store.with(|s| s.boxes_enabled()).await?;
-        // Their cover traffic (same setting): box writes at a steady pace, padded with fake ones,
-        // and box reads in rounds of a fixed number, padded with decoys.
+        // The conversations through private boxes («Casilleros privados»): always on, no longer a setting.
+        let boxes_on = true;
+        #[cfg(test)]
+        let boxes_on = boxes_on && !self.config.boxes_off;
+        // Their cover traffic: box writes at a steady pace, padded with fake ones, and box reads
+        // in rounds of a fixed number, padded with decoys.
         let cover = Arc::new(crate::mail::cover::Cover::new(
             MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client),
             self.config.cover,
             boxes_on,
-        ));
+        )
+        // A refresh gives the boxes' reads the window it gives the mailboxes' collections.
+        .with_refresh_spread((self.config.polling.collect_min, self.config.polling.collect_max)));
         // The fake writes are a setting of their own, off unless set.
         cover.set_fakes(store.with(|s| s.cover_writes()).await?);
+        // The server had the news of the boxes in an earlier session: a `404` to them now is not «it has none».
+        if store.with(|s| s.get_meta(crate::mail::channels::NEWS_SEEN_KEY)).await?.is_some() {
+            cover.expect_news();
+        }
         let channels = Arc::new(crate::mail::channels::Channels::new(
             Arc::clone(&store),
             MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
@@ -922,11 +1062,12 @@ impl App {
         // Which conversations the profile has, sealed on the server: what the 24 words alone do not say.
         let conversations = Arc::new(crate::mail::conversations::ConversationList::new(
             Arc::clone(&store),
-            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client),
+            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
+                .with_clock(Arc::clone(&server_clock)),
             &keys.conversations_seed(),
             self.config.conversations,
         ));
-        // The profile's own channel (same setting): what this installation does, told to the
+        // The profile's own channel: what this installation does, told to the
         // profile's others through boxes only they can find.
         let devices = Arc::new(crate::mail::devices::ProfileSync::new(
             Arc::clone(&store),
@@ -936,7 +1077,10 @@ impl App {
             keys.devices_seed(),
             self.config.devices,
             boxes_on,
-        ));
+        )
+        .with_signed_out(Arc::clone(&self.signed_out)));
+        // Signed out in an earlier session and the app closed before the profile was removed: known before anything.
+        devices.heard_signed_out().await;
         let known_devices = Arc::clone(&devices);
         // When mail may leave the server because it is held here (its own setting, off unless set): only
         // the profile's own channel can say.
@@ -945,14 +1089,30 @@ impl App {
             Box::pin(async move { devices.delete_rule().await })
         });
         channels.set_holding(Arc::clone(&holding));
+        // With one installation only, the copies of «Enviados» stay on this computer: nobody else downloads them.
+        let lone_device = Arc::clone(&devices);
+        let alone: crate::mail::send::Alone = Arc::new(move || {
+            let devices = Arc::clone(&lone_device);
+            Box::pin(async move { devices.alone().await })
+        });
         let dir = self.config.scope_dir();
         let copies = packs::Copies::new(crate::mail::packs::Packs::new(
             Arc::clone(&store),
-            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client),
+            MailboxClient::new(Arc::clone(&self.transport), self.config.mail_api.clone(), self.config.mail_client)
+                .with_clock(Arc::clone(&server_clock)),
+            &self.config.mail_domain,
             keys.packs_seed(),
             dir,
             self.config.packs,
         ));
+        // The operator's notice «use the mailboxes for now», which comes with the bulletin.
+        let detour = crate::mail::detour::Detour::open(
+            self.config.detour_key,
+            &self.config.mail_domain,
+            Arc::clone(&store),
+            Arc::clone(&server_clock),
+        )
+        .await;
         let session = Arc::new(Session {
             keys: Arc::new(keys),
             sync: Arc::new(
@@ -970,7 +1130,9 @@ impl App {
             .with_first_delay(self.config.first_send_delay)
             .with_privacy(Arc::clone(&privacy))
             .with_stamps(Arc::clone(&stamps))
-            .with_channels(Arc::clone(&channels)),
+            .with_channels(Arc::clone(&channels))
+            .with_detour(Arc::new(detour))
+            .with_alone(alone),
             channels,
             conversations,
             devices,
@@ -979,6 +1141,9 @@ impl App {
             stamps,
             privacy,
             mail_first: watch::channel(None).0,
+            boxes_first: watch::channel(None).0,
+            list_tried: Default::default(),
+            boxes_wake: Notify::new(),
             copies_not_before: std::sync::atomic::AtomicI64::new(i64::MIN),
             store,
             config: Arc::clone(&self.config),
@@ -994,6 +1159,8 @@ impl App {
             refresh: Default::default(),
             #[cfg(test)]
             mail_loops: Default::default(),
+            #[cfg(test)]
+            box_polls: Default::default(),
             tasks: Default::default(),
             sink,
             hurry: watch::channel(None).0,
@@ -1204,6 +1371,10 @@ impl<'s> SessionMailboxes<'s> {
                         let _ = self.session.store.with(move |s| s.set_bulletin_checked(&addr_key, &id, checked)).await;
                     }
                     let unfinished = self.unfinished.lock().unwrap_or_else(|e| e.into_inner()).contains(&addr_key);
+                    if !unfinished {
+                        // Settled up to here and nothing since: what comes later is new mail (with its sound).
+                        self.session.sync.quiet(addr_key);
+                    }
                     if unfinished || self.marks_due(addr_key).await.is_some() {
                         schedule::Notice::Turn
                     } else {
@@ -1222,6 +1393,10 @@ impl<'s> SessionMailboxes<'s> {
                 }
             }
             notices.insert(addr_key, notice);
+        }
+        let news = notices.values().filter(|notice| matches!(notice, schedule::Notice::News { .. })).count();
+        if news > 0 {
+            log::info!("bulletin: {news} of {} mailbox(es) with news", notices.len());
         }
         Some(notices)
     }
@@ -1283,14 +1458,27 @@ impl schedule::Mailboxes for SessionMailboxes<'_> {
     fn news(&self, full: bool) -> BoxFuture<'_, schedule::News> {
         Box::pin(async move {
             use std::sync::atomic::Ordering;
+            // Not before the network is there (Tor ready, or not needed), and right then: a download that waited for
+            // Tor in vain would only be tried again a while later (the loop's retry wait), long after Tor came.
+            self.session.transport.until_reachable(&self.session.config.mail_api).await;
             let generation = self.session.sync.generation();
             if !self.live() {
                 return schedule::News::Failed;
             }
-            // The short one first; the full one instead if it does not reach back far enough for some address.
-            for full in [full, true] {
-                let bulletin = match self.session.sync.bulletin(full).await {
+            // Only what is new since the last one read, when the loop has read one a moment ago; else the short one;
+            // the next one up when it does not reach back far enough for some address.
+            use crate::mail::bulletin::Span;
+            let spans = match self.watch.fresh_from(tokio::time::Instant::now()) {
+                _ if full => vec![Span::Full],
+                Some(from) => vec![Span::From(from), Span::Recent, Span::Full],
+                None => vec![Span::Recent, Span::Full],
+            };
+            for span in spans {
+                let full = span == Span::Full;
+                let bulletin = match self.session.sync.bulletin(span).await {
                     Ok(Some(bulletin)) => bulletin,
+                    // A server that serves no «only from»: the short one says whether it has a bulletin at all.
+                    Ok(None) if matches!(span, Span::From(_)) => continue,
                     Ok(None) => {
                         if !self.bulletin_failed.swap(true, Ordering::SeqCst) {
                             log::warn!("mail: the server has no bulletin of news; asking each mailbox instead");
@@ -1306,6 +1494,7 @@ impl schedule::Mailboxes for SessionMailboxes<'_> {
                 };
                 self.bulletin_failed.store(false, Ordering::SeqCst);
                 self.watch.read(&bulletin, tokio::time::Instant::now());
+                self.session.outbox.detour_heard(bulletin.detour.as_ref()).await;
                 if let Some(notices) = self.read_bulletin(&bulletin, full, generation).await {
                     return schedule::News::Read(notices);
                 }
@@ -1384,10 +1573,9 @@ async fn lock_work(session: Arc<Session>, generation: u64, _running: LockMarks) 
         // The gap after a batch «Subir todo ahora» sent counts too.
         copies_after = copies_after.max(session.copies_not_before.load(std::sync::atomic::Ordering::SeqCst));
         if !copies_done {
-            let mut batches = session.store.with(|s| s.copy_batches()).await.unwrap_or_default();
             // Neither the ones held for the next opening nor those of a «Subir todo ahora» under way ([`backup`]).
-            let uploading = session.uploading_mailboxes().await;
-            batches.retain(|b| !held.contains(&b.addr_key) && !uploading.contains(&b.addr_key));
+            let mut batches = session.batches_outside_plan().await.unwrap_or_default();
+            batches.retain(|b| !held.contains(&b.addr_key));
             copy = CopyClock::lock_next(&batches, copies_after, horizon).map(|(copy, at)| {
                 let wait = u64::try_from(at.saturating_sub(local_now())).unwrap_or(0);
                 (copy, tokio::time::Instant::now() + std::time::Duration::from_secs(wait))
@@ -1486,12 +1674,8 @@ async fn sent_copies_loop(session: Arc<Session>) {
         // The gap after a batch sent elsewhere («Subir todo ahora», [`backup`]) counts too.
         clock.hold_until(session.copies_not_before.load(std::sync::atomic::Ordering::SeqCst));
         // The mailboxes of a «Subir todo ahora» under way are its own ([`backup`]).
-        let uploading = session.uploading_mailboxes().await;
-        let next = match session.store.with(|s| s.copy_batches()).await {
-            Ok(mut batches) => {
-                batches.retain(|b| !uploading.contains(&b.addr_key));
-                clock.next(&batches, local_now())
-            }
+        let next = match session.batches_outside_plan().await {
+            Ok(batches) => clock.next(&batches, local_now()),
             Err(_) => sent_copies::Next::Wait(config.poll),
         };
         // The opening's new moments go to the store at once, one per mailbox: it always holds when each batch really
@@ -1535,7 +1719,7 @@ const DELIVERIES_POLL: std::time::Duration = std::time::Duration::from_secs(60);
 /// it comes, one at a time. It starts with the session and again at each unlock (a lock stops it, and they wait);
 /// moments missed meanwhile are drawn again ahead first ([`Outbox::spread_overdue`]), so they never all go at once.
 ///
-/// With «Casilleros privados» on, every mail waits here, also one to a single recipient, and goes at the pace of the
+/// Every mail waits here, also one to a single recipient, and goes at the pace of the
 /// cover traffic ([`paced_delivery`]). Turned off with some still waiting, they go as the moments missed do.
 async fn deliveries_loop(session: Arc<Session>) {
     let mut stop = session.stop.subscribe();
@@ -1601,6 +1785,7 @@ async fn paced_delivery(session: &Arc<Session>) {
             if !turn.granted() {
                 return;
             }
+            log::info!("send: write moment for mail granted after {} ms", turn.waited().as_millis());
             if let Ok(Some(claim)) = outbox.claim(turn).await {
                 let sending = Arc::clone(session);
                 session.spawn_kept(async move {
@@ -1654,12 +1839,25 @@ async fn paced_at_lock(session: Arc<Session>, opened: u64, _op: OwnedOp) {
 async fn boxes_loop(session: Arc<Session>) {
     let mut stop = session.stop.subscribe();
     let window = session.config.channels.poll;
+    let mut turns = BoxTurns::new(&session.cover);
     loop {
+        // Just restored: the conversations are learned after the opening's turn (from the sealed list and the
+        // profile's channel), and their boxes are read as soon as they are, as at an opening, not at the next turn.
+        let restoring = session.boxes_restoring().await;
         tokio::select! {
-            () = next_box_turn(&session, window) => {}
+            () = next_box_turn(&session, window, &mut turns) => {}
+            () = session.boxes_wake.notified(), if restoring => {}
             _ = stop.wait_for(|stopped| *stopped) => return,
         }
+        // Whether this reading comes after every place conversations are learned from was read.
+        let whole = restoring && session.box_sources_read();
+        let opened = session.opened.load(std::sync::atomic::Ordering::SeqCst);
         let stored = session.channels.poll(&SessionSenders(&session)).await;
+        if whole {
+            session.boxes_first.send_replace(Some(opened));
+        }
+        #[cfg(test)]
+        session.box_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // A sent mail whose state changed: nothing new arrived, the lists only need drawing again.
         let changed = session.channels.take_changed();
         if stored + changed > 0 {
@@ -1673,33 +1871,64 @@ async fn boxes_loop(session: Arc<Session>) {
     }
 }
 
-/// The profile's sealed list of conversations ([`crate::mail::conversations`], experimental): asked for once in every
-/// session (at once in an installation that never had it: a profile restored from its 24 words may have mail waiting in
-/// private boxes), and again some minutes after a conversation that is not in it begins. A profile with no
-/// conversations asks for it once in its life.
+/// The profile's sealed list of conversations ([`crate::mail::conversations`], experimental). An installation that
+/// never had it asks for it at once (a profile restored from its 24 words may have mail waiting in private boxes); a
+/// profile with no conversations asks for it once in its life. One that knows it does not ask at the opening: it
+/// keeps the list (read, and written whether or not anything changed) at moments of a calendar of its own that no
+/// conversation moves (its name is the same for the whole profile, so a write that followed each new
+/// conversation tied the profile's addresses together, and a read at each opening told its hours).
 async fn conversations_loop(session: Arc<Session>) {
     let mut stop = session.stop.subscribe();
     let list = Arc::clone(&session.conversations);
     let config = *list.config();
+    let tried = |asked: bool| {
+        if !session.list_tried.swap(true, std::sync::atomic::Ordering::SeqCst) || asked {
+            session.boxes_wake.notify_one();
+        }
+    };
     let run = async {
-        let mut wait = if list.known().await { config.first } else { config.never };
-        let mut asked = false;
-        loop {
-            tokio::time::sleep(crate::mail::random_between(wait.0, wait.1)).await;
-            if list.wanted().await {
-                asked = list.sync().await.is_ok();
-                if !asked {
+        if list.known().await {
+            // Nothing to wait for: what it says was taken in when it was first read.
+            tried(false);
+        } else {
+            // Just restored: at once, as the mailboxes at an opening, so that mail waiting in private boxes comes now.
+            let mut wait = match session.restored_recently().await {
+                true => (std::time::Duration::ZERO, std::time::Duration::ZERO),
+                false => config.never,
+            };
+            loop {
+                tokio::time::sleep(crate::mail::random_between(wait.0, wait.1)).await;
+                let wanted = list.wanted().await;
+                let asked = wanted && list.sync().await.is_ok();
+                if wanted && !asked {
                     log::info!("mail: the list of conversations could not be brought up to date; tried again later");
                 }
-            }
-            if !asked && list.wanted().await {
+                tried(asked);
+                if asked || !list.wanted().await {
+                    break;
+                }
                 wait = config.retry;
+            }
+        }
+        // A moment that passed with the app closed is not made up for right at the opening.
+        let mut least = crate::mail::random_between(config.first.0, config.first.1);
+        loop {
+            let due = list.due_in().await;
+            tokio::time::sleep(due.max(least)).await;
+            least = std::time::Duration::ZERO;
+            if !list.wanted().await {
+                // No conversation yet: nothing to keep. Looked at again at the next moment, without the server.
+                least = crate::mail::random_between(config.retry.0, config.retry.1);
                 continue;
             }
-            while !list.behind().await {
-                tokio::time::sleep(config.check).await;
+            match list.keep().await {
+                Ok(learned) if learned > 0 => session.boxes_wake.notify_one(),
+                Ok(_) => {}
+                Err(_) => {
+                    log::info!("mail: the list of conversations could not be kept; tried again later");
+                    least = crate::mail::random_between(config.retry.0, config.retry.1);
+                }
             }
-            wait = config.after_change;
         }
     };
     tokio::select! {
@@ -1714,12 +1943,20 @@ async fn conversations_loop(session: Arc<Session>) {
 /// started ([`Session::pair_turn`]). With the setting off it only waits: nothing is asked of the server.
 async fn devices_loop(session: Arc<Session>) {
     let mut stop = session.stop.subscribe();
+    if session.devices.signed_out() {
+        (session.sink)(AppEvent::SignedOut);
+        return;
+    }
     let window = session.config.devices.poll;
+    let mut turns = BoxTurns::new(&session.cover);
+    // Which installations mail waits for before it leaves the server, as the last round left it.
+    let mut everyone = None;
+    let mut read_once = false;
     loop {
         let next = async {
             match session.devices.pair_poll() {
                 Some(wait) => tokio::time::sleep(wait).await,
-                None => next_box_turn(&session, window).await,
+                None => next_box_turn(&session, window, &mut turns).await,
             }
         };
         tokio::select! {
@@ -1731,8 +1968,31 @@ async fn devices_loop(session: Arc<Session>) {
         if !session.devices.enabled() {
             continue;
         }
+        let before = session.devices.pairing();
         let round = session.devices.round().await;
+        if session.devices.signed_out() {
+            // Another installation signed this one out: the UI removes the profile at once (`leave_signed_out`).
+            (session.sink)(AppEvent::SignedOut);
+            return;
+        }
         session.pair_turn();
+        if session.devices.pairing() != before {
+            (session.sink)(AppEvent::Pairing);
+        }
+        // Which installations are waited for, too: one taken off the list (forgotten, or deleted with its farewell)
+        // lets what only it lacked leave the server now.
+        let now = session.devices.delete_rule().await.map(|rule| rule.everyone);
+        if round.held > 0 || (now != everyone && now.is_some()) {
+            release_held(&session).await;
+        }
+        everyone = now;
+        // The conversations it told of, and the end of its first whole reading, are news for the boxes while
+        // restoring ([`boxes_loop`]).
+        let read_now = session.devices.first_read();
+        if round.applied > 0 || (read_now && !read_once) {
+            session.boxes_wake.notify_one();
+        }
+        read_once = read_now;
         if round.applied > 0 {
             // Nothing new arrived: the lists only need drawing again.
             let report = SyncReport { stored: round.applied, ..SyncReport::default() };
@@ -1741,17 +2001,98 @@ async fn devices_loop(session: Arc<Session>) {
     }
 }
 
+/// Another installation said what it holds, or the rule changed: what may leave the server now is asked of it with
+/// each mailbox's next marks ([`MailSync::release`]), without waiting for a mailbox with nothing new to be downloaded
+/// again. The boxes of the conversations go at their next reading (`mail::channels`).
+async fn release_held(session: &Session) {
+    let Ok(targets) = session.targets().await else { return };
+    for target in targets {
+        if session.sync.release(target.addr_key).await.is_err() {
+            log::warn!("held: what may leave the server could not be queued; tried again later");
+        }
+    }
+}
+
+/// At a lock (or before a profile switch, which locks first): what the other installations of the profile are still
+/// to be told goes in a round of the channel now, behind the lock screen, instead of waiting for the next opening. So
+/// does the first word of an installation locked before it was said ([`crate::mail::devices::ProfileSync::unannounced`]).
+/// Never holds the user up: a switch leaves the session finishing it in the background (`commands::Parked`), and a
+/// round that does not end in [`TELL_AT_LOCK_CAP`] is left for the next opening. Exit aborts it (the question when the
+/// window is closed already counts it).
+async fn tell_at_lock(session: Arc<Session>, _looking: LockMarks) {
+    if !session.devices.waiting_to_tell().await && !session.devices.unannounced().await {
+        return;
+    }
+    // Work of the user's from here on: a profile switch leaves the session finishing it in the background instead of
+    // closing it. Only once there is something to tell, so a lock with nothing to tell never makes the session busy.
+    let _op = OwnedOp::new(&session, "tell_devices");
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(TELL_AT_LOCK_CAP, session.devices.round()).await {
+        Ok(round) => log::info!("devices: told at the lock in {} ms ({} box(es) written)", started.elapsed().as_millis(), round.written),
+        Err(_) => log::info!("devices: not told at the lock in time; it goes at the next opening"),
+    }
+}
+
+/// What a boxes loop has seen of the refreshes ([`next_box_turn`]).
+struct BoxTurns {
+    /// The user's refreshes ([`crate::mail::cover::Cover::refreshes`]).
+    asked: watch::Receiver<u64>,
+    /// The cover's rounds that are a refresh ([`crate::mail::cover::Cover::hurried`]).
+    hurried: watch::Receiver<u64>,
+    /// The first turn, at the opening (or unlock), is still to come.
+    opening: bool,
+}
+
+impl BoxTurns {
+    fn new(cover: &crate::mail::cover::Cover) -> Self {
+        Self { asked: cover.refreshes(), hurried: cover.hurried(), opening: true }
+    }
+}
+
 /// When the boxes' loops ask again: at the start of the cover traffic's next round while it runs
 /// (every box asked once a round, at moments of the round drawn for it; with the news of the boxes, only
-/// the boxes they announce), otherwise at a random moment of `window`.
-async fn next_box_turn(session: &Session, (min, max): (std::time::Duration, std::time::Duration)) {
-    if session.cover.active() {
-        let mut rounds = session.cover.rounds();
+/// the boxes they announce), otherwise at a random moment of `window`. The opening and the user's «Refresh» are a
+/// refresh here too (as for the mailboxes): at once, or with the cover at its round that
+/// is one (its first, or the one the refresh starts: [`crate::mail::cover::Cover::refresh`]), also when the refresh
+/// came while the loop was reading.
+async fn next_box_turn(session: &Session, window: (std::time::Duration, std::time::Duration), turns: &mut BoxTurns) {
+    let (min, max) = window;
+    let cover = &session.cover;
+    if std::mem::take(&mut turns.opening) {
+        // The cover may not run yet (its loop starts with this one): with the setting on, its first round is awaited,
+        // which downloads the news first. Bounded: a cover that never starts sends no rounds.
+        if cover.enabled() {
+            let _ = tokio::time::timeout(cover.round() * 2, turns.hurried.wait_for(|hurried| *hurried > 0)).await;
+        }
+        turns.asked.borrow_and_update();
+        turns.hurried.borrow_and_update();
+        return;
+    }
+    if cover.active() {
+        turns.asked.borrow_and_update();
+        if turns.hurried.has_changed().unwrap_or(false) {
+            turns.hurried.borrow_and_update();
+            return;
+        }
+        let mut rounds = cover.rounds();
         rounds.borrow_and_update();
         // Bounded: a cover that stops meanwhile sends no more rounds.
-        let _ = tokio::time::timeout(session.cover.round() * 2, rounds.changed()).await;
+        let next = async {
+            tokio::select! {
+                _ = rounds.changed() => {}
+                _ = turns.hurried.changed() => {}
+            }
+        };
+        let _ = tokio::time::timeout(cover.round() * 2, next).await;
+        turns.hurried.borrow_and_update();
     } else {
-        tokio::time::sleep(crate::mail::random_between(min, max)).await;
+        if !turns.asked.has_changed().unwrap_or(false) {
+            tokio::select! {
+                () = tokio::time::sleep(crate::mail::random_between(min, max)) => {}
+                _ = turns.asked.changed() => {}
+            }
+        }
+        turns.asked.borrow_and_update();
     }
 }
 
@@ -2031,8 +2372,68 @@ impl Session {
 
     /// What the user started still running: an operation in flight or a busy wallet. A lock's read marks
     /// ([`LockMarks`]) are not that.
+    /// An operation counted for a task of a session that may be closing ([`OwnedOp`]): `None` once its close has
+    /// begun.
+    fn keep_open(self: &Arc<Self>, name: &'static str) -> Option<OwnedOp> {
+        let mut usage = lock_usage(&self.usage);
+        if usage.closed {
+            return None;
+        }
+        usage.active.push(name);
+        Some(OwnedOp(Arc::clone(self), name))
+    }
+
+    /// See [`App::unsent_pending`].
+    async fn unsent_pending(&self) -> bool {
+        let sending = lock_usage(&self.usage).active.iter().any(|name| SENDING_OPS.contains(name));
+        if sending || self.devices.waiting_to_tell().await {
+            return true;
+        }
+        // The copies of «Enviados» do not go up with one installation only: they are not waiting for anything.
+        let copies = !self.outbox.only_installation().await;
+        let waiting = move |s: &LocalStore| Ok(s.next_delivery_due()?.is_some() || (copies && !s.copy_batches()?.is_empty()));
+        self.store.with(waiting).await.unwrap_or(false)
+    }
+
+    /// See [`App::send_now`]: first a mail being sent right now is stored (it was pressed a moment before closing),
+    /// then the mail waits for no turn, then the copies of «Enviados» go up (also those of the mail just sent) and
+    /// the other installations are told. Behind the lock screen, where the pace does not run.
+    async fn send_all_now(self: &Arc<Self>) {
+        let stored_by = tokio::time::Instant::now() + SEND_NOW_STORE_WAIT;
+        while lock_usage(&self.usage).active.iter().any(|name| *name == "send_mail" || *name == "retry_sent")
+            && tokio::time::Instant::now() < stored_by
+        {
+            tokio::time::sleep(SEND_NOW_POLL).await;
+        }
+        self.outbox.deliver_all_now(&**self).await;
+        let turn = local_now();
+        let batches = self.store.with(|s| s.copy_batches()).await.unwrap_or_default();
+        if !batches.is_empty() {
+            let targets = self.targets().await.unwrap_or_default();
+            for batch in batches {
+                if let Some(target) = targets.iter().find(|t| t.addr_key == batch.addr_key) {
+                    backup::upload_copies(self, target, turn).await;
+                }
+            }
+        }
+        if self.devices.waiting_to_tell().await {
+            self.devices.round().await;
+        }
+    }
+
     fn user_work_running(&self) -> bool {
         !lock_usage(&self.usage).active.is_empty() || self.wallet_busy()
+    }
+
+    /// Stops taking operations, unless one is in flight or the wallet is busy: then `false`, and nothing changes. Both
+    /// under the usage lock, as [`Session::enter`] is.
+    fn close_if_idle(&self) -> bool {
+        let mut usage = lock_usage(&self.usage);
+        if !usage.active.is_empty() || self.wallet_busy() {
+            return false;
+        }
+        usage.closing = true;
+        true
     }
 
     /// Runs `work` (a read, or work that is repeated at the next unlock) unless the user locks first: then it is
@@ -2067,7 +2468,7 @@ impl Session {
         match self.busy_kind() {
             Some(BusyKind::Payment) => running.push("wallet payment"),
             Some(BusyKind::WalletSync) => running.push("wallet sync"),
-            None => {}
+            Some(BusyKind::Sending) | None => {}
         }
         running.sort_unstable();
         running
@@ -2092,6 +2493,10 @@ impl Session {
         }
         tasks.retain(|(t, _)| !t.is_finished());
         tasks.push((tokio::spawn(lock_work(Arc::clone(self), generation, held)), OnLock::Keep));
+        if self.devices.enabled() {
+            let looking = LockMarks::new(self);
+            tasks.push((tokio::spawn(tell_at_lock(Arc::clone(self), looking)), OnLock::Keep));
+        }
         if self.outbox.paced() {
             let opened = self.opened.load(std::sync::atomic::Ordering::SeqCst);
             let op = OwnedOp::new(self, "deliver");
@@ -2241,10 +2646,36 @@ impl Session {
     }
 
     /// Whether this profile was restored here with its 24 words (not created here): its sent mail from other devices
-    /// is not here.
-    pub async fn restored(&self) -> Result<bool> {
+    /// is not here. Within [`RESTORING_WINDOW`] of the restore, until every mailbox of this opening has been fetched
+    /// once ([`Session::mail_first`]), it is still being restored.
+    pub async fn restored(&self) -> Result<views::ProfileRestore> {
         let _op = self.enter("restored")?;
-        Ok(self.store.with(|s| s.restored_at()).await?.is_some())
+        if self.store.with(|s| s.restored_at()).await?.is_none() {
+            return Ok(views::ProfileRestore::NotRestored);
+        }
+        let opened = self.opened.load(std::sync::atomic::Ordering::SeqCst);
+        let fetched = *self.mail_first.borrow() == Some(opened) && *self.boxes_first.borrow() == Some(opened);
+        let recent = self.restored_recently().await;
+        Ok(if recent && !fetched { views::ProfileRestore::Restoring } else { views::ProfileRestore::Restored })
+    }
+
+    /// Restored here with the 24 words less than [`RESTORING_WINDOW`] ago.
+    async fn restored_recently(&self) -> bool {
+        let Ok(Some(at)) = self.store.with(|s| s.restored_at()).await else { return false };
+        crate::orchestrator::ports::Env::now(&SystemEnv).saturating_sub(at) < RESTORING_WINDOW
+    }
+
+    /// Restored lately and the private boxes not read whole yet in this opening ([`Session::boxes_first`]).
+    async fn boxes_restoring(&self) -> bool {
+        let opened = self.opened.load(std::sync::atomic::Ordering::SeqCst);
+        *self.boxes_first.borrow() != Some(opened) && self.restored_recently().await
+    }
+
+    /// Every place conversations are learned from has been read in this session: the sealed list, and the profile's
+    /// channel (if it is on).
+    fn box_sources_read(&self) -> bool {
+        self.list_tried.load(std::sync::atomic::Ordering::SeqCst)
+            && (!self.devices.enabled() || self.devices.first_read())
     }
 
     /// The profile's privacy mode ([`crate::mail::privacy`]).
@@ -2277,24 +2708,14 @@ impl Session {
         Ok(())
     }
 
-    /// Whether the experimental «Casilleros privados» are on for this profile ([`crate::mail::channels`]).
-    pub fn private_boxes(&self) -> Result<bool> {
-        let _op = self.enter("private_boxes")?;
-        Ok(self.channels.enabled())
-    }
-
-    /// Turns the experimental «Casilleros privados» on or off for this profile. Off: our mail goes to public
-    /// mailboxes from the next one on, and no conversation moves to boxes. The ones already there are still read
-    /// ([`boxes_loop`]): their correspondents go on writing in them.
-    pub async fn set_private_boxes(&self, on: bool) -> Result<()> {
-        let _op = self.enter("set_private_boxes")?;
-        self.store.with(move |s| s.set_boxes_enabled(on)).await?;
+    /// The tests only: the boxes off (or on again) in this session, to see the mail as it went without them. The app
+    /// keeps them always on.
+    #[cfg(test)]
+    pub fn set_private_boxes(&self, on: bool) {
         self.channels.set_enabled(on);
         self.devices.set_enabled(on);
         self.cover.set_enabled(on);
-        // A pairing that was under way ends with it.
         self.copies.wake.notify_one();
-        Ok(())
     }
 
     /// Whether the fake writes of the cover traffic are on for this profile (experimental;
@@ -2304,43 +2725,12 @@ impl Session {
         Ok(self.store.with(|s| s.cover_writes()).await?)
     }
 
-    /// Turns them on or off. They only go while «Casilleros privados» are on; the real writes keep their pace
-    /// either way.
+    /// Turns them on or off. The real writes keep their pace either way.
     pub async fn set_cover_writes(&self, on: bool) -> Result<()> {
         let _op = self.enter("set_cover_writes")?;
         self.store.with(move |s| s.set_cover_writes(on)).await?;
         self.cover.set_fakes(on);
         Ok(())
-    }
-
-    /// Whether read marks stay between this profile's devices and no longer go to the server (experimental).
-    pub async fn local_marks(&self) -> Result<bool> {
-        let _op = self.enter("local_marks")?;
-        Ok(self.store.with(|s| s.marks_local()).await?)
-    }
-
-    /// Turns that on or off. On: the read marks still waiting for the server are forgotten, and none goes from now on.
-    /// The marks the server already has stay there. Off: as before, from the next mark on.
-    pub async fn set_local_marks(&self, on: bool) -> Result<()> {
-        let _op = self.enter("set_local_marks")?;
-        Ok(self.store.with(move |s| s.set_marks_local(on)).await?)
-    }
-
-    /// Whether mail leaves the server once every device of the profile holds it, or a week after the first download
-    /// (experimental; it does nothing without «Casilleros privados»).
-    pub async fn delete_when_held(&self) -> Result<bool> {
-        let _op = self.enter("delete_when_held")?;
-        Ok(self.store.with(|s| s.holding_enabled()).await?)
-    }
-
-    /// Turns that on or off. On: the drawer's tranches are gone through again, so that what they hold is read back.
-    pub async fn set_delete_when_held(&self, on: bool) -> Result<()> {
-        let _op = self.enter("set_delete_when_held")?;
-        let switch = move |s: &LocalStore| {
-            s.set_holding_enabled(on)?;
-            if on { s.forget_all_drawer_tranches() } else { Ok(()) }
-        };
-        Ok(self.store.with(switch).await?)
     }
 
     async fn recovery_pending(&self) -> Result<bool> {
@@ -2357,6 +2747,9 @@ impl Session {
     pub fn sync_now(&self) {
         self.refresh.store(true, std::sync::atomic::Ordering::SeqCst);
         self.wake.notify_one();
+        // The private boxes too: their news at once, and the boxes they announce soon
+        // ([`crate::mail::cover::Cover::refresh`]).
+        self.cover.refresh();
     }
 
     /// The addresses changed (one created, named, resumed or restored): the mail loop reads them again, and a new one
@@ -2694,7 +3087,7 @@ impl Session {
     }
 
     /// After a user address operation: if it ended with a failure that may resolve itself and may leave the slot
-    /// unfinished, schedule a waiting retry ([`Session::resume_later`]). `busy` and `bonoNotReady` leave nothing. If it
+    /// unfinished, schedule a waiting retry ([`Session::resume_later`]). `busy` leaves nothing. If it
     /// created an address, check in the background that it reaches the finalized state ([`confirm`]).
     pub fn retry_later_if_needed<T>(self: &Arc<Self>, result: &Result<T>) {
         if result.is_ok() {
@@ -2702,7 +3095,7 @@ impl Session {
         }
         if let Err(AppError::Orch(error)) = result
             && error.may_clear_by_itself()
-            && !matches!(error, OrchError::Busy | OrchError::BonoNotReady)
+            && !matches!(error, OrchError::Busy)
         {
             if error.server_down() { self.resume_when_server_answers() } else { self.resume_later() }
         }

@@ -97,12 +97,17 @@ export class RateLimiter {
   }
 }
 
-/** Slots for concurrent expensive work. No queue: when none is free, the caller rejects. */
+/**
+ * Slots for concurrent expensive work, or the bytes it holds (taken so many at a time). No queue: when none is free,
+ * the caller rejects.
+ */
 export class Slots {
+  private readonly total: number;
   private free: number;
 
   constructor(total: number) {
     if (!Number.isSafeInteger(total) || total < 1) throw new RangeError('slots: expected a positive integer');
+    this.total = total;
     this.free = total;
   }
 
@@ -110,14 +115,19 @@ export class Slots {
     return this.free;
   }
 
-  tryAcquire(): boolean {
-    if (this.free === 0) return false;
-    this.free -= 1;
+  /** The part taken, from 0 to 1. */
+  get fill(): number {
+    return 1 - this.free / this.total;
+  }
+
+  tryAcquire(n = 1): boolean {
+    if (this.free < n) return false;
+    this.free -= n;
     return true;
   }
 
-  release(): void {
-    this.free += 1;
+  release(n = 1): void {
+    this.free += n;
   }
 }
 

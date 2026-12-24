@@ -4,4 +4,4 @@
  * Why a copy could not be made, sent, brought or opened. Their codes share one table with every other error of the UI
  * (`src/errors.ts`): hence their names.
  */
-export type CopyError = { "code": "copyOffline" } | { "code": "copyRefused" } | { "code": "copyTooLarge", maxBytes: number, } | { "code": "copyServerFull" } | { "code": "copyMissing" } | { "code": "copyNotOne" } | { "code": "copyNewer" } | { "code": "copyOtherProfile" } | { "code": "copyDamaged" } | { "code": "copyDisk" } | { "code": "copyStorage" } | { "code": "copyStopped" };
+export type CopyError = { "code": "copyOffline" } | { "code": "copyRefused" } | { "code": "copyTooLarge", maxBytes: number, } | { "code": "copyServerFull" } | { "code": "copyMissing" } | { "code": "copyOlder" } | { "code": "copyNotOne" } | { "code": "copyNewer" } | { "code": "copyOutdated" } | { "code": "copyOtherProfile" } | { "code": "copyDamaged" } | { "code": "copyDisk" } | { "code": "copyStorage" } | { "code": "copyStopped" };

@@ -93,7 +93,7 @@ test('"Abandonar": the dialog with only two sentences, the button, the abandoned
   const t = abandonTexts();
   assert.equal(t.title, '¿Abandonar esta dirección?');
   assert.deepEqual(t.body, [
-    'Esta operación no se puede deshacer.',
+    'Perderás todos los correos de esta dirección y dejará de recibir correos nuevos. No se puede deshacer.',
     'El hueco de tu plan no se libera y nadie podrá volver a registrar esta dirección, tampoco tú.',
   ]);
   assert.equal(t.no, 'Cancelar');

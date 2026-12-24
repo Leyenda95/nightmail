@@ -3,7 +3,9 @@
 //
 // What counts as new is decided by the core, per address (`SyncView.fresh`, `mail/sync.rs`): what arrives at an
 // address that was already up to date in this session. Backlog (on unlock, from a restored or newly created
-// address) does not notify, even if another address fails. Archiving, deleting or reading do not go through here.
+// address) does not notify, even if another address fails. Archiving, deleting or reading never raise it; but new mail
+// that stops being unread while the notice shows it (read here or on another device of the profile, archived, deleted)
+// leaves it (`followRead`), as the sidebar counter and the taskbar badge do.
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { SyncView } from './bindings/SyncView.ts';
 import { NOTICE_HIDE_MS } from './autoHide.ts';
@@ -20,24 +22,64 @@ export interface MailNotice {
   count: number;
   chimes: number;
   held: boolean;
+  /** It was raised with the Inbox as the open view (the window was still): coming back to the window does not dismiss it. */
+  inboxRaised: boolean;
 }
 
 /** The notice when the main view mounts: what arrived earlier is not announced. */
-export const noticeStart = (arrived: number): MailNotice => ({ seen: arrived, count: 0, chimes: 0, held: false });
+export const noticeStart = (arrived: number): MailNotice => ({ seen: arrived, count: 0, chimes: 0, held: false, inboxRaised: false });
 
-const hidden = (notice: MailNotice, seen: number): MailNotice => ({ ...notice, seen, count: 0, held: false });
+const hidden = (notice: MailNotice, seen: number): MailNotice => ({ ...notice, seen, count: 0, held: false, inboxRaised: false });
 
 /** With `arrived` up to date: in the inbox there is no notice (and what arrived is already visible) but a new arrival still sounds. Elsewhere,
  *  what arrives is added to any notice there was and it sounds. Returns the same object if nothing changes. */
-export function nextNotice(notice: MailNotice, arrived: number, inInbox: boolean): MailNotice {
+export function nextNotice(notice: MailNotice, arrived: number, inInbox: boolean, inboxView: boolean = inInbox): MailNotice {
   const fresh = arrived - notice.seen;
   if (inInbox) {
     if (fresh > 0) return { ...hidden(notice, arrived), chimes: notice.chimes + 1 };
+    // The window got its focus back with a notice that was raised over the Inbox: it stays and counts from here.
+    if (notice.inboxRaised) return notice;
     return notice.count === 0 && fresh === 0 ? notice : hidden(notice, arrived);
   }
-  if (fresh === 0) return notice;
+  if (fresh === 0) return notice.inboxRaised && !inboxView ? { ...notice, inboxRaised: false } : notice;
   if (fresh < 0) return { ...notice, seen: arrived };
-  return { ...notice, seen: arrived, count: notice.count + fresh, chimes: notice.chimes + 1 };
+  return { ...notice, seen: arrived, count: notice.count + fresh, chimes: notice.chimes + 1, inboxRaised: notice.count > 0 ? notice.inboxRaised && inboxView : inboxView };
+}
+
+/** What the notice knows of the inbox reads. `mark`: the highest id read while no notice was showing (the mail it
+ *  announces is above it; `null` until the first read). `unread`: how many of the messages above it were unread in the
+ *  last read. `seen`: that read. */
+export interface NoticeRead {
+  mark: number | null;
+  unread: number;
+  seen: unknown;
+}
+
+export const NO_READ: NoticeRead = { mark: null, unread: 0, seen: null };
+
+/** A row of the inbox read, as far as the notice cares. */
+export type NoticeRow = { id: number; isRead: boolean };
+
+/** The notice after a new inbox read. Only a fall of the unread mail above the mark takes it down, by as many as fell:
+ *  the read that follows an arrival may come later than the count (`nextNotice`), and that rise must not touch it.
+ *  So mail read on another device of the profile (its mark arrives with a sync round), or archived or deleted, stops
+ *  being announced; with none left the notice goes, as on dismissing it. Returns the same objects if nothing changes. */
+export function followRead(read: NoticeRead, notice: MailNotice, inbox: readonly NoticeRow[] | null): { read: NoticeRead; notice: MailNotice } {
+  if (inbox === null) return { read, notice };
+  if (notice.count === 0) {
+    // No notice: the mark climbs to the top of the read. Also when it went without a new read (dismissed, the inbox
+    // came into view), so the mail it had announced and is still unread does not count for the next one.
+    if (inbox === read.seen && read.unread === 0) return { read, notice };
+    return { read: { mark: inbox.reduce((t, m) => Math.max(t, m.id), read.mark ?? 0), unread: 0, seen: inbox }, notice };
+  }
+  if (inbox === read.seen) return { read, notice };
+  const mark = read.mark ?? 0;
+  const unread = inbox.reduce((n, m) => (m.id > mark && !m.isRead ? n + 1 : n), 0);
+  const fell = read.unread - unread;
+  const next = { mark, unread, seen: inbox };
+  if (fell <= 0) return { read: next, notice };
+  const count = Math.max(notice.count - fell, 0);
+  return { read: next, notice: count === 0 ? hidden(notice, notice.seen) : { ...notice, count } };
 }
 
 /** Is the person looking at the Inbox? Only if it is the open view AND the window is visible and focused. With the window
@@ -79,25 +121,30 @@ const subscribeStill = (onChange: () => void) => {
 };
 const useWindowStill = (): boolean => useSyncExternalStore(subscribeStill, readStill);
 
-/** The new-mail notice, up to date with `arrived` and the view. It sounds on each notified arrival (if the sound is
- *  on in Settings) and hides itself after `AUTO_HIDE_MS`. `bump`: the inbox badge's key (`badgeBump`). */
-export function useMailNotice(arrived: number, inInboxView: boolean) {
-  const inInbox = watchingInbox(inInboxView, useWindowStill());
+/** The new-mail notice, up to date with `arrived`, the view and the inbox read (`inbox`: `followRead`). It sounds on each notified arrival (if the sound is
+ *  on in Settings) and hides itself after `AUTO_HIDE_MS` of the window being in front. `bump`: the inbox badge's key (`badgeBump`). */
+export function useMailNotice(arrived: number, inInboxView: boolean, inbox: readonly NoticeRow[] | null) {
+  const still = useWindowStill();
+  const inInbox = watchingInbox(inInboxView, still);
   const [notice, setNotice] = useState(() => noticeStart(arrived));
+  const [read, setRead] = useState(NO_READ);
   const [atStart] = useState(arrived);
   // State that follows its data: adjusted while rendering (no effect that renders twice).
-  const next = nextNotice(notice, arrived, inInbox);
+  const followed = followRead(read, nextNotice(notice, arrived, inInbox, inInboxView), inbox);
+  const next = followed.notice;
   if (next !== notice) setNotice(next);
+  if (followed.read !== read) setRead(followed.read);
   const { count, chimes, held } = next;
   const shown = count > 0;
   useEffect(() => {
     if (chimes > 0) void chime.play();
   }, [chimes]);
   useEffect(() => {
-    if (!shown || held) return;
+    // Nobody sees it with the window still: its time does not run; in front again it counts from there.
+    if (!shown || held || still) return;
     const timer = setTimeout(() => setNotice(dismissNotice), AUTO_HIDE_MS);
     return () => clearTimeout(timer);
-  }, [shown, held, chimes]);
+  }, [shown, held, chimes, still]);
   // The first click or key of the session readies the sound (some engines do not play without a prior gesture).
   useEffect(() => {
     const prime = () => {

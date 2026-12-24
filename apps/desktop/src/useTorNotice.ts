@@ -1,5 +1,6 @@
 // Which Tor notice shows (`tor.ts`), with the `TOR_SLOW_MS` wait counted on the real clock. Here only the clock and
-// the React hook: the rules are pure, in `tor.ts`.
+// the React hook: the rules are pure, in `tor.ts`. Connecting is behind the scenes: no notice says so, the first time
+// or after a blink; only a Tor that takes too long, fails or cannot start does.
 //
 // The hook is called by `ProfileApp`, which stays mounted while the profile is locked or on the unlock screen, so the
 // clock follows Tor the whole time and `Main` only receives the result. (In `Main`, which unmounts when locking, Tor
@@ -34,7 +35,7 @@ export function useTorNotice(view: TorView | null): TorNoticeState {
     };
   }, [phase]);
   // A screen that mounts after the wait ran out (profile switch) is stuck from its first frame, without waiting for
-  // the timer: no frame of "Conectando…" first.
+  // the timer.
   const slow = phase === 'notReady' && (slowNow || slowWaitRanOut(notReadySince, performance.now()));
   return { notice: torNotice(view, slow), slow };
 }

@@ -52,9 +52,10 @@ export const STARTUP_DRAWING_MS = 700;
 /** How long the "sent" drawing stays: its flight (arriving at 2.9 s) and the ring of the window that receives it. */
 export const SENT_DRAWING_MS = 5000;
 
-/** After sending: the drawing shows only when the message went out (`afterSend` gave "list") and the drawings are on. */
+/** After sending: the drawing shows when the message went out (`list`) or was accepted and waits for its turn (`turn`,
+ *  now the usual case) and the drawings are on. Not when it failed to leave (`sent`: it opens in Enviados with the reason). */
 export function showSentDrawing(drawings: Drawings, outcome: AfterSend): boolean {
-  return drawings === 'on' && outcome === 'list';
+  return drawings === 'on' && (outcome === 'list' || outcome === 'turn');
 }
 
 /** The "sent" drawing's countdown: it runs from `start` (ms) while the window is in front and stops while it is still

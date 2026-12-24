@@ -108,7 +108,10 @@ pub async fn recipient_key(
     {
         return Ok(key);
     }
-    let keys = match client.kem_group(&to.group.query()).await {
+    // A first contact: the fake writes ask for a group as often (`cover::Cover::looked_up`).
+    let query = to.group.query();
+    client.looked_up(&query);
+    let keys = match client.kem_group(&query).await {
         Ok(KemGroupAnswer::Keys(keys)) => keys,
         // Our read of the registry and the server's differ: the next try reads it again.
         Ok(KemGroupAnswer::TooLarge) => return Err(KeyError::Later),

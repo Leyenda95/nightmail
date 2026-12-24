@@ -71,6 +71,8 @@ export default {
     // The user said "No" in the system's own question (outside the window): nothing was done.
     declined: parts('No se ha hecho nada.', null, null),
     // «Máxima privacidad» never connects without Tor.
+    // Another device of the profile signed this one out: the profile is being removed from here.
+    signedOut: parts('Tu sesión se ha cerrado desde otro dispositivo.', null, null),
     neverWithoutTor: parts(
       'En «Máxima privacidad», NightMail nunca se conecta sin Tor.',
       null,
@@ -133,8 +135,10 @@ export default {
     copyRefused: parts('El servidor no acepta copias en este momento.', null, 'Inténtalo más tarde o guarda la copia en un archivo.'),
     copyServerFull: parts('El servidor no tiene sitio para más copias.', null, 'Inténtalo más tarde o guarda la copia en un archivo.'),
     copyMissing: parts('Esa copia ya no está en el servidor.', null, 'Sube otra desde el equipo que tiene el correo.'),
+    copyOlder: parts('El servidor ha dado una copia más antigua que la última que subiste desde este equipo.', null, 'No se ha restaurado: sube otra copia.'),
     copyNotOne: parts('Ese archivo no es una copia de NightMail.', null, 'Elige otro archivo.'),
     copyNewer: parts('Esa copia se hizo con una versión más nueva de NightMail.', null, 'Actualiza la app y vuelve a intentarlo.'),
+    copyOutdated: parts('Esa copia se hizo con una versión anterior de NightMail y ya no se puede abrir.', null, null),
     copyOtherProfile: parts(
       'Esa copia es de otro perfil o se hizo para pasar el historial a otro equipo.',
       null,
@@ -235,13 +239,6 @@ export default {
       'No tienes huecos libres para crear direcciones.',
       null,
       'Para crear más, mira las opciones de «Plan y cartera».',
-    ),
-    // The bono is on chain (confirmed), but its first address waits until other bonos landed after it and a random
-    // moment passed. The address stays reserved under "En proceso" and the app finishes it.
-    bonoNotReady: parts(
-      'La dirección queda reservada y se creará sola dentro de un rato.',
-      'Para que nadie pueda relacionar la dirección con el momento en que conseguiste tu plan, la app espera a que entren más planes de otras personas después del tuyo. Puede tardar desde unos minutos hasta algo más de una hora.',
-      'No tienes que hacer nada: deja la app abierta y la verás en «En proceso» hasta que esté creada.',
     ),
     // No "agotado". What happened and what to do: "Reintentar ahora" does not fix it.
     attemptsExhausted: parts(
@@ -369,8 +366,6 @@ export default {
       'no-slots-left': 'no quedan huecos en tu plan',
       'slot-already-used': 'ese hueco ya se había usado',
       'address-taken': 'el nombre ya es de otra dirección',
-      // Normally the core turns it into `bonoNotReady` (it waits by itself); this is the text if it ever shows.
-      'checkpoint-pending': 'tu plan todavía no se puede usar para crear direcciones',
       'wrong-token': 'el token no es el que se pide',
       'wrong-amount': 'el importe no es el precio actual',
       'old-price-expired': 'el precio que aceptaste ya ha caducado',

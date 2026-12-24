@@ -1,6 +1,6 @@
 // Notice: what happened, what is still safe (only when money is at stake), what you can do. Always with icon and text, never colour alone.
 import type { ReactNode } from 'react';
-import { useAutoHide } from '../autoHide.ts';
+import { noticeHideMs, textOf, useAutoHide } from '../autoHide.ts';
 import { avisoClass, avisoIcon, avisoRole, classes, type AvisoTone } from '../pieces.ts';
 import { Icon } from './Icon.tsx';
 
@@ -12,7 +12,7 @@ interface Props {
   actions?: ReactNode;
   /** A notice that can be closed: a plain "X" after the actions (only the icon, no box), named `label`. */
   dismiss?: { label: string; onDismiss: () => void };
-  /** An event notice: it calls this (to hide itself) 5 s after appearing, paused while the pointer or focus is on it. Never on errors or notices with an action to press.
+  /** An event notice: it calls this (to hide itself) 5 s (8 s for a long phrase) after appearing, paused while the pointer or focus is on it or the window is still. Never on errors or notices with an action to press.
    *  It comes down when it appears and fades out before going (app.css, `nm-aviso--evento`). */
   autoHide?: () => void;
   /** The role, if the tone's does not fit. `null`: none, because a separate, always-mounted region announces it. */
@@ -22,7 +22,7 @@ interface Props {
 }
 
 export function Aviso({ tone, strip = false, actions, dismiss, role, autoHide, children }: Props) {
-  const { leaving, handlers } = useAutoHide(autoHide);
+  const { leaving, handlers } = useAutoHide(autoHide, undefined, noticeHideMs(textOf(children)));
   const event = autoHide !== undefined;
   return (
     <div

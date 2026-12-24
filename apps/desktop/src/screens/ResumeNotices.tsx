@@ -4,6 +4,7 @@
 import type { SlotId } from '../bindings/SlotId.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
+import { useDebouncedFlag } from '../debouncedFlag.ts';
 import { known, useServerHealth } from '../health.ts';
 import { t } from '../i18n/index.ts';
 import { resumeBusy, resumeSummary, resumeTitle, retryNowButton } from '../notices.ts';
@@ -18,6 +19,8 @@ export function ResumeNotices({ events, pending }: { events: CoreEvents; pending
   // Running from the press until the result of its pass, and also during a background pass: it is when
   // the "En proceso" rows say "en proceso".
   const busy = passBusy(resumePass);
+  // The strip's "Reintentando." ignores a pass that lasts a blink (background ones); the user's own press (`asked`) answers at once.
+  const busyShown = useDebouncedFlag(busy && !resumePass.asked) || resumePass.asked;
   // The same check as the sidebar's server line: if it does not answer, the notice says so.
   const server = known(useServerHealth());
   // An empty report clears it; the bonos' `busy` is not shown; with `staleState`, "Volver a sincronizar".
@@ -44,7 +47,7 @@ export function ResumeNotices({ events, pending }: { events: CoreEvents; pending
     </>
   );
   // While retrying, the previous result is no longer valid: it only says it is running.
-  if (busy) {
+  if (busyShown) {
     return (
       <Aviso tone="info" strip actions={actions}>
         <p>

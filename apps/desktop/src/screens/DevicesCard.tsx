@@ -2,14 +2,19 @@
 // history to a new one, and the copies of it, in a file or on the server. The work runs in the core, one job at a
 // time, whether this page is open or not: here it is started, and its state read again every little while.
 //
-// The file works always; the server and the pairing, only with «Casilleros privados» on. The server is asked only when
-// the user presses something: opening Settings tells it nothing. What each line says: `devices.ts`.
-import { useCallback, useEffect, useRef, useState } from 'react';
+// Opening the copies card asks the server whether there is a copy there (the pack's own id, on a Tor circuit of its
+// own): the user sees it without pressing anything. While this page is open the core also reads the profile's channel
+// often (`get_devices`, `ProfileSync::watch`), so that a new device asking for the history gets its code at once. The
+// pairing on the device that has the mail is a dialog of its own (PairingDialog.tsx). What each line says: `devices.ts`.
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { deleteFieldError } from '../accounts.ts';
 import { api } from '../api.ts';
 import type { CopiesView } from '../bindings/CopiesView.ts';
 import type { CopySize } from '../bindings/CopySize.ts';
 import type { DevicesView } from '../bindings/DevicesView.ts';
+import type { CopyEnd } from '../bindings/CopyEnd.ts';
 import type { DeviceView } from '../bindings/DeviceView.ts';
+import type { PairingView } from '../bindings/PairingView.ts';
 import type { ServerCopyView } from '../bindings/ServerCopyView.ts';
 import { Aviso } from '../components/Aviso.tsx';
 import { Campo } from '../components/Campo.tsx';
@@ -19,8 +24,9 @@ import { formatDateTime, formatSize } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { classes } from '../pieces.ts';
 import { ErrorAviso } from './common.tsx';
-import { copyChoice, copyEndLines, copyReminder, copyRunLine, lastCopyLine, pairingGoes, pairingLine, spacedCode } from './devices.ts';
 import { onSubmitWith } from './forms.ts';
+import { wrongPasswordShake } from './password.ts';
+import { copyChoice, copyEndLines, copyReminder, copyRunLine, lastCopyLine, offersPairing, pairingGoes, pairingLine, spacedCode } from './devices.ts';
 import { useAction } from './useAction.ts';
 
 const BUTTON = 'button button-medium button-outline-weak nm-btn';
@@ -43,7 +49,7 @@ const readState = async (): Promise<State> => {
 type Run = ReturnType<typeof useAction>['run'];
 
 /** Starts something in the core and reads the state again. */
-type Act = (fn: () => Promise<unknown>) => void;
+export type Act = (fn: () => Promise<unknown>) => void;
 
 export function DevicesCards() {
   const [state, setState] = useState<State | null>(null);
@@ -89,15 +95,8 @@ export function DevicesCards() {
         <h2 className="nm-tarjeta__titulo">{devices.title}</h2>
         <p className="nm-suave">{devices.text}</p>
         <ErrorAviso message={loadFailed ? devices.loadFailed : null} />
-        <DeviceName name={state.devices.name} onSaved={read} />
-        {state.devices.enabled ? (
-          <>
-            <OtherDevices others={state.devices.others} onChanged={read} />
-            <Pairing state={state} onChanged={read} />
-          </>
-        ) : (
-          <p className="nm-pista">{devices.needsBoxes}</p>
-        )}
+        <OtherDevices name={state.devices.name} others={state.devices.others} onChanged={read} />
+        <Pairing state={state} onChanged={read} />
       </section>
       <section className="nm-tarjeta">
         <h2 className="nm-tarjeta__titulo">{copies.title}</h2>
@@ -108,131 +107,171 @@ export function DevicesCards() {
   );
 }
 
-/** This device's name, as the others show it. */
-function DeviceName({ name, onSaved }: { name: string; onSaved: () => Promise<void> }) {
-  /** What the user typed; `null` while untouched. */
-  const [typed, setTyped] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const { busy, code, run, setError } = useAction();
+function OtherDevices({ name, others, onChanged }: { name: string; others: readonly DeviceView[]; onChanged: () => Promise<void> }) {
+  // The device to sign out, or `all` for every other one.
+  const [asking, setAsking] = useState<DeviceView | 'all' | null>(null);
+  const close = useCallback(() => setAsking(null), []);
   const s = t().settings.devices;
-  async function save() {
-    if (busy || typed === null) return;
-    setSaved(false);
-    const done = await run(async () => {
-      await api.setDeviceName(typed);
-      await onSaved();
-      return true;
-    });
-    if (!done) return;
-    setTyped(null);
-    setSaved(true);
-  }
-  return (
-    <form className="nm-pila" onSubmit={onSubmitWith(() => void save())}>
-      <Campo
-        label={s.name}
-        help={s.nameHelp}
-        value={typed ?? name}
-        onChange={(value) => {
-          setTyped(value);
-          setSaved(false);
-          setError(null);
-        }}
-        error={code === null ? null : s.nameFailed}
-      />
-      <div className="nm-fila">
-        <button type="submit" className={BUTTON} disabled={typed === null} aria-busy={busy || undefined}>
-          {s.save}
-        </button>
-      </div>
-      {saved && (
-        <Aviso tone="exito" autoHide={() => setSaved(false)}>
-          <p>{s.saved}</p>
-        </Aviso>
-      )}
-    </form>
-  );
-}
-
-function OtherDevices({ others, onChanged }: { others: readonly DeviceView[]; onChanged: () => Promise<void> }) {
-  const [forgetting, setForgetting] = useState<DeviceView | null>(null);
-  const { error, run } = useAction();
-  const close = useCallback(() => setForgetting(null), []);
-  const s = t().settings.devices;
-  if (others.length === 0) return <p className="nm-pista">{s.none}</p>;
-  function forget(device: DeviceView) {
-    close();
-    void run(async () => {
-      await api.forgetDevice(device.id);
-      await onChanged();
-    });
-  }
   return (
     <>
       <ul className="nm-filas">
+        <li>
+          <span />
+          <div className="nm-filas__principal">
+            <div className="nm-filas__dir">{name || s.unnamed}</div>
+            <div className="nm-filas__sub">{s.thisDevice}</div>
+          </div>
+          {others.length > 0 && (
+            <button type="button" className="button button-small button-outline-weak nm-btn" onClick={() => setAsking('all')}>
+              {s.signOutOthers}
+            </button>
+          )}
+        </li>
         {others.map((device) => {
-          const name = device.name || s.unnamed;
+          const shown = device.name || s.unnamed;
           return (
             <li key={device.id}>
               <span />
               <div className="nm-filas__principal">
-                <div className="nm-filas__dir">{name}</div>
+                <div className="nm-filas__dir">{shown}</div>
                 <div className="nm-filas__sub">{s.seen(formatDateTime(device.lastSeen))}</div>
               </div>
-              <button type="button" className="button button-small button-outline-weak nm-btn" aria-label={s.forgetLabel(name)} onClick={() => setForgetting(device)}>
-                {s.forget}
+              <button type="button" className="button button-small button-outline-weak nm-btn" aria-label={s.signOutLabel(shown)} onClick={() => setAsking(device)}>
+                {s.signOut}
               </button>
             </li>
           );
         })}
       </ul>
-      <ErrorAviso message={error} />
-      {forgetting && (
-        <Confirm title={s.forgetTitle} yes={s.forget} no={s.cancel} onNo={close} onYes={() => forget(forgetting)}>
-          <p>{forgetting.name || s.unnamed}</p>
-          <p>{s.forgetText}</p>
-          <p>{s.forgetWarning}</p>
-        </Confirm>
+      {others.length === 0 && <p className="nm-pista">{s.none}</p>}
+      {asking !== null && (
+        <SignOutDialog
+          which={asking}
+          onClose={close}
+          onDone={() => {
+            close();
+            void onChanged();
+          }}
+        />
       )}
     </>
   );
 }
 
-/** A destructive question: focus on the harmless button, which comes first. */
-function Confirm({ title, yes, no, onYes, onNo, children }: { title: string; yes: string; no: string; onYes: () => void; onNo: () => void; children: React.ReactNode }) {
-  const footer = (
+/** Signing another device out (or all of them): one sentence that promises no more than it does, and this profile's
+ *  password, as deleting the profile asks it. The core checks it as unlocking does and then asks once
+ *  more with the system's own dialog. The action goes on the left; the password leaves React
+ *  state as soon as it is sent. */
+function SignOutDialog({ which, onClose, onDone }: { which: DeviceView | 'all'; onClose: () => void; onDone: () => void }) {
+  const [password, setPassword] = useState('');
+  const [empty, setEmpty] = useState(false);
+  const { busy, error, code, failures, run } = useAction();
+  const formId = useId();
+  const s = t().settings.devices;
+  const all = which === 'all';
+  async function submit() {
+    if (busy) return;
+    if (password === '') {
+      setEmpty(true);
+      return;
+    }
+    setEmpty(false);
+    const typed = password;
+    setPassword('');
+    const done = await run(async () => {
+      if (all) await api.forgetOtherDevices(typed);
+      else await api.forgetDevice(which.id, typed);
+      return true;
+    });
+    if (done) onDone();
+  }
+  const fieldError = deleteFieldError(empty, code, error);
+  return (
+    <Dialogo
+      title={all ? s.signOutOthersTitle : s.signOutTitle(which.name || s.unnamed)}
+      size="s"
+      onClose={onClose}
+      locked={busy}
+      footer={
+        <>
+          <button type="submit" form={formId} className="button button-medium button-solid-danger nm-btn" aria-busy={busy || undefined}>
+            {busy ? s.signOutBusy : all ? s.signOutOthersYes : s.signOut}
+          </button>
+          <button type="button" className="button button-medium button-solid-weak nm-btn" disabled={busy} onClick={onClose}>
+            {s.cancel}
+          </button>
+        </>
+      }
+    >
+      <form id={formId} className="nm-pila nm-pila--l" onSubmit={onSubmitWith(() => void submit())}>
+        <p>{all ? s.signOutOthersText : s.signOutText}</p>
+        <Campo
+          label={t().onboarding.deleteProfile.password}
+          type="password"
+          value={password}
+          onChange={(v) => {
+            setPassword(v);
+            setEmpty(false);
+          }}
+          error={fieldError}
+          shake={wrongPasswordShake(code, failures)}
+          autoFocus
+        />
+      </form>
+      <ErrorAviso message={fieldError ? null : error} />
+    </Dialogo>
+  );
+}
+
+/** A destructive question: focus on the harmless button, which comes first unless `yesFirst` (signing out: the action on the
+ *  left). */
+function Confirm({ title, yes, no, onYes, onNo, yesFirst = false, children }: { title: string; yes: string; no: string; onYes: () => void; onNo: () => void; yesFirst?: boolean; children?: React.ReactNode }) {
+  const noButton = (
+    <button type="button" className="button button-medium button-solid-weak nm-btn" autoFocus={yesFirst} onClick={onNo}>
+      {no}
+    </button>
+  );
+  const yesButton = (
+    <button type="button" className="button button-medium button-solid-danger nm-btn" onClick={onYes}>
+      {yes}
+    </button>
+  );
+  const footer = yesFirst ? (
     <>
-      <button type="button" className="button button-medium button-solid-weak nm-btn" onClick={onNo}>
-        {no}
-      </button>
-      <button type="button" className="button button-medium button-solid-danger nm-btn" onClick={onYes}>
-        {yes}
-      </button>
+      {yesButton}
+      {noButton}
+    </>
+  ) : (
+    <>
+      {noButton}
+      {yesButton}
     </>
   );
   return (
-    <Dialogo title={title} size="s" footer={footer} onClose={onNo} described>
+    <Dialogo title={title} size="s" footer={footer} onClose={onNo} described={children !== undefined}>
       {children}
     </Dialogo>
   );
 }
 
-/** Passing the history to a new device: which of the two this is, the code to compare, and how it goes. */
+/** Passing the history to a new device, from the new one: one button, then the code to compare and how it goes. The
+ *  device that has the mail answers by itself and shows its side in a dialog (PairingDialog.tsx). */
 function Pairing({ state, onChanged }: { state: State; onChanged: () => Promise<void> }) {
   const { error, run } = useAction();
   const s = t().settings.devices.pair;
-  const { pairing } = state.devices;
-  const { running, last } = state.copies;
+  const { running } = state.copies;
+  // The other side of a pairing: its dialog says it.
+  const pairing = state.devices.pairing?.role === 'new' ? state.devices.pairing : null;
   const act: Act = (fn) => {
     void run(async () => {
       await fn();
       await onChanged();
     });
   };
-  const sent = running === null && last?.task === 'pairSend' && last.error === null;
-  const going = pairingGoes(pairing);
-  const line = pairing && pairingLine(pairing, sent);
-  const own = running !== null && (running.task === 'pairSend' || running.task === 'pairFetch') ? copyRunLine(running) : null;
+  const line = pairing && pairingLine(pairing);
+  const own = running !== null && running.task === 'pairFetch' ? copyRunLine(running) : null;
+  // Not on a device that evidently is not the new one: nothing in its place.
+  if (pairing === null && !offersPairing(state.devices)) return null;
   return (
     <div className="nm-pila">
       <h3 className="nm-campo__label">{s.title}</h3>
@@ -240,49 +279,71 @@ function Pairing({ state, onChanged }: { state: State; onChanged: () => Promise<
         <>
           <p className="nm-suave">{s.text}</p>
           <div className="nm-fila">
-            <button type="button" className={BUTTON} onClick={() => act(() => api.startPairing('new'))}>
+            <button type="button" className={BUTTON} disabled={state.devices.pairing !== null && pairingGoes(state.devices.pairing)} onClick={() => act(() => api.startPairing('new'))}>
               {s.isNew}
             </button>
-            <button type="button" className={BUTTON} onClick={() => act(() => api.startPairing('old'))}>
-              {s.isOld}
-            </button>
           </div>
         </>
       )}
-      {pairing !== null && line !== null && (
-        <>
-          {going && pairing.phase !== 'compare' && <Progreso stage={own ?? line} note={own === null ? undefined : line} />}
-          {pairing.phase === 'compare' && (
-            <div className="nm-pila" role="status">
-              <p>{line}</p>
-              <p className="nm-codigo text-monospace" aria-label={s.codeLabel}>
-                {spacedCode(pairing.code ?? '')}
-              </p>
-              <p className="nm-pista">{s.differentNote}</p>
-            </div>
-          )}
-          {!going && (
-            <Aviso tone={pairing.phase === 'done' ? 'exito' : 'atencion'}>
-              <p>{line}</p>
-              {pairing.phase === 'done' && last?.task === 'pairFetch' && last.noAddress > 0 && (
-                <p>{t().settings.copies.noAddress(last.noAddress)}</p>
-              )}
-            </Aviso>
-          )}
-          <div className="nm-fila">
-            {pairing.phase === 'compare' && (
-              <button type="button" className={BUTTON} onClick={() => act(api.confirmPairing)}>
-                {s.same}
-              </button>
-            )}
-            <button type="button" className={BUTTON} onClick={() => act(api.cancelPairing)}>
-              {pairing.phase === 'compare' ? s.different : going ? s.cancel : s.close}
-            </button>
-          </div>
-        </>
-      )}
+      {pairing !== null && line !== null && <PairingState pairing={pairing} line={line} own={own} last={state.copies.last} onAct={act} inCard />}
       <ErrorAviso message={error} />
     </div>
+  );
+}
+
+/** How a pairing goes, on either device: the code and its two buttons, the progress, or how it ended. In the dialog
+ *  (`inCard` false) the end has its «Cerrar» button. In the new device's card it is a notice, as the other results in
+ *  Settings: a plain success goes by itself, and one with something to read or do stays with its «X». Either way,
+ *  closing it closes the pairing, and the card offers to start one again. */
+export function PairingState({ pairing, line, own, last, onAct, inCard = false }: { pairing: PairingView; line: string; own: string | null; last: CopyEnd | null; onAct: Act; inCard?: boolean }) {
+  const s = t().settings.devices.pair;
+  const going = pairingGoes(pairing);
+  const done = pairing.phase === 'done';
+  const leftOut = done && last?.task === 'pairFetch' && last.noAddress > 0 ? last.noAddress : 0;
+  const close = () => onAct(api.cancelPairing);
+  const ends = inCard && !going;
+  // The dialog appears by itself, over whatever the user is doing: the focus goes to the harmless button, never to
+  // «Coinciden», both on opening (`Dialogo`, `data-foco-inicial`) and when the code arrives with it already open.
+  const harmless = useRef<HTMLButtonElement>(null);
+  const comparing = pairing.phase === 'compare';
+  useEffect(() => {
+    if (comparing && !inCard) harmless.current?.focus();
+  }, [comparing, inCard]);
+  return (
+    <>
+      {going && pairing.phase !== 'compare' && <Progreso stage={own ?? line} note={pairing.phase === 'copying' ? (own === null ? s.keepOpen : line) : undefined} />}
+      {pairing.phase === 'compare' && (
+        <div className="nm-pila" role="status">
+          <p>{line}</p>
+          <p className="nm-codigo text-monospace" aria-label={s.codeLabel}>
+            {spacedCode(pairing.code ?? '')}
+          </p>
+          <p className="nm-pista">{s.differentNote}</p>
+        </div>
+      )}
+      {!going && (
+        <Aviso
+          tone={done && leftOut === 0 ? 'exito' : 'atencion'}
+          autoHide={ends && done && leftOut === 0 ? close : undefined}
+          dismiss={ends && !(done && leftOut === 0) ? { label: s.dismiss, onDismiss: close } : undefined}
+        >
+          <p>{line}</p>
+          {leftOut > 0 && <p>{t().settings.copies.noAddress(leftOut)}</p>}
+        </Aviso>
+      )}
+      {!ends && (
+        <div className="nm-fila">
+          {pairing.phase === 'compare' && (
+            <button type="button" className={BUTTON} onClick={() => onAct(api.confirmPairing)}>
+              {s.same}
+            </button>
+          )}
+          <button ref={harmless} type="button" className={BUTTON} data-foco-inicial={inCard ? undefined : ''} onClick={close}>
+            {pairing.phase === 'compare' ? s.different : going ? s.cancel : s.close}
+          </button>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -303,13 +364,33 @@ function Copies({ state, onChanged }: { state: State; onChanged: () => Promise<v
       await onChanged();
     });
   };
-  // What the server had is not known any more once something changes it.
+  const [serverFailed, setServerFailed] = useState(false);
+  // What the server has: asked on opening and again each time a job that changes it ends (and not during a pairing,
+  // whose copy only the other device can open).
   const changesServer = running !== null && running.task !== 'export' && running.task !== 'import';
-  if (changesServer && server !== null) setServer(null);
+  const pairs = running?.task === 'pairSend' || running?.task === 'pairFetch' || pairingGoes(state.devices.pairing);
+  const ask = !changesServer && !pairs;
+  useEffect(() => {
+    if (!ask) {
+      setServer(null);
+      return;
+    }
+    let live = true;
+    api.getServerCopy().then(
+      (there) => {
+        if (!live) return;
+        setServer(there);
+        setServerFailed(false);
+      },
+      () => live && setServerFailed(true),
+    );
+    return () => {
+      live = false;
+    };
+  }, [ask]);
   const reminder = copyReminder(state.copies);
   const end = running === null ? copyEndLines(last) : null;
   const blocked = busy || running !== null;
-  const pairs = running?.task === 'pairSend' || running?.task === 'pairFetch';
   return (
     <>
       <p className="nm-pista">{lastCopyLine(lastCopy, state.at)}</p>
@@ -348,50 +429,42 @@ function Copies({ state, onChanged }: { state: State; onChanged: () => Promise<v
           </button>
         </div>
       </div>
-      {state.devices.enabled && (
-        <div className="nm-pila">
-          <h3 className="nm-campo__label">{s.serverTitle}</h3>
-          <p className="nm-suave">{s.serverText}</p>
-          {unfinished && running === null && (
+      <div className="nm-pila">
+        <h3 className="nm-campo__label">{s.serverTitle}</h3>
+        <p className="nm-suave">{s.serverText}</p>
+        {unfinished && running === null && (
+          <>
+            <p>{s.unfinished}</p>
+            <div className="nm-fila">
+              {/* What it carries was chosen when it was made: the core goes on with that same copy. */}
+              <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(() => api.uploadCopy(true))}>
+                {s.goOn}
+              </button>
+              <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.forgetCopyUpload)}>
+                {s.discard}
+              </button>
+            </div>
+          </>
+        )}
+        {ask && <ServerCopyLine server={server} failed={serverFailed} />}
+        <div className="nm-fila">
+          {!unfinished && (
+            <button type="button" className={BUTTON} disabled={blocked} onClick={() => setMaking('server')}>
+              {s.upload}
+            </button>
+          )}
+          {server?.copy && (
             <>
-              <p>{s.unfinished}</p>
-              <div className="nm-fila">
-                {/* What it carries was chosen when it was made: the core goes on with that same copy. */}
-                <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(() => api.uploadCopy(true))}>
-                  {s.goOn}
-                </button>
-                <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.forgetCopyUpload)}>
-                  {s.discard}
-                </button>
-              </div>
+              <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.downloadCopy)}>
+                {s.download}
+              </button>
+              <button type="button" className={BUTTON} disabled={blocked} onClick={() => setDeleting(server.copy?.upload ?? null)}>
+                {s.delete}
+              </button>
             </>
           )}
-          {server !== null && (
-            <p role="status">{server.copy === null ? s.noneThere : s.there(formatSize(server.copy.bytes), formatDateTime(server.copy.expires))}</p>
-          )}
-          <div className="nm-fila">
-            {!unfinished && (
-              <button type="button" className={BUTTON} disabled={blocked} onClick={() => setMaking('server')}>
-                {s.upload}
-              </button>
-            )}
-            {server?.copy ? (
-              <>
-                <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.downloadCopy)}>
-                  {s.download}
-                </button>
-                <button type="button" className={BUTTON} disabled={blocked} onClick={() => setDeleting(server.copy?.upload ?? null)}>
-                  {s.delete}
-                </button>
-              </>
-            ) : (
-              <button type="button" className={BUTTON} disabled={blocked} aria-busy={busy || undefined} onClick={() => act(async () => setServer(await api.getServerCopy()))}>
-                {busy ? s.checking : s.check}
-              </button>
-            )}
-          </div>
         </div>
-      )}
+      </div>
       {making !== null && <NewCopy target={making} run={run} onClose={closeMaking} onStarted={onChanged} />}
       {deleting !== null && (
         <Confirm
@@ -403,7 +476,7 @@ function Copies({ state, onChanged }: { state: State; onChanged: () => Promise<v
             closeDeleting();
             act(async () => {
               await api.deleteServerCopy(deleting);
-              setServer(null);
+              setServer((was) => was && { ...was, copy: null });
             });
           }}
         >
@@ -411,6 +484,29 @@ function Copies({ state, onChanged }: { state: State; onChanged: () => Promise<v
         </Confirm>
       )}
     </>
+  );
+}
+
+/** Whether there is a copy on the server: grey without one, green with one and since when. */
+function ServerCopyLine({ server, failed }: { server: ServerCopyView | null; failed: boolean }) {
+  const s = t().settings.copies;
+  if (server === null) return <p className="nm-pista" role="status">{failed ? s.serverFailed : s.asking}</p>;
+  if (server.copy === null) {
+    return (
+      <p className="nm-pista nm-fila" role="status">
+        <span className="nm-punto" aria-hidden="true" />
+        {s.serverNone}
+      </p>
+    );
+  }
+  return (
+    <div role="status">
+      <p className="nm-campo__ok">
+        <span className="nm-punto nm-punto--ok" aria-hidden="true" />
+        {s.serverSince(formatDateTime(server.copy.since))}
+      </p>
+      <p className="nm-pista">{s.serverUntil(formatSize(server.copy.bytes), formatDateTime(server.copy.expires))}</p>
+    </div>
   );
 }
 

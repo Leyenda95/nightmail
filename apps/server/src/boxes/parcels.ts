@@ -15,9 +15,14 @@
 // - Read by whoever knows the name. A read deletes nothing: every device of the reader finds it.
 // - Erased by whoever shows the erase secret the name was made from: the two ends of the ticket, nobody else. The row
 //   stays, without its bytes, until the piece would have expired: a read says `gone` and not `absent`, so a reader
-//   stops asking, and the name cannot be written again.
+//   stops asking, and the name cannot be written again. The secret shown stays in the row and goes with every
+//   `gone`: the reader checks that its name is made from it, and does not take the server's word.
 // - Kept `retentionS` from the hour it was stored (rounded down: nothing finer is kept), the boxes' own time and a day
-//   more: the pieces go up before their ticket, and must outlive it. An orphan (its ticket never went, or its box
+//   more: the pieces go up before their ticket, and must outlive it. A clock that jumps ahead, or a server that was
+//   stopped, does not expire them early, by the same rule as the boxes (clock.ts, with a clock of their own, since this
+//   is another file): otherwise the ticket would live through the jump and its pieces not. Their clock takes
+//   a shorter gap for a break (`DEFAULT_PARCEL_MAX_GAP_S`), so that whatever is a break for the boxes is one for the
+//   pieces too; the two can count it an hour apart, which the day more takes in. An orphan (its ticket never went, or its box
 //   expired unread) is nobody's to the server, which cannot tell it from any other: its time ends it. The app erases
 //   the ones it left behind itself.
 // - `maxBytes` bounds the pieces held: past it a write is `full`, and the app sends that mail as before parcels.
@@ -41,6 +46,7 @@
 // two compactions.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { type Database, inTransaction } from '../storage/db.ts';
+import { StoreClock } from './clock.ts';
 import { DEFAULT_BOX_RETENTION_S } from './store.ts';
 
 export const PIECE_NAME_BYTES = 32;
@@ -53,6 +59,12 @@ const HOUR_S = 3600;
 
 /** A day more than a box: see the header. */
 export const DEFAULT_PARCEL_RETENTION_S = DEFAULT_BOX_RETENTION_S + 24 * HOUR_S;
+/**
+ * The longest time between two ticks that is not a break (clock.ts). The server prunes the pieces, which is a tick,
+ * every 10 minutes whatever the requests (api/parcels.ts `startPruning`): half the hour of the boxes, so that a gap
+ * their rounds see as over an hour is over this one here, whichever of the two ticked last.
+ */
+export const DEFAULT_PARCEL_MAX_GAP_S = 1800;
 /** 8 GiB. Provisional. */
 export const DEFAULT_MAX_PARCEL_BYTES = 8 * 1024 * 1024 * 1024;
 
@@ -61,25 +73,36 @@ export function pieceName(secret: Uint8Array): Buffer {
   return createHash('sha256').update(NAME_DOMAIN).update(secret).digest();
 }
 
+/** The erase secret of a piece erased. */
+const SECRET_COLUMN = `secret BLOB CHECK (secret IS NULL OR length(secret) = ${PIECE_SECRET_BYTES})`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS parcel_piece (
   at INTEGER PRIMARY KEY,
   name BLOB NOT NULL UNIQUE CHECK (length(name) = ${PIECE_NAME_BYTES}),
   stored_hour INTEGER NOT NULL,
   bytes INTEGER NOT NULL CHECK (bytes >= 0),
-  piece BLOB CHECK ((piece IS NULL) = (bytes = 0))
+  piece BLOB CHECK ((piece IS NULL) = (bytes = 0)),
+  ${SECRET_COLUMN}
 ) STRICT;
 CREATE INDEX IF NOT EXISTS parcel_piece_hour ON parcel_piece (stored_hour);`;
 
-export type ParcelStoreOptions = { retentionS?: number; maxBytes?: number };
+export type ParcelStoreOptions = {
+  retentionS?: number;
+  maxBytes?: number;
+  /** The longest time between two ticks that is not a break (default DEFAULT_PARCEL_MAX_GAP_S). */
+  maxGapS?: number;
+};
 export type PieceWrite = 'stored' | 'exists' | 'full';
-export type PieceRead = { kind: 'piece'; piece: Uint8Array } | { kind: 'gone' } | { kind: 'absent' };
+/** `secret`: the erase secret it was erased with; null only for a row left by a server from before it was kept. */
+export type PieceRead = { kind: 'piece'; piece: Uint8Array } | { kind: 'gone'; secret: Uint8Array | null } | { kind: 'absent' };
 export type PieceErase = 'gone' | 'absent' | 'refused';
 
 export class ParcelStore {
   readonly retentionS: number;
   readonly maxBytes: number;
   private readonly db: Database;
+  private readonly clock: StoreClock;
   /** Bytes of the pieces held, kept here; put right at each `prune` that finds nothing more. */
   private held: number;
 
@@ -90,6 +113,10 @@ export class ParcelStore {
     if (!Number.isSafeInteger(this.retentionS) || this.retentionS < HOUR_S) throw new RangeError('parcels: retention of at least one hour');
     if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes < MAX_PIECE_BYTES) throw new RangeError('parcels: room for one piece at least');
     db.exec(SCHEMA);
+    this.clock = new StoreClock(db, 'parcel', this.retentionS, options.maxGapS ?? DEFAULT_PARCEL_MAX_GAP_S);
+    // A file from before the secrets were kept.
+    const columns = db.prepare("SELECT name FROM pragma_table_info('parcel_piece')").all() as { name: string }[];
+    if (!columns.some((column) => column.name === 'secret')) db.exec(`ALTER TABLE parcel_piece ADD COLUMN ${SECRET_COLUMN}`);
     db.exec('PRAGMA secure_delete = ON');
     this.held = this.sum();
   }
@@ -136,9 +163,10 @@ export class ParcelStore {
   }
 
   read(name: Uint8Array): PieceRead {
-    const row = this.db.prepare('SELECT piece FROM parcel_piece WHERE name = ?').get(name) as { piece: Uint8Array | null } | undefined;
+    const sql = 'SELECT piece, secret FROM parcel_piece WHERE name = ?';
+    const row = this.db.prepare(sql).get(name) as { piece: Uint8Array | null; secret: Uint8Array | null } | undefined;
     if (!row) return { kind: 'absent' };
-    return row.piece ? { kind: 'piece', piece: row.piece } : { kind: 'gone' };
+    return row.piece ? { kind: 'piece', piece: row.piece } : { kind: 'gone', secret: row.secret };
   }
 
   /** Deletes the bytes of the piece whose name `secret` was made into. `gone` also when it already was. */
@@ -148,22 +176,36 @@ export class ParcelStore {
       const row = this.db.prepare('SELECT bytes FROM parcel_piece WHERE name = ?').get(name) as { bytes: number } | undefined;
       if (!row) return 'absent';
       if (row.bytes > 0) {
-        this.db.prepare('UPDATE parcel_piece SET piece = NULL, bytes = 0 WHERE name = ?').run(name);
+        this.db.prepare('UPDATE parcel_piece SET piece = NULL, bytes = 0, secret = ? WHERE name = ?').run(secret, name);
         this.held -= row.bytes;
       }
       return 'gone';
     });
   }
 
+  /** A tick at `nowSeconds` (clock.ts), at each round, with the boxes' (mail-server.ts): both see the same breaks. */
+  tick(nowSeconds: number): void {
+    inTransaction(this.db, () => this.clock.tick(nowSeconds));
+  }
+
   /**
-   * Deletes rows (pieces, or what is left of the erased ones) whose time is over at `nowSeconds`, up to `most`: a
-   * piece of the largest size takes some milliseconds. Returns how many: fewer than `most`, none is left.
+   * Deletes rows (pieces, or what is left of the erased ones) whose time, and the shift of the breaks after them
+   * (clock.ts), is over at `nowSeconds`, up to `most`: a piece of the largest size takes some milliseconds. A tick
+   * first. Returns how many: fewer than `most`, none is left.
    */
   prune(nowSeconds: number, most = Number.MAX_SAFE_INTEGER): number {
-    const oldestKept = Math.floor((nowSeconds - this.retentionS) / HOUR_S);
-    const sql = 'DELETE FROM parcel_piece WHERE at IN (SELECT at FROM parcel_piece WHERE stored_hour < ? LIMIT ?)';
-    const removed = Number(this.db.prepare(sql).run(oldestKept, most).changes);
-    if (removed < most) this.held = this.sum();
-    return removed;
+    const sql = 'DELETE FROM parcel_piece WHERE at IN (SELECT at FROM parcel_piece WHERE stored_hour >= ? AND stored_hour < ? LIMIT ?)';
+    return inTransaction(this.db, () => {
+      this.clock.tick(nowSeconds);
+      let removed = 0;
+      for (const { from, until } of this.clock.over(nowSeconds)) {
+        if (removed < most) removed += Number(this.db.prepare(sql).run(from, until, most - removed).changes);
+      }
+      if (removed < most) {
+        this.held = this.sum();
+        this.clock.forget((hour) => this.db.prepare('SELECT 1 FROM parcel_piece WHERE stored_hour < ? LIMIT 1').get(hour) !== undefined);
+      }
+      return removed;
+    });
   }
 }

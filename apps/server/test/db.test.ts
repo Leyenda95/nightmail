@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { compact, type Database, DatabaseInUse, inTransaction, MEMORY, openDatabase, snapshot } from '../src/storage/db.ts';
+import { compact, type Database, DatabaseInUse, inTransaction, MEMORY, openDatabase, snapshot, snapshotInTurns } from '../src/storage/db.ts';
 
 function inTempDir(work: (dir: string) => void): void {
   const dir = mkdtempSync(path.join(tmpdir(), 'nightmail-db-'));
@@ -123,6 +123,37 @@ test('snapshot: replaces the previous copy by rename, removes a leftover tempora
     assert.equal(count(), 3);
     db.close();
   });
+});
+
+test('snapshot in turns: the server keeps serving meanwhile, and what is written then is in the copy too', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nightmail-db-'));
+  try {
+    const file = path.join(dir, 'mail.sqlite');
+    const copy = path.join(dir, 'snapshots', 'mail.sqlite');
+    const db = openDatabase(file);
+    db.exec('CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB NOT NULL) STRICT');
+    const insert = (k: number) => inTransaction(db, () => db.prepare('INSERT INTO t VALUES (?, ?)').run(k, Buffer.alloc(5000, k)));
+    for (let k = 1; k <= 3000; k++) insert(k); // some 15 MB: many turns
+    let k = 3000;
+    let turns = 0;
+    const writer = setInterval(() => insert(++k), 1);
+    const ticker = setInterval(() => turns++, 1);
+    const size = await snapshotInTurns(db, copy);
+    clearInterval(writer);
+    clearInterval(ticker);
+    assert.ok(turns > 0, 'the event loop turned while the copy was made');
+    assert.equal(size, statSync(copy).size);
+    assert.equal(statSync(copy).mode & 0o777, 0o600);
+    assert.equal(existsSync(`${copy}.tmp`), false);
+    const opened = new DatabaseSync(copy, { readOnly: true });
+    assert.equal((opened.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check, 'ok');
+    const copied = (opened.prepare('SELECT count(*) AS n FROM t').get() as { n: number }).n;
+    opened.close();
+    assert.ok(copied >= 3000 && copied <= k, `the copy has what was there (${copied} of ${k})`);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('inTransaction rolls everything back if the work fails', () => {

@@ -10,6 +10,8 @@ use crate::transport::{BaseUrl, Transport, TransportConfig};
 const NO_PACE: ClientConfig =
     ClientConfig { busy_retries: 0, busy_max_wait: Duration::ZERO, pace: Duration::ZERO, pace_jitter: Duration::ZERO };
 
+/// The server's default round (`NIGHTMAIL_ROUND_S`, apps/server/src/mailbox/rounds.ts), for the cost of the news.
+const SERVER_ROUND_S: u64 = 30;
 const SINK: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// A round of 600 ms with 4 moments; writes every 60 ms or so.
@@ -62,16 +64,13 @@ fn unix_now() -> u64 {
 /// The recent tranche of a server that listed `tags` boxes in the last hours.
 fn tranche(tags: usize) -> Vec<u8> {
     let now = unix_now();
-    let mut body = b"NMC1".to_vec();
-    for number in [now, now - now % 3600 - 3600, now] {
-        body.extend_from_slice(&number.to_be_bytes());
-    }
-    body.extend_from_slice(&u32::try_from(tags).unwrap().to_be_bytes());
-    (0..tags).for_each(|_| body.extend_from_slice(&crate::crypto::random_bytes::<8>()));
-    body
+    let entries: Vec<(u64, u32)> = (0..tags).map(|_| (u64::from_be_bytes(crate::crypto::random_bytes()), 0x0012_3456)).collect();
+    crate::mail::box_news::Tranche::body_of(now, now - now % 3600 - 3600, now, &entries)
 }
 
 /// A server with private boxes, the sink (unless `sink` is false) and no proof of work.
+const POW_SEED: &str = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+
 async fn server(sink: bool) -> (TestServer, Arc<Seen>, Arc<Mutex<HashMap<String, Vec<u8>>>>) {
     server_with(sink, Newer::default()).await
 }
@@ -86,6 +85,10 @@ async fn server_with(sink: bool, newer: Newer) -> (TestServer, Arc<Seen>, Arc<Mu
         if target == "/v1/pow" {
             return Reply::new(200).body(r#"{"pow":null}"#);
         }
+        if target == "/v1/boxes/pow" {
+            // As the real server: a box written without a stamp always needs work.
+            return Reply::new(200).body(format!(r#"{{"pow":{{"v":1,"seed":"{POW_SEED}","effort":1,"ttlS":600}}}}"#));
+        }
         if target == "/v1/time" {
             let round = newer.round.map_or(String::new(), |round| format!(r#","round":{round}"#));
             return Reply::new(200).body(format!(r#"{{"time":{}{round}}}"#, unix_now()));
@@ -94,7 +97,12 @@ async fn server_with(sink: bool, newer: Newer) -> (TestServer, Arc<Seen>, Arc<Mu
             return Reply::new(200).body(tranche(tags));
         }
         if target == format!("/v1/box/{SINK}/deliver") && sink {
-            return Reply::new(200).body(r#"{"status":"delivered"}"#);
+            // As the real sink (apps/server/src/api/sink.ts): an envelope that does not begin as one is refused.
+            return if request.body.starts_with(&crate::envelope::ENVELOPE_HEADER) {
+                Reply::new(200).body(r#"{"status":"delivered"}"#)
+            } else {
+                Reply::new(400).body(r#"{"error":"bad_request"}"#)
+            };
         }
         if target == format!("/v1/boxes/{SINK}") && request.method == "POST" {
             // Without the sink: a write whose signature does not verify against the id, as the real server says.
@@ -200,8 +208,9 @@ async fn an_id_asked_twice_in_a_round_waits_for_the_next_one_and_requests_past_t
     shaped.box_read(&id).await.unwrap();
     let first = Instant::now();
     shaped.box_read(&id).await.unwrap();
-    assert!(first < started + config.round, "the first within its round");
-    assert!(Instant::now() >= started + config.round, "the second in the next one");
+    // A round lasts between half and one and a half times the configured one ([`round_length`]).
+    assert!(first < started + config.round * 3 / 2, "the first within its round");
+    assert!(Instant::now() >= started + config.round / 2, "the second in the next one");
 
     // More than a round holds: they all get through, a round's worth at a time.
     let many: Vec<[u8; 32]> = (0..6u8).map(|i| [0x40 + i; 32]).collect();
@@ -209,7 +218,7 @@ async fn an_id_asked_twice_in_a_round_waits_for_the_next_one_and_requests_past_t
     let started = Instant::now();
     let answers = futures::future::join_all(many.iter().map(|id| shaped.box_read(id))).await;
     assert!(answers.iter().all(|a| a == &Ok(BoxAnswer::Absent)));
-    assert!(Instant::now() >= started + config.round, "6 requests do not fit in 4 moments");
+    assert!(Instant::now() >= started + config.round / 2, "6 requests do not fit in 4 moments");
     stop.send(true).unwrap();
     assert!(seen.reads().len() >= 8);
 }
@@ -263,7 +272,7 @@ async fn writes_keep_a_steady_pace_real_ones_take_a_moment_and_fakes_look_like_t
         assert_eq!(fake.body.len(), RECORD_LENGTH, "the same size as a real box");
         assert_eq!(fake.header("content-type"), Some("application/octet-stream"));
         if fake.target.ends_with("/deliver") {
-            assert_eq!(&fake.body[..2], &[0x01, 0x01], "an envelope's version and suite");
+            assert_eq!(&fake.body[..2], &crate::envelope::ENVELOPE_HEADER, "an envelope's version and suite");
             assert!(fake.header("nightmail-stamp-for").is_none());
         }
         if let Some(header) = fake.header("nightmail-stamp") {
@@ -272,9 +281,17 @@ async fn writes_keep_a_steady_pace_real_ones_take_a_moment_and_fakes_look_like_t
     }
     let after: Vec<&Request> = fakes.iter().filter(|r| r.header("nightmail-stamp").is_some_and(|h| h.len() == real_stamp)).collect();
     assert!(!after.is_empty() || fakes.len() < 4, "after a stamped real write, fakes carry a stamp as long as its");
-    // A fake without a stamp asks for the proof of work first, as a real one without a stamp does.
-    let pow_asks = seen.all().iter().filter(|(_, r)| r.target == "/v1/pow").count();
-    assert_eq!(pow_asks, fakes.iter().filter(|r| r.header("nightmail-stamp").is_none()).count());
+    // A fake without a stamp asks for the proof of work first, where a real one of its kind asks it, and brings the
+    // work a box is asked (the sink does not check it: without it the request would be shorter, and sooner).
+    for (ask, kind) in [("/v1/pow", "/deliver"), ("/v1/boxes/pow", SINK)] {
+        let asks = seen.all().iter().filter(|(_, r)| r.target == ask).count();
+        let plain: Vec<_> = fakes.iter().filter(|r| r.target.ends_with(kind) && r.header("nightmail-stamp").is_none()).collect();
+        // One may have asked and not written yet when the cover stopped.
+        assert!(asks == plain.len() || asks == plain.len() + 1, "{ask}: {asks} asked, {} written", plain.len());
+        let paid = |r: &Request| r.header("nightmail-pow").is_some_and(|h| crate::pow::header_pays(h, POW_SEED, 1));
+        assert_eq!(plain.iter().filter(|r| paid(r)).count(), if kind == SINK { plain.len() } else { 0 });
+    }
+    assert!(fakes.iter().all(|r| r.header("nightmail-stamp").is_none() || r.header("nightmail-pow").is_none()));
 }
 
 #[tokio::test]
@@ -383,7 +400,7 @@ async fn with_the_news_a_round_has_no_fixed_reads_and_no_decoys_and_a_read_takes
     assert_eq!((reads.len(), cover.counts().real_reads), (9, 9));
     let (first, last) = (reads.iter().map(|(at, _)| *at).min().unwrap(), reads.iter().map(|(at, _)| *at).max().unwrap());
     assert!(last - first > Duration::from_millis(30), "not all at once: {:?}", last - first);
-    assert!(last - *starts.last().unwrap() < QUICK.round, "and within the round");
+    assert!(last - *starts.last().unwrap() < QUICK.round * 3 / 2, "and within the round");
     stop.send(true).unwrap();
 }
 
@@ -392,20 +409,29 @@ async fn the_fake_writes_go_only_with_their_setting_and_the_real_ones_keep_their
     let (server, seen, boxes) = server(true).await;
     let cover = Arc::new(Cover::new(client(&server.base), CoverConfig { reads_per_round: 0, write_mean: Duration::from_millis(150), ..QUICK }, true));
     let (stop, stopped) = watch::channel(false);
+    // Measured from before the pace starts: its first gap (never under a twentieth of the mean, 7.5 ms) begins after
+    // this, so the write cannot get its moment sooner. A write queued later could land at the end of a gap already
+    // running, as short as luck makes it.
+    let started = Instant::now();
     tokio::spawn(Arc::clone(&cover).run(stopped));
     let shaped = client(&server.base).with_cover(Arc::clone(&cover));
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    assert!(!cover.fakes());
-    assert_eq!((seen.sink_writes().len(), cover.counts().fake_writes), (0, 0), "off unless set");
+    while !cover.active() {
+        tokio::task::yield_now().await;
+    }
     // A real write still waits for a moment of the pace.
     let sealed = WriteCap::generate().seal(&[3; 32], &crate::boxes::split(b"x")[0]).unwrap();
-    let started = Instant::now();
     assert_eq!(shaped.box_write(&sealed.id, bytes::Bytes::from(sealed.record), None).await.unwrap().status, 200);
     assert!(started.elapsed() >= Duration::from_millis(5), "{:?}", started.elapsed());
     assert_eq!((boxes.lock().unwrap().len(), cover.counts().real_writes), (1, 1));
-    // Turned on, the moments nobody takes send a fake one.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!cover.fakes());
+    assert_eq!((seen.sink_writes().len(), cover.counts().fake_writes), (0, 0), "off unless set");
+    // Turned on, the moments nobody takes send a fake one (a moment every 150 ms or so; waited for, not timed).
     cover.set_fakes(true);
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen.sink_writes().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(!seen.sink_writes().is_empty());
     stop.send(true).unwrap();
 }
@@ -416,7 +442,9 @@ async fn the_fake_writes_go_only_with_their_setting_and_the_real_ones_keep_their
 #[tokio::test]
 async fn what_the_cover_costs_in_data() {
     let defaults = CoverConfig::default();
+    // Without the news the rounds are this app's own (the server has no rounds); with them, the server's default ones.
     let rounds_a_day = 86_400 / defaults.round.as_secs() as usize;
+    let server_rounds_a_day = 86_400 / SERVER_ROUND_S as usize;
     let writes_a_day = 86_400 / defaults.write_mean.as_secs() as usize;
     // Answers: about 150 bytes of head and a short JSON body (a 404 read or a write's answer), 1 cell each way.
     let answer = 200;
@@ -448,11 +476,12 @@ async fn what_the_cover_costs_in_data() {
     let fake_writes = (writes_a_day * per_fake, writes_a_day * answer, writes_a_day * (per_fake_tor + 514));
     let fixed_reads = (reads_a_day * per_read, reads_a_day * answer, reads_a_day * (cells(per_read) + 514));
 
-    // A server with the news, quiet (192 tags: 8 made-up ones a round for two hours) and at its cap (14,700 boxes a
-    // day: some 1,400 tags in two hours), with the fake writes off: the list each round and nothing else.
+    // A server with the news in its default rounds of 30 s, quiet (240 tags: 1 made-up one a round for two hours) and
+    // at its cap (14,700 boxes a day: some 1,225 tags in two hours, and the made-up ones), with the fake writes off:
+    // the list each round and nothing else.
     let mut listed = Vec::new();
-    for tags in [192, 1400] {
-        let (server, seen, _) = server_with(true, Newer { round: Some(300), news: Some(tags) }).await;
+    for tags in [240, 1465] {
+        let (server, seen, _) = server_with(true, Newer { round: Some(SERVER_ROUND_S), news: Some(tags) }).await;
         let bounds = (Duration::from_millis(300), Duration::from_millis(300));
         let cover = Arc::new(Cover::new(client(&server.base), CoverConfig { round_bounds: bounds, ..quick }, true));
         let (stop, stopped) = watch::channel(false);
@@ -465,14 +494,15 @@ async fn what_the_cover_costs_in_data() {
         assert_eq!((cover.counts().decoy_reads, cover.counts().fake_writes), (0, 0));
         let per_download = downloads.iter().map(|r| request_bytes(r)).sum::<usize>() / downloads.len();
         let body = 150 + tranche(tags).len();
-        listed.push((rounds_a_day * per_download, rounds_a_day * body, rounds_a_day * (cells(per_download) + cells(body))));
+        let n = server_rounds_a_day;
+        listed.push((n * per_download, n * body, n * (cells(per_download) + cells(body))));
     }
     let kb = |(up, down, tor): (usize, usize, usize)| format!("{} KB up, {} KB down, {} KB in Tor cells", up / 1000, down / 1000, tor / 1000);
     let sum = |a: (usize, usize, usize), b: (usize, usize, usize)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
     eprintln!("cover, a day with the defaults (HTTP bytes; Tor cells without circuit building):");
     eprintln!("  a fake write {per_fake} B ({per_fake_tor} B in Tor cells), {writes_a_day} a day: {}", kb(fake_writes));
     eprintln!("  a fixed read {per_read} B, {reads_a_day} a day: {}", kb(fixed_reads));
-    eprintln!("  the news, {rounds_a_day} downloads a day: quiet server {}; server at its cap {}", kb(listed[0]), kb(listed[1]));
+    eprintln!("  the news, {server_rounds_a_day} downloads a day: quiet server {}; server at its cap {}", kb(listed[0]), kb(listed[1]));
     eprintln!("  before the news (fixed reads + fake writes): {}", kb(sum(fixed_reads, fake_writes)));
     eprintln!("  news, fake writes OFF: quiet {}; at the cap {}", kb(listed[0]), kb(listed[1]));
     eprintln!("  news, fake writes ON:  quiet {}; at the cap {}", kb(sum(listed[0], fake_writes)), kb(sum(listed[1], fake_writes)));
@@ -540,4 +570,283 @@ async fn against_the_real_server_a_box_waits_for_the_round_and_the_sink_takes_th
     let counts = cover.counts();
     assert!(counts.fake_writes > 3, "{counts:?}");
     assert!(!cover.sink_missing(), "the real sink answers the fakes like stored writes");
+}
+
+/// Who takes each write moment: mail first, in its order; what is not mail goes when no mail waits, or after mail has
+/// passed it [`BACKGROUND_PASSED_AT_MOST`] times in a row. Whoever stopped waiting is skipped.
+#[test]
+fn mail_takes_the_moments_first_but_the_rest_never_waits_for_ever() {
+    let mut writers = Writers::default();
+    let ask = |background: bool, writers: &mut Writers| {
+        let (go, moment) = oneshot::channel::<()>();
+        if background { writers.background.push_back(go) } else { writers.mail.push_back(go) }
+        moment
+    };
+    // A copy of sent mail and an installation's notice asked first, then five mails.
+    let mut copy = ask(true, &mut writers);
+    let mut notice = ask(true, &mut writers);
+    let mut mails: Vec<_> = (0..5).map(|_| ask(false, &mut writers)).collect();
+    let mut order = Vec::new();
+    while let Some(go) = writers.next() {
+        go.send(()).unwrap();
+        let who = if copy.try_recv().is_ok() {
+            "copia".to_string()
+        } else if notice.try_recv().is_ok() {
+            "aviso".to_string()
+        } else {
+            let i = mails.iter_mut().position(|m| m.try_recv().is_ok()).unwrap();
+            format!("correo {i}")
+        };
+        order.push(who);
+    }
+    assert_eq!(
+        order,
+        ["correo 0", "correo 1", "copia", "correo 2", "correo 3", "aviso", "correo 4"],
+        "mail first, the rest after at most {BACKGROUND_PASSED_AT_MOST} moments"
+    );
+
+    // With no mail waiting, the rest goes at once; one that stopped waiting is skipped.
+    let gone = ask(true, &mut writers);
+    drop(gone);
+    let mut alone = ask(true, &mut writers);
+    writers.next().unwrap().send(()).unwrap();
+    assert!(alone.try_recv().is_ok());
+    assert!(writers.next().is_none());
+}
+
+/// Seen from outside nothing changes: what is not mail takes the moments of the pace like mail, one request each.
+#[tokio::test]
+async fn what_is_not_mail_waits_for_the_same_moments_of_the_pace() {
+    let (server, _, _) = server(true).await;
+    let (cover, _, stop) = running(&server.base, CoverConfig { reads_per_round: 0, ..QUICK });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = cover.counts().real_writes;
+    let both = async { tokio::join!(cover.background_turn(), cover.turn()) };
+    let (copy, mail) = tokio::time::timeout(Duration::from_secs(5), both).await.expect("both granted");
+    assert!(copy.granted() && mail.granted());
+    assert!(copy.is_background() && !mail.is_background());
+    assert_eq!(cover.counts().real_writes, before + 2, "a moment each");
+    stop.send(true).unwrap();
+    // Stopped: not granted, at once, with its priority kept for the next ask.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let late = tokio::time::timeout(Duration::from_secs(5), cover.background_turn()).await.expect("at once");
+    assert!(!late.granted() && late.is_background());
+}
+
+/// What the news answer in [`news_server`].
+const NEWS_HERE: u8 = 0;
+const NEWS_FAIL: u8 = 1;
+const NEWS_GONE: u8 = 2;
+
+/// A server with the news of the boxes, which `state` makes fail (500) or vanish (404), and no box written.
+async fn news_server(state: Arc<std::sync::atomic::AtomicU8>) -> (TestServer, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
+    let log = Arc::clone(&seen);
+    let server = TestServer::start(move |request: &Request| {
+        log.0.lock().unwrap().push((Instant::now(), request.clone()));
+        match request.target.as_str() {
+            "/v1/time" => Reply::new(200).body(format!(r#"{{"time":{}}}"#, unix_now())),
+            "/v1/boxes/news" => match state.load(Ordering::SeqCst) {
+                NEWS_HERE => Reply::new(200).body(tranche(4)),
+                NEWS_FAIL => Reply::new(500),
+                _ => Reply::new(404).body(r#"{"error":"not_found"}"#),
+            },
+            _ => Reply::new(404).body(r#"{"error":"not_found"}"#),
+        }
+    })
+    .await;
+    (server, seen)
+}
+
+/// Whoever runs the server can make the download of the news fail, or answer that it has none. If the
+/// app then asked box by box, it would show the next box of every conversation. It reads nothing instead: a read is
+/// refused without a request, the round keeps the shape of one with nothing to read (no fixed moments, no decoys),
+/// and the next round asks for the news again.
+#[tokio::test]
+async fn a_round_whose_news_fail_or_vanish_reads_nothing_and_keeps_its_shape() {
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(NEWS_HERE));
+    let (server, seen) = news_server(Arc::clone(&state)).await;
+    let (cover, shaped, stop) = running(&server.base, CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK });
+    next_round(&cover).await;
+    assert!(cover.with_news() && cover.had_news() && !cover.news_down());
+    assert_eq!(shaped.box_read(&[1; 32]).await, Ok(BoxAnswer::Absent));
+    assert_eq!(seen.reads().len(), 1);
+
+    for gone in [NEWS_FAIL, NEWS_GONE] {
+        state.store(gone, Ordering::SeqCst);
+        // The round under way had its news; the one after it is the first without them.
+        next_round(&cover).await;
+        next_round(&cover).await;
+        assert!(cover.news_down(), "state {gone}");
+        assert!(shaped.box_coverage(0).await.is_none() && shaped.box_news_down());
+        let ids: Vec<[u8; 32]> = (2..6u8).map(|n| [n; 32]).collect();
+        let refused = futures::future::join_all(ids.iter().map(|id| shaped.box_read(id))).await;
+        assert!(refused.iter().all(|answer| matches!(answer, Err(MailError::Busy { .. }))), "{refused:?}");
+        next_round(&cover).await;
+        assert_eq!(seen.reads().len(), 1, "no box is asked for, state {gone}");
+        assert_eq!(cover.counts().decoy_reads, 0, "and no decoy: the shape of a round of the news");
+        // Back: the same stretch goes on, and the boxes are read again.
+        state.store(NEWS_HERE, Ordering::SeqCst);
+        next_round(&cover).await;
+        next_round(&cover).await;
+        assert!(!cover.news_down() && shaped.box_coverage(0).await.is_some());
+    }
+    assert_eq!(shaped.box_read(&[9; 32]).await, Ok(BoxAnswer::Absent));
+    assert_eq!(seen.reads().len(), 2);
+    stop.send(true).unwrap();
+}
+
+/// A server known to have had the news (an earlier session kept it: [`Cover::expect_news`]) that answers `404` to
+/// them from the first round on is not taken for one without them: no fixed rounds, no box asked for.
+#[tokio::test]
+async fn a_404_to_the_news_from_a_server_that_had_them_does_not_bring_the_fixed_rounds_back() {
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(NEWS_GONE));
+    let (server, seen) = news_server(Arc::clone(&state)).await;
+    let cover = Arc::new(Cover::new(client(&server.base), CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK }, true));
+    cover.expect_news();
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(Arc::clone(&cover).run(stopped));
+    let shaped = client(&server.base).with_cover(Arc::clone(&cover));
+    for _ in 0..3 {
+        next_round(&cover).await;
+    }
+    assert!(cover.news_down() && !cover.with_news());
+    assert!(matches!(shaped.box_read(&[1; 32]).await, Err(MailError::Busy { .. })));
+    assert_eq!((seen.reads().len(), cover.counts().decoy_reads), (0, 0));
+    // Asked again every round, not once an hour.
+    assert!(seen.all().iter().filter(|(_, r)| r.target == "/v1/boxes/news").count() >= 3);
+    stop.send(true).unwrap();
+
+    // The same server, for an installation that never saw its news: the fixed rounds, as before.
+    let (cover, _shaped, stop) = running(&server.base, CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK });
+    next_round(&cover).await;
+    next_round(&cover).await;
+    assert!(!cover.news_down() && !cover.with_news());
+    assert!(cover.counts().decoy_reads > 0);
+    stop.send(true).unwrap();
+}
+
+/// No fixed period. Each round lasts between half and one and a half times the server's, drawn anew.
+#[test]
+fn a_round_has_no_fixed_length() {
+    let round = Duration::from_secs(30);
+    let drawn: Vec<Duration> = (0..200).map(|_| round_length(round)).collect();
+    assert!(drawn.iter().all(|length| (round / 2..=round * 3 / 2).contains(length)));
+    let distinct: HashSet<u128> = drawn.iter().map(Duration::as_millis).collect();
+    assert!(distinct.len() > 100, "drawn, not fixed: {}", distinct.len());
+    let mean = drawn.iter().sum::<Duration>() / 200;
+    assert!(mean > round * 9 / 10 && mean < round * 11 / 10, "the server's on average: {mean:?}");
+}
+
+/// The computer sleeps, and on waking every moment that passed meanwhile is due at once. A read whose
+/// moment was slept through does not go then, with all the others: it draws a new one in the window of a refresh.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_moment_was_slept_through_draws_a_new_one() {
+    let server = BaseUrl::parse("http://127.0.0.1:9").unwrap();
+    let cover = Arc::new(Cover::new(client(&server), CoverConfig::default(), true));
+    cover.running.store(true, Ordering::SeqCst);
+    cover.with_news.store(true, Ordering::SeqCst);
+    *cover.span_end.lock().unwrap() = Some(Instant::now() + Duration::from_secs(27));
+    let waiting = Arc::clone(&cover);
+    let asked = Instant::now();
+    let read = tokio::spawn(async move {
+        assert!(waiting.spread().await);
+        Instant::now()
+    });
+    tokio::task::yield_now().await;
+    // Ten minutes asleep: the clock jumps, and the moment (within 27 s) is long past.
+    tokio::time::advance(Duration::from_secs(600)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!read.is_finished(), "not at once on waking");
+    let woke = asked + Duration::from_secs(600);
+    let went = read.await.unwrap();
+    let (min, max) = REFRESH_SPREAD;
+    assert!(went >= woke + min && went <= woke + max, "at a moment of its own after waking: {:?}", went - woke);
+}
+
+/// The same for the fixed rounds: the moments slept through are left, and their requests wait for the next round.
+#[tokio::test]
+async fn the_moments_of_a_round_slept_through_are_left_for_the_next() {
+    let server = BaseUrl::parse("http://127.0.0.1:9").unwrap();
+    let cover = Arc::new(Cover::new(client(&server), QUICK, true));
+    cover.running.store(true, Ordering::SeqCst);
+    cover.open_round(Instant::now(), Duration::from_secs(60));
+    let (reply, _answer) = oneshot::channel();
+    cover.submit(Op::Read { id: [3; 32], reply });
+    assert_eq!(cover.reads.lock().unwrap().slots.iter().filter(|slot| slot.op.is_some()).count(), 1);
+    cover.abandon_round();
+    {
+        let reads = cover.reads.lock().unwrap();
+        assert!(reads.slots.is_empty() && reads.waiting.len() == 1);
+    }
+    cover.open_round(Instant::now(), Duration::from_secs(60));
+    let reads = cover.reads.lock().unwrap();
+    assert!(reads.waiting.is_empty());
+    assert_eq!(reads.slots.iter().filter(|slot| slot.op.is_some()).count(), 1, "it has a moment of the new round");
+}
+
+/// What a real write makes when its moment comes takes a while, so it goes late; and without a stamp it
+/// asks for the proof of work, does it and sends once with it. A fake write is as late as one of the last real ones,
+/// does the same work, and asks for a group of keys as often as they did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fake_write_is_as_late_as_the_real_ones_and_does_their_work() {
+    let (server, seen, _) = server(true).await;
+    let cover = Arc::new(Cover::new(client(&server.base), QUICK, true));
+    // Nothing seen yet: at once.
+    let started = Instant::now();
+    cover.fake_write().await;
+    assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
+    // Real writes went 300 ms after their moments.
+    for _ in 0..REMEMBERED {
+        cover.seen(None, Duration::from_millis(300));
+    }
+    let before = seen.all().len();
+    let started = Instant::now();
+    cover.fake_write().await;
+    let mine: Vec<(Instant, Request)> = seen.all().split_off(before);
+    let write = mine.iter().find(|(_, r)| r.method == "POST").expect("the fake write");
+    assert!(write.0 - started >= Duration::from_millis(300), "late as a real one: {:?}", write.0 - started);
+    assert_eq!(mine.iter().filter(|(_, r)| r.method == "POST").count(), 1, "one write, never the body twice");
+    // No real write carried a stamp, so most fakes do not: then the work is asked for first, where a real write of
+    // its kind asks it, and done; the one write brings it.
+    let (envelope, stamped) = (write.1.target.ends_with("/deliver"), write.1.header("nightmail-stamp").is_some());
+    let ask = mine.iter().find(|(_, r)| r.target.ends_with("/pow"));
+    assert_eq!(ask.is_some(), !stamped);
+    if let Some(ask) = ask {
+        assert!(ask.0 - started >= Duration::from_millis(300), "the question too is asked late");
+        assert!(ask.0 < write.0);
+        assert_eq!(ask.1.target, if envelope { "/v1/pow" } else { "/v1/boxes/pow" });
+        let paid = write.1.header("nightmail-pow").is_some_and(|header| crate::pow::header_pays(header, POW_SEED, 1));
+        assert_eq!(paid, !envelope, "the work asked for a box is done; none is asked for an envelope here");
+    }
+    assert!(!mine.iter().any(|(_, r)| r.target.starts_with("/v1/kem")), "no real write asked for a key");
+
+    // Every real write asked for a group of keys first: the fakes ask for one like it, of another prefix.
+    for _ in 0..40 {
+        cover.looked_up("bits=12&prefix=abc0");
+    }
+    let before = seen.all().len();
+    cover.fake_write().await;
+    let mine: Vec<(Instant, Request)> = seen.all().split_off(before);
+    let lookup = mine.iter().find(|(_, r)| r.target.starts_with("/v1/kem?")).expect("a group asked for");
+    let query = lookup.1.target.strip_prefix("/v1/kem?bits=12&prefix=").expect("the same bits");
+    assert_eq!(query.len(), 4);
+    assert_eq!(u16::from_str_radix(query, 16).unwrap() & 0x000f, 0, "nothing past the 12 bits: {query}");
+    let write = mine.iter().position(|(_, r)| r.method == "POST").unwrap();
+    assert!(mine.iter().position(|(_, r)| r.target.starts_with("/v1/kem?")).unwrap() < write, "before the write");
+}
+
+#[test]
+fn a_fake_lookup_keeps_the_bits_and_draws_the_prefix() {
+    assert_eq!(like_lookup("bits=0&prefix="), Some("bits=0&prefix=".to_owned()));
+    assert_eq!(like_lookup("nothing"), None);
+    assert_eq!(like_lookup("bits=40&prefix=abcd"), None, "more bits than the prefix has");
+    let drawn: HashSet<String> = (0..50).filter_map(|_| like_lookup("bits=9&prefix=ff80")).collect();
+    assert!(drawn.len() > 10, "drawn: {}", drawn.len());
+    for query in drawn {
+        let prefix = u16::from_str_radix(query.strip_prefix("bits=9&prefix=").unwrap(), 16).unwrap();
+        assert_eq!(prefix & 0x007f, 0, "{query}");
+    }
 }

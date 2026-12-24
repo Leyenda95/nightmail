@@ -2,9 +2,11 @@
 //! server (`mail::packs`) and in a file the user keeps (a USB stick).
 //!
 //! **Layout.** Whole chunks of [`CHUNK`] bytes. The first begins with the header: magic (8) ‖ version (2, big-endian) ‖
-//! what opens it (1: `0` the 24 words, `1` also the secret of a pairing) ‖ salt (32) ‖ key commitment (32). The rest of
-//! each chunk is ChaCha20-Poly1305: its nonce is the chunk's number and whether it is the last (so none can be taken
-//! away, added or moved), its associated data the header.
+//! what opens it (1: `0` the 24 words, `1` also the secret of a pairing) ‖ when it was made (8, big-endian, Unix
+//! seconds on its maker's clock) ‖ salt (32) ‖ key commitment (32). The rest of each chunk is ChaCha20-Poly1305: its
+//! nonce is the chunk's number and whether it is the last (so none can be taken away, added or moved), its associated
+//! data the header. So the date is sealed with the rest: a server that keeps an old pack cannot pass it
+//! for a later one, and [`Reader::made_at`] is the date to show, not the server's.
 //!
 //! **Key.** `HKDF-SHA256(salt, seed ‖ pairing secret)`, a new one for every pack. The commitment comes from the same
 //! place and is checked before anything is opened: ChaCha20-Poly1305 alone would let one ciphertext open under two
@@ -27,10 +29,11 @@ use crate::crypto::random_bytes;
 /// Bytes of each chunk (`PACK_CHUNK_BYTES` on the server).
 pub const CHUNK: usize = 262_144;
 const MAGIC: &[u8; 8] = b"NMPACK\r\n";
-const VERSION: u16 = 1;
-const HEADER: usize = 8 + 2 + 1 + 32 + 32;
-const SALT: std::ops::Range<usize> = 11..43;
-const COMMITMENT: std::ops::Range<usize> = 43..75;
+const VERSION: u16 = 2;
+const HEADER: usize = 8 + 2 + 1 + 8 + 32 + 32;
+const MADE_AT: std::ops::Range<usize> = 11..19;
+const SALT: std::ops::Range<usize> = 19..51;
+const COMMITMENT: std::ops::Range<usize> = 51..83;
 const TAG: usize = 16;
 const RECORD_HEADER: usize = 1 + 4 + 4;
 const END: u8 = 0;
@@ -44,6 +47,8 @@ pub enum PackError {
     NotAPack,
     /// Made by a later version of the app.
     Newer,
+    /// Made by an earlier version of the app, in a format this one no longer opens.
+    Older,
     /// Of another profile (other 24 words), or of a pairing this is not.
     OtherProfile,
     /// Cut, changed or badly formed.
@@ -123,13 +128,15 @@ pub struct Writer<W: Write> {
 }
 
 impl<W: Write> Writer<W> {
-    pub fn new(mut out: W, key: &PackKey) -> Result<Self, PackError> {
+    /// `made_at`: now (Unix seconds), sealed in the header.
+    pub fn new(mut out: W, key: &PackKey, made_at: i64) -> Result<Self, PackError> {
         let salt: [u8; 32] = random_bytes();
         let (cipher, commitment) = key.derive(&salt);
         let mut header = [0u8; HEADER];
         header[..8].copy_from_slice(MAGIC);
         header[8..10].copy_from_slice(&VERSION.to_be_bytes());
         header[10] = u8::from(key.pairing.is_some());
+        header[MADE_AT].copy_from_slice(&made_at.to_be_bytes());
         header[SALT].copy_from_slice(&salt);
         header[COMMITMENT].copy_from_slice(&commitment);
         out.write_all(&header)?;
@@ -243,8 +250,10 @@ impl<R: Read> Reader<R> {
         if read < HEADER {
             return Err(PackError::Damaged);
         }
-        if u16::from_be_bytes([header[8], header[9]]) != VERSION {
-            return Err(PackError::Newer);
+        match u16::from_be_bytes([header[8], header[9]]) {
+            VERSION => {}
+            version if version < VERSION => return Err(PackError::Older),
+            _ => return Err(PackError::Newer),
         }
         let (cipher, commitment) = key.derive(&header[SALT]);
         if header[10] != u8::from(key.pairing.is_some()) || header[COMMITMENT] != commitment {
@@ -261,7 +270,14 @@ impl<R: Read> Reader<R> {
             ended: false,
         };
         reader.fetch(CHUNK - HEADER)?;
+        // The first chunk at once: it vouches for the header, and so for the date in it.
+        reader.open()?;
         Ok(reader)
+    }
+
+    /// When the pack was made (Unix seconds, its maker's clock), as sealed in it.
+    pub fn made_at(&self) -> i64 {
+        i64::from_be_bytes(self.header[MADE_AT].try_into().expect("8 bytes"))
     }
 
     fn fetch(&mut self, length: usize) -> Result<(), PackError> {
@@ -335,12 +351,14 @@ impl<R: Read> Reader<R> {
 mod tests {
     use super::*;
 
+    const MADE: i64 = 1_797_000_000;
+
     fn key(byte: u8) -> PackKey {
         PackKey::new(&[byte; 32], None)
     }
 
     fn pack(key: &PackKey, contents: &[usize]) -> Vec<u8> {
-        let mut writer = Writer::new(Vec::new(), key).unwrap();
+        let mut writer = Writer::new(Vec::new(), key, MADE).unwrap();
         for (n, &length) in contents.iter().enumerate() {
             writer.record(1, format!("{n}").as_bytes(), &vec![n as u8; length]).unwrap();
         }
@@ -383,8 +401,12 @@ mod tests {
         assert_eq!(read(b"", &key(1)), Err(PackError::NotAPack));
         assert_eq!(read(&bytes[..40], &key(1)), Err(PackError::Damaged));
         let mut newer = bytes.clone();
-        newer[9] = 2;
+        newer[9] = 3;
         assert_eq!(read(&newer, &key(1)), Err(PackError::Newer));
+        // One of the format before is told as what it is, not as a newer one.
+        let mut older = bytes.clone();
+        older[9] = 1;
+        assert_eq!(read(&older, &key(1)), Err(PackError::Older));
         for at in [HEADER, CHUNK - 1, CHUNK + 5, bytes.len() - 1] {
             let mut changed = bytes.clone();
             changed[at] ^= 1;
@@ -396,6 +418,19 @@ mod tests {
         let swapped = [&bytes[..CHUNK], &bytes[2 * CHUNK..], &bytes[CHUNK..2 * CHUNK]].concat();
         assert_eq!(read(&swapped, &key(1)), Err(PackError::Damaged));
         assert_eq!(read(&[&bytes[..], &bytes[CHUNK..2 * CHUNK]].concat(), &key(1)), Err(PackError::Damaged));
+    }
+
+    /// The date a pack was made is sealed in it.
+    #[test]
+    fn the_date_it_was_made_is_sealed_in_it() {
+        let bytes = pack(&key(1), &[10]);
+        assert_eq!(Reader::new(&bytes[..], &key(1)).unwrap().made_at(), MADE);
+        // Any other date in the header: the pack does not open at all.
+        for at in MADE_AT {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert_eq!(Reader::new(&changed[..], &key(1)).err(), Some(PackError::Damaged), "byte {at}");
+        }
     }
 
     #[test]

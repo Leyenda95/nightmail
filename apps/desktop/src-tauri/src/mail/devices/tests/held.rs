@@ -2,7 +2,8 @@
 //! may delete, when, and above all when not. Bob has no private boxes, so his mail comes by Alice's public mailbox.
 
 use super::*;
-use crate::store::{MAIL, Unit};
+use crate::mail::send::BatchDelivery;
+use crate::store::{MAIL, SENT, Unit};
 
 /// Both of Alice's installations with the setting on.
 async fn held_world() -> World {
@@ -123,6 +124,39 @@ async fn with_two_installations_the_last_one_to_have_it_deletes_it() {
     assert_eq!((laptop.subjects(), desktop.subjects()), (vec!["uno".to_owned()], vec!["uno".to_owned()]));
 }
 
+/// The other installation says it has the mail after this one last downloaded its mailbox, and nothing new comes
+/// there: the round that hears it puts the deletion in the marks' way without a new download.
+#[tokio::test]
+async fn a_late_word_from_the_other_installation_starts_the_deletion_without_a_new_download() {
+    let w = held_world().await;
+    let World { laptop, desktop, bob, book, .. } = &w;
+    w.meet().await;
+    bob.send(book, ALICE, "uno").await;
+    assert_eq!(desktop.fetch_and_mark(book).await, 1);
+    assert_eq!(laptop.fetch_and_mark(book).await, 1);
+    // The laptop held it last and deleted it? No: the desktop's word has not reached it yet either.
+    laptop.board().await;
+    assert!(w.on_server("uno"), "nobody has heard the other yet");
+    desktop.devices.hear_server();
+    let round = desktop.devices.round().await;
+    assert!(round.held > 0, "the laptop's word taken: {round:?}");
+    assert!(w.on_server("uno"), "nothing deleted by the round itself");
+    // What the app does after such a round, and the marks at their moment.
+    assert_eq!(desktop.sync.release(desktop.me.addr_key).await.unwrap(), 1);
+    assert_eq!(desktop.sync.release(desktop.me.addr_key).await.unwrap(), 0, "asked once");
+    desktop.sync.push_marks(&desktop.target(), desktop.sync.generation(), i64::MAX).await.unwrap();
+    assert!(!w.on_server("uno"), "gone without the mailbox being downloaded again");
+    assert_eq!(desktop.subjects(), ["uno"], "it stays here");
+}
+
+#[tokio::test]
+async fn a_round_without_word_of_what_the_others_hold_counts_none() {
+    let w = held_world().await;
+    w.meet().await;
+    w.desktop.devices.hear_server();
+    assert_eq!(w.desktop.devices.round().await.held, 0);
+}
+
 #[tokio::test]
 async fn two_installations_deleting_at_once_do_no_harm() {
     let w = held_world().await;
@@ -192,29 +226,166 @@ async fn the_week_counts_from_the_first_download_by_any_installation() {
     assert!(!w.on_server("uno"));
 }
 
+/// One signed out is waited for no more, here and in the others, and what only it lacked leaves the server at once.
+/// It signs itself out on reading it, and does not come back.
 #[tokio::test]
-async fn an_installation_taken_off_the_list_still_finds_the_mail_of_the_week_when_it_comes_back() {
+async fn an_installation_signed_out_is_waited_for_no_more_and_does_not_come_back() {
     let w = held_world().await;
     let World { laptop, desktop, bob, book, .. } = &w;
     w.meet().await;
+    bob.send(book, ALICE, "uno").await;
+    assert_eq!(laptop.fetch_and_mark(book).await, 1);
+    laptop.fetch_and_mark(book).await;
+    assert!(w.on_server("uno"), "the desktop has not said it has it");
     let (_, peers) = laptop.devices.peers().await.unwrap();
     let id = hex::decode(peers.keys().next().unwrap()).unwrap().try_into().unwrap();
     assert!(laptop.devices.forget(&id).await.unwrap());
     laptop.board().await;
-    assert_eq!(laptop.devices.alone().await, Some(true), "the list says it is the only one");
-    assert_eq!(laptop.devices.delete_rule().await.unwrap().everyone, None, "but it may come back");
-    bob.send(book, ALICE, "uno").await;
+    assert_eq!(laptop.devices.alone().await, Some(true));
+    assert_eq!(laptop.devices.delete_rule().await.unwrap().everyone, Some(Vec::new()), "no ghost of it");
     laptop.fetch_and_mark(book).await;
-    laptop.fetch_and_mark(book).await;
-    assert!(w.on_server("uno"));
-    // It is used again: it finds the mail, says so, and counts once more.
+    assert!(!w.on_server("uno"), "what only it lacked is gone at once");
+    // The desktop reads it: signed out, it says nothing more and does not come back.
     desktop.board().await;
-    assert_eq!(desktop.fetch_and_mark(book).await, 1);
+    assert!(desktop.devices.signed_out());
     desktop.board().await;
     laptop.board().await;
+    assert_eq!(laptop.devices.delete_rule().await.unwrap().everyone, Some(Vec::new()));
+}
+
+/// Forgotten from another installation: the third one hears it and stops waiting for it too.
+#[tokio::test]
+async fn an_installation_forgotten_elsewhere_is_waited_for_no_more_here_either() {
+    let w = held_world().await;
+    let World { laptop, desktop, .. } = &w;
+    let third = device(&w._server.base, &TestBox::new(0xa1), ALICE, PROFILE_SEED, true);
+    third.store.set_holding_enabled(true).unwrap();
+    for _ in 0..2 {
+        for d in [laptop, desktop, &third] {
+            d.board().await;
+        }
+    }
+    let id_of = |hexed: &String| -> SenderId { hex::decode(hexed).unwrap().try_into().unwrap() };
+    let (_, of_desktop) = desktop.devices.peers().await.unwrap();
+    let (_, of_laptop) = laptop.devices.peers().await.unwrap();
+    assert_eq!(of_laptop.len(), 2);
+    // The third one, as the desktop and the laptop both know it.
+    let third_id = of_desktop.keys().find(|k| of_laptop.contains_key(*k)).map(id_of).unwrap();
+    // Silent from here on: the desktop forgets it, the laptop hears of it.
+    assert!(desktop.devices.forget(&third_id).await.unwrap());
+    desktop.board().await;
+    laptop.board().await;
+    let (_, left) = laptop.devices.peers().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(!left.contains_key(&hex::encode(third_id)));
+    assert_eq!(laptop.devices.delete_rule().await.unwrap().everyone.map(|all| all.len()), Some(1), "no ghost");
+    // Named to another one: nothing happens here. The third one, on reading it, is signed out.
+    assert!(!laptop.devices.signed_out() && !desktop.devices.signed_out());
+    third.board().await;
+    assert!(third.devices.signed_out());
+}
+
+/// The profile deleted from the desktop: its farewell takes it off the laptop's list at once, as one that will not come
+/// back, and what only it lacked leaves the server now instead of after the week.
+#[tokio::test]
+async fn an_installation_deleted_with_its_farewell_is_waited_for_no_more() {
+    let w = held_world().await;
+    let World { laptop, desktop, bob, book, .. } = &w;
+    w.meet().await;
+    bob.send(book, ALICE, "uno").await;
+    assert_eq!(laptop.fetch_and_mark(book).await, 1);
+    laptop.fetch_and_mark(book).await;
+    assert!(w.on_server("uno"), "the desktop has not said it has it");
     assert_eq!(laptop.devices.delete_rule().await.unwrap().everyone.map(|all| all.len()), Some(1));
+    assert!(desktop.devices.farewell().await);
+    laptop.board().await;
+    assert!(laptop.devices.peers().await.unwrap().1.is_empty(), "off the list at once");
+    assert_eq!(laptop.devices.delete_rule().await.unwrap().everyone, Some(Vec::new()), "and no ghost of it");
     laptop.fetch_and_mark(book).await;
     assert!(!w.on_server("uno"));
+}
+
+/// No farewell with nobody to tell, nor with the setting off.
+#[tokio::test]
+async fn no_farewell_is_written_when_there_is_nobody_to_tell() {
+    let w = held_world().await;
+    let World { laptop, desktop, boxes, .. } = &w;
+    laptop.board().await;
+    let written = boxes.held().len();
+    assert!(!laptop.devices.farewell().await, "the only one");
+    assert_eq!(boxes.held().len(), written);
+    w.meet().await;
+    desktop.devices.set_enabled(false);
+    assert!(!desktop.devices.farewell().await, "the setting off");
+}
+
+/// After the farewell, the session that wrote it says nothing more (it is locked right after): a round that waited for
+/// the channel meanwhile writes no `Hello` past it. A deletion that fails after it: the account opens again, and the
+/// others hear from it again at its next round.
+#[tokio::test]
+async fn an_installation_still_in_use_after_its_farewell_comes_back_at_its_next_round() {
+    let w = held_world().await;
+    let World { laptop, desktop, .. } = &w;
+    w.meet().await;
+    assert!(desktop.devices.farewell().await);
+    laptop.board().await;
+    assert!(laptop.devices.peers().await.unwrap().1.is_empty());
+    assert_eq!(desktop.devices.round().await.written, 0, "nothing after the farewell");
+    laptop.board().await;
+    assert!(laptop.devices.peers().await.unwrap().1.is_empty(), "not back on the list");
+    // Opened again (a new session over the same store).
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let client = MailboxClient::new(transport, desktop.base.clone(), NO_PACE);
+    let reopened = ProfileSync::new(desktop.store.clone(), client, Zeroizing::new(PROFILE_SEED), CONFIG, true);
+    assert!(reopened.round().await.written > 0);
+    laptop.board().await;
+    assert_eq!(laptop.devices.peers().await.unwrap().1.len(), 1);
+}
+
+/// The same when the answer to the farewell never came, though the server has it: this session says nothing past it (a
+/// `Hello` would put it back on the others' lists), and if the deletion fails the next one says at once that it is here.
+#[tokio::test]
+async fn after_a_farewell_whose_answer_was_lost_nothing_follows_it_and_the_next_session_says_it_is_here() {
+    let w = held_world().await;
+    let World { laptop, desktop, boxes, .. } = &w;
+    w.meet().await;
+    boxes.answers_lost.store(true, Ordering::SeqCst);
+    let cut = tokio::time::timeout(Duration::from_millis(500), desktop.devices.farewell()).await;
+    assert!(cut.is_err(), "the wait is over first");
+    boxes.answers_lost.store(false, Ordering::SeqCst);
+    // A `Hello` is due (its name goes with it).
+    desktop.devices.renamed();
+    assert_eq!(desktop.devices.round().await.written, 0, "nothing after the farewell");
+    laptop.board().await;
+    assert!(laptop.devices.peers().await.unwrap().1.is_empty(), "off the list");
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let client = MailboxClient::new(transport, desktop.base.clone(), NO_PACE);
+    let reopened = ProfileSync::new(desktop.store.clone(), client, Zeroizing::new(PROFILE_SEED), CONFIG, true);
+    assert!(reopened.round().await.written > 0, "at once, not when the day's `Hello` is due");
+    laptop.board().await;
+    assert_eq!(laptop.devices.peers().await.unwrap().1.len(), 1);
+}
+
+/// The deletion refused after the farewell (something of the user's was running): the same session goes on, and says
+/// that it is here. The farewell never goes again by itself.
+#[tokio::test]
+async fn one_that_stays_after_its_farewell_is_back_on_the_lists_and_stays_there() {
+    let w = held_world().await;
+    let World { laptop, desktop, .. } = &w;
+    w.meet().await;
+    assert!(desktop.devices.farewell().await);
+    laptop.board().await;
+    assert!(laptop.devices.peers().await.unwrap().1.is_empty());
+    desktop.devices.stay();
+    assert!(desktop.devices.round().await.written > 0);
+    laptop.board().await;
+    assert_eq!(laptop.devices.peers().await.unwrap().1.len(), 1);
+    desktop.devices.skew(CONFIG.sds.resend_after + 60);
+    assert!(desktop.devices.load().await.unwrap().sds.unacknowledged() > 0, "its `Hello` waits to be acknowledged");
+    desktop.devices.round().await;
+    laptop.devices.skew(CONFIG.sds.resend_after + 60);
+    laptop.board().await;
+    assert_eq!(laptop.devices.peers().await.unwrap().1.len(), 1, "written again: the `Hello`, not the farewell");
 }
 
 #[tokio::test]
@@ -407,7 +578,11 @@ async fn while_two_devices_are_being_paired_nothing_is_deleted() {
     let w = held_world().await;
     let World { laptop, bob, book, .. } = &w;
     laptop.board().await;
+    // An ask answered by itself, with no code yet, is no pairing a user stands behind: whoever holds
+    // the 24 words could keep mail on the server with asks alone.
     laptop.devices.pair(PairRole::Old).await.unwrap();
+    assert!(laptop.devices.delete_rule().await.is_some());
+    laptop.devices.pair(PairRole::New).await.unwrap();
     assert_eq!(laptop.devices.delete_rule().await, None);
     bob.send(book, ALICE, "uno").await;
     laptop.fetch_and_mark(book).await;
@@ -497,8 +672,109 @@ async fn with_both_settings_on_a_deletion_asks_the_server_nothing_and_the_mail_l
     // The desktop still gets it, learns it was deleted, and then it goes like any other.
     laptop.board().await;
     desktop.board().await;
+    // Stored already deleted (the mark came first), so it goes with that fetch's marks, and is wiped here once gone.
     assert_eq!(desktop.fetch_and_mark(book).await, 1);
-    desktop.board().await;
-    assert_eq!(desktop.inbox(), [("uno".into(), false, true)]);
+    assert_eq!(desktop.inbox(), [(String::new(), false, true)]);
     assert!(w._fake.is_deleted(&id));
+}
+
+// ---------- The copies of «Enviados»: the same rule as received mail ----------
+
+impl Device {
+    /// Every copy of «Enviados» waiting goes up now, whatever its age.
+    async fn upload_copies(&self) -> BatchDelivery {
+        self.outbox.deliver_whole_batch(&self.target(), local_now()).await.unwrap()
+    }
+}
+
+impl World {
+    /// The copy envelopes on the server in Alice's mailbox (nothing else is delivered to it here), not deleted.
+    fn copies_on_server(&self) -> Vec<String> {
+        self._fake.listed_ids(&self.laptop.me)
+    }
+}
+
+#[tokio::test]
+async fn the_only_installation_does_not_upload_the_copies_of_its_sent_mail() {
+    let w = held_world().await;
+    let World { laptop, book, .. } = &w;
+    // Before the profile's channel has been read it cannot know: the copy is queued.
+    laptop.send(book, BOB, "antes").await;
+    assert_eq!(laptop.store.copy_batches().unwrap().len(), 1);
+    laptop.board().await;
+    assert_eq!(laptop.devices.alone().await, Some(true));
+    assert!(laptop.outbox.only_installation().await);
+    // Known to be the only one: no copy is queued, and the one queued before never goes up.
+    laptop.send(book, BOB, "después").await;
+    assert_eq!(laptop.store.copy_batches().unwrap()[0].copies, 1);
+    assert_eq!(laptop.upload_copies().await, BatchDelivery::Gone);
+    assert!(laptop.store.copy_batches().unwrap().is_empty());
+    assert!(w.copies_on_server().is_empty(), "nothing went up");
+    assert_eq!(laptop.sent_subjects(), ["antes", "después"], "«Enviados» stays here, whole");
+    assert_eq!(laptop.store.backup_counts().unwrap().sent, 0, "nothing waits to go up");
+}
+
+#[tokio::test]
+async fn with_two_installations_a_copy_leaves_the_server_once_both_have_it() {
+    let w = held_world().await;
+    let World { laptop, desktop, book, .. } = &w;
+    w.meet().await;
+    assert!(!laptop.outbox.only_installation().await);
+    laptop.send(book, BOB, "uno").await;
+    assert_eq!(laptop.upload_copies().await, BatchDelivery::Delivered);
+    let copies = w.copies_on_server();
+    assert_eq!(copies.len(), 1);
+    let unit = Unit::named(SENT, laptop.me.addr_key, &copies[0]).unwrap();
+    // The one that sent it downloads it back and holds it: not deleted while the desktop has not said it has it.
+    laptop.fetch_and_mark(book).await;
+    assert!(laptop.store.holds(&unit).unwrap());
+    laptop.fetch_and_mark(book).await;
+    assert_eq!(w.copies_on_server(), copies);
+    laptop.board().await;
+    desktop.board().await;
+    assert_eq!(desktop.store.held_counts().unwrap(), (0, 1), "known to be held by the other, not here yet");
+    // The last one to have it deletes it.
+    desktop.fetch_and_mark(book).await;
+    assert_eq!(desktop.sent_subjects(), ["uno"]);
+    assert!(w.copies_on_server().is_empty());
+    assert_eq!(desktop.store.held_counts().unwrap(), (0, 0), "nothing kept about what is gone");
+    assert_eq!(laptop.sent_subjects(), ["uno"]);
+}
+
+#[tokio::test]
+async fn a_copy_one_installation_lacks_leaves_the_server_a_week_after_the_first_download() {
+    let w = held_world().await;
+    let World { laptop, desktop, book, .. } = &w;
+    w.meet().await;
+    laptop.send(book, BOB, "uno").await;
+    assert_eq!(laptop.upload_copies().await, BatchDelivery::Delivered);
+    laptop.fetch_and_mark(book).await;
+    laptop.store.age_held(HELD_WAIT - 3600).unwrap();
+    laptop.fetch_and_mark(book).await;
+    assert_eq!(w.copies_on_server().len(), 1, "not before the week is over");
+    laptop.store.age_held(2 * 3600).unwrap();
+    laptop.fetch_and_mark(book).await;
+    assert!(w.copies_on_server().is_empty(), "a week after the first download it goes, whoever lacks it");
+    // As with received mail: the one that was off does not get it from the server any more.
+    desktop.fetch_and_mark(book).await;
+    assert!(desktop.sent_subjects().is_empty());
+}
+
+#[tokio::test]
+async fn a_profile_just_restored_uploads_its_copies_and_they_wait_their_week() {
+    let w = held_world().await;
+    let World { desktop: restored, book, .. } = &w;
+    // Restored a moment ago and alone as far as it can tell: one switched off may still be there unheard.
+    restored.store.mark_restored(local_now() - 60).unwrap();
+    restored.board().await;
+    assert_eq!(restored.devices.alone().await, Some(false));
+    restored.send(book, BOB, "uno").await;
+    assert_eq!(restored.upload_copies().await, BatchDelivery::Delivered);
+    restored.fetch_and_mark(book).await;
+    restored.fetch_and_mark(book).await;
+    assert_eq!(restored.devices.delete_rule().await.unwrap().everyone, None);
+    assert_eq!(w.copies_on_server().len(), 1, "it does not delete what another one may still lack");
+    restored.store.age_held(HELD_WAIT + 60).unwrap();
+    restored.fetch_and_mark(book).await;
+    assert!(w.copies_on_server().is_empty(), "after the week it goes");
 }

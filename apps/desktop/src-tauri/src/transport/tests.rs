@@ -135,9 +135,8 @@ async fn answers_is_a_reply_below_500_in_time() {
     assert!(!transport().answers(&server.base, "/ocupado", within).await);
     assert!(!transport().answers(&server.base, "/lento", within).await, "no answer in time");
     assert!(!transport().answers(&server.base, "sin-barra", within).await);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = BaseUrl::parse(&format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())).unwrap();
-    drop(listener);
+    // A port nobody listens on, rather than one just freed: another test's server may be given that one meanwhile.
+    let closed = BaseUrl::parse("http://127.0.0.1:9").unwrap();
     assert!(!transport().answers(&closed, "/v1/time", within).await, "connection refused");
     let request = &server.requests()[0];
     assert_eq!((request.method.as_str(), request.target.as_str()), ("GET", "/v1/relay"));

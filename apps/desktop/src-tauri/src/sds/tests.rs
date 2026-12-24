@@ -23,7 +23,7 @@ fn post(from: &mut State, to: &mut [&mut State], content: &[u8], index: u32, now
 
 #[test]
 fn a_message_goes_through_its_bytes_untouched() {
-    let mut a = State::new([1; 16]);
+    let mut a = State::new([1; 32]);
     let first = a.create(b"one", 0, &CONFIG);
     a.published(&first.id, hint(0), 0);
     let message = a.create(b"two", 10, &CONFIG);
@@ -38,7 +38,7 @@ fn a_message_goes_through_its_bytes_untouched() {
     assert!(Message::decode(&bytes[..bytes.len() - 1]).is_err());
     assert!(Message::decode(&[&bytes[..], &[0]].concat()).is_err());
     let mut other = bytes.to_vec();
-    other[0] = 2;
+    other[0] = 3;
     assert!(Message::decode(&other).is_err());
 }
 
@@ -59,7 +59,7 @@ fn a_bloom_filter_holds_what_was_put_in_and_little_else() {
 
 #[test]
 fn messages_are_delivered_once_and_in_causal_order() {
-    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
     let first = a.create(b"first", 0, &CONFIG);
     a.published(&first.id, hint(0), 0);
     let second = a.create(b"second", 1, &CONFIG);
@@ -80,7 +80,7 @@ fn messages_are_delivered_once_and_in_causal_order() {
 #[test]
 fn the_clock_follows_the_time_and_never_goes_back() {
     let now = 1_800_000_000;
-    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
     let old: Vec<u64> = (0..50).map(|_| a.create(b"x", now, &CONFIG).lamport).collect();
     assert_eq!(old[0], 1_800_000_000_000);
     assert!(old.windows(2).all(|w| w[0] < w[1]), "several in one second still sort");
@@ -92,12 +92,24 @@ fn the_clock_follows_the_time_and_never_goes_back() {
     assert_eq!(b.next_lamport(now + 2), ahead.lamport + 1);
     assert_eq!(b.create(b"z", now + 2, &CONFIG).lamport, ahead.lamport + 1);
     // A clock before 1970 does not break it.
-    assert_eq!(State::new([3; 16]).create(b"", -5, &CONFIG).lamport, 1);
+    assert_eq!(State::new([3; 32]).create(b"", -5, &CONFIG).lamport, 1);
+}
+
+#[test]
+fn a_message_that_goes_once_is_not_sent_again_nor_named_and_the_next_sorts_after_it() {
+    let now = 1_800_000_000;
+    let mut a = State::new([1; 32]);
+    let farewell = a.create(b"bye", now, &CONFIG);
+    a.once(&farewell.id);
+    assert!(a.due(now + CONFIG.resend_after, &CONFIG).is_empty() && a.unacknowledged() == 0);
+    let next = a.create(b"back", now, &CONFIG);
+    assert!(next.history.is_empty(), "nobody waits for it either");
+    assert!(next.lamport > farewell.lamport, "in the same second too");
 }
 
 #[test]
 fn a_message_whose_history_is_lost_is_delivered_after_a_while() {
-    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
     let lost = a.create(b"lost", 0, &CONFIG);
     a.published(&lost.id, hint(0), 0);
     let later = a.create(b"later", 1, &CONFIG);
@@ -110,7 +122,7 @@ fn a_message_whose_history_is_lost_is_delivered_after_a_while() {
 
 #[test]
 fn what_another_participant_has_seen_is_acknowledged_and_no_longer_sent() {
-    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
     // A and B know each other.
     post(&mut b, &mut [&mut a], b"hello from b", 0, 0);
     post(&mut a, &mut [&mut b], b"hello from a", 1, 0);
@@ -128,7 +140,7 @@ fn what_another_participant_has_seen_is_acknowledged_and_no_longer_sent() {
 
 #[test]
 fn a_bloom_filter_acknowledges_only_after_two_messages_say_so() {
-    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
     post(&mut b, &mut [&mut a], b"b", 0, 0);
     post(&mut a, &mut [&mut b], b"a", 1, 0);
     // B goes on: nine messages of its own push A's out of its history, not out of its filter.
@@ -148,7 +160,7 @@ fn a_bloom_filter_acknowledges_only_after_two_messages_say_so() {
 
 #[test]
 fn what_is_not_acknowledged_is_sent_again_while_someone_lacks_it() {
-    let (mut a, mut b, mut c) = (State::new([1; 16]), State::new([2; 16]), State::new([3; 16]));
+    let (mut a, mut b, mut c) = (State::new([1; 32]), State::new([2; 32]), State::new([3; 32]));
     post(&mut b, &mut [&mut a, &mut c], b"b", 0, 0);
     post(&mut c, &mut [&mut a, &mut b], b"c", 1, 0);
     // A writes while C is away: only B reads it.
@@ -174,10 +186,10 @@ fn what_is_not_acknowledged_is_sent_again_while_someone_lacks_it() {
 
 #[test]
 fn a_participant_gone_quiet_is_no_longer_waited_for() {
-    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
     post(&mut b, &mut [&mut a], b"b", 0, 0);
     post(&mut a, &mut [&mut b], b"a", 1, 0);
-    assert_eq!(a.active_peers(CONFIG.peer_active - 1, &CONFIG), vec![[2; 16]]);
+    assert_eq!(a.active_peers(CONFIG.peer_active - 1, &CONFIG), vec![b.me()]);
     assert!(a.active_peers(CONFIG.peer_active, &CONFIG).is_empty());
     assert!(a.due(CONFIG.peer_active, &CONFIG).is_empty(), "nobody to send it again for");
     a.prune(CONFIG.keep_outgoing, &CONFIG);
@@ -186,7 +198,7 @@ fn a_participant_gone_quiet_is_no_longer_waited_for() {
 
 #[test]
 fn a_message_never_published_is_due_at_once() {
-    let mut a = State::new([1; 16]);
+    let mut a = State::new([1; 32]);
     let message = a.create(b"not yet in a box", 0, &CONFIG);
     assert_eq!(a.due(0, &CONFIG).len(), 1);
     a.published(&message.id, hint(0), 0);
@@ -195,13 +207,60 @@ fn a_message_never_published_is_due_at_once() {
 
 #[test]
 fn a_state_survives_the_store() {
-    let (mut a, mut b) = (State::new([1; 16]), State::new([2; 16]));
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
     post(&mut b, &mut [&mut a], b"b", 0, 0);
     post(&mut a, &mut [&mut b], b"a", 1, 0);
-    let kept = serde_json::to_string(&a).unwrap();
-    let back: State = serde_json::from_str(&kept).unwrap();
+    let back = State::from_saved(a.saved());
     assert_eq!(back.me(), a.me());
     assert_eq!(back.unacknowledged(), 1);
-    assert_eq!(back.active_peers(0, &CONFIG), vec![[2; 16]]);
+    assert_eq!(back.active_peers(0, &CONFIG), vec![b.me()]);
     assert_eq!(back.history(), a.history());
+}
+
+/// Nobody writes in another participant's name, and a message's id is its content's.
+#[test]
+fn a_message_is_its_senders_and_nobody_elses() {
+    let (mut a, mut b, mut thief) = (State::new([1; 32]), State::new([2; 32]), State::new([9; 32]));
+    assert_ne!(a.me(), thief.me(), "who one is follows from one's key");
+    let real = a.create(b"mine", 0, &CONFIG);
+    assert_eq!(real.sender, a.me());
+    let bytes = real.encode();
+    // Any byte changed (the content, the clock, the id, the key, the signature): refused.
+    for at in [1, 40, 60, bytes.len() - 70, bytes.len() - 1] {
+        let mut changed = bytes.to_vec();
+        changed[at] ^= 1;
+        assert!(Message::decode(&changed).is_err(), "byte {at}");
+        assert!(b.receive(&changed, None, 0, &CONFIG).is_err());
+    }
+    // The thief's own message with the other's key in place of its own: its signature is not that key's.
+    let mut forged = thief.create(b"as if from a", 0, &CONFIG);
+    forged.key = real.key;
+    forged.id = forged.id_of();
+    assert!(Message::decode(&forged.encode()).is_err());
+    // Its own message under an id of the other's: the id is not what its content gives.
+    let mut covering = thief.create(b"takes its place", 0, &CONFIG);
+    covering.id = real.id;
+    let signer = SigningKey::from_bytes(&[9; 32]);
+    covering.signature = signer.sign(&[SIGN_DOMAIN, &covering.signed()[..]].concat()).to_bytes();
+    assert!(Message::decode(&covering.encode()).is_err());
+    // The ids of one participant do not follow from one another.
+    let next = a.create(b"mine", 0, &CONFIG);
+    assert_ne!(next.id, real.id, "the same words again, another id");
+    assert_eq!(b.receive(&bytes, None, 0, &CONFIG).unwrap().len(), 1, "the real one is taken");
+}
+
+/// A clock from far in the future is not taken, and does not move this participant's.
+#[test]
+fn a_clock_from_far_ahead_is_dropped() {
+    let (mut a, mut b) = (State::new([1; 32]), State::new([2; 32]));
+    let now = 1_800_000_000;
+    let far = a.create(b"far", now + 2 * DAY, &CONFIG);
+    assert!(b.receive(&far.encode(), None, now, &CONFIG).unwrap().is_empty());
+    assert_eq!(b.next_lamport(now), u64::try_from(now).unwrap() * 1000, "its clock is still the time");
+    assert!(b.active_peers(now, &CONFIG).is_empty(), "nor is its sender heard");
+    let mut huge = State::from_saved(Saved { key: Zeroizing::new([3; 32]), lamport: u64::MAX - 1, ..Saved::default() });
+    let worst = huge.create(b"for ever", now, &CONFIG);
+    assert_eq!(worst.lamport, u64::MAX);
+    assert!(b.receive(&worst.encode(), None, now, &CONFIG).unwrap().is_empty());
+    assert_eq!(b.create(b"after", now, &CONFIG).lamport, u64::try_from(now).unwrap() * 1000);
 }

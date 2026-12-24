@@ -68,11 +68,11 @@ test('the «Subir todo ahora» line of the privacy card: what waits, the address
   assert.equal(canUploadAll(idle), false, 'nothing waits: nothing to press');
   assert.equal(canUploadAll(null), false, 'not read yet');
   const waiting = { ...idle, sent: 20, changes: 35, addresses: 8 };
-  assert.equal(uploadLine(waiting, null), 'Faltan por subir 20 mensajes enviados y 35 avisos de leído o borrado, de 8 direcciones.');
+  assert.equal(uploadLine(waiting, null), 'Faltan por subir 20 mensajes enviados y 35 avisos de borrado, de 8 direcciones.');
   assert.equal(canUploadAll(waiting), true);
   const one = { ...idle, sent: 1, changes: 1, addresses: 1 };
-  assert.equal(uploadLine(one, null), 'Faltan por subir 1 mensaje enviado y 1 aviso de leído o borrado, de 1 dirección.');
-  assert.equal(uploadLine({ ...idle, changes: 3, addresses: 2 }, null), 'Faltan por subir 3 avisos de leído o borrado, de 2 direcciones.');
+  assert.equal(uploadLine(one, null), 'Faltan por subir 1 mensaje enviado y 1 aviso de borrado, de 1 dirección.');
+  assert.equal(uploadLine({ ...idle, changes: 3, addresses: 2 }, null), 'Faltan por subir 3 avisos de borrado, de 2 direcciones.');
   assert.equal(uploadLine({ ...idle, sent: 2, addresses: 1 }, null), 'Faltan por subir 2 mensajes enviados, de 1 dirección.');
   assert.equal(uploadLine({ ...idle, sent: 1, addresses: 1 }, null), 'Falta por subir 1 mensaje enviado, de 1 dirección.');
   const running = { ...waiting, running: true, done: 2, total: 8 };
@@ -83,7 +83,7 @@ test('the «Subir todo ahora» line of the privacy card: what waits, the address
   assert.equal(uploadLine(preparing, null), 'Preparando la subida…', 'before the first moment');
   assert.equal(canUploadAll(preparing), false);
   assert.equal(uploadEnd(idle), 'done');
-  const done = 'Copia completa. Lo que estaba pendiente ya está en el servidor. Las 24 palabras no traen el historial: para eso, usa una copia o Pasar el historial.';
+  const done = 'Listo. Lo que estaba pendiente ya está en el servidor. Las 24 palabras no traen el historial: para eso, usa una copia o Pasar el historial.';
   assert.equal(uploadLine(idle, uploadEnd(idle)), done);
   // The end is judged by the run's own turns, not by what waits now (something new may have come since).
   assert.equal(uploadEnd({ ...waiting, done: 8, total: 8 }), 'done', 'every turn took everything');
@@ -97,11 +97,11 @@ test('the «Subir todo ahora» line of the privacy card: what waits, the address
   assert.equal(uploadEnd(asked), 'wait', 'the server asked to wait');
   const wait = 'El servidor está ocupado. NightMail subirá el resto más tarde.';
   assert.equal(uploadLine(asked, 'wait'), wait);
-  const since = 'Faltan por subir 20 mensajes enviados y 35 avisos de leído o borrado, de 8 direcciones.';
+  const since = 'Faltan por subir 20 mensajes enviados y 35 avisos de borrado, de 8 direcciones.';
   assert.equal(uploadLine(waiting, 'done'), since, 'something new since the run ended');
   inLocale('en', () => {
     assert.equal(uploadLine(idle, null), 'Everything is on the server.');
-    assert.equal(uploadLine(one, null), '1 sent message and 1 read or delete notice from 1 address still to upload.');
+    assert.equal(uploadLine(one, null), '1 sent message and 1 delete notice from 1 address still to upload.');
     assert.equal(uploadLine(running, null), 'Uploading. Address 3 of 8.');
     assert.equal(uploadLine(preparing, null), 'Getting ready to upload…');
     const partial = "Couldn't upload everything. 1 address is still pending. Check the connection and try again.";
@@ -254,8 +254,8 @@ test("live: changing the language does not change the bar's wait reason (the gre
 test('"Relleno de escrituras": both languages say what it costs, measured, and what stays visible without it', () => {
   for (const locale of LOCALES) {
     const s = DICTIONARIES[locale].settings.coverWrites;
-    // The figure `what_the_cover_costs_in_data` measures (mail::cover), in megabytes a day.
-    assert.match(s.on.text, /13 MB/);
+    // The figure `what_the_cover_costs_in_data` measures (mail::cover), in megabytes a day (a turn every 20 s).
+    assert.match(s.on.text, /37 MB/);
     assert.match(s.on.text, locale === 'es' ? /medido/ : /measured/);
     // Off is the default, and its text does not promise what only the cover gives.
     assert.match(s.off.text, locale === 'es' ? /puede ver cuándo/ : /can see when/);

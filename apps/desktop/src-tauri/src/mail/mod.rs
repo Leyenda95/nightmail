@@ -16,6 +16,7 @@ pub mod channels;
 pub mod client;
 pub mod conversations;
 pub mod cover;
+pub mod detour;
 pub mod devices;
 pub mod directory;
 pub mod drawer;

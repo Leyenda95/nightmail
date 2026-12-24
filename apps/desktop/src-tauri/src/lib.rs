@@ -70,7 +70,7 @@ use tor::Tor;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 /// Name of the single core-to-UI event (payload: `AppEvent`).
-const EVENT: &str = "nightmail";
+pub(crate) const EVENT: &str = "nightmail";
 /// How often to check whether the payment delaying shutdown has finished.
 const EXIT_POLL: Duration = Duration::from_secs(1);
 /// How long startup keeps trying to take an account that is in use (the previous run of the app may still be
@@ -207,6 +207,20 @@ fn exit_when_idle(handle: &AppHandle, busy: BusyKind, finish: impl FnOnce() + Se
         }
         finish();
     });
+}
+
+/// The window is closed: if something has not gone out yet (mail waiting for its turn, copies of «Enviados», what the
+/// other installations are to be told: `App::unsent_pending`), the UI asks (`exitDeferred` with `sending`): send it
+/// now and close (`commands::send_now_and_exit`), close without sending (`commands::confirm_exit`: it keeps its place
+/// and goes at the next opening) or stay. Nothing: the window closes.
+async fn ask_before_exit(handle: &AppHandle, window: &tauri::Window) {
+    let state = handle.state::<AppState>();
+    if state.unsent_pending().await {
+        let _ = handle.emit(EVENT, AppEvent::ExitDeferred { busy: BusyKind::Sending });
+    } else {
+        state.let_close();
+        let _ = window.close();
+    }
 }
 
 /// What keeps a wallet busy in any profile, unless the user already chose to close anyway (`AppState::busy_kind`).
@@ -447,14 +461,17 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && let Some(busy) = busy_kind(window.app_handle())
-            {
+            let WindowEvent::CloseRequested { api, .. } = event else { return };
+            if let Some(busy) = busy_kind(window.app_handle()) {
                 api.prevent_close();
                 let (handle, window) = (window.app_handle().clone(), window.clone());
                 exit_when_idle(&handle, busy, move || {
                     let _ = window.close();
                 });
+            } else if !window.app_handle().state::<AppState>().take_close_pass() {
+                api.prevent_close();
+                let (handle, window) = (window.app_handle().clone(), window.clone());
+                tauri::async_runtime::spawn(async move { ask_before_exit(&handle, &window).await });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -497,14 +514,8 @@ pub fn run() {
             commands::count_sent,
             commands::get_privacy_mode,
             commands::set_privacy_mode,
-            commands::get_private_boxes,
-            commands::set_private_boxes,
             commands::get_cover_writes,
             commands::set_cover_writes,
-            commands::get_local_marks,
-            commands::set_local_marks,
-            commands::get_delete_when_held,
-            commands::set_delete_when_held,
             commands::get_copies,
             commands::dismiss_copy_reminder,
             commands::copy_size,
@@ -519,6 +530,7 @@ pub fn run() {
             commands::get_devices,
             commands::set_device_name,
             commands::forget_device,
+            commands::forget_other_devices,
             commands::start_pairing,
             commands::confirm_pairing,
             commands::cancel_pairing,
@@ -532,6 +544,7 @@ pub fn run() {
             commands::forget_pending_bono,
             commands::list_pending_slots,
             commands::list_queue_failures,
+            commands::mail_detoured,
             commands::dismiss_queue_failures,
             commands::list_lost_addresses,
             commands::dismiss_lost_addresses,
@@ -551,9 +564,11 @@ pub fn run() {
             commands::new_account,
             commands::set_account_name,
             commands::delete_account,
+            commands::leave_signed_out,
             commands::take_show_accounts,
             commands::available_networks,
             commands::confirm_exit,
+            commands::send_now_and_exit,
             commands::tor_status,
             commands::connect_without_tor,
             commands::tor_retry,

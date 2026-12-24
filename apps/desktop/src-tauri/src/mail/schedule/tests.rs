@@ -934,7 +934,7 @@ fn read(notices: &[([u8; 32], Notice)]) -> News {
 
 const NEWS: Notice = Notice::News { ready_in: Duration::ZERO };
 
-/// The mean itself: a bulletin a minute, the full one every half hour.
+/// The mean itself: a bulletin every 20 s, the full one every half hour.
 fn mean(mean: Duration, min: Duration, max: Duration) -> Duration {
     mean.clamp(min, max)
 }
@@ -989,15 +989,15 @@ async fn addresses_that_follow_the_bulletin_are_not_fetched_while_it_has_nothing
     assert!(boxes.log().is_empty(), "no address is asked: {:?}", boxes.log());
     let asks = boxes.asks();
     assert_eq!(asks[0], (started, true), "the full bulletin at once");
-    // One a minute, and the full one again every half hour.
-    assert_eq!(asks.len(), 121);
-    assert!(asks.windows(2).all(|w| w[1].0 - w[0].0 == Duration::from_secs(60)));
+    // One every 20 s, and the full one again every half hour.
+    assert_eq!(asks.len(), 361);
+    assert!(asks.windows(2).all(|w| w[1].0 - w[0].0 == Duration::from_secs(20)));
     let full: Vec<Duration> = asks.iter().filter(|(_, full)| *full).map(|(at, _)| *at - started).collect();
     assert_eq!(full, [0, 30, 60, 90, 120].map(|m| Duration::from_secs(m * 60)));
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_bulletins_come_at_random_moments_never_closer_than_5_s_nor_further_than_3_min() {
+async fn the_bulletins_come_at_random_moments_never_closer_than_5_s_nor_further_than_a_minute() {
     let boxes = FakeBoxes::new(1).bulletin(|_| read(&[(key(1), Notice::Quiet)]));
     let running = Running::start(boxes, None);
     run_for(Duration::from_secs(4 * 3600)).await;
@@ -1005,7 +1005,8 @@ async fn the_bulletins_come_at_random_moments_never_closer_than_5_s_nor_further_
     let waits: Vec<Duration> = asks.windows(2).map(|w| w[1].0 - w[0].0).collect();
     let d = ScheduleConfig::DEFAULT;
     assert!(waits.iter().all(|w| (d.bulletin_min..=d.bulletin_max).contains(w)), "{waits:?}");
-    assert!((150..400).contains(&waits.len()), "about one a minute: {}", waits.len());
+    // Some 19.6 s on average once the wait is held within 5 s and a minute: about 735 in four hours.
+    assert!((550..950).contains(&waits.len()), "about three a minute: {}", waits.len());
     let distinct: HashSet<_> = waits.iter().collect();
     assert!(distinct.len() > waits.len() / 2);
     let full = asks.iter().filter(|(_, full)| *full).count();
@@ -1068,8 +1069,8 @@ async fn never_more_than_3_collections_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn news_seen_later_are_collected_within_40_s_and_not_before_their_minute_is_over() {
-    // The 3rd bulletin (at 2 min) has news for 1 (ready at once) and for 2 (its minute ends in 70 s).
+async fn news_seen_later_are_collected_within_15_s_and_not_before_their_minute_is_over() {
+    // The 3rd bulletin (at 40 s) has news for 1 (ready at once) and for 2 (its minute ends in 70 s).
     let mut count = 0;
     let boxes = FakeBoxes::new(2).bulletin(move |_| {
         count += 1;
@@ -1085,7 +1086,7 @@ async fn news_seen_later_are_collected_within_40_s_and_not_before_their_minute_i
     let started = running.started;
     run_for(Duration::from_secs(3600)).await;
     let boxes = running.stop().await;
-    let told = started + Duration::from_secs(120);
+    let told = started + Duration::from_secs(40);
     let d = ScheduleConfig::DEFAULT;
     assert_eq!(boxes.of(key(1)).iter().map(|f| f.start).collect::<Vec<_>>(), [told + d.collect_max]);
     assert_eq!(boxes.of(key(2)).iter().map(|f| f.start).collect::<Vec<_>>(), [told + Duration::from_secs(70)]);
@@ -1098,7 +1099,7 @@ async fn news_still_there_after_its_fetch_are_collected_again() {
     let running = start_spread(boxes, lowest);
     run_for(Duration::from_secs(10 * 60)).await;
     let log = running.stop().await.log();
-    assert!((8..=10).contains(&log.len()), "once per bulletin: {}", log.len());
+    assert!((28..=30).contains(&log.len()), "once per bulletin: {}", log.len());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1113,7 +1114,7 @@ async fn an_address_that_needs_a_turn_gets_it_within_10_s_of_the_bulletin() {
     run_for(Duration::from_secs(600)).await;
     let log = running.stop().await.log();
     assert_eq!(log.len(), 1);
-    assert_eq!((log[0].key, log[0].start), (key(1), started + Duration::from_secs(60) + C.gap_max));
+    assert_eq!((log[0].key, log[0].start), (key(1), started + Duration::from_secs(20) + C.gap_max));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1212,7 +1213,7 @@ async fn a_bulletin_that_goes_away_puts_its_addresses_back_to_polling() {
 async fn a_refresh_downloads_the_bulletin_now_and_fetches_no_address_without_news() {
     let boxes = FakeBoxes::new(3).bulletin(|_| read(&[(key(1), Notice::Quiet), (key(2), Notice::Quiet), (key(3), Notice::Quiet)]));
     let running = start_spread(boxes, highest);
-    run_for(Duration::from_secs(90)).await;
+    run_for(Duration::from_secs(30)).await;
     assert_eq!(running.boxes.asks().len(), 2);
     let asked = Instant::now();
     running.refresh();
@@ -1229,7 +1230,7 @@ async fn a_refresh_brings_the_collections_already_drawn_forward() {
         let notice = if std::mem::take(&mut first) { NEWS } else { Notice::Quiet };
         read(&[(key(1), notice), (key(2), Notice::Quiet)])
     });
-    // The backlog's collection is drawn at 5 min; a refresh at 10 s brings it to 40 s later at most.
+    // The backlog's collection is drawn at 5 min; a refresh at 10 s brings it to 15 s later at most.
     let running = start_spread(boxes, highest);
     let started = running.started;
     run_for(Duration::from_secs(10)).await;
@@ -1238,6 +1239,47 @@ async fn a_refresh_brings_the_collections_already_drawn_forward() {
     let log = running.stop().await.log();
     assert_eq!(log.len(), 1);
     assert_eq!((log[0].key, log[0].start), (key(1), started + Duration::from_secs(10) + ScheduleConfig::DEFAULT.collect_max));
+}
+
+/// The app's opening (or unlock) is a refresh. With every draw at its maximum, what
+/// waited is collected within the usual 15 s of the first bulletin, not the backlog's 5 min, and an address without a
+/// tag key is polled within the round's 10 s, not the opening's window.
+#[tokio::test(start_paused = true)]
+async fn an_opening_that_refreshes_asks_for_the_mail_at_once() {
+    let mut first = true;
+    let boxes = FakeBoxes::new(3).bulletin(move |_| {
+        let notice = if std::mem::take(&mut first) { NEWS } else { Notice::Quiet };
+        read(&[(key(1), notice), (key(2), Notice::Quiet)])
+    });
+    let (wake, refresh) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
+    let (stop, stopped) = watch::channel(false);
+    let started = Instant::now();
+    let schedule = Schedule::new(ScheduleConfig::DEFAULT, started).with_draw(highest).with_spread(mean);
+    let schedule = schedule.refreshing_at_opening();
+    let (b, w, r) = (Arc::clone(&boxes), Arc::clone(&wake), Arc::clone(&refresh));
+    let task = tokio::spawn(async move {
+        let signals = Signals { wake: &w, refresh: &r, stop: stopped };
+        poll_with(b.as_ref(), schedule, signals, || true).await;
+    });
+    let running = Running { boxes, wake, refresh, stop, task, started };
+    run_for(Duration::from_secs(60)).await;
+    let boxes = running.stop().await;
+    let d = ScheduleConfig::DEFAULT;
+    assert_eq!(boxes.asks()[0], (started, true), "the bulletin at once");
+    assert_eq!(boxes.of(key(1)).iter().map(|f| f.start).collect::<Vec<_>>(), [started + d.collect_max]);
+    assert!(boxes.of(key(2)).is_empty(), "no news, not asked");
+    assert_eq!(boxes.of(key(3))[0].start, started + d.start_max, "polled in the round, not the opening's window");
+}
+
+#[test]
+fn a_refresh_before_the_first_bulletin_collects_its_news_in_the_usual_window() {
+    let now = Instant::now();
+    let mut schedule = Schedule::new(C, now).with_draw(highest);
+    schedule.track(&[key(1)], now);
+    schedule.refresh(now);
+    schedule.asking(true);
+    schedule.told(read(&[(key(1), NEWS)]), now);
+    assert_eq!(schedule.next(), Some((key(1), now + C.collect_max)));
 }
 
 #[tokio::test(start_paused = true)]

@@ -103,6 +103,8 @@ export class MailboxStore {
   private readonly drawer: boolean;
   /** The drawer's tables are there: now in use, or left from when it was. */
   private readonly drawerTables: boolean;
+  /** The `received_at` of the last delivery (`deliver`). */
+  private lastReceivedAt = 0;
 
   constructor(db: Database, options: MailboxStoreOptions = {}) {
     this.db = db;
@@ -147,10 +149,13 @@ export class MailboxStore {
    * Throws QuotaExceeded if any does not fit. `alsoInTransaction` runs in the same transaction once they are in
    * (a delivery's stamp nullifier, deliver.ts): if it throws, nothing is stored and the error goes to the caller.
    * `nowSeconds` must be the time of this call, not of when the envelope started to arrive: the bulletin of news
-   * (bulletin.ts) counts on no envelope ever being stored under a minute that is already over.
+   * (bulletin.ts) counts on no envelope ever being stored under a minute that is already over. For the same reason a
+   * clock that steps back over the edge of a minute does not take the minute back with it (as `BoxStore.roundHour`
+   * with the hour); one further back is followed.
    */
   deliver(deliveries: Iterable<Delivery>, nowSeconds: number, alsoInTransaction?: () => void): void {
-    const receivedAt = nowSeconds - (nowSeconds % RECEIVED_AT_GRANULARITY_SECONDS);
+    const minute = nowSeconds - (nowSeconds % RECEIVED_AT_GRANULARITY_SECONDS);
+    const receivedAt = this.lastReceivedAt - minute === RECEIVED_AT_GRANULARITY_SECONDS ? this.lastReceivedAt : minute;
     const stored: Uint8Array[] = [];
     inTransaction(this.db, () => {
       for (const delivery of deliveries) {
@@ -159,6 +164,7 @@ export class MailboxStore {
       }
       alsoInTransaction?.();
     });
+    this.lastReceivedAt = receivedAt;
     if (this.onDelivered) for (const addrKey of stored) this.onDelivered(addrKey, receivedAt);
   }
 

@@ -1,11 +1,9 @@
-// Two Settings cards that talk to the core and belong to the whole app, not to a profile:
+// A Settings card that talks to the core and belongs to the whole app, not to a profile:
 //
 // - «Puentes de Tor»: bridge lines pasted from bridges.torproject.org or Tor Browser, so that a
 //   network that blocks Tor does not leave "connect without Tor" as the only way out. The core checks every line and
 //   saves all or nothing (`set_tor_bridges`); it says which transports lack their program next to the app (those lines
 //   are kept but not used) and whether the list applies now or the next time NightMail opens.
-// - «Capturas de pantalla»: the window is kept out of screenshots, screen recordings and Windows Recall,
-//   on by default; this turns it off (for a screen reader that reads the screen, or remote help).
 import { useEffect, useId, useState } from 'react';
 import { api } from '../api.ts';
 import type { BridgesView } from '../bindings/BridgesView.ts';
@@ -105,49 +103,6 @@ export function BridgesCard() {
           {busy ? s.saving : s.save}
         </button>
       </div>
-    </section>
-  );
-}
-
-/** «Capturas de pantalla». */
-export function CaptureCard() {
-  const [on, setOn] = useState<boolean | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
-  const id = useId();
-  useEffect(() => {
-    let cancelled = false;
-    api.getCaptureProtection().then(
-      (value) => !cancelled && setOn(value),
-      () => undefined,
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  if (on === null) return null;
-  const s = t().settings.capture;
-  async function toggle(next: boolean) {
-    setFailure(null);
-    try {
-      setOn(await api.setCaptureProtection(next));
-    } catch (e) {
-      setFailure(describeError(e));
-    }
-  }
-  return (
-    <section className="nm-tarjeta">
-      <h2 className="nm-tarjeta__titulo">{s.title}</h2>
-      <p className="nm-suave">{s.text}</p>
-      <div className="nm-fila">
-        <input id={id} type="checkbox" checked={on} onChange={(e) => void toggle(e.target.checked)} />
-        <label htmlFor={id}>{s.label}</label>
-      </div>
-      {!on && (
-        <Aviso tone="atencion">
-          <p>{s.offWarning}</p>
-        </Aviso>
-      )}
-      <ErrorAviso message={failure} />
     </section>
   );
 }

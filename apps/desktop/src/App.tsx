@@ -6,6 +6,7 @@ import { badgeCleared, badgeLocked } from './badge.ts';
 import type { AccountView } from './bindings/AccountView.ts';
 import type { AppStatus } from './bindings/AppStatus.ts';
 import { Aviso } from './components/Aviso.tsx';
+import { Dialogo } from './components/Dialogo.tsx';
 import { Arranque } from './components/dibujos/Arranque.tsx';
 import { STARTUP_DRAWING_MS } from './dibujos.ts';
 import { Icon } from './components/Icon.tsx';
@@ -16,6 +17,7 @@ import { describeError, isBadConfig, isBootFailure, isProfileInUse, isProfileUnr
 import { t } from './i18n/index.ts';
 import { useLocale } from './i18n/locale.ts';
 import { onProfileOpened, QuietEntry, takeNextStep, type NextStep } from './profileSwitch.ts';
+import { takeSignedOutNotice } from './signedOut.ts';
 import { ExitNotice } from './screens/common.tsx';
 import { ExitDialog } from './screens/ExitDialog.tsx';
 import { Main } from './screens/Main.tsx';
@@ -106,28 +108,31 @@ export default function App() {
     failedDelete: unknown;
     first: FirstScreen | null;
     quiet: object | null;
-  }>({ times: 0, failedDelete: null, first: null, quiet: null });
+    signedOut: boolean;
+  }>({ times: 0, failedDelete: null, signedOut: false, first: null, quiet: null });
   useEffect(
     () =>
       onProfileOpened((failedDelete) => {
         void readFirstScreen(failedDelete !== null).then((first) => {
           badgeCleared();
           // The first screen of the next profile appears without its entry fade (`QuietEntry`).
-          setOpened((o) => ({ times: o.times + 1, failedDelete, first, quiet: {} }));
+          // Taken here, once per switch, and not while painting.
+          const signedOut = takeSignedOutNotice();
+          setOpened((o) => ({ times: o.times + 1, failedDelete, signedOut, first, quiet: {} }));
         });
       }),
     [],
   );
   return (
     <QuietEntry.Provider value={opened.quiet}>
-      <ProfileApp key={opened.times} failedDelete={opened.failedDelete} first={opened.first} />
+      <ProfileApp key={opened.times} failedDelete={opened.failedDelete} first={opened.first} signedOut={opened.signedOut} />
     </QuietEntry.Provider>
   );
 }
 
 /** `failedDelete`: deleting the open profile failed after closing it, and it opened again. The profile list goes first
  *  with the error, until it is left. `first`: the first screen, already read (after a switch); `null` on startup. */
-function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: FirstScreen | null }) {
+function ProfileApp({ failedDelete, first, signedOut = false }: { failedDelete: unknown; first: FirstScreen | null; signedOut?: boolean }) {
   // Changing the language (Settings) repaints from here, the root: everything below is painted again (there is no `memo`) and
   // each `t()` reads the new language. No restart and no loss of the screens' state.
   useLocale();
@@ -138,6 +143,9 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
   // Here, not in `Main`: the 30 s wait of Tor keeps counting while the profile is locked.
   const tor = useTorNotice(events.tor);
   const [load, setLoad] = useState<Load>(first?.load ?? { kind: 'loading' });
+  // «Tu sesión se ha cerrado desde otro dispositivo.» over the front screen: a dialog, since a strip went unseen.
+  const [saidSignedOut, setSaidSignedOut] = useState(signedOut);
+  if (saidSignedOut && load.kind === 'ready' && load.status.unlocked) setSaidSignedOut(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -284,10 +292,22 @@ function ProfileApp({ failedDelete, first }: { failedDelete: unknown; first: Fir
         <div className="nm-cierre">
           {events.exitDeferred && (
             <div className="nm-raiz nm-cierre__aviso">
-              <ExitNotice />
+              <ExitNotice busy={events.exitDeferred} />
             </div>
           )}
-          {events.exitAsk && <ExitDialog busy={events.exitAsk} onStay={events.dismissExitAsk} />}
+          {saidSignedOut && (
+            <Dialogo
+              title={t().onboarding.accounts.signedOut}
+              size="s"
+              onClose={() => setSaidSignedOut(false)}
+              footer={
+                <button type="button" className="button button-medium button-solid-norm nm-btn" onClick={() => setSaidSignedOut(false)}>
+                  {t().onboarding.accounts.signedOutOk}
+                </button>
+              }
+            />
+          )}
+          {events.exitAsk && <ExitDialog busy={events.exitAsk} onStay={events.dismissExitAsk} onSendNow={events.sendingBeforeExit} onSendFailed={events.sendingBeforeExitFailed} />}
           <Welcome
             status={load.status}
             events={events}

@@ -59,7 +59,6 @@ function stopReasons(): Record<OrchError['code'], string> {
     // They clear by themselves: they never stop a row.
     midnightUnavailable: generic,
     busy: generic,
-    bonoNotReady: generic,
     rateLimited: generic,
     serviceUnavailable: generic,
     serverUnreachable: generic,
@@ -97,7 +96,6 @@ function stopCalls(): Record<CallProblem, string | Record<SlotKind, string>> {
     'address-taken': { mailbox: reason.nameTaken, alias: reason.aliasSuffixTaken },
     // Nothing better to say.
     'slot-already-used': reason.callRejected,
-    'checkpoint-pending': reason.callRejected,
     'wrong-token': reason.callRejected,
     'wrong-amount': reason.callRejected,
     'old-price-expired': reason.callRejected,

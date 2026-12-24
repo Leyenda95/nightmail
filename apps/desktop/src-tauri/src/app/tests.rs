@@ -39,6 +39,21 @@ fn make_timed_app_on(dir: &std::path::Path, server: &str) -> (App, TimedEvents) 
     (build_app_on(dir, Arc::new(move |e| seen.lock().unwrap().push((Instant::now(), e))), server), events)
 }
 
+/// Like [`make_timed_app_on`], for tests that count every request the server gets: the list of conversations, which a
+/// new installation asks for within its first 20 s, waits for hours here, and the private boxes are off from the
+/// opening on (their cover traffic's first round asks for the server's time and the news at once: turned off only
+/// after the opening, on a loaded machine it could already be out).
+fn make_quiet_timed_app_on(dir: &std::path::Path, server: &str) -> (App, TimedEvents) {
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let hours = (Duration::from_secs(10 * 3600), Duration::from_secs(10 * 3600));
+    let mut config = config_on(dir, server);
+    config.conversations.never = hours;
+    config.conversations.first = hours;
+    config.boxes_off = true;
+    (app_with(config, Arc::new(move |e| seen.lock().unwrap().push((Instant::now(), e)))), events)
+}
+
 /// A closed port, so tests do not depend on a real NightMail server that may be running on the machine.
 const CLOSED: &str = "http://127.0.0.1:9";
 
@@ -510,7 +525,7 @@ async fn restore_leaves_recovery_pending_until_recover_succeeds() {
     let (app, _) = make_app(dir.path());
     let phrase = app.create_seed_now(secret("uno")).await.unwrap();
     // A created profile is not marked as restored.
-    assert!(!app.session().await.unwrap().restored().await.unwrap());
+    assert_eq!(app.session().await.unwrap().restored().await.unwrap(), views::ProfileRestore::NotRestored);
     app.shutdown().await;
 
     let clean = private_tempdir();
@@ -521,7 +536,7 @@ async fn restore_leaves_recovery_pending_until_recover_succeeds() {
     let session = restored.session().await.unwrap();
     // Restored: marked with the restore moment, before any mail is synced (sent mail and the read marks of older mail
     // depend on it).
-    assert!(session.restored().await.unwrap());
+    assert_ne!(session.restored().await.unwrap(), views::ProfileRestore::NotRestored);
     let at = session.store.with(|s| s.restored_at()).await.unwrap().unwrap();
     // No mail server here: the local clock, rounded down to the minute.
     assert_eq!(at % 60, 0);
@@ -905,10 +920,10 @@ async fn an_operation_failure_waits_for_the_ladder_and_never_advances_it() {
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
     half_done_alias(&session).await;
-    for error in [OrchError::Busy, OrchError::BonoNotReady, OrchError::NameTaken] {
+    for error in [OrchError::Busy, OrchError::NameTaken] {
         session.retry_later_if_needed::<()>(&Err(AppError::Orch(error)));
     }
-    assert!(!session.resume_state().running, "busy, bonoNotReady or a taken name leave nothing half-done");
+    assert!(!session.resume_state().running, "busy or a taken name leave nothing half-done");
     let start = Instant::now();
     session.retry_later_if_needed::<()>(&Err(AppError::Orch(OrchError::StillPending)));
     assert!(session.resume_state().running, "starts in the waiting state");
@@ -991,17 +1006,39 @@ async fn no_task_escapes_a_session_that_is_closing() {
     app.shutdown().await;
 }
 
+/// A relayer that is not serving (`503`) until `up`, then answers (`405`, as to a `GET`), and when it answered each
+/// check: whether it was serving, and the moment, taken by the server itself (what the tests measure from).
+async fn relayer_coming_back(
+    up: &Arc<std::sync::atomic::AtomicBool>,
+) -> (crate::mail::test_server::TestServer, Arc<StdMutex<Vec<(Instant, bool)>>>) {
+    use crate::mail::test_server::{Reply, TestServer};
+    let answered = Arc::new(StdMutex::new(Vec::new()));
+    let (serving, log) = (Arc::clone(up), Arc::clone(&answered));
+    let server = TestServer::start(move |r| {
+        let serving = serving.load(std::sync::atomic::Ordering::SeqCst);
+        if r.target == RELAYER_PING {
+            log.lock().unwrap().push((Instant::now(), serving));
+        }
+        Reply::new(if serving { 405 } else { 503 })
+    })
+    .await;
+    (server, answered)
+}
+
+/// When the relayer of [`relayer_coming_back`] first answered a check `serving` (or not).
+fn first_answer(answered: &StdMutex<Vec<(Instant, bool)>>, serving: bool) -> Option<Instant> {
+    answered.lock().unwrap().iter().find(|(_, up)| *up == serving).map(|(at, _)| *at)
+}
+
 /// While our server is not serving there are no turns (and no proofs), not even at ladder times; as soon as it
 /// answers (the same check as the service status), one turn right away.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_our_server_down_the_loop_waits_for_it_and_resumes_as_soon_as_it_answers() {
-    use crate::mail::test_server::{Reply, TestServer};
     use std::sync::atomic::{AtomicBool, Ordering};
     let up = Arc::new(AtomicBool::new(false));
-    let answers = Arc::clone(&up);
-    let server = TestServer::start(move |_| Reply::new(if answers.load(Ordering::SeqCst) { 405 } else { 503 })).await;
+    let (server, answered) = relayer_coming_back(&up).await;
     let dir = private_tempdir();
-    let (app, events) = make_timed_app_on(dir.path(), &format!("http://{}", server.base.host()));
+    let (app, events) = make_quiet_timed_app_on(dir.path(), &format!("http://{}", server.base.host()));
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
     half_done_alias(&session).await;
@@ -1013,12 +1050,13 @@ async fn with_our_server_down_the_loop_waits_for_it_and_resumes_as_soon_as_it_an
     tokio::time::sleep(step(0) + step(1)).await;
     assert!(polls() >= 4, "checks whether it answers: {}", polls());
     assert_eq!(failure_times(&events).len(), 0, "no rounds while the server is down");
-    let back = Instant::now();
     up.store(true, Ordering::SeqCst);
     wait_long(|| !failure_times(&events).is_empty()).await;
     let first = failure_times(&events)[0];
+    let back = first_answer(&answered, true).unwrap();
     assert!(first - back < step(0), "once it answers, a round right away: {:?}", first - back);
-    assert!(server.requests().iter().all(|r| r.target == RELAYER_PING), "only the relayer is checked");
+    let others: Vec<String> = server.requests().into_iter().map(|r| r.target).filter(|t| t != RELAYER_PING).collect();
+    assert!(others.is_empty(), "only the relayer is checked: {others:?}");
     app.shutdown().await;
 }
 
@@ -1026,13 +1064,11 @@ async fn with_our_server_down_the_loop_waits_for_it_and_resumes_as_soon_as_it_an
 /// it to checking the server (every `SERVER_POLL_S`), and as soon as it answers, one turn right away.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_failure_moves_a_waiting_loop_from_the_ladder_to_the_server_check() {
-    use crate::mail::test_server::{Reply, TestServer};
     use std::sync::atomic::{AtomicBool, Ordering};
     let up = Arc::new(AtomicBool::new(false));
-    let answers = Arc::clone(&up);
-    let server = TestServer::start(move |_| Reply::new(if answers.load(Ordering::SeqCst) { 405 } else { 503 })).await;
+    let (server, answered) = relayer_coming_back(&up).await;
     let dir = private_tempdir();
-    let (app, events) = make_timed_app_on(dir.path(), &format!("http://{}", server.base.host()));
+    let (app, events) = make_quiet_timed_app_on(dir.path(), &format!("http://{}", server.base.host()));
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
     half_done_alias(&session).await;
@@ -1040,17 +1076,18 @@ async fn a_server_failure_moves_a_waiting_loop_from_the_ladder_to_the_server_che
     // turn (which fails: no Midnight) and waits for the second step.
     session.retry_later_if_needed::<()>(&Err(AppError::Orch(OrchError::StillPending)));
     wait_long(|| !failure_times(&events).is_empty()).await;
-    assert!(server.requests().is_empty());
-    let failed = Instant::now();
+    let targets: Vec<String> = server.requests().into_iter().map(|r| r.target).collect();
+    assert!(targets.is_empty(), "{targets:?}");
+    let first = failure_times(&events)[0];
     session.retry_later_if_needed::<()>(&Err(AppError::Orch(OrchError::ServiceUnavailable)));
-    let polls = || server.requests().iter().filter(|r| r.target == RELAYER_PING).count();
-    wait_long(|| polls() >= 1).await;
-    let checked = failed.elapsed();
-    assert!(polls() >= 1 && checked < step(1) / 3, "switches to checking the server without waiting for the step: {checked:?}");
+    wait_long(|| first_answer(&answered, false).is_some()).await;
+    // The second step ends `step(1)` after the first turn at the soonest: a check before then did not wait for it.
+    let checked = first_answer(&answered, false).unwrap() - first;
+    assert!(checked < step(1), "switches to checking the server without waiting for the step: {checked:?}");
     up.store(true, Ordering::SeqCst);
-    let back = Instant::now();
     wait_long(|| failure_times(&events).len() >= 2).await;
     let second = failure_times(&events)[1];
+    let back = first_answer(&answered, true).unwrap();
     assert!(second - back < step(0), "once it answers, a round right away: {:?}", second - back);
     app.shutdown().await;
 }
@@ -1377,6 +1414,37 @@ async fn a_closing_session_still_counts_as_busy_for_deleting_the_profile() {
     tokio::time::timeout(Duration::from_secs(5), app.wait_closed()).await.unwrap();
     assert!(!app.session_busy() && !app.previous_closing());
     app.shutdown().await;
+}
+
+/// Deleting the open profile with the pace of the cover traffic running, as it always does in the app: refused while
+/// something the user started is running, with the session still open; otherwise it locks, and nothing goes behind the
+/// lock screen that would make the profile busy again. Any other lock with mail waiting still counts as finishing.
+#[tokio::test(flavor = "multi_thread")]
+async fn locking_to_delete_is_refused_only_by_what_was_running_and_leaves_nothing_running_behind() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    app.create_seed_now(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert!(session.outbox.paced() && session.devices.enabled());
+    let op = in_flight(&session, "pay_shielded");
+    assert_eq!(app.lock_to_delete().await.unwrap_err(), AppError::Core(CoreError::SessionBusy));
+    assert!(app.status().await.unlocked, "the UI is still in the mailbox, and so is the session");
+    assert!(!lock_usage(&session.usage).closing && !*session.stop.borrow());
+    session.plan().await.unwrap();
+    drop(op);
+
+    app.lock().await.unwrap();
+    assert!(app.previous_closing(), "a lock that delivers what waited: a switch leaves it finishing");
+    app.unlock(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    assert!(eventually(|| !session.user_work_running()).await);
+    app.lock_to_delete().await.unwrap();
+    assert!(!app.status().await.unlocked);
+    assert!(!app.session_busy(), "nothing of its own lock");
+    drop(session);
+    let started = Instant::now();
+    assert!(app.shutdown_released().await);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
 /// Exit while a locked session is still finishing an operation closes it now (as exit does with an open session).
@@ -1722,9 +1790,8 @@ async fn lock_does_not_wait_forever_for_a_stuck_sync_round() {
 async fn server_health_says_which_service_answers() {
     use crate::mail::test_server::{Reply, TestServer};
     let server = TestServer::start(|_| Reply::new(405)).await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    drop(listener);
+    // A port nobody listens on, rather than one just freed: another test's server may be given that one meanwhile.
+    let closed = CLOSED.to_string();
     let up = format!("http://{}", server.base.host());
     let dir = private_tempdir();
     let env = |name: &str| match name {
@@ -1904,6 +1971,11 @@ async fn polling_app_with(
     let app = app_with(config, Arc::new(move |e| seen.lock().unwrap().push(e)));
     app.create_seed_now(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
+    // As these tests see the mail: without the boxes, read marks that go to the server and mail that stays there (the
+    // app keeps the boxes on, the marks between its devices, and deletes what they all hold).
+    session.set_private_boxes(false);
+    session.store.set_marks_local(false).unwrap();
+    session.store.set_holding_enabled(false).unwrap();
     for key in [7u8, 8] {
         let address = Address {
             addr_key: [key; 32],
@@ -2023,6 +2095,47 @@ async fn bulletin_mail_server(
     .await
 }
 
+/// The operator's notice «use the mailboxes for now» comes with the bulletin every app downloads: no
+/// request of its own, and one signed by anybody else is as if it were not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operators_notice_comes_with_the_bulletin() {
+    use crate::mail::detour::{RawNotice, signed};
+    use crate::mail::test_server::{Reply, TestServer};
+    let ms = Duration::from_millis;
+    let operator = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let notice: Arc<StdMutex<Option<RawNotice>>> = Arc::default();
+    let served = Arc::clone(&notice);
+    let server = TestServer::start(move |r| {
+        if r.target.starts_with("/v1/bulletin") {
+            let mut bulletin = crate::mail::bulletin::Bulletin::of([9; 8], now, now / 60 * 60 - 7200, &[]);
+            bulletin.detour = *served.lock().unwrap();
+            return Reply::new(200).body(bulletin.encode());
+        }
+        Reply::new(200).body(r#"{"messages":[],"next":0}"#)
+    })
+    .await;
+    let dir = private_tempdir();
+    let (_app, session, _) = polling_app_with(dir.path(), &server, |config| {
+        config.detour_key = Some(operator.verifying_key());
+        config.polling.bulletin_mean = ms(50);
+        config.polling.bulletin_min = ms(20);
+        config.polling.bulletin_max = ms(100);
+    })
+    .await;
+    let bulletins = || server.requests().iter().filter(|r| r.target.starts_with("/v1/bulletin")).count();
+    let domain = session.config.mail_domain.clone();
+    let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+    *notice.lock().unwrap() = Some(signed(&other, &domain, (true, 9, now, now + 3600)));
+    let before = bulletins();
+    assert!(eventually(|| bulletins() > before + 3).await);
+    assert!(!session.mail_detoured());
+    *notice.lock().unwrap() = Some(signed(&operator, &domain, (true, 1, now, now + 3600)));
+    assert!(eventually(|| session.mail_detoured()).await);
+    *notice.lock().unwrap() = Some(signed(&operator, &domain, (false, 2, now, now)));
+    assert!(eventually(|| !session.mail_detoured()).await);
+}
+
 /// With a server that has the bulletin of news: each mailbox is asked once, which gives it its tag key,
 /// and then not again while the bulletin has nothing for it; the bulletin goes on being downloaded, unsigned. A tag
 /// of mailbox 7 has only mailbox 7 asked, once. A lock ends the downloads too.
@@ -2069,6 +2182,10 @@ async fn with_the_bulletin_a_mailbox_is_asked_only_when_its_tag_is_there() {
     tokio::time::sleep(ms(1200)).await;
     assert_eq!((lists(&server, 7), lists(&server, 8)), (seven, eight), "no mailbox is asked without news");
     assert!(bulletins() >= before + 4, "the bulletin is downloaded again and again");
+    // Only what is new: from the last whole 5 minutes before what the loop has read.
+    let last = server.requests().into_iter().rfind(|r| r.target.starts_with("/v1/bulletin")).unwrap();
+    let from: u64 = last.target.strip_prefix("/v1/bulletin?from=").expect("only what is new").parse().unwrap();
+    assert_eq!(from, minute.load(Ordering::SeqCst) * 60 / 300 * 300);
 
     // Mail for 7 in the minute that just ended: only 7 is asked, and once that fetch is done, not again.
     // (The minute ends and its tag is there in one step: a bulletin between the two would be of a server that tags a
@@ -2095,6 +2212,54 @@ async fn with_the_bulletin_a_mailbox_is_asked_only_when_its_tag_is_there() {
     let before = server.requests().len();
     tokio::time::sleep(ms(600)).await;
     assert_eq!(server.requests().len(), before, "not one request after the lock");
+    app.shutdown().await;
+}
+
+/// Opening and unlocking ask for the mail at once, as "Refresh" does, not at the random
+/// moments of the opening's and the backlog's windows (an hour here, as are the waits between bulletins). At the
+/// opening the mailboxes without a tag key yet are asked straight away; at the unlock, the mail that came while
+/// locked is collected straight away, and only that mailbox is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_and_unlocking_ask_for_the_mail_at_once() {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let minute = Arc::new(std::sync::atomic::AtomicU64::new(now / 60));
+    let tagged = Arc::new(StdMutex::new(Vec::new()));
+    let server = bulletin_mail_server(Arc::clone(&minute), Arc::clone(&tagged)).await;
+    let dir = private_tempdir();
+    let (ms, hour) = (Duration::from_millis, Duration::from_secs(3600));
+    let (app, session, _) = polling_app_with(dir.path(), &server, |config| {
+        let p = &mut config.polling;
+        (p.opening_min, p.opening_max, p.backlog_min, p.backlog_max) = (hour, hour, hour, hour);
+        (p.bulletin_mean, p.bulletin_min, p.bulletin_max) = (hour, hour, hour);
+        (p.collect_min, p.collect_max) = (ms(10), ms(40));
+    })
+    .await;
+    assert!(eventually(|| lists(&server, 7) >= 1 && lists(&server, 8) >= 1).await, "asked at the opening");
+    let key_of = |of: u8| {
+        let store = Arc::clone(&session.store);
+        async move { store.with(move |s| s.bulletin_key(&[of; 32])).await.unwrap() }
+    };
+    // Their first fetches gave them their tag keys: from now on they follow the bulletin.
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(key_of(7).await.is_some() && key_of(8).await.is_some()) {
+        assert!(tokio::time::Instant::now() < end, "each mailbox has its tag key");
+        tokio::time::sleep(ms(10)).await;
+    }
+
+    let held = session.sync.hold_round().await;
+    app.lock().await.unwrap();
+    drop(held);
+    // Mail for 7 while locked, in a minute that has ended.
+    {
+        let mut tagged = tagged.lock().unwrap();
+        tagged.push((7, minute.fetch_add(1, Ordering::SeqCst)));
+    }
+    tokio::time::sleep(ms(300)).await;
+    let (seven, eight) = (lists(&server, 7), lists(&server, 8));
+    app.unlock(secret("clave")).await.unwrap();
+    assert!(eventually(|| lists(&server, 7) > seven).await, "collected at once after the unlock");
+    assert_eq!(lists(&server, 8), eight, "the mailbox without news is not asked");
     app.shutdown().await;
 }
 
@@ -3121,6 +3286,7 @@ async fn upload_all_left_by_an_exit_goes_on_at_the_next_opening() {
     let app = app_with(config, Arc::new(|_| {}));
     app.unlock(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
+    session.set_private_boxes(false);
     assert!(session.upload_status().await.unwrap().running, "taken up again");
     assert!(eventually_within(PATIENT, || batches_delivered(&server) == 2).await, "each mailbox, at its new moment");
     assert!(eventually_within(PATIENT, || session.store.upload_plan().unwrap().is_none()).await);
@@ -3183,12 +3349,24 @@ async fn the_copies_loop_and_the_lock_leave_the_plans_mailboxes_alone() {
         session.upload_all().await.unwrap();
         // Due now: the loop, or the lock's work, would send it at once.
         session.store.set_batch_due(&[7; 32], local_now() - 1).unwrap();
+        let plan = session.store.upload_plan().unwrap().expect("the plan is kept");
+        let moment = plan.moments.iter().find(|(key, _)| *key == [7; 32]).expect("mailbox 7 has its moment").1;
         let mut done = session.done.subscribe();
         if lock {
             app.lock().await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(copies_delivered(&server), 0, "not before the plan's moment (locked: {lock})");
+        // Watched until the plan's moment itself (whole local seconds, 2 to 4 s after the press), not for a fixed
+        // while that a slow lock could stretch past it. The count is read before the clock, so a copy seen while the
+        // clock is still before the moment went early.
+        loop {
+            let delivered = copies_delivered(&server);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            if now >= Duration::from_secs(u64::try_from(moment).unwrap()) {
+                break;
+            }
+            assert_eq!(delivered, 0, "not before the plan's moment (locked: {lock})");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         if lock {
             let closed = tokio::time::timeout(Duration::from_secs(20), done.wait_for(|d| *d)).await;
             assert!(closed.is_ok(), "the session closes after the plan");
@@ -3372,6 +3550,7 @@ async fn in_maximum_privacy_no_turn_starts_after_the_locks_limit() {
     assert!(session.store.upload_plan().unwrap().is_some(), "it stays in the plan");
     drop(session);
     app.unlock(secret("clave")).await.unwrap();
+    app.session().await.unwrap().set_private_boxes(false);
     assert!(eventually_within(PATIENT, || copies_delivered(&server) == 1).await, "the next unlock sends it");
     app.shutdown().await;
 }
@@ -3434,6 +3613,7 @@ async fn a_profile_switch_in_the_middle_of_a_run_leaves_the_rest_for_the_next_op
     let app = app_with(config, Arc::new(|_| {}));
     app.unlock(secret("clave")).await.unwrap();
     let session = app.session().await.unwrap();
+    session.set_private_boxes(false);
     assert!(eventually_within(PATIENT, || batches_delivered(&server) == 2).await, "the next opening sends the rest");
     let status = upload_over(&session).await;
     assert_eq!((status.done, status.total, status.left), (2, 2, 0));
@@ -3479,17 +3659,16 @@ async fn unlocking_looks_for_new_addresses_quietly() {
     app.shutdown().await;
 }
 
-/// With «Casilleros privados» on, the mail waiting for its turn ([`crate::mail::send::paced`]) outlives a lock, an
-/// unlock and a close: while the registry cannot be read it neither goes nor fails, the lock still closes, and the
-/// next opening takes it up. Turned off, it goes as it always did: with the registry down, it fails and says why.
+/// The mail waiting for its turn ([`crate::mail::send::paced`]) outlives a lock, an unlock and a close: while the
+/// registry cannot be read it neither goes nor fails, the lock still closes, and the next opening takes it up.
 #[tokio::test(flavor = "multi_thread")]
 async fn mail_waiting_for_its_turn_outlives_locks_and_closes() {
-    use crate::store::{NewRecipient, NewSentMessage, SendFailure, SentState};
+    use crate::store::{NewRecipient, NewSentMessage, SentState};
     let server = empty_mail_server().await;
     let dir = private_tempdir();
     let quick = |c: &mut AppConfig| c.cover.write_mean = Duration::from_millis(20);
     let (app, session, events) = polling_app_with(dir.path(), &server, quick).await;
-    session.set_private_boxes(true).await.unwrap();
+    session.set_private_boxes(true);
     assert!(session.outbox.paced());
     let now = crate::mail::client::local_now();
     let mail = NewSentMessage {
@@ -3527,13 +3706,6 @@ async fn mail_waiting_for_its_turn_outlives_locks_and_closes() {
     assert_eq!(batches_delivered(&server), 0);
     assert!(events.lock().unwrap().iter().any(|e| matches!(e, AppEvent::Synced { .. })), "the list is drawn again");
 
-    // Off: the loop of always.
-    session.set_private_boxes(false).await.unwrap();
-    session.store.set_recipient_due(id, 0, now).unwrap();
-    let failed = SentState::Failed(SendFailure::ChainUnavailable);
-    session.outbox.deliver_due(&*session, id, 0).await.unwrap();
-    assert_eq!((state(&session), due(&session)), (failed, None));
-    assert!(!session.get_sent(id).await.unwrap().summary.waiting_turn);
     app.shutdown().await;
 }
 
@@ -3587,5 +3759,265 @@ async fn a_failure_in_the_queue_is_told_at_the_next_opening_and_only_until_seen(
     app.lock().await.unwrap();
     app.unlock(secret("clave")).await.unwrap();
     assert!(app.session().await.unwrap().queue_failures().await.unwrap().is_empty());
+    app.shutdown().await;
+}
+
+/// Closing the window asks while anything has not gone out (here a copy of «Enviados»
+/// hours away, and a mail being sent at that very moment), and «Enviar ahora y cerrar» locks and sends it all at once,
+/// without waiting for its moment; then nothing is left to ask about.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_now_sends_what_has_not_gone_out_at_once_behind_the_lock() {
+    let server = empty_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app_with(dir.path(), &server, |c| only_upload_all(c, upload_window(30, 40))).await;
+    copies_loop_asleep(&session).await;
+    assert!(!app.unsent_pending().await, "nothing waiting: the window just closes");
+    {
+        let _sending = in_flight(&session, "send_mail");
+        assert!(app.unsent_pending().await, "a mail pressed a moment before closing counts before it is stored");
+    }
+    let copy = sent_with_copy_from(&session, 7, 0, 3600).await;
+    assert!(app.unsent_pending().await, "a copy hours away counts too");
+    let locked = std::sync::atomic::AtomicBool::new(false);
+    let sent = app.send_now(|| locked.store(true, std::sync::atomic::Ordering::SeqCst));
+    tokio::time::timeout(Duration::from_secs(20), sent).await.expect("at once, not at its moment");
+    assert!(locked.load(std::sync::atomic::Ordering::SeqCst), "the profile was locked, and the UI told");
+    assert!(!app.status().await.unlocked);
+    assert_eq!(copies_delivered(&server), 1);
+    assert!(session.store.sent_copy(copy).unwrap().is_none());
+    assert!(!app.unsent_pending().await, "nothing left to ask about");
+    app.shutdown().await;
+}
+
+// ---------- What the other installations are still to be told, at a lock ----------
+
+/// A mail server with the private boxes of the profile's own channel (written once, read by id) and empty mailboxes.
+async fn boxes_mail_server() -> crate::mail::test_server::TestServer {
+    use crate::mail::test_server::{Reply, TestServer};
+    let boxes = Arc::new(StdMutex::new(std::collections::HashMap::<String, Vec<u8>>::new()));
+    TestServer::start(move |r| {
+        if let Some(id) = r.target.strip_prefix("/v1/boxes/") {
+            if id == "news" {
+                return Reply::new(404);
+            }
+            let mut boxes = boxes.lock().unwrap();
+            return match r.method.as_str() {
+                "GET" => boxes.get(id).map_or_else(|| Reply::new(404), |record| Reply::new(200).body(record.clone())),
+                "POST" if boxes.contains_key(id) => Reply::new(409).body(r#"{"error":"box_exists"}"#),
+                _ => {
+                    // A slow server: the round that writes takes a moment.
+                    std::thread::sleep(Duration::from_millis(300));
+                    boxes.insert(id.to_owned(), r.body.clone());
+                    Reply::new(200).body(r#"{"status":"stored"}"#)
+                }
+            };
+        }
+        if r.target.starts_with("/v1/bulletin") {
+            return Reply::new(404);
+        }
+        if r.target == "/v1/time" {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            Reply::new(200).body(format!("{{\"time\":{now}}}"))
+        } else {
+            Reply::new(200).body("{\"messages\":[],\"next\":0}")
+        }
+    })
+    .await
+}
+
+/// A lock (and so a profile switch, which locks first) with something the other installation is still to be told:
+/// the lock answers at once, the session tells it behind the lock screen as work of its own (a switch leaves it
+/// finishing in the background, `previous_closing`, instead of waiting or cutting it), and then closes by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_tells_the_other_installation_behind_the_lock_screen_without_making_anyone_wait() {
+    use crate::mail::devices::{DeviceEvent, ProfileSync};
+    let server = boxes_mail_server().await;
+    let dir = private_tempdir();
+    let (app, session, _) = polling_app(dir.path(), &server).await;
+    session.devices.set_enabled(true);
+    // The profile's other installation, on another computer: the same 24 words, a store of its own.
+    let other_dir = private_tempdir();
+    let scope = crate::store::StoreScope { network: "devnet".into(), contract: "c1".into() };
+    let other_store = Arc::new(LocalStore::open(&other_dir.path().join("db"), &[5; 32], &scope).unwrap());
+    let transport = Arc::new(crate::transport::Transport::direct(&TransportConfig::default()).unwrap());
+    let client = MailboxClient::new(transport, server.base.clone(), session.config.mail_client);
+    let other = ProfileSync::new(Arc::clone(&other_store), client, session.keys.devices_seed(), session.config.devices, true);
+    session.devices.round().await;
+    other.round().await;
+    session.devices.round().await;
+    assert_eq!(session.devices.peers().await.unwrap().1.len(), 1, "they know each other");
+    // A mail read here a moment before locking, not told yet.
+    let read = DeviceEvent::Read { addr_key: [7; 32], server_id: "0123456789abcdef0123456789abcdef".into(), is_read: true };
+    session.store.queue_device_events(&[read.encode().unwrap()]).unwrap();
+    assert!(session.devices.waiting_to_tell().await);
+    let started = Instant::now();
+    app.lock().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1), "the lock never waits for it");
+    // Told behind the lock screen; meanwhile a switch would leave the session finishing in the background.
+    assert!(eventually(|| app.previous_closing()).await, "a switch now leaves it finishing in the background");
+    tokio::time::timeout(Duration::from_secs(30), app.wait_closed()).await.expect("it closes by itself once told");
+    assert!(session.store.device_queue(1).unwrap().is_empty(), "nothing left to tell");
+    assert!(!session.devices.waiting_to_tell().await);
+    other.round().await;
+    assert_eq!(other_store.device_waiting_count().unwrap(), 1, "the other installation has it, for when the mail comes");
+    app.shutdown().await;
+}
+
+// ---------- The private boxes at an unlock and at «Actualizar» ----------
+
+/// A mail server with the news of the boxes (always empty, and slow: [`NEWS_TAKES`]) and rounds of an
+/// hour, no box written: every request is noted with when it came.
+async fn boxes_news_server() -> (crate::mail::test_server::TestServer, Arc<StdMutex<Vec<(Instant, String)>>>) {
+    boxes_news_server_with(Arc::new(std::sync::atomic::AtomicBool::new(true))).await
+}
+
+/// [`boxes_news_server`], whose sealed list of conversations answers (there is none) once `list_open` is set.
+async fn boxes_news_server_with(
+    list_open: Arc<std::sync::atomic::AtomicBool>,
+) -> (crate::mail::test_server::TestServer, Arc<StdMutex<Vec<(Instant, String)>>>) {
+    use crate::mail::test_server::{Reply, TestServer};
+    let seen: Arc<StdMutex<Vec<(Instant, String)>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    let server = TestServer::start(move |r| {
+        log.lock().unwrap().push((Instant::now(), format!("{} {}", r.method, r.target)));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        if r.target == "/v1/boxes/news" {
+            std::thread::sleep(NEWS_TAKES);
+            return Reply::new(200).body(crate::mail::box_news::Tranche::body_of(now, now - now % 3600 - 3600, now, &[]));
+        }
+        if r.target.starts_with("/v1/lists/") && r.method == "GET" {
+            return Reply::new(404).body(r#"{"error":"not_found"}"#).once(Arc::clone(&list_open));
+        }
+        if r.target.starts_with("/v1/boxes/") || r.target.starts_with("/v1/bulletin") {
+            return Reply::new(404).body(r#"{"error":"not_found"}"#);
+        }
+        if r.target == "/v1/pow" {
+            return Reply::new(200).body(r#"{"pow":null}"#);
+        }
+        if r.target == "/v1/time" {
+            return Reply::new(200).body(format!(r#"{{"time":{now},"round":3600}}"#));
+        }
+        Reply::new(200).body(r#"{"messages":[],"next":0}"#)
+    })
+    .await;
+    (server, seen)
+}
+
+/// How long a download of the news takes: refreshes asked meanwhile are that download's, whatever the load.
+const NEWS_TAKES: Duration = Duration::from_millis(1500);
+
+/// The box reads (not the news) the server saw from `from` on.
+fn box_reads_since(seen: &StdMutex<Vec<(Instant, String)>>, from: Instant) -> Vec<Instant> {
+    let is_box = |target: &str| target.strip_prefix("GET /v1/boxes/").is_some_and(|id| id.len() == 64);
+    seen.lock().unwrap().iter().filter(|(at, target)| *at >= from && is_box(target)).map(|(at, _)| *at).collect()
+}
+
+/// An unlock asks for the mail at once, also what waits in a conversation's private
+/// boxes. Here the cover's rounds are the server's hour and the boxes' loop would wait an hour as well: the unlock's
+/// round downloads the news at once and the conversation's boxes are read within the window a refresh gives the
+/// mailboxes, not at the round's pace. «Actualizar» then starts a round of its own at once, just one however often
+/// it is pressed.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_unlock_and_at_refresh_the_private_boxes_are_read_at_once_not_at_their_pace() {
+    let (server, seen) = boxes_news_server().await;
+    let dir = private_tempdir();
+    let hour = Duration::from_secs(3600);
+    let slow = |c: &mut AppConfig| {
+        c.channels.poll = (hour, hour);
+        c.devices.poll = (hour, hour);
+    };
+    let (app, session, _) = polling_app_with(dir.path(), &server, slow).await;
+    let now = crate::mail::client::local_now();
+    session.store.with(move |s| s.conversation_open(&[7; 32], &[0x55; 32], now)).await.unwrap();
+    drop(session);
+    app.lock().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), app.wait_closed()).await.expect("the lock closes");
+
+    let unlocked = Instant::now();
+    app.unlock(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    // Generous for a loaded machine: without the refresh they would wait for a round of an hour.
+    let patience = Duration::from_secs(30);
+    assert!(
+        eventually_within(patience, || !box_reads_since(&seen, unlocked).is_empty()).await,
+        "the conversation's boxes are read right after the unlock"
+    );
+    assert_eq!(session.cover.round(), hour, "though a round of the cover lasts an hour");
+    let news = |from: Instant| {
+        seen.lock().unwrap().iter().filter(|(at, target)| *at >= from && target == "GET /v1/boxes/news").count()
+    };
+    assert_eq!(news(unlocked), 1, "the unlock's round downloads the news once");
+
+    // «Actualizar»: a round now, its news and its reads at once. Pressed twice more while its news are on their way:
+    // still that one round, not three.
+    let pressed = Instant::now();
+    session.sync_now();
+    assert!(eventually_within(patience, || news(pressed) == 1).await, "a refresh downloads the news at once");
+    session.sync_now();
+    session.sync_now();
+    assert!(
+        eventually_within(patience, || !box_reads_since(&seen, pressed).is_empty()).await,
+        "a refresh reads the boxes again at once"
+    );
+    tokio::time::sleep(NEWS_TAKES * 2).await;
+    assert_eq!(news(pressed), 1, "the presses during the download are that round's");
+    app.shutdown().await;
+}
+
+/// Just restored with the 24 words: the conversations are learned after the opening's turn of the boxes (from the
+/// sealed list and the profile's channel), and their boxes are read as soon as one of those says so, not at the next
+/// turn (an hour here). The inbox says «Buscando correo nuevo…» (`restoring`) until the boxes have been read after
+/// every place conversations come from.
+#[tokio::test(flavor = "multi_thread")]
+async fn just_restored_the_boxes_of_conversations_learned_late_are_read_at_once() {
+    let list_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (server, _seen) = boxes_news_server_with(Arc::clone(&list_open)).await;
+    let dir = private_tempdir();
+    let hour = Duration::from_secs(3600);
+    // Without the profile's channel and the cover traffic: the sealed list is then the only place conversations come
+    // from, and the boxes' turn is a random moment of the hour (the channel's first reading, through a cover whose
+    // round is the server's hour here, could take longer than the test waits).
+    let slow = |c: &mut AppConfig| {
+        c.channels.poll = (hour, hour);
+        c.devices.poll = (hour, hour);
+        c.boxes_off = true;
+    };
+    let (app, session, _) = polling_app_with(dir.path(), &server, slow).await;
+    let now = crate::mail::client::local_now();
+    session.store.with(move |s| s.mark_restored(now)).await.unwrap();
+    drop(session);
+    app.lock().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), app.wait_closed()).await.expect("the lock closes");
+
+    app.unlock(secret("clave")).await.unwrap();
+    let session = app.session().await.unwrap();
+    let polls = || session.box_polls.load(std::sync::atomic::Ordering::SeqCst);
+    // The opening's turn (its news first) finds no conversation yet.
+    tokio::time::sleep(NEWS_TAKES * 2).await;
+    assert_eq!(session.restored().await.unwrap(), views::ProfileRestore::Restoring);
+    // A conversation is learned (as a round of the profile's channel does), and said.
+    let before = polls();
+    session.store.with(move |s| s.conversation_open(&[7; 32], &[0x55; 32], now)).await.unwrap();
+    session.boxes_wake.notify_one();
+    let patience = Duration::from_secs(40);
+    let listed = || session.list_tried.load(std::sync::atomic::Ordering::SeqCst);
+    let ok = eventually_within(patience, || polls() > before || listed()).await;
+    assert!(
+        ok && !listed(),
+        "its boxes are read at once, before the sealed list has answered, and though a turn lasts an hour \
+         (readings {} from {before}, list asked: {})",
+        polls(),
+        listed()
+    );
+    assert_eq!(session.restored().await.unwrap(), views::ProfileRestore::Restoring, "the list may bring more");
+    // The list answers: the boxes are read once more, and the restore has brought what there was.
+    let read = polls();
+    list_open.store(true, std::sync::atomic::Ordering::SeqCst);
+    let end = tokio::time::Instant::now() + patience;
+    while session.restored().await.unwrap() == views::ProfileRestore::Restoring && tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(session.restored().await.unwrap(), views::ProfileRestore::Restored);
+    assert!(polls() > read, "read again after the list");
     app.shutdown().await;
 }

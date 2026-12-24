@@ -1,7 +1,6 @@
-//! Conversations through private boxes (behind the experimental setting «Casilleros privados»;
-//! the boxes themselves are `crate::boxes`).
+//! Conversations through private boxes (always on; the boxes themselves are `crate::boxes`).
 //!
-//! **What changes with the setting on.** The first mail between two NightMail addresses goes as always: to the
+//! **What changes.** The first mail between two NightMail addresses goes as always: to the
 //! recipient's public mailbox, with its send stamp. But the envelope's plaintext is a *wrapper* around the signed
 //! mail that also carries a note from the sender ([`Note`]): a channel for the recipient to write to the sender (its
 //! «offer»). From then on whoever holds an offer writes its mails there: boxes the server cannot tell from any others,
@@ -46,12 +45,12 @@
 //! auth key over `"nightmail:channel-note-sig:v2" ‖ sender addrKey ‖ recipient addrKey ‖ flags ‖ offer`: a note is
 //! taken only from the verified sender of the mail it comes with, and only by the address it was written for.
 //!
-//! **The setting off** stops new conversations from moving to boxes, and our mail goes to public mailboxes again. The
+//! **Off** (only in tests, `App::set_private_boxes`) stops new conversations from moving to boxes, and our mail goes to public mailboxes again. The
 //! conversations already open are still read: their correspondents go on writing there.
 //!
 //! A mail too long for [`MAX_BOXES`] boxes goes as a parcel ([`parcels`]): its pieces to a store of the server
-//! made for them and only a ticket through the boxes. Where the server has no such store it goes to the public mailbox
-//! as before, as do sent copies and mail from outside (SMTP).
+//! made for them and only a ticket through the boxes. Where the server has no such store it waits, like any mail
+//! of a conversation the server does not take (`super::send`). Mail from outside (SMTP) goes to the mailbox.
 //!
 //! **The writer learns** that its mail is stored on a device of its recipient's by a receipt ([`receipts`]), or that
 //! it expired without one.
@@ -60,16 +59,24 @@
 //! read from a conversation and stored here, read back, is noted as held with its boxes and the secret that collects
 //! each; so is a box that only brought a receipt, once the receipt is kept. When the profile's own channel says they
 //! may go ([`Channels::set_holding`]: every installation holds them, or a week has passed since the first one read
-//! them), they are collected, a few at each reading. A collected box reads as gone, and whoever reads the channel
+//! them), they are handed over to be collected: each box at a moment of its own, hours to two days later, kept so
+//! that it outlives the session ([`ChannelConfig::leave_after`]), and never more than one at a reading. A collect
+//! names its box, so one sent right after the box was read would undo what reading by groups hides, and several
+//! together would tie the boxes to each other. A collected box reads as gone, and whoever reads the channel
 //! later goes past it. Anything this app could not store is never collected: its time on the server ends it.
 //!
 //! **Reading by the news of the boxes** ([`super::box_news`]; only while the cover traffic runs and the
 //! server has them). Each week of a conversation keeps the server's time at which it had nothing left to read. A week
 //! whose mark the news held reach back to asks nothing unless the tag of its next box is listed; then that box, and
-//! the ones after it that are listed too, are asked, each at a moment of its own. A week without a mark the news
+//! the ones after it that are listed too, are read, each by the group of 20 boxes the server put it in, asked for
+//! whole at a moment of its own (the request names a group, never a box; boxes that share a group
+//! share one download; a group that cannot be had is asked again at the next round, and nothing is asked by id
+//! instead). A week without a mark the news
 //! reach (a conversation just learned or restored, an installation back after longer than the server lists, a week
 //! nobody could write before the news held began excepted) is read box by box as before, once, and marked. The mark
-//! moves only when the week has been read to its end and stored.
+//! moves only when the week has been read to its end and stored. For the week of now the news are taken back to its
+//! start, so a conversation that has just begun asks for no box that is not there. A round whose news
+//! could not be had reads nothing ([`super::cover`]).
 
 pub(crate) mod parcels;
 pub(crate) mod receipts;
@@ -91,9 +98,11 @@ use super::box_news::Coverage;
 use super::client::{BoxAnswer, MailError, MailboxClient, local_now};
 use super::e2e::{self, SenderRecord};
 use super::inbox::{self, Arrival, SenderDirectory, Settled};
+use super::random_between;
 use crate::boxes::{self, OFFER_LENGTH, Partial, ReadCap, WriteCap};
+use receipts::seconds;
 use crate::crypto::is_usable_auth_public_key;
-use crate::store::{BOXED, Conversation, E2eInsert, LocalStore, PendingE2e, Reading, StoreError, Unit};
+use crate::store::{BOXED, Conversation, E2eInsert, LocalStore, PendingE2e, Reading, StoreError, Unit, Writing};
 
 /// The byte after the e2e magic of a wrapper: no mail version, copy or batch takes it.
 pub const WRAPPED: u8 = 0x06;
@@ -109,7 +118,7 @@ const INBOUND_DOMAIN: &[u8] = b"nightmail/channel/inbound/v2";
 const HAS_OFFER: u8 = 1;
 
 /// Most boxes one mail takes in a channel (16 000 bytes of wrapper and mail): each box needs a send stamp or its
-/// proof of work, like an envelope. A longer mail goes to the public mailbox.
+/// proof of work, like an envelope. A longer mail goes as a parcel.
 pub const MAX_BOXES: usize = 4;
 
 /// Seconds a stretch of a channel lasts: a week, counted from the Unix epoch.
@@ -121,8 +130,11 @@ const MARGIN: i64 = 24 * 3600;
 const READS_AT_ONCE: usize = 16;
 /// Boxes looked at together when searching for the next free one.
 const PROBES: u32 = 8;
-/// Messages whose boxes are collected in one reading of the channels.
+/// Messages whose boxes are handed over to be collected, and boxes looked at for their moment, in one reading of
+/// the channels.
 const COLLECTS: u32 = 8;
+/// A box whose moment to be collected passed this long ago (seconds) missed it: the app was closed, or asleep.
+const LEAVE_MISSED: i64 = 10 * 60;
 /// Goes of [`ChannelConfig::max_reads`] boxes a week takes in one reading when the news of the boxes announce them
 /// (they are asked at moments of their own, several at once).
 const NEWS_GOES: usize = 8;
@@ -131,6 +143,11 @@ const NEWS_GOES: usize = 8;
 const WEEK_SLACK: u64 = 3600;
 /// A box's id and its collect secret, as kept of a message's boxes.
 const BOX_ENTRY: usize = 64;
+/// Boxes whose unfinished write is remembered ([`Channels::shown`]).
+const SHOWN_AT_MOST: usize = 256;
+/// `meta` key: present once the mail server has had the news of the boxes. From then on a `404` to them is a round
+/// in which nothing is read, not a server without them (`cover::Cover::expect_news`).
+pub const NEWS_SEEN_KEY: &str = "boxes.news_seen";
 
 fn period_of(at: i64) -> u32 {
     u32::try_from(at.div_euclid(PERIOD)).unwrap_or(0)
@@ -147,6 +164,13 @@ fn trusted_since(kept: i64, now: i64) -> i64 {
 }
 
 /// What a sender tells the recipient about their conversation, signed by the sender address's auth key.
+///
+/// **It depends on the offer being fixed**. What is signed is the two addresses, the flags and the
+/// offer: not the mail it comes with, nor a date or a counter, and the last note taken replaces the one kept
+/// ([`Channels::apply_note`]). That is sound only because the offer of a pair of addresses is always the same
+/// ([`Channels::inbound`]): an old note played again says what the newest one says. The day channels are rotated,
+/// a replayed note would send its reader back to an old channel: what is signed then needs a counter that only
+/// grows, and a note with a lower one must be refused.
 pub struct Note {
     /// The channel the recipient may write to the sender ([`WriteCap::offer`]).
     pub offer: Option<Zeroizing<[u8; OFFER_LENGTH]>>,
@@ -221,11 +245,13 @@ pub struct ChannelConfig {
     /// A conversation not read for long is read from this far back: what the server keeps a box
     /// (`apps/server/src/boxes/store.ts`).
     pub look_back: Duration,
-    /// Boxes found taken by another installation of ours before a mail gives up until it is tried again.
+    /// Boxes found taken by another installation of ours before a mail gives up until it is tried again (those the
+    /// news of the boxes list are passed without trying them, [`Channels::skip_listed`], and do not count).
     pub max_conflicts: u32,
     /// A receipt no mail has taken goes on its own at a random moment in this window after it is owed ([`receipts`]).
     pub receipt_alone: (Duration, Duration),
-    /// One whose moment passed with the app closed, or that could not go, at a random moment in this one from then.
+    /// One whose moment passed with the app closed, or that could not go, at a random moment in this one from then;
+    /// in one twice as long each time the server does not take it, up to `receipts::LATE_DOUBLINGS` times.
     pub receipt_late: (Duration, Duration),
     /// Waited for a receipt after the last moment it should have come at.
     pub receipt_margin: Duration,
@@ -233,6 +259,13 @@ pub struct ChannelConfig {
     pub parcel_gap: (Duration, Duration),
     /// A parcel whose pieces could not all be had is asked for again after this long, doubled at each try.
     pub parcel_again: Duration,
+    /// A box that may leave the server is collected at a random moment in this window after its message may go, one
+    /// drawn for each box and kept: far from the read of its group and from the other boxes'.
+    pub leave_after: (Duration, Duration),
+    /// One whose moment passed with the app closed, or that could not go, at a random moment in this one from then.
+    pub leave_late: (Duration, Duration),
+    /// Most boxes collected in one reading of the channels: one, so that no two collects go out together.
+    pub leaves_a_reading: u32,
 }
 
 impl Default for ChannelConfig {
@@ -247,6 +280,9 @@ impl Default for ChannelConfig {
             receipt_margin: Duration::from_secs(7 * 24 * 3600),
             parcel_gap: (Duration::from_millis(300), Duration::from_secs(3)),
             parcel_again: Duration::from_secs(60),
+            leave_after: (Duration::from_secs(3600), Duration::from_secs(48 * 3600)),
+            leave_late: (Duration::from_secs(5 * 60), Duration::from_secs(3 * 3600)),
+            leaves_a_reading: 1,
         }
     }
 }
@@ -265,6 +301,16 @@ pub struct Prepared {
 pub(crate) struct Place {
     pub period: u32,
     pub cap: WriteCap,
+}
+
+/// The next free box we know of in the week `period`: after the last one written, or the week's first.
+fn place_in(writing: &Writing, period: u32) -> Result<Place, StoreError> {
+    let kept = writing.place.as_ref().filter(|(p, _)| *p == period).and_then(|(_, cap)| WriteCap::from_bytes(cap).ok());
+    let cap = match kept {
+        Some(cap) => cap,
+        None => WriteCap::from_offer(&writing.peer_offer).map_err(|_| StoreError::Db)?.for_period(period),
+    };
+    Ok(Place { period, cap })
 }
 
 /// Where the next box to a correspondent goes ([`Channels::place`]).
@@ -292,6 +338,13 @@ pub struct Channels {
     changed: AtomicUsize,
     /// What nobody needs any more was forgotten in this session.
     pruned: AtomicBool,
+    /// What each box the server has not taken yet was sent (its plaintext, by its id): see [`Self::shown`].
+    shown: std::sync::Mutex<HashMap<[u8; 32], Zeroizing<Vec<u8>>>>,
+    /// Times in a row the receipt of a conversation (our address, the correspondent) went alone and the server did not
+    /// take it ([`Self::receipt_failed`]).
+    receipt_fails: std::sync::Mutex<receipts::Fails>,
+    /// That the server has the news of the boxes is kept for the next session ([`NEWS_SEEN_KEY`]).
+    news_kept: AtomicBool,
     /// When boxes may be collected; unset: never.
     holding: std::sync::OnceLock<super::sync::Holding>,
     /// Tests: seconds added to the clock.
@@ -320,6 +373,9 @@ impl Channels {
             polling: Default::default(),
             changed: Default::default(),
             pruned: Default::default(),
+            shown: Default::default(),
+            receipt_fails: Default::default(),
+            news_kept: Default::default(),
             holding: Default::default(),
             #[cfg(test)]
             skew: Default::default(),
@@ -328,7 +384,7 @@ impl Channels {
         }
     }
 
-    /// Whether the experimental setting is on.
+    /// Whether the boxes are on (always in the app; off only in tests).
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::SeqCst)
     }
@@ -347,9 +403,19 @@ impl Channels {
         self.holding.get().is_some() && self.store.with(|s| s.holding_enabled()).await.unwrap_or(false)
     }
 
-    /// Collects the boxes of the messages that may leave the server, a few at a time. One that cannot be collected
-    /// now is tried again at the next reading.
+    /// The boxes of the messages that may leave the server now are handed over to be collected, each at a moment of
+    /// its own drawn in [`ChannelConfig::leave_after`] and kept (`crate::store::held`); and one whose moment has
+    /// come is collected ([`Self::collect_due`]).
+    ///
+    /// Never at once: a collect names its box. Right after the read of the group that box came in, it
+    /// would tell the server which of the 20 was wanted; and the boxes of one message, or of everything read at an
+    /// opening, collected together would be tied to each other again.
     async fn collect(&self, server_now: Option<u64>) {
+        self.hand_over(server_now).await;
+        self.collect_due().await;
+    }
+
+    async fn hand_over(&self, server_now: Option<u64>) {
         let Some(holding) = self.holding.get() else { return };
         if !self.holds().await {
             return;
@@ -359,17 +425,52 @@ impl Channels {
         }
         let Some(rule) = holding().await else { return };
         let Ok(due) = self.store.with(move |s| s.held_due(BOXED, None, &rule, COLLECTS)).await else { return };
+        let (now, (soonest, latest)) = (self.now(), self.config.leave_after);
         for (unit, boxes) in due {
             // The pieces first: a box collected with its parcel still there would leave them to their time.
-            let mut gone = self.erase_parcel_of(&unit).await;
-            for entry in boxes.chunks_exact(BOX_ENTRY) {
-                let (id, secret) = entry.split_at(32);
-                let (Ok(id), Ok(secret)) = (<[u8; 32]>::try_from(id), <[u8; 32]>::try_from(secret)) else { continue };
-                // `false`: there is no such box any more, which is what was wanted.
-                gone &= self.client.box_collect(&id, &secret).await.is_ok();
+            if !self.erase_parcel_of(&unit).await {
+                continue;
             }
-            if gone {
-                let _ = self.store.with(move |s| s.held_gone(&[unit])).await;
+            let leaves: Vec<([u8; 32], [u8; 32], i64)> = boxes
+                .chunks_exact(BOX_ENTRY)
+                .filter_map(|entry| {
+                    let (id, secret) = entry.split_at(32);
+                    let at = now.saturating_add(seconds(random_between(soonest, latest)));
+                    Some((id.try_into().ok()?, secret.try_into().ok()?, at))
+                })
+                .collect();
+            // Diagnosis (window.log): a message may leave the server, and how many boxes it takes.
+            log::info!("boxes: a message may leave the server; its {} box(es) are collected later, one by one", leaves.len());
+            let _ = self.store.with(move |s| s.leave_boxes(&unit, &leaves)).await;
+        }
+    }
+
+    /// Collects the boxes whose moment has come: one a reading ([`ChannelConfig::leaves_a_reading`]), each a request
+    /// on its own. A moment that
+    /// passed long ago ([`LEAVE_MISSED`]: the app was closed, or the computer asleep) is not made up for now, with
+    /// every other one missed and right as the session opens: it draws another in [`ChannelConfig::leave_late`], as
+    /// does a collect that could not go. Whether the setting still holds what is read or not: these were handed over.
+    async fn collect_due(&self) {
+        let now = self.now();
+        let most = self.config.leaves_a_reading;
+        let Ok(due) = self.store.with(move |s| s.leaves_due(now, most.max(COLLECTS))).await else { return };
+        let (soonest, latest) = self.config.leave_late;
+        let later = || now.saturating_add(seconds(random_between(soonest, latest)));
+        let mut asked = 0;
+        for (id, secret, at) in due {
+            if now.saturating_sub(at) > LEAVE_MISSED {
+                let again = later();
+                let _ = self.store.with(move |s| s.leave_at(&id, again)).await;
+            } else if asked < most {
+                asked += 1;
+                // `false`: there is no such box any more, which is what was wanted.
+                let collected = self.client.box_collect(&id, &secret).await.is_ok();
+                log::info!("boxes: a box due to leave the server was asked to (done: {collected})");
+                let again = later();
+                let _ = match collected {
+                    true => self.store.with(move |s| s.left(&id)).await,
+                    false => self.store.with(move |s| s.leave_at(&id, again)).await,
+                };
             }
         }
     }
@@ -420,6 +521,30 @@ impl Channels {
     /// Held while a mail is written to a channel.
     pub(crate) async fn write_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.writing.lock().await
+    }
+
+    /// What the box `id` was sent in a write the server has not taken: the plaintext of the record,
+    /// which is what its nonce and so its ciphertext come from. Whatever goes to that box next must be this again,
+    /// so that no id ever has two signed records with different contents (`send::Outbox::write_boxes`). Kept in
+    /// memory, for this session.
+    pub(crate) fn shown(&self, id: &[u8; 32]) -> Option<Zeroizing<Vec<u8>>> {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    }
+
+    /// The box `id` is about to be sent `plaintext`.
+    pub(crate) fn show(&self, id: [u8; 32], plaintext: &[u8]) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        // One box at most for each conversation with a write that failed: far below this unless something is wrong.
+        if shown.len() >= SHOWN_AT_MOST {
+            shown.clear();
+        }
+        shown.insert(id, Zeroizing::new(plaintext.to_vec()));
+    }
+
+    /// The server has a record for the box `id` (the one sent, or another writer's), by its answer or by its news
+    /// ([`Self::skip_listed`]): nothing more goes there.
+    pub(crate) fn settled(&self, id: &[u8; 32]) {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 
     /// The channel our address `me` reads from `peer`: from the profile's seed, always the same.
@@ -500,12 +625,7 @@ impl Channels {
             return Ok(Placing::Unknown);
         };
         let Some(period) = self.writing_period().await else { return Ok(Placing::Later) };
-        let kept = writing.place.filter(|(p, _)| *p == period).and_then(|(_, cap)| WriteCap::from_bytes(&cap).ok());
-        let cap = match kept {
-            Some(cap) => cap,
-            None => WriteCap::from_offer(&writing.peer_offer).map_err(|_| StoreError::Db)?.for_period(period),
-        };
-        Ok(Placing::At(Place { period, cap }))
+        Ok(Placing::At(place_in(&writing, period)?))
     }
 
     /// The next box to `peer` goes at `place`.
@@ -514,49 +634,112 @@ impl Channels {
         self.store.with(move |s| s.conversation_wrote(&me, &peer, period, cap.as_ref())).await
     }
 
+    /// Moves `place` past the boxes the news of the boxes already here list ([`MailboxClient::boxes_listed`]: nothing
+    /// is asked of the server): another installation of ours wrote them, and a write there would only be told so.
+    /// Returns how many it passed; without the news, none.
+    ///
+    /// A box passed is as taken as one the server said was. So the place is kept before anything is
+    /// written after it: were it not, a server that lists a box it refused and then drops its news would have us
+    /// back at that box with something else to send. If it cannot be kept, what the box was sent stays remembered
+    /// ([`Self::shown`]).
+    pub(crate) async fn skip_listed(&self, me: [u8; 32], peer: [u8; 32], place: &mut Place) -> usize {
+        match self.client.boxes_listed() {
+            Some(news) => self.skip_in(&news, me, peer, place).await,
+            None => 0,
+        }
+    }
+
+    /// [`Self::skip_listed`] with the news `news`.
+    async fn skip_in(&self, news: &Coverage, me: [u8; 32], peer: [u8; 32], place: &mut Place) -> usize {
+        let mut passed = Vec::new();
+        loop {
+            let id = place.cap.box_id();
+            if !news.has(&id) {
+                break;
+            }
+            passed.push(id);
+            place.cap.advance();
+        }
+        if passed.is_empty() {
+            return 0;
+        }
+        if self.keep_place(me, peer, place).await.is_ok() {
+            passed.iter().for_each(|id| self.settled(id));
+        } else {
+            log::warn!("mail: a conversation's position could not be kept");
+        }
+        passed.len()
+    }
+
+    /// Moves our place in the week `period` of each conversation in `peers` past the boxes `news` list, at every
+    /// reading of the channels and not only when a mail goes. A session's news begin at the last reading of the one
+    /// before it: a box listed to a session that wrote nothing is not listed again to the next one, which would find
+    /// it taken. While a mail is being written nothing moves; the news held then are looked at again in the next round.
+    async fn skip_all_listed(&self, news: &Coverage, period: u32, peers: Vec<([u8; 32], [u8; 32])>) {
+        let Ok(_writing) = self.writing.try_lock() else { return };
+        let writings = self.store.with(move |s| {
+            let each = peers.into_iter().map(|(me, peer)| Ok((me, peer, s.conversation_writing(&me, &peer)?)));
+            each.collect::<Result<Vec<_>, StoreError>>()
+        });
+        for (me, peer, writing) in writings.await.unwrap_or_default() {
+            let Some(writing) = writing else { continue };
+            // A later week already written stays: the server's time was heard wrong now, or then.
+            if writing.place.as_ref().is_some_and(|(kept, _)| *kept > period) {
+                continue;
+            }
+            if let Ok(mut place) = place_in(&writing, period) {
+                self.skip_in(news, me, peer, &mut place).await;
+            }
+        }
+    }
+
     /// Moves `place`, whose box is taken, to the next free one. Boxes are written one after the other, so the free
-    /// ones begin where the taken ones end: looked for in steps that double, and then inside the last step.
-    pub(crate) async fn next_free(&self, place: &mut Place) -> Result<(), MailError> {
+    /// ones begin where the taken ones end: looked for in steps that double, and then inside the last step. `false`:
+    /// the server answered, and there is no telling ([`Self::probe`]); `place` stays.
+    pub(crate) async fn next_free(&self, place: &mut Place) -> Result<bool, MailError> {
         // `taken`: how far `place` is from the last box known taken. `free`: the first known free, from there.
         let first: Vec<u32> = (0..PROBES).map(|step| 1 << step).collect();
-        let (mut taken, mut free) = self.probe(&place.cap, &first).await?;
+        let Some((mut taken, mut free)) = self.probe(&place.cap, &first).await? else { return Ok(false) };
         while let Some(end) = free.filter(|end| end - taken > 1) {
             let stride = (end - taken).div_ceil(PROBES).max(1);
             let inside: Vec<u32> = (taken + 1..end).step_by(stride as usize).collect();
-            let (more, less) = self.probe(&place.cap, &inside).await?;
+            let Some((more, less)) = self.probe(&place.cap, &inside).await? else { return Ok(false) };
             (taken, free) = (taken.max(more), Some(less.unwrap_or(end)));
         }
         // None free among them: the next one to try is past the last, and it is searched again from there if taken.
         for _ in 0..free.unwrap_or(taken + 1) {
             place.cap.advance();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Looks at the boxes `offsets` (ascending) after `from`: the last one taken before the first free one (0: none),
-    /// and that free one.
-    async fn probe(&self, from: &WriteCap, offsets: &[u32]) -> Result<(u32, Option<u32>), MailError> {
+    /// and that free one. `None`: one of them is gone on the server's word alone.
+    async fn probe(&self, from: &WriteCap, offsets: &[u32]) -> Result<Option<(u32, Option<u32>)>, MailError> {
         let mut cap = from.read_cap();
         let mut at = 0;
-        let ids: Vec<[u8; 32]> = offsets
+        let caps: Vec<ReadCap> = offsets
             .iter()
             .map(|&offset| {
                 for _ in at..offset {
                     cap.advance();
                 }
                 at = offset;
-                cap.box_id()
+                cap.clone()
             })
             .collect();
+        let ids: Vec<[u8; 32]> = caps.iter().map(ReadCap::box_id).collect();
         let answers = futures::future::join_all(ids.iter().map(|id| self.client.box_read(id))).await;
         let mut taken = 0;
-        for (&offset, answer) in offsets.iter().zip(answers) {
+        for ((&offset, cap), answer) in offsets.iter().zip(&caps).zip(answers) {
             match answer? {
-                BoxAnswer::Absent => return Ok((taken, Some(offset))),
-                BoxAnswer::Record(_) | BoxAnswer::Gone => taken = offset,
+                BoxAnswer::Absent => return Ok(Some((taken, Some(offset)))),
+                // Gone on the server's word alone: nothing is learnt of where the channel is.
+                BoxAnswer::Gone(proof) if !cap.gone(&proof) => return Ok(None),
+                BoxAnswer::Record(_) | BoxAnswer::Gone(_) => taken = offset,
             }
         }
-        Ok((taken, None))
+        Ok(Some((taken, None)))
     }
 
     // ---------- Reading ----------
@@ -567,6 +750,13 @@ impl Channels {
     pub async fn poll(&self, senders: &dyn SenderDirectory) -> usize {
         let server_now = self.server_now();
         let _one = self.polling.lock().await;
+        // Kept for the sessions to come: this server has the news of the boxes ([`NEWS_SEEN_KEY`]).
+        if self.client.had_box_news()
+            && !self.news_kept.load(Ordering::SeqCst)
+            && self.store.with(|s| s.set_meta(NEWS_SEEN_KEY, b"1")).await.is_ok()
+        {
+            self.news_kept.store(true, Ordering::SeqCst);
+        }
         let now = self.now();
         // What has been read is never claimed past the mail server's time either: a clock of ours running ahead
         // would skip the end of every week.
@@ -595,14 +785,39 @@ impl Channels {
             let conversation: &Conversation = &conversations[i].0;
             marks.get(&(conversation.addr_key, conversation.peer_key, period)).copied()
         };
-        let need = weeks.iter().filter_map(|&(i, period)| mark(i, period)).min().unwrap_or(0);
+        // A week of now that has no mark yet (a conversation that has just begun, here or on another installation; a
+        // new week) is asked of the news too, back to its start: nobody wrote it before that, so news that reach
+        // there say whether its first box is on the server, and it is not asked for while it is not
+        // (asked box by box, the first box of a new conversation was asked for right after its first mail was
+        // downloaded or delivered, and whoever runs the server could tie the box to that address from then on). The
+        // weeks before it, which nobody writes any more, are read box by box as ever.
+        let week_start = |period: u32| u64::from(period).saturating_mul(PERIOD.unsigned_abs());
+        let reach = |i: usize, period: u32| match mark(i, period) {
+            Some(clean) => Some(clean),
+            None if period == last_period => Some(week_start(period).saturating_sub(WEEK_SLACK).max(1)),
+            None => None,
+        };
+        let need = weeks.iter().filter_map(|&(i, period)| reach(i, period)).min().unwrap_or(0);
         let coverage = if weeks.is_empty() { None } else { self.client.box_coverage(need).await };
+        // The news could not be had this round (the download failed, or a day of it): nothing is read, neither the
+        // announced boxes nor box by box, and no conversation counts as read. The next round asks again.
+        let weeks = if !weeks.is_empty() && self.client.box_news_down() {
+            log::info!("mail: the news of the boxes could not be had; the conversations are read at a later round");
+            Vec::new()
+        } else {
+            weeks
+        };
         let coverage = coverage.as_deref();
+        // Only in the server's own week: with this clock's, a place could be left in the wrong one.
+        if let (Some(news), Some(_)) = (coverage, server_now) {
+            let peers = conversations.iter().map(|(conversation, _)| (conversation.addr_key, conversation.peer_key));
+            self.skip_all_listed(news, last_period, peers.collect()).await;
+        }
         // Whether the news answer for a week: its mark is in them, or nobody could write it before they began.
         let announced = |i: usize, period: u32| {
             coverage.is_some_and(|news| match mark(i, period) {
                 Some(clean) => news.covers(clean),
-                None => news.began_before(u64::from(period).saturating_mul(PERIOD.unsigned_abs()), WEEK_SLACK),
+                None => news.began_before(week_start(period), WEEK_SLACK),
             })
         };
         // Several at once: with the cover traffic running each read takes a moment of its own in
@@ -636,6 +851,7 @@ impl Channels {
         if self.check_receipts(senders).await.is_err() {
             log::warn!("mail: the receipts read could not be checked; tried again later");
         }
+        let mut read = Vec::new();
         for i in unfinished.into_iter().filter_map(|(i, left)| (!left).then_some(i)) {
             let (me, peer) = (conversations[i].0.addr_key, conversations[i].0.peer_key);
             if self.missed_receipts(me, peer, until).await.is_err() {
@@ -644,8 +860,11 @@ impl Channels {
             if let Some(server_now) = server_now {
                 let _ = self.end_waits(me, peer, server_now).await;
             }
-            let _ = self.store.with(move |s| s.conversation_read_until(&me, &peer, until, first_period(until))).await;
+            read.push((me, peer));
         }
+        // All in one write: each would otherwise sync the disk, every round, for every conversation.
+        let oldest = first_period(until);
+        let _ = self.store.with(move |s| s.conversations_read_until(&read, until, oldest)).await;
         if !self.pruned.swap(true, Ordering::SeqCst) {
             let _ = self.store.with(move |s| s.prune_receipts(now)).await;
             let _ = self.store.with(move |s| s.prune_held(until)).await;
@@ -658,9 +877,9 @@ impl Channels {
     /// Reads one week of a conversation from where it was left, until a box is not there yet. Returns the new mails
     /// stored, and whether it got to the end.
     ///
-    /// `news`: the news of the boxes held, and whether they answer for this week. If they do, a box is asked only
-    /// when its tag is listed (with the listed ones after it, each at a moment of its own), and the week ends at the
-    /// first box that is not. Either way a week read to its end is marked as clean at the news' last moment: they
+    /// `news`: the news of the boxes held, and whether they answer for this week. If they do, a box is read only
+    /// when its tag is listed (with the listed ones after it), by its group and never by its id
+    /// ([`MailboxClient::box_read_listed`]), and the week ends at the first box that is not. Either way a week read to its end is marked as clean at the news' last moment: they
     /// were taken before anything was asked.
     async fn read_week(
         &self,
@@ -691,13 +910,16 @@ impl Channels {
                 Some(news) => {
                     if asked.is_empty() {
                         // The boxes from here on whose tags are listed: asked together, each at its own moment.
+                        // Each by the group the server put it in, whole, and never by its id: boxes
+                        // that share a group share its one download.
                         let mut ahead = cap.clone();
-                        let mut ids = Vec::new();
-                        while ids.len() < go && news.has(&ahead.box_id()) {
-                            ids.push(ahead.box_id());
+                        let mut caps = Vec::new();
+                        while caps.len() < go && news.grouped(&ahead.box_id()) {
+                            caps.push(ahead.clone());
                             ahead.advance();
                         }
-                        asked.extend(futures::future::join_all(ids.iter().map(|id| self.client.box_read(id))).await);
+                        let reads = caps.iter().map(|cap| self.client.box_read_listed(news, cap, false));
+                        asked.extend(futures::future::join_all(reads).await);
                     }
                     // None listed: nothing of this week has been published since its mark.
                     let Some(answer) = asked.pop_front() else {
@@ -713,8 +935,14 @@ impl Channels {
                     whole = true;
                     break;
                 }
-                // Deleted by its writer: whatever was begun cannot end.
-                BoxAnswer::Gone => {
+                // Gone on the server's word alone, without the writer's tombstone or the box's collect secret:
+                // nothing moves, and it is asked for again, as a box that could not be read.
+                BoxAnswer::Gone(proof) if !cap.gone(&proof) => {
+                    log::warn!("mail: a box of a conversation is said to be gone without proof; asked for again");
+                    return Err(());
+                }
+                // Deleted by its writer, or collected by another of our devices: whatever was begun cannot end.
+                BoxAnswer::Gone(_) => {
                     partial = Partial::default();
                     run.clear();
                     None
@@ -727,7 +955,7 @@ impl Channels {
                         }
                         if held && run.len() < MAX_BOXES * BOX_ENTRY {
                             run.extend_from_slice(&id);
-                            run.extend_from_slice(&opened.collect_secret);
+                            run.extend_from_slice(opened.collect_secret.as_ref());
                         }
                         partial.push_with_tail(&opened.plaintext, boxes::room_in(MAX_BOXES))
                     }

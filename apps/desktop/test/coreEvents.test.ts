@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { AppEvent } from '../src/bindings/AppEvent.ts';
 import { IDLE_PASS } from '../src/pending.ts';
-import { INITIAL, reduce, withoutSession, withTorRead, type CoreState } from '../src/useCoreEvents.ts';
+import { INITIAL, reduce, sendingBeforeExit, sendingBeforeExitFailed, withoutSession, withTorRead, type CoreState } from '../src/useCoreEvents.ts';
 
 const run = (events: AppEvent[], from: CoreState = INITIAL) => events.reduce(reduce, from);
 const sync = (percent: number | null): AppEvent => ({ kind: 'walletBackgroundSync', percent });
@@ -95,4 +95,31 @@ test('proof of work: the notice shows while the core says it is solving, and goe
   assert.equal(run([on]).powSolving, true);
   assert.equal(run([on, off]).powSolving, false);
   assert.equal(run([on, off, on]).powSolving, true, 'another slow solve later');
+});
+
+test('closing with mail not sent yet only asks; a busy wallet asks and puts the exit off', () => {
+  const asked = run([{ kind: 'exitDeferred', busy: 'sending' }]);
+  assert.equal(asked.exitAsk, 'sending');
+  assert.equal(asked.exitDeferred, null, 'no "closes on its own" strip until «Enviar ahora y cerrar»');
+  const paying = run([{ kind: 'exitDeferred', busy: 'payment' }]);
+  assert.equal(paying.exitAsk, 'payment');
+  assert.equal(paying.exitDeferred, 'payment');
+  const going = { ...INITIAL, exitDeferred: 'sending' as const };
+  assert.equal(run([{ kind: 'exitDeferred', busy: 'sending' }], going), going, 'closed again while it goes: no question');
+});
+
+test('«Enviar ahora y cerrar» that does not reach the core takes the "closes on its own" strip away too', () => {
+  const asked = run([{ kind: 'exitDeferred', busy: 'sending' }]);
+  const going = sendingBeforeExit(asked);
+  assert.deepEqual([going.exitAsk, going.exitDeferred], [null, 'sending']);
+  const failed = sendingBeforeExitFailed(going);
+  assert.deepEqual([failed.exitAsk, failed.exitDeferred], [null, null], 'the app stays open, and nothing says it will close');
+  // A wallet operation that put the exit off meanwhile keeps its own strip.
+  const paying = sendingBeforeExitFailed(run([{ kind: 'exitDeferred', busy: 'payment' }], going));
+  assert.equal(paying.exitDeferred, 'payment');
+  // Both screens hand the failure to it.
+  for (const file of ['../src/App.tsx', '../src/screens/Main.tsx']) {
+    assert.match(readFileSync(new URL(file, import.meta.url), 'utf8'), /onSendFailed=\{events\.sendingBeforeExitFailed\}/, file);
+  }
+  assert.match(readFileSync(new URL('../src/screens/ExitDialog.tsx', import.meta.url), 'utf8'), /sendNowAndExit\(\)\.catch\(onSendFailed\)/);
 });

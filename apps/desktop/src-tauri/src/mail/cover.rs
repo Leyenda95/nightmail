@@ -8,15 +8,15 @@
 //! request of the session goes through [`Cover`]:
 //!
 //! - **Writes at a steady pace.** One write moment after another, at random gaps with no memory (exponential around
-//!   [`CoverConfig::write_mean`], a minute). A real box write waits for the next moment ([`Cover::write`]); a moment
+//!   [`CoverConfig::write_mean`], 20 seconds). A real box write waits for the next moment ([`Cover::write`]); a moment
 //!   with nothing waiting sends a fake one instead: the smallest envelope's length of random bytes, to the server's sink
 //!   (a reserved name the server drops without a trace), half of them as an envelope delivery and half as a box
 //!   write, with a fake stamp header as long as the real ones as often as real writes carry one. On the wire (Tor) a
-//!   fake write and a real one look the same: same size, same requests (the proof of work asked first when there is no
-//!   stamp), same answer, a Tor path of its own. The server tells them apart: this hides activity from whoever watches
+//!   fake write and a real one look the same: same size, same requests (the proof of work asked first and really done
+//!   when there is no stamp, a group of keys asked as often, as late after its moment), same answer, a Tor path of its own. The server tells them apart: this hides activity from whoever watches
 //!   the user's connection; from the server, what hides it is the pace (a real write goes at the next moment, not when
 //!   the user acted) and that the writes are anonymous.
-//! - **Reads of a fixed shape.** Rounds of [`CoverConfig::round`] (5 minutes, the server's default round), each with
+//! - **Reads of a fixed shape.** Rounds of [`CoverConfig::round`] (5 minutes, while the server has no rounds), each with
 //!   exactly [`CoverConfig::reads_per_round`] requests (16) at moments drawn independently in its first nine tenths. A
 //!   real read or collect ([`Cover::read`], [`Cover::collect`]) takes one of the round's free moments at random; the
 //!   moments nobody took read a decoy: a random box id, asked like any other on its own circuit. A decoy is read once
@@ -28,16 +28,23 @@
 //!   ([`crate::mail::channels`], [`crate::mail::devices`]) ask at the start of each round ([`Cover::rounds`]) instead
 //!   of every 45–90 seconds, and the conversations ask all their channels at once: their requests fall at independent
 //!   random moments of the round, with the decoys, instead of one after another.
+//! - **A refresh is a round now** (the opening and «Actualizar» ask at once, as for
+//!   the mailboxes). The first round of a run is one, and so is a round the user asks for ([`Cover::refresh`], with
+//!   the news only: without them the rounds keep their fixed shape). Its list is downloaded at once and its reads take
+//!   their moments in [`Cover::with_refresh_spread`] (the mailboxes' 2 to 15 s) instead of what is left of the round.
 //!
 //! The price, measured by `what_the_cover_costs_in_data` on the requests a server saw and reckoned at the defaults'
 //! rates, a day and an installation with the app open (HTTP bytes; in Tor cells, without building circuits, in
-//! brackets). A fake write a minute: 12.8 MB up and 0.3 MB down (14.4 MB). 16 fixed reads every 5 minutes, on a server
-//! without the news: 0.7 MB up and 0.9 MB down (4.7 MB). The news instead of them, a download every 5 minutes: 0.03
-//! MB up, and down 0.5 MB on a quiet server (0.7 MB) to 3.3 MB on one at its cap of boxes (3.6 MB). So before the news:
-//! 13.5 MB up and 1.2 MB down (19.1 MB); with the news and the fake writes off, 0.5 to 3.3 MB down and next to nothing
-//! up. And what goes through boxes is slower: a real write waits a minute on average for its moment, and a read
-//! waits for the next round and then its moment in it (with the server's rounds on top, a box is read some 5 to 10
-//! minutes after it was written).
+//! brackets). A fake write every 20 seconds: some 37 MB up and 0.9 MB down (41 MB; a fake write is 7.7 to 9.6 KB, as
+//! often as not with a stamp header). 16 fixed reads every 5 minutes, on a server without the news: 0.7 MB up and 0.9
+//! MB down (4.7 MB). The news instead of them, a download every round of the server's (30 seconds by default): 0.3 MB
+//! up, and down 6 MB on a quiet server (8.9 MB) to 34 MB on one at its cap of boxes (37 MB). So with the news and the
+//! fake writes off, 6 to 34 MB down and next to nothing up. (Measured with entries of 8 bytes; they are 11 since the
+//! boxes are read by groups, so reckon some three eighths more: 8 to 47 MB. And every box received is now
+//! a download of 83.5 KB, its group, instead of 4.2 KB: 100 boxes a day, 8 MB.) And what goes through boxes is slower: a real write waits
+//! 20 seconds on average for its moment, and a read waits for the next round and then its moment in it (with the
+//! server's rounds of 30 seconds, a reply in a conversation arrives some one to two minutes after it was sent; with no
+//! rounds on the server, 5 to 10).
 //!
 //! A server without the sink (an older one, or `NIGHTMAIL_ROUNDS=off`) answers the fake writes 404: they stop for the
 //! session, while the pace and the shape of the reads go on. With the setting off nothing of this runs and every box
@@ -52,18 +59,33 @@
 //!   of the news ([`super::box_news`]: the same bytes for everybody). While the server has them, a round has no
 //!   moments and no decoy is asked: the loops ask only for the boxes the news announce (and, once, for the ones the
 //!   news cannot answer for), each at a moment of its own drawn in what is left of the round ([`Cover::read`]), so
-//!   that the boxes of one person are not asked together. A server without the news (`404`) is asked again every
-//!   [`CoverConfig::recheck`], and until then everything above stays as it was.
+//!   that the boxes of one person are not asked together. **An announced box is not asked for by its id**:
+//!   the news say which group of 20 it is in, in a way only its reader can tell, and the group is downloaded
+//!   whole ([`Cover::read_listed`]), once a round however many of its boxes are wanted, at a moment of its own. A
+//!   group that cannot be had is not replaced by a read by id: it is asked again the next round. A server without the news (`404`) is asked again every
+//!   [`CoverConfig::recheck`], and until then everything above stays as it was. **So with the news the reads are not
+//!   padded**: whoever watches the connection sees one more download, of a group's length (83.5 KB),
+//!   when mail is received; the news and the bulletin only blur it. Every group answers with the same length, real
+//!   or not, so a decoy read of one would now look the same; none is sent (not decided).
+//! - **A round without its news reads nothing**. If the download fails, or a server that had the news
+//!   says it has none ([`Cover::expect_news`]), no box is read that round, announced or not ([`Cover::news_down`]: a
+//!   read is refused, not sent), and the round keeps the shape of one with nothing to read. Asking box by box instead
+//!   would show the server every conversation's next box, and whoever runs it can make a download fail.
+//! - **The rounds have no fixed period**: each lasts between half and one and a half times the
+//!   server's ([`round_length`]), so an installation is not followed by the phase of its downloads.
 //! - **The fake writes have a setting of their own**, off unless set ([`Cover::set_fakes`]): the real writes keep
 //!   their pace either way. Off, a moment with nothing waiting sends nothing, so whoever watches the connection sees
 //!   a write go out only when the user (or the app for them: a receipt, what the profile's installations tell each
-//!   other) had something to write, a minute or so late, and how many boxes it took. What they cost is measured by
+//!   other) had something to write, some 20 seconds late, and how many boxes it took. What they cost is measured by
 //!   `what_the_cover_costs_in_data`.
 //! - **Envelopes to public mailboxes wait for the same moments** ([`Cover::turn`], `super::send::paced`): first
 //!   contacts, mail too long for the boxes or to someone without them, and the copies of sent mail. Their size is
-//!   still seen: a fake write looks like a box or the smallest envelope, never like a large one.
+//!   still seen: a fake write looks like a box or the smallest envelope, never like a large one. Mail (and its boxes)
+//!   takes the moments first; what is not mail (the profile's installations telling each other, the batches of sent
+//!   copies, the receipts) waits behind it, but never more than [`BACKGROUND_PASSED_AT_MOST`] moments in a row
+//!   ([`Cover::background_turn`]). The moments themselves do not change.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,18 +95,19 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use super::box_news::{Coverage, News, Refreshed};
+use super::box_news::{Coverage, News, Place, Refreshed};
 use super::client::{BoxAnswer, MailError, MailboxClient};
 use super::{random_below, random_between};
+use crate::boxes::{Found, Group, ReadCap};
 use crate::crypto::{fill_random, random_bytes};
 use crate::stamp::Stamp;
-use crate::transport::{HttpResponse, TransportError};
+use crate::transport::{HttpResponse, OwnPath, TransportError};
 
 /// The pace of the writes and the shape of the reads. Provisional defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoverConfig {
-    /// A round of reads while the server does not say how long its own are (`NIGHTMAIL_ROUND_S`, 5 minutes unless
-    /// set): the same, so a box written in one is asked in the next.
+    /// A round of reads while the server does not say how long its own are (a server with `NIGHTMAIL_ROUNDS=off`,
+    /// so without the news either): 5 minutes, since every round asks 16 fixed reads.
     pub round: Duration,
     /// The shortest and the longest round taken from the server's word: a server cannot make this app ask every few
     /// seconds, nor stop it from asking.
@@ -106,7 +129,7 @@ impl Default for CoverConfig {
             round_bounds: (Duration::from_secs(30), Duration::from_secs(3600)),
             recheck: Duration::from_secs(3600),
             reads_per_round: 16,
-            write_mean: Duration::from_secs(60),
+            write_mean: Duration::from_secs(20),
             decoy_life: 24,
         }
     }
@@ -115,7 +138,8 @@ impl Default for CoverConfig {
 /// The moments of a round fall in this part of it (nine tenths): the rest leaves the loops time to ask again before
 /// the next round begins.
 const SPAN: (u32, u32) = (9, 10);
-/// A write gap is kept within this many times (a twentieth, five) the mean: no burst, no hour of silence.
+/// A write gap is kept within this many times (a twentieth, five) the mean: no burst, no long silence (1 to 100 s with
+/// the default 20 s).
 const GAP_BOUNDS: (u32, u32) = (20, 5);
 /// The length of a stamp header before a real one was seen (a proved stamp is about this long).
 const DEFAULT_STAMP_HEADER: usize = 7_900;
@@ -143,22 +167,85 @@ impl Op {
 }
 
 /// A write moment given by the pace ([`Cover::turn`]), for one request. Kept too long before it is used (the writer
-/// waited for another one's boxes), it is no longer a moment of the pace and another is asked for.
+/// waited for another one's boxes), it is no longer a moment of the pace and another is asked for, with the same
+/// priority ([`Turn::background`]).
 #[derive(Debug, Default)]
-pub struct Turn(Option<Instant>);
+pub struct Turn {
+    at: Option<Instant>,
+    /// How long it waited for its moment.
+    waited: Duration,
+    /// Not mail: it lets mail go first ([`Cover::background_turn`]).
+    background: bool,
+}
 
 /// See [`Turn`]. Longer than what comes between a moment and its request: looking the recipient up, a stamp.
 const TURN_LASTS: Duration = Duration::from_secs(30);
 
 impl Turn {
+    /// None yet, for something that is not mail: the moment it asks for lets mail go first.
+    pub fn background() -> Self {
+        Self { background: true, ..Self::default() }
+    }
+
     /// The pace gave it. `false`: it was not running, or stopped meanwhile.
     pub fn granted(&self) -> bool {
-        self.0.is_some()
+        self.at.is_some()
     }
 
     /// Whether it can still be used.
     pub fn fresh(&self) -> bool {
-        self.0.is_some_and(|at| at.elapsed() < TURN_LASTS)
+        self.at.is_some_and(|at| at.elapsed() < TURN_LASTS)
+    }
+
+    /// Whether it lets mail go first ([`Cover::background_turn`]).
+    pub fn is_background(&self) -> bool {
+        self.background
+    }
+
+    /// How long it waited for its moment (for the log).
+    pub fn waited(&self) -> Duration {
+        self.waited
+    }
+
+    /// How long ago its moment was: how late the request it goes with is ([`Cover::seen`]).
+    pub fn late(&self) -> Duration {
+        self.at.map_or(Duration::ZERO, |at| at.elapsed())
+    }
+}
+
+/// How many moments in a row mail may take while something that is not mail waits ([`Cover::background_turn`]):
+/// then the latter goes, so it never waits for ever behind a long queue of mail.
+pub const BACKGROUND_PASSED_AT_MOST: u32 = 2;
+
+/// Who waits for a write moment: mail (with its boxes) first, then the rest, which mail passes at most
+/// [`BACKGROUND_PASSED_AT_MOST`] times in a row.
+#[derive(Default)]
+struct Writers {
+    mail: VecDeque<oneshot::Sender<()>>,
+    background: VecDeque<oneshot::Sender<()>>,
+    /// Moments taken by mail since something that is not mail began to wait at the head of its queue.
+    passed: u32,
+}
+
+impl Writers {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Who takes this moment (`None`: nobody waits).
+    fn next(&mut self) -> Option<oneshot::Sender<()>> {
+        self.mail.retain(|go| !go.is_closed());
+        self.background.retain(|go| !go.is_closed());
+        if self.background.is_empty() {
+            self.passed = 0;
+            return self.mail.pop_front();
+        }
+        if self.mail.is_empty() || self.passed >= BACKGROUND_PASSED_AT_MOST {
+            self.passed = 0;
+            return self.background.pop_front();
+        }
+        self.passed += 1;
+        self.mail.pop_front()
     }
 }
 
@@ -190,6 +277,47 @@ struct Shape {
     stamped: u64,
     plain: u64,
     stamp_header: usize,
+    /// How long after their moments the last real writes went: what is made when the moment comes
+    /// (the recipient looked up, the stamp, the sealing) takes a while, and a fake write waits as long as one of them.
+    late: VecDeque<Duration>,
+    /// Real writes that asked for a recipient's key first, and the last such request (`bits=<n>&prefix=<hex>`).
+    lookups: u64,
+    lookup: Option<String>,
+}
+
+/// How many of the last real writes a fake one is shaped after ([`Shape::late`], [`Pauses`]).
+const REMEMBERED: usize = 8;
+
+/// One of `kept` at random; nothing kept, no time at all.
+fn one_of(kept: &VecDeque<Duration>) -> Duration {
+    if kept.is_empty() {
+        return Duration::ZERO;
+    }
+    kept[usize::try_from(random_below(kept.len() as u64)).unwrap_or(0)]
+}
+
+fn remember(kept: &mut VecDeque<Duration>, one: Duration) {
+    if kept.len() == REMEMBERED {
+        kept.pop_front();
+    }
+    kept.push_back(one);
+}
+
+/// A request for a group of keys like `real` (`bits=<n>&prefix=<hex>`), for another group: a prefix of as many bits,
+/// at random. `None` if `real` is not such a request.
+fn like_lookup(real: &str) -> Option<String> {
+    let (bits, prefix) = real.strip_prefix("bits=")?.split_once("&prefix=")?;
+    let bits: usize = bits.parse().ok()?;
+    let mut bytes = vec![0u8; prefix.len() / 2];
+    if bits > bytes.len() * 8 {
+        return None;
+    }
+    fill_random(&mut bytes);
+    for (at, byte) in bytes.iter_mut().enumerate() {
+        let kept = bits.saturating_sub(at * 8).min(8);
+        *byte = if kept == 0 { 0 } else { *byte & (0xff << (8 - kept)) };
+    }
+    Some(format!("bits={bits}&prefix={}", hex::encode(bytes)))
 }
 
 /// What went out, for tests and measures.
@@ -199,10 +327,13 @@ pub struct CoverCounts {
     pub decoy_reads: u64,
     pub real_writes: u64,
     pub fake_writes: u64,
+    /// Of `real_reads`, the downloads of groups of boxes.
+    pub group_reads: u64,
 }
 
 #[derive(Default)]
 struct Counters {
+    group_reads: AtomicU64,
     real_reads: AtomicU64,
     decoy_reads: AtomicU64,
     real_writes: AtomicU64,
@@ -226,13 +357,58 @@ pub struct Cover {
     /// The news of the boxes, and whether the server has them (then the rounds have no moments and no decoys).
     news: News,
     with_news: AtomicBool,
+    /// This server had the news of the boxes once: in this session, or as an earlier one kept ([`Self::expect_news`]).
+    had_news: AtomicBool,
+    /// The news could not be had this round (or the server says it has none where it had them): no box is read
+    /// until they are back ([`Self::news_down`]).
+    news_down: AtomicBool,
+    /// See [`Pauses`].
+    /// The groups of boxes asked for since the news were last downloaded, each downloaded once ([`Self::group`]).
+    groups: Mutex<HashMap<u32, Arc<Asked>>>,
     /// Until when the reads of this round are spread.
     span_end: Mutex<Option<Instant>>,
     reads: Mutex<Reads>,
-    writers: Mutex<VecDeque<oneshot::Sender<()>>>,
+    writers: Mutex<Writers>,
     shape: Mutex<Shape>,
     rounds: watch::Sender<u64>,
+    /// Each time the user asks to refresh ([`Self::refresh`]), running or not: the loops that do not wait for the
+    /// rounds go at once.
+    asked: watch::Sender<u64>,
+    /// A refresh asked while this runs and not yet started as a round of its own ([`Self::read_rounds`]).
+    refresh_asked: AtomicBool,
+    refresh_wake: tokio::sync::Notify,
+    /// Each round that is a refresh (the first of a run, as an opening is one, or one the user asked for): the loops
+    /// that wait for the rounds go at once, and so do the reads already waiting for their moment.
+    hurried: watch::Sender<u64>,
+    /// The current round is a refresh: with the news, its reads go within [`Self::refresh_spread`].
+    hurrying: AtomicBool,
+    /// The window a read takes its moment in during a refresh: the one a refresh gives the mailboxes
+    /// (`ScheduleConfig::collect_min`/`collect_max`, 2 to 15 s), never longer than the round's own.
+    refresh_spread: (Duration, Duration),
     counters: Counters,
+}
+
+/// A group of boxes asked for this round: what its one download came to, once it has.
+type Asked = tokio::sync::OnceCell<Result<Arc<Group>, MailError>>;
+
+/// [`Cover::refresh_spread`] unless the session gives the mailboxes' own ([`Cover::with_refresh_spread`]).
+pub const REFRESH_SPREAD: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(15));
+
+/// A wait that ends this long after its moment was not waited through: the computer slept (on some
+/// systems the clock the moments are counted on goes on while it does). Everything that waited would then go at
+/// once; instead it is taken as an opening, and each request draws a new moment.
+const OVERSLEPT: Duration = Duration::from_secs(10);
+
+/// How long a round lasts when the server's are `round` long: between half and one and a half times that, drawn for
+/// each. The mean is the server's; no installation keeps a phase.
+pub fn round_length(round: Duration) -> Duration {
+    random_between(round / 2, round * 3 / 2)
+}
+
+/// What a read is answered while the news of the boxes cannot be had ([`Cover::news_down`]): nothing was asked, and
+/// it is for the next round.
+fn news_down_answer(round: Duration) -> MailError {
+    MailError::Busy { retry_after: round.as_secs().max(1) }
 }
 
 /// A uniform number in (0, 1].
@@ -269,8 +445,11 @@ impl Drop for Stopped<'_> {
         cover.running.store(false, Ordering::SeqCst);
         *reads = Reads { decoys: std::mem::take(&mut reads.decoys), ..Reads::default() };
         writers.clear();
-        // What the news said is not kept for a later run: it starts at the tranche it downloads then.
+        // What the news said is not kept for a later run: it starts at the tranche it downloads then. That the server
+        // had them is ([`Cover::had_news`]).
         cover.with_news.store(false, Ordering::SeqCst);
+        cover.news_down.store(false, Ordering::SeqCst);
+        cover.groups.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -290,13 +469,50 @@ impl Cover {
             round_ms: AtomicU64::new(millis(config.round)),
             news: News::default(),
             with_news: AtomicBool::new(false),
+            had_news: AtomicBool::new(false),
+            news_down: AtomicBool::new(false),
+            groups: Mutex::default(),
             span_end: Mutex::default(),
             reads: Mutex::default(),
             writers: Mutex::default(),
             shape: Mutex::default(),
             rounds: watch::channel(0).0,
+            asked: watch::channel(0).0,
+            refresh_asked: AtomicBool::new(false),
+            refresh_wake: tokio::sync::Notify::new(),
+            hurried: watch::channel(0).0,
+            hurrying: AtomicBool::new(false),
+            refresh_spread: REFRESH_SPREAD,
             counters: Counters::default(),
         }
+    }
+
+    /// The window of a refresh's reads ([`Self::refresh_spread`]): the session gives the one of the mailboxes.
+    #[must_use]
+    pub fn with_refresh_spread(mut self, spread: (Duration, Duration)) -> Self {
+        self.refresh_spread = spread;
+        self
+    }
+
+    /// The user asked to refresh (or the profile was opened): with the news of the boxes, a round starts now, its
+    /// list downloaded at once (unless a download is in progress, which then counts as this one) and its reads within
+    /// [`Self::refresh_spread`] instead of what is left of the round; the reads already waiting come forward into that
+    /// window too. Without the news the round keeps its fixed shape and nothing moves. Asked again before the round
+    /// starts, it is still one round: never a burst.
+    pub fn refresh(&self) {
+        self.asked.send_modify(|asked| *asked += 1);
+        self.refresh_asked.store(true, Ordering::SeqCst);
+        self.refresh_wake.notify_waiters();
+    }
+
+    /// Changes at each refresh the user asks for ([`Self::refresh`]), running or not.
+    pub fn refreshes(&self) -> watch::Receiver<u64> {
+        self.asked.subscribe()
+    }
+
+    /// Changes as each round that is a refresh begins: the first of a run, and those the user asked for.
+    pub fn hurried(&self) -> watch::Receiver<u64> {
+        self.hurried.subscribe()
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -335,27 +551,111 @@ impl Cover {
         self.with_news.load(Ordering::SeqCst)
     }
 
+    /// This server had the news of the boxes in an earlier session (the session kept it): from the first round on,
+    /// a `404` to them is not «it has none» but a round without them ([`Self::news_down`]).
+    pub fn expect_news(&self) {
+        self.had_news.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this server has had the news of the boxes, now or before ([`Self::expect_news`]): for the session to
+    /// keep.
+    pub fn had_news(&self) -> bool {
+        self.had_news.load(Ordering::SeqCst)
+    }
+
+    /// Whether the news of the boxes cannot be had now, while this runs: the last download failed, a day needed to
+    /// go back failed, or a server that had them answers that it has none. No box is read meanwhile
+    /// ([`Self::read`] refuses), neither the announced ones nor box by box: whoever runs the server could otherwise
+    /// make an installation ask for the next box of every conversation by failing one download.
+    pub fn news_down(&self) -> bool {
+        self.news_down.load(Ordering::SeqCst) && self.running.load(Ordering::SeqCst)
+    }
+
+    /// The rounds have the shape of the news': no fixed moments and no decoys.
+    fn newsy(&self) -> bool {
+        self.with_news() || self.news_down()
+    }
+
     /// The news of the boxes this session holds, back to `need` if the server's days allow
-    /// ([`News::coverage`]). `None`: the server has none, or they could not be had this round.
+    /// ([`News::coverage`]). `None`: the server has none, or they could not be had this round ([`Self::news_down`]
+    /// tells which: then nothing is to be read).
     pub async fn coverage(&self, need: u64) -> Option<Arc<Coverage>> {
+        if !self.active() || !self.with_news() || self.news_down() {
+            return None;
+        }
+        match self.news.coverage(&self.raw, need).await {
+            Ok(held) => held,
+            // A day that failed: until the next round nothing is read, as when the recent tranche fails.
+            Err(_) => {
+                self.news_down.store(true, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+
+    /// The news of the boxes as this session holds them now, for whoever writes ([`News::held`]): nothing is asked of
+    /// the server and no download is waited for. `None` as [`Self::coverage`].
+    pub fn listed(&self) -> Option<Arc<Coverage>> {
+        if !self.active() || !self.with_news() || self.news_down() {
+            return None;
+        }
+        self.news.held()
+    }
+
+    /// [`Self::coverage`] with the recent tranche downloaded now, on the circuit `on`, instead of at the next round:
+    /// for the profile's channel while the user looks at their devices, which would otherwise ask for
+    /// the channel's next box every two seconds. The download is the same bytes for everybody and names no box; what
+    /// the server sees is that somebody takes the list every few seconds for a while. `None` as [`Self::coverage`]: a
+    /// download that failed leaves the news down until the next one, and nothing is read meanwhile.
+    pub async fn coverage_now(&self, need: u64, on: &OwnPath) -> Option<Arc<Coverage>> {
         if !self.active() || !self.with_news() {
             return None;
         }
-        self.news.coverage(&self.raw, need).await
+        self.learn_news_on(Some(on)).await;
+        self.coverage(need).await
     }
 
     /// With the news, a request waits for a moment of its own in what is left of the round's span (a tenth of a
     /// round at least): the boxes of one reader are not asked together, nor right after the list is downloaded.
     /// `false`: there are no news, and the request takes one of the round's fixed moments.
+    /// During a refresh the window is [`Self::refresh_spread`] (never longer than the round's own), and a refresh that
+    /// begins while a read waits brings its moment forward into that window: still a moment of its own for each read.
     async fn spread(&self) -> bool {
-        if !self.with_news() || !self.running.load(Ordering::SeqCst) {
+        if !self.newsy() || !self.running.load(Ordering::SeqCst) {
             return false;
         }
+        let mut hurried = self.hurried.subscribe();
+        hurried.borrow_and_update();
         let end = *self.span_end.lock().unwrap_or_else(|e| e.into_inner());
         let left = end.map_or(Duration::ZERO, |end| end.saturating_duration_since(Instant::now()));
-        tokio::time::sleep(random_between(Duration::ZERO, left.max(self.round() / SPAN.1))).await;
-        self.counters.real_reads.fetch_add(1, Ordering::SeqCst);
+        let longest = left.max(self.round() / SPAN.1);
+        let hurrying = self.hurrying.load(Ordering::SeqCst);
+        let window = if hurrying { self.hurried_window(longest) } else { (Duration::ZERO, longest) };
+        let mut at = Instant::now() + random_between(window.0, window.1);
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(at) => {
+                    if at.elapsed() < OVERSLEPT {
+                        break;
+                    }
+                    // The computer slept through the moment, and through everybody else's: a new one, as at an
+                    // opening, instead of all of them going now.
+                    let (min, max) = self.hurried_window(longest);
+                    at = Instant::now() + random_between(min, max);
+                }
+                Ok(()) = hurried.changed() => {
+                    let (min, max) = self.hurried_window(longest);
+                    at = at.min(Instant::now() + random_between(min, max));
+                }
+            }
+        }
         true
+    }
+
+    /// [`Self::refresh_spread`], no longer than `longest` (the round's own window).
+    fn hurried_window(&self, longest: Duration) -> (Duration, Duration) {
+        let (min, max) = self.refresh_spread;
+        (min.min(longest), max.min(longest))
     }
 
     /// The number of the current round, changed as each one begins.
@@ -370,6 +670,7 @@ impl Cover {
             decoy_reads: c.decoy_reads.load(Ordering::SeqCst),
             real_writes: c.real_writes.load(Ordering::SeqCst),
             fake_writes: c.fake_writes.load(Ordering::SeqCst),
+            group_reads: c.group_reads.load(Ordering::SeqCst),
         }
     }
 
@@ -405,21 +706,79 @@ impl Cover {
     }
 
     /// `GET /v1/boxes/<id>` at a moment of the round ([`MailboxClient::box_read`] while this runs).
+    ///
+    /// Refused, with nothing asked of the server, while the news of the boxes cannot be had ([`Self::news_down`]).
     pub async fn read(&self, id: &[u8; 32]) -> Result<BoxAnswer, MailError> {
+        if self.news_down() {
+            return Err(news_down_answer(self.round()));
+        }
         if self.spread().await {
+            // The news may have failed while it waited for its moment.
+            if self.news_down() {
+                return Err(news_down_answer(self.round()));
+            }
+            self.counters.real_reads.fetch_add(1, Ordering::SeqCst);
             return self.raw.box_read_now(id).await;
         }
         let (reply, answer) = oneshot::channel();
         self.submit(Op::Read { id: *id, reply });
         match answer.await {
             Ok(answer) => answer,
+            Err(_) if self.news_down() => Err(news_down_answer(self.round())),
             Err(_) => self.raw.box_read_now(id).await,
         }
+    }
+
+    /// The box at `cap`'s position, which `news` list, read by its group ([`MailboxClient::box_read_listed`]): the whole group is asked for, at a moment of its own, and what it holds for this box is taken out of
+    /// it here. The request names the group, never the box. Whatever fails, nothing is asked by id: the error stands
+    /// until the next round. A box whose tag is listed and that its group does not hold has expired meanwhile.
+    ///
+    /// `early`: a box listed before its round is in no group yet ([`Place::Early`]); `true` reads it by its id (a
+    /// step of a pairing), `false` leaves it for its round, as one not listed.
+    pub async fn read_listed(&self, news: &Coverage, cap: &ReadCap, early: bool) -> Result<BoxAnswer, MailError> {
+        let id = cap.box_id();
+        let group = match news.place(&id) {
+            None => return Ok(BoxAnswer::Absent),
+            Some(Place::Early) if early => return self.read(&id).await,
+            Some(Place::Early) => return Ok(BoxAnswer::Absent),
+            Some(Place::Group(group)) => group,
+        };
+        let found = cap.find_in(&*self.group(group).await?);
+        if let Found::Record(record) = &found {
+            // Diagnosis: when a written box was first read here (a box is written once). Nothing of its id.
+            log::info!("boxes: read a box with something in it ({} bytes)", record.len());
+        }
+        Ok(found.into())
+    }
+
+    /// The group `group` of boxes, downloaded once however many of its boxes are wanted this round: whoever asks
+    /// while it is on its way, or after, shares the one download. What it came to stands until the round's news
+    /// are downloaded ([`Self::learn_news_on`]): an error too, so that a group that failed is asked again next
+    /// round and not at once, and never box by box.
+    async fn group(&self, group: u32) -> Result<Arc<Group>, MailError> {
+        let asked = {
+            let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(groups.entry(group).or_default())
+        };
+        let download = || async {
+            if self.news_down() {
+                return Err(news_down_answer(self.round()));
+            }
+            // A moment of its own, as for a box: the groups one reader wants are not asked together.
+            if !self.spread().await || self.news_down() {
+                return Err(news_down_answer(self.round()));
+            }
+            self.counters.real_reads.fetch_add(1, Ordering::SeqCst);
+            self.counters.group_reads.fetch_add(1, Ordering::SeqCst);
+            self.raw.box_group_now(group).await.map(Arc::new)
+        };
+        asked.get_or_init(download).await.clone()
     }
 
     /// `POST /v1/boxes/<id>/collect` at a moment of the round ([`MailboxClient::box_collect`] while this runs).
     pub async fn collect(&self, id: &[u8; 32], secret: &[u8; 32]) -> Result<bool, MailError> {
         if self.spread().await {
+            self.counters.real_reads.fetch_add(1, Ordering::SeqCst);
             return self.raw.box_collect_now(id, secret).await;
         }
         let (reply, answer) = oneshot::channel();
@@ -437,14 +796,16 @@ impl Cover {
         record: bytes::Bytes,
         stamp: Option<&Stamp>,
     ) -> Result<HttpResponse, TransportError> {
-        self.seen(stamp);
-        // Not granted when nothing runs: the write goes at once.
-        self.turn().await;
+        // Only the profile's own channel writes this way (mail takes its moments in the outbox): it lets mail go
+        // first. Not granted when nothing runs: the write goes at once.
+        let turn = self.background_turn().await;
+        self.seen(stamp, turn.late());
         self.raw.box_write_now(id, record, stamp).await
     }
 
-    /// A real write (a box's or an envelope's) goes with `stamp` or without one: the fake ones do the same.
-    pub fn seen(&self, stamp: Option<&Stamp>) {
+    /// A real write (a box's or an envelope's) goes with `stamp` or without one, `late` after its moment: the fake
+    /// ones do the same.
+    pub fn seen(&self, stamp: Option<&Stamp>, late: Duration) {
         let mut shape = self.shape.lock().unwrap_or_else(|e| e.into_inner());
         match stamp {
             Some(stamp) => {
@@ -453,20 +814,46 @@ impl Cover {
             }
             None => shape.plain += 1,
         }
+        remember(&mut shape.late, late);
     }
 
-    /// The next write moment, in the order asked, for a box's write or an envelope to a public mailbox.
-    /// It says when a request begins, not how long it takes: a large envelope still going up stops no moment. Not
-    /// granted, at once, when nothing runs or when it stops.
+    /// A real write asked the server for a recipient's key first (`query`: `bits=<n>&prefix=<hex>`, a first
+    /// contact): as often, a fake one asks for a group like it.
+    pub fn looked_up(&self, query: &str) {
+        let mut shape = self.shape.lock().unwrap_or_else(|e| e.into_inner());
+        shape.lookups += 1;
+        shape.lookup = Some(query.to_owned());
+    }
+
+    /// The next write moment for mail: a box's write or an envelope to a public mailbox, in the order
+    /// asked, ahead of what is not mail ([`Self::background_turn`]). It says when a request begins, not how long it
+    /// takes: a large envelope still going up stops no moment. Not granted, at once, when nothing runs or when it
+    /// stops.
     pub async fn turn(&self) -> Turn {
+        self.turn_as(false).await
+    }
+
+    /// The next write moment for what is not mail: what the profile's installations tell each other, the batches of
+    /// sent copies, the receipts. Mail asked for later still goes first, but at most [`BACKGROUND_PASSED_AT_MOST`]
+    /// times in a row. Seen from outside nothing changes: the same moments, one request each.
+    pub async fn background_turn(&self) -> Turn {
+        self.turn_as(true).await
+    }
+
+    async fn turn_as(&self, background: bool) -> Turn {
         let (go, moment) = oneshot::channel();
         {
             let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-            if self.running.load(Ordering::SeqCst) {
-                writers.push_back(go);
+            // Nothing runs: `go` goes now, so the moment is not granted, at once (kept alive here it would never come).
+            match (self.running.load(Ordering::SeqCst), background) {
+                (true, true) => writers.background.push_back(go),
+                (true, false) => writers.mail.push_back(go),
+                (false, _) => drop(go),
             }
         }
-        Turn(moment.await.is_ok().then(Instant::now))
+        let asked = Instant::now();
+        let at = moment.await.is_ok().then(Instant::now);
+        Turn { at, waited: asked.elapsed(), background }
     }
 
     /// Runs the rounds of reads and the pace of writes until `stop` says so (the session locks or closes). Held
@@ -532,61 +919,96 @@ impl Cover {
     }
 
     /// Asks the server how long its rounds are; what it says is taken within the bounds, and the configured length
-    /// if it says nothing. An answer that did not come changes nothing.
-    async fn learn_round(&self) {
+    /// if it says nothing. An answer that did not come changes nothing (`false`: it is asked again next round).
+    async fn learn_round(&self) -> bool {
         let (shortest, longest) = self.config.round_bounds;
         let round = match self.raw.server_round().await {
             Ok(Some(told)) => told.clamp(shortest, longest.max(shortest)),
             Ok(None) => self.config.round,
-            Err(_) => return,
+            Err(_) => return false,
         };
         self.round_ms.store(millis(round), Ordering::SeqCst);
+        true
     }
 
-    /// Downloads the recent tranche of the news. `true`: the server has none (as far as this run knows).
+    /// Downloads the recent tranche of the news. `true`: the server has none, and never had (as far as this
+    /// installation knows): the rounds keep their fixed shape, and it is asked again every [`CoverConfig::recheck`].
+    ///
+    /// A download that failed, or a `404` from a server that had them, is neither: this round nothing is read
+    /// ([`Self::news_down`]), and the next one asks again. A server that had the news and has dropped them for good
+    /// is one this app no longer reads boxes from: it is said in the log, and not worked around, since a `404` is as
+    /// easy to send as any other answer.
     async fn learn_news(&self) -> bool {
-        match self.news.refresh(&self.raw).await {
-            Refreshed::Here => self.with_news.store(true, Ordering::SeqCst),
-            Refreshed::Missing => {
+        self.learn_news_on(None).await
+    }
+
+    /// [`Self::learn_news`] on the circuit `on` (`None`: one of its own).
+    async fn learn_news_on(&self, on: Option<&OwnPath>) -> bool {
+        let refreshed = self.news.refresh_on(&self.raw, on).await;
+        // What the groups held was read before these news: a box they announce may have come since.
+        self.groups.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        match refreshed {
+            Refreshed::Here => {
+                self.with_news.store(true, Ordering::SeqCst);
+                self.had_news.store(true, Ordering::SeqCst);
+                self.news_down.store(false, Ordering::SeqCst);
+            }
+            Refreshed::Missing if !self.had_news() => {
                 self.with_news.store(false, Ordering::SeqCst);
+                self.news_down.store(false, Ordering::SeqCst);
                 return true;
             }
-            // Nothing is held this round ([`Self::coverage`] gives none): the loops ask box by box. The shape of
-            // the rounds stays what it was.
-            Refreshed::Failed => {}
+            Refreshed::Missing => {
+                if !self.news_down.swap(true, Ordering::SeqCst) {
+                    log::warn!("cover: the mail server had the news of the private boxes and now says it has none; no box is read until they are back");
+                }
+            }
+            Refreshed::Failed => self.news_down.store(true, Ordering::SeqCst),
         }
         false
     }
 
     /// With the news the round has no moments: what still waited for one (asked before the server was known to have
-    /// them) goes at once, and the decoys end.
+    /// them) goes at once (a read, only if the news are there: [`Self::read`]), and the decoys end.
     fn close_shape(&self) {
         let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
         *reads = Reads::default();
     }
 
     async fn read_rounds(self: &Arc<Self>) {
-        // The first round asks both; then again every `recheck`.
+        // The first round asks both; then again every `recheck` (and the round's length next round, until the server
+        // answered: one that did not, Tor not ready yet, would leave the configured 5 minutes for an hour).
         let mut asked: Option<Instant> = None;
         let mut missing = false;
+        // The first round of a run is a refresh, as the opening is for the mailboxes
+        // (`schedule::Schedule::refreshing_at_opening`).
+        let mut hurry = true;
+        self.refresh_asked.store(false, Ordering::SeqCst);
         loop {
+            // Not before the network is there, and right then: a round that asked in vain would wait a whole round.
+            self.raw.until_reachable().await;
             let again = asked.is_none_or(|at| at.elapsed() >= self.config.recheck);
-            if again {
-                self.learn_round().await;
+            if again && self.learn_round().await {
                 asked = Some(Instant::now());
             }
             if again || !missing {
                 missing = self.learn_news().await;
             }
+            // A refresh asked while the list was being downloaded is this round: the list is as fresh as it gets.
+            hurry |= self.refresh_asked.swap(false, Ordering::SeqCst);
             let start = Instant::now();
-            let round = self.round();
+            let round = round_length(self.round());
             *self.span_end.lock().unwrap_or_else(|e| e.into_inner()) = Some(start + round * SPAN.0 / SPAN.1);
-            if self.with_news() {
+            if self.newsy() {
                 self.close_shape();
             } else {
                 self.open_round(start, round);
             }
+            self.hurrying.store(hurry, Ordering::SeqCst);
             self.rounds.send_modify(|round| *round += 1);
+            if hurry {
+                self.hurried.send_modify(|hurried| *hurried += 1);
+            }
             loop {
                 let next = {
                     let reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
@@ -594,6 +1016,11 @@ impl Cover {
                 };
                 let Some((index, at)) = next else { break };
                 tokio::time::sleep_until(at).await;
+                if at.elapsed() >= OVERSLEPT {
+                    // The computer slept through this moment and the ones after it: none goes now, all together.
+                    self.abandon_round();
+                    break;
+                }
                 let op = {
                     let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
                     let slot = &mut reads.slots[index];
@@ -625,24 +1052,45 @@ impl Cover {
                     }
                 }
             }
-            tokio::time::sleep_until(start + round).await;
+            let end = start + round;
+            hurry = self.round_ends(end).await;
+            // The computer slept: the next round is an opening's, with its own window for the reads.
+            hurry |= end.elapsed() >= OVERSLEPT;
+        }
+    }
+
+    /// Leaves the moments of the round that are still to come: their requests wait for the next round's.
+    fn abandon_round(&self) {
+        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        let left: Vec<Op> = reads.slots.iter_mut().filter(|slot| !slot.done).filter_map(|slot| slot.op.take()).collect();
+        reads.slots.clear();
+        for op in left.into_iter().rev() {
+            reads.waiting.push_front(op);
+        }
+    }
+
+    /// Waits for the end of the round. `true`: the user asked to refresh first, and the server has the news of the
+    /// boxes (without them the round keeps its fixed shape, and a refresh moves nothing).
+    async fn round_ends(&self, end: Instant) -> bool {
+        let woken = self.refresh_wake.notified();
+        tokio::pin!(woken);
+        loop {
+            // Listening before looking, so a refresh right after the look still wakes the wait below.
+            woken.as_mut().enable();
+            if self.newsy() && self.refresh_asked.swap(false, Ordering::SeqCst) {
+                return true;
+            }
+            tokio::select! {
+                () = tokio::time::sleep_until(end) => return false,
+                () = &mut woken => woken.set(self.refresh_wake.notified()),
+            }
         }
     }
 
     async fn write_pace(self: &Arc<Self>) {
         loop {
             tokio::time::sleep(gap(self.config.write_mean)).await;
-            let waiting = {
-                let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-                let mut found = None;
-                while let Some(go) = writers.pop_front() {
-                    if !go.is_closed() {
-                        found = Some(go);
-                        break;
-                    }
-                }
-                found
-            };
+            let waiting = self.writers.lock().unwrap_or_else(|e| e.into_inner()).next();
             if waiting.is_some_and(|go| go.send(()).is_ok()) {
                 self.counters.real_writes.fetch_add(1, Ordering::SeqCst);
             } else if self.fakes() && !self.sink_missing() {
@@ -656,16 +1104,25 @@ impl Cover {
     /// One fake write, shaped like the real ones seen so far.
     async fn fake_write(&self) {
         let envelope = random_below(2) == 0;
-        let (stamped, length) = {
+        let (stamped, length, late, lookup) = {
             let shape = self.shape.lock().unwrap_or_else(|e| e.into_inner());
             // As often as real writes carried a stamp (half and half before any was seen).
-            let stamped = random_below(shape.stamped + shape.plain + 2) < shape.stamped + 1;
+            let writes = shape.stamped + shape.plain;
+            let stamped = random_below(writes + 2) < shape.stamped + 1;
             let length = if shape.stamp_header == 0 { DEFAULT_STAMP_HEADER } else { shape.stamp_header };
-            (stamped, length)
+            // As often as real writes asked for a key first, and as late after its moment as one of them.
+            let lookup = (random_below(writes + 2) < shape.lookups).then(|| shape.lookup.as_deref().and_then(like_lookup));
+            (stamped, length, one_of(&shape.late), lookup.flatten())
         };
         let header = stamped.then(|| fake_header(length));
         let signature = (stamped && !envelope).then(|| hex::encode(random_bytes::<64>()));
         let stamp = header.as_deref().map(|header| (header, signature.as_deref()));
+        if let Some(query) = lookup {
+            // The answer is dropped: nothing in it is checked or kept.
+            let _ = self.raw.kem_group(&query).await;
+        }
+        tokio::time::sleep(late).await;
+        // Without a stamp it asks for the proof of work and does it, as a real write does (`cover_write`).
         // Without the sink, the reserved name is an unknown mailbox (404) or a box whose signature fails (400).
         if let Ok(answer) = self.raw.cover_write(envelope, stamp).await
             && (answer.status == 404 || (answer.status == 400 && !envelope))

@@ -196,6 +196,9 @@ pub struct AppState {
     show_accounts: std::sync::atomic::AtomicBool,
     /// The user chose to close during a wallet operation (`confirm_exit`): exit no longer waits for it.
     exit_confirmed: std::sync::atomic::AtomicBool,
+    /// The next request to close the window goes through without asking: what has not gone out was looked at a
+    /// moment ago and there is none (`lib::ask_before_exit`). Once only: the next one asks again.
+    close_pass: std::sync::atomic::AtomicBool,
     /// Profiles left finishing in the background ([`Parked`]).
     parked: Parked,
 }
@@ -206,6 +209,7 @@ impl AppState {
             profile: tokio::sync::RwLock::new(profile),
             show_accounts: show_accounts.into(),
             exit_confirmed: false.into(),
+            close_pass: false.into(),
             parked: Parked::default(),
         }
     }
@@ -237,6 +241,26 @@ impl AppState {
     pub fn wallet_busy(&self) -> Option<BusyKind> {
         let open = self.profile.try_read().ok().and_then(|p| p.app.as_ref().ok().and_then(|core| core.busy_kind()));
         open.or_else(|| self.parked.busy_kind())
+    }
+
+    /// Whether this request to close the window goes through without looking for what has not gone out: the user
+    /// chose to close anyway, or it was looked at a moment ago ([`AppState::let_close`]).
+    pub fn take_close_pass(&self) -> bool {
+        self.exit_confirmed.load(Ordering::SeqCst) || self.close_pass.swap(false, Ordering::SeqCst)
+    }
+
+    /// The next request to close the window goes through ([`AppState::take_close_pass`]).
+    pub fn let_close(&self) {
+        self.close_pass.store(true, Ordering::SeqCst);
+    }
+
+    /// What has not gone out yet in the open profile ([`crate::app::App::unsent_pending`]).
+    pub async fn unsent_pending(&self) -> bool {
+        let profile = self.profile().await;
+        match &profile.app {
+            Ok(core) => core.unsent_pending().await,
+            Err(_) => false,
+        }
     }
 
     /// The user chose to close now, whatever is running ([`AppState::busy_kind`] answers `None` from here on).
@@ -653,18 +677,6 @@ pub async fn set_privacy_mode(state: State<'_>, mode: crate::mail::privacy::Priv
     state.profile().await.app()?.session().await?.set_privacy_mode(mode).await
 }
 
-/// Whether the experimental «Casilleros privados» are on for the open profile (off by default).
-#[tauri::command]
-pub async fn get_private_boxes(state: State<'_>) -> Reply<bool> {
-    state.profile().await.app()?.session().await?.private_boxes()
-}
-
-/// Turns the experimental «Casilleros privados» on or off for the open profile.
-#[tauri::command]
-pub async fn set_private_boxes(state: State<'_>, on: bool) -> Reply<()> {
-    state.profile().await.app()?.session().await?.set_private_boxes(on).await
-}
-
 /// Whether the fake writes of the cover traffic are on for the open profile (off by
 /// default).
 #[tauri::command]
@@ -672,35 +684,13 @@ pub async fn get_cover_writes(state: State<'_>) -> Reply<bool> {
     state.profile().await.app()?.session().await?.cover_writes().await
 }
 
-/// Turns them on or off for the open profile.
+/// Turns them on or off for the open profile. Off is how a profile starts, so it is not asked again by the system's
+/// own dialog; the log says it (a script in the window cannot turn them off unseen).
 #[tauri::command]
 pub async fn set_cover_writes(state: State<'_>, on: bool) -> Reply<()> {
-    state.profile().await.app()?.session().await?.set_cover_writes(on).await
-}
-
-/// Whether read marks stay between the open profile's devices (off by default).
-#[tauri::command]
-pub async fn get_local_marks(state: State<'_>) -> Reply<bool> {
-    state.profile().await.app()?.session().await?.local_marks().await
-}
-
-/// Turns that on or off for the open profile.
-#[tauri::command]
-pub async fn set_local_marks(state: State<'_>, on: bool) -> Reply<()> {
-    state.profile().await.app()?.session().await?.set_local_marks(on).await
-}
-
-/// Whether mail leaves the server once every device of the open profile holds it, or a week after its first download
-/// (off by default).
-#[tauri::command]
-pub async fn get_delete_when_held(state: State<'_>) -> Reply<bool> {
-    state.profile().await.app()?.session().await?.delete_when_held().await
-}
-
-/// Turns that on or off for the open profile.
-#[tauri::command]
-pub async fn set_delete_when_held(state: State<'_>, on: bool) -> Reply<()> {
-    state.profile().await.app()?.session().await?.set_delete_when_held(on).await
+    state.profile().await.app()?.session().await?.set_cover_writes(on).await?;
+    log::info!("[app] fake writes of the cover traffic turned {} from the window", if on { "on" } else { "off" });
+    Ok(())
 }
 
 // ---------- «Tus equipos»: copies of the history and pairing ----------
@@ -779,9 +769,13 @@ pub async fn download_copy(state: State<'_>) -> Reply<()> {
     session_of(&state).await?.download_copy().await
 }
 
+/// Deletes the copy of the history on the server. Asked once more with the system's own dialog (as
+/// [`abandon_address`]): a script in the window cannot delete it by itself.
 #[tauri::command]
-pub async fn delete_server_copy(state: State<'_>, upload: String) -> Reply<()> {
-    session_of(&state).await?.delete_server_copy(upload).await
+pub async fn delete_server_copy(window: tauri::WebviewWindow, state: State<'_>, upload: String, lang: String) -> Reply<()> {
+    let session = session_of(&state).await?;
+    confirm_natively(&window, crate::native_confirm::Question::delete_server_copy(Lang::from_code(&lang))).await?;
+    session.delete_server_copy(upload).await
 }
 
 #[tauri::command]
@@ -800,9 +794,49 @@ pub async fn set_device_name(state: State<'_>, name: String) -> Reply<()> {
     session_of(&state).await?.set_device_name(name).await
 }
 
+/// «Cerrar sesión» of another installation of the profile: it removes the profile and its mail from its computer.
+///
+/// The open profile's password is asked as "Eliminar perfil" asks it (same failed-attempt
+/// counter and waits; wrong, nothing is done), and then the system's own dialog asks once more, outside the webview:
+/// neither someone at an unlocked computer nor a script in the window signs the other installations out by itself.
 #[tauri::command]
-pub async fn forget_device(state: State<'_>, id: String) -> Reply<()> {
-    session_of(&state).await?.forget_device(id).await
+pub async fn forget_device(
+    window: tauri::WebviewWindow,
+    state: State<'_>,
+    id: String,
+    password: Secret,
+    lang: String,
+) -> Reply<()> {
+    let session = session_of(&state).await?;
+    check_open_password(&state, password).await?;
+    confirm_natively(&window, crate::native_confirm::Question::sign_out_device(Lang::from_code(&lang))).await?;
+    session.forget_device(id).await
+}
+
+/// «Cerrar las demás sesiones»: every other installation of the profile is signed out ([`forget_device`] for each),
+/// with the same password and the same question of the system.
+#[tauri::command]
+pub async fn forget_other_devices(
+    window: tauri::WebviewWindow,
+    state: State<'_>,
+    password: Secret,
+    lang: String,
+) -> Reply<()> {
+    let session = session_of(&state).await?;
+    check_open_password(&state, password).await?;
+    confirm_natively(&window, crate::native_confirm::Question::sign_out_others(Lang::from_code(&lang))).await?;
+    session.forget_other_devices().await
+}
+
+/// Checks the open account's password, as deleting it does ([`check_delete_password`]): the same failed-attempt
+/// counter and waits as unlocking.
+async fn check_open_password(state: &AppState, password: Secret) -> Reply<()> {
+    let deletion = {
+        let profile = state.profile().await;
+        let accounts = profile.accounts()?;
+        accounts.prepare_delete(accounts.current(), profile.profile_lock.is_some()).map_err(delete_error)?
+    };
+    check_delete_password(&deletion, password).await
 }
 
 #[tauri::command]
@@ -810,9 +844,15 @@ pub async fn start_pairing(state: State<'_>, role: crate::mail::devices::pairing
     session_of(&state).await?.start_pairing(role).await
 }
 
+/// The user says both devices show the same code. Asked once more with the system's own dialog: on the
+/// device that has the mail, the whole history goes to the other one. What is confirmed is the code that was being
+/// compared when the question was asked: another pairing that took its place meanwhile is not.
 #[tauri::command]
-pub async fn confirm_pairing(state: State<'_>) -> Reply<()> {
-    session_of(&state).await?.confirm_pairing()
+pub async fn confirm_pairing(window: tauri::WebviewWindow, state: State<'_>, lang: String) -> Reply<()> {
+    let session = session_of(&state).await?;
+    let (role, code) = session.pairing_to_confirm()?;
+    confirm_natively(&window, crate::native_confirm::Question::confirm_pairing(Lang::from_code(&lang), role)).await?;
+    session.confirm_pairing(&code)
 }
 
 #[tauri::command]
@@ -841,7 +881,7 @@ pub async fn count_sent(state: State<'_>, addr_key: Option<String>) -> Reply<u64
 
 /// Whether the open profile was restored here with its 24 words (its sent mail from other devices is not here).
 #[tauri::command]
-pub async fn profile_restored(state: State<'_>) -> Reply<bool> {
+pub async fn profile_restored(state: State<'_>) -> Reply<crate::app::views::ProfileRestore> {
     state.profile().await.app()?.session().await?.restored().await
 }
 
@@ -883,6 +923,12 @@ pub async fn list_pending_slots(state: State<'_>) -> Reply<Vec<PendingSlot>> {
 #[tauri::command]
 pub async fn list_queue_failures(state: State<'_>) -> Reply<Vec<i64>> {
     session_of(&state).await?.queue_failures().await
+}
+
+/// Whether the operator's notice sends the mail to the recipients' mailboxes now (`mail::detour`).
+#[tauri::command]
+pub async fn mail_detoured(state: State<'_>) -> Reply<bool> {
+    Ok(session_of(&state).await?.mail_detoured())
 }
 
 /// The user saw or closed that notice: forgets the messages it showed.
@@ -1348,15 +1394,21 @@ async fn delete_with(state: &AppState, id: &str, password: Secret, open: Opener<
         return Err(AppError::Core(CoreError::ProfileChanged));
     }
     let deletion = accounts.prepare_delete(&id, profile.profile_lock.is_some()).map_err(delete_error)?;
-    // "Cerrar sesión" (never refused). A long operation does not hold the profile ([`core`]): one started after the
-    // check above is answered as there, checked once locked, when nothing new can start (the session it runs in, still
-    // closing, counts). Background work may still take the payment lock afterwards: `close_profile` below closes the
-    // session now, and its orderly shutdown waits for that lock (capped, `SHUTDOWN_WAIT`).
+    // "Cerrar sesión". A long operation does not hold the profile ([`core`]): one started after the check above is
+    // answered as there, looked at once more in the very step that locks (`App::lock_to_delete`), and then the session
+    // is still open. Once locked nothing is refused any more. Background work may still take the payment lock
+    // afterwards: `close_profile` below closes the session now, and its orderly shutdown waits for that lock (capped,
+    // `SHUTDOWN_WAIT`).
     if let Ok(core) = &profile.app {
-        core.lock().await?;
+        // An operation or a payment in flight: nothing is deleted, and nothing was said to the other installations
+        // (told first, they stopped keeping mail on the server for an installation that stayed).
         if core.session_busy() {
             return Err(AppError::Core(CoreError::SessionBusy));
         }
+        // Before anything closes, a short try: its other installations stop waiting for this one to delete mail from
+        // the server. Should the deletion fail after all, this installation is heard from again at its next round.
+        core.farewell().await;
+        core.lock_to_delete().await?;
     }
     // Nothing may write the account's files while they are removed: not even a database still held after the wait.
     let error = if close_profile(&profile).await {
@@ -1377,6 +1429,48 @@ async fn delete_with(state: &AppState, id: &str, password: Secret, open: Opener<
     Ok(DeleteOutcome::Switched { error })
 }
 
+/// Another installation of the profile signed this one out (`AppEvent::SignedOut`, [`crate::app::App::signed_out`]):
+/// the open account is removed from this computer as "Eliminar perfil" does, without its password and without a
+/// farewell (the others took it off their lists already), and the next account opens with the profile list in front,
+/// or the welcome screen if none is left. Refused (`invalidInput`) unless the open account's core heard it is signed
+/// out: no script in the window can delete a profile through here. A payment in flight does not hold it: what is on the
+/// chain comes back with the 24 words.
+#[tauri::command]
+pub async fn leave_signed_out(handle: tauri::AppHandle, state: State<'_>) -> Reply<DeleteOutcome> {
+    leave_with(&state, &opener(&handle)).await
+}
+
+/// [`leave_signed_out`], opening the next account with `open`.
+async fn leave_with(state: &AppState, open: Opener<'_>) -> Reply<DeleteOutcome> {
+    // Held for writing: an unlock under way ends first, and nothing else starts until the next account is open.
+    let mut profile = state.profile.write().await;
+    if !profile.app.as_ref().is_ok_and(|core| core.signed_out()) {
+        return Err(AppError::Core(CoreError::InvalidInput));
+    }
+    let accounts = profile.accounts()?.clone();
+    let id = accounts.current().clone();
+    let deletion = accounts.prepare_delete(&id, profile.profile_lock.is_some()).map_err(delete_error)?;
+    if let Ok(core) = &profile.app {
+        core.lock().await?;
+    }
+    let error = if close_profile(&profile).await {
+        remove_account(&accounts, deletion).await.err()
+    } else {
+        Some(AppError::Core(CoreError::Storage))
+    };
+    if error.is_none()
+        && let Err(e) = accounts.choose_after_delete()
+    {
+        log::warn!("[accounts] could not choose the next account: {e}");
+    }
+    if error.is_none() {
+        log::info!("[accounts] signed out from another installation: the profile was removed from this computer");
+    }
+    // With an error the same account opens again: its next unlock hears it is signed out and tries once more.
+    open_chosen(state, &mut profile, open).await;
+    Ok(DeleteOutcome::Switched { error })
+}
+
 /// The user chose to close during a wallet operation (the question after `exitDeferred`): the app exits now. The
 /// sidecar saves the wallet state as it closes and the journal resumes a payment at the next unlock.
 #[tauri::command]
@@ -1385,6 +1479,28 @@ pub async fn confirm_exit(handle: tauri::AppHandle, state: State<'_>) -> Reply<(
     handle.exit(0);
     Ok(())
 }
+
+/// «Enviar ahora y cerrar» (the question when the window is closed with something not gone out yet): the open profile
+/// locks and sends it all now, without waiting for turns ([`crate::app::App::send_now`]), and the app exits once it
+/// has gone, or after [`SEND_NOW_CAP`] at most. What could not go keeps its place for the next opening.
+#[tauri::command]
+pub async fn send_now_and_exit(handle: tauri::AppHandle, state: State<'_>) -> Reply<()> {
+    // Not asked again by the system's own dialog: closing stays as it is; the log says it.
+    log::info!("[app] «Enviar ahora y cerrar» asked from the window");
+    if let Ok(app) = core(&state).await {
+        let locked = || {
+            let _ = tauri::Emitter::emit(&handle, crate::EVENT, crate::app::AppEvent::Locked);
+        };
+        if tokio::time::timeout(SEND_NOW_CAP, app.send_now(locked)).await.is_err() {
+            log::warn!("[app] not everything went before closing; the rest goes at the next opening");
+        }
+    }
+    handle.exit(0);
+    Ok(())
+}
+
+/// The longest «Enviar ahora y cerrar» keeps the app open: within the time a locked session keeps its keys.
+const SEND_NOW_CAP: std::time::Duration = std::time::Duration::from_secs(100);
 
 /// Whether to show the profile list first, once: the app just started with a profile to choose, or the open account
 /// was just deleted.
@@ -1500,14 +1616,8 @@ pub const COMMANDS: &[&str] = &[
     "count_sent",
     "get_privacy_mode",
     "set_privacy_mode",
-    "get_private_boxes",
-    "set_private_boxes",
     "get_cover_writes",
     "set_cover_writes",
-    "get_local_marks",
-    "set_local_marks",
-    "get_delete_when_held",
-    "set_delete_when_held",
     "get_copies",
     "dismiss_copy_reminder",
     "copy_size",
@@ -1522,6 +1632,7 @@ pub const COMMANDS: &[&str] = &[
     "get_devices",
     "set_device_name",
     "forget_device",
+    "forget_other_devices",
     "start_pairing",
     "confirm_pairing",
     "cancel_pairing",
@@ -1535,6 +1646,7 @@ pub const COMMANDS: &[&str] = &[
     "forget_pending_bono",
     "list_pending_slots",
     "list_queue_failures",
+    "mail_detoured",
     "dismiss_queue_failures",
     "list_lost_addresses",
     "dismiss_lost_addresses",
@@ -1554,9 +1666,11 @@ pub const COMMANDS: &[&str] = &[
     "new_account",
     "set_account_name",
     "delete_account",
+    "leave_signed_out",
     "take_show_accounts",
     "available_networks",
     "confirm_exit",
+    "send_now_and_exit",
     "tor_status",
     "connect_without_tor",
     "tor_retry",
@@ -1664,6 +1778,51 @@ mod tests {
             profile.accounts().unwrap().choose(id).unwrap();
             move_to_chosen(state, &mut profile, &self.opener()).await;
         }
+    }
+
+    /// Signed out by another installation: the open profile is removed without its password and the next one opens with
+    /// the list in front, as if it had never been here. Without having heard it, nothing is removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_out_from_another_installation_the_open_profile_leaves_without_a_trace() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        let other = bench.another().await;
+        let refused = leave_with(&state, &bench.opener()).await;
+        assert_eq!(refused.unwrap_err(), AppError::Core(CoreError::InvalidInput));
+        assert!(bench.dir(&AccountId::Main).join(keys::SEED_FILE_NAME).exists(), "nothing removed");
+        open_core(&state).await.mark_signed_out();
+        assert_eq!(leave_with(&state, &bench.opener()).await.unwrap(), DeleteOutcome::Switched { error: None });
+        assert_eq!(open_account(&state).await, other);
+        assert!(!bench.dir(&AccountId::Main).join(keys::SEED_FILE_NAME).exists());
+        let listed = state.profile().await.accounts().unwrap().list().unwrap();
+        assert_eq!(listed.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [other.as_str()]);
+        assert!(listed.iter().all(|a| !a.recent || a.id == other.as_str()), "not even as the last one used");
+        state.shutdown().await;
+    }
+
+    /// "Eliminar perfil" of the open profile goes at the first try, with the pace of the cover traffic running, as
+    /// always in the app: its own lock is no operation in flight. With one, it is refused and the profile stays open and
+    /// unlocked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_open_profile_is_deleted_at_the_first_try_unless_something_is_running() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        let other = bench.another().await;
+        let main = AccountId::Main.as_str();
+        let opener = bench.opener();
+        let delete = || delete_with(&state, main, crate::app::tests::secret(PASSWORD), &opener);
+        let session = open_core(&state).await.session().await.unwrap();
+        let op = crate::app::tests::in_flight(&session, "send_mail");
+        assert_eq!(delete().await.unwrap_err(), AppError::Core(CoreError::SessionBusy));
+        assert!(open_core(&state).await.status().await.unlocked);
+        drop(op);
+        drop(session);
+        let started = std::time::Instant::now();
+        assert_eq!(delete().await.unwrap(), DeleteOutcome::Switched { error: None });
+        println!("deleted in {} ms", started.elapsed().as_millis());
+        assert_eq!(open_account(&state).await, other);
+        assert!(!bench.dir(&AccountId::Main).join(keys::SEED_FILE_NAME).exists());
+        state.shutdown().await;
     }
 
     async fn open_core(state: &AppState) -> Arc<App> {
@@ -1854,6 +2013,24 @@ mod tests {
         drop(end_b);
         until(|| !state.parked.holds(&second)).await;
         assert_eq!(state.busy_kind(), None);
+        state.shutdown().await;
+    }
+
+    /// Closing the window looks for what has not gone out every time, not once per run: after an unlock, after «No
+    /// cerrar», after a close that found nothing. Only the close right after a look that found nothing goes through
+    /// unasked, and after «Cerrar sin enviar» every one does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_window_looks_every_time_unless_just_looked_or_confirmed() {
+        let bench = Bench::new();
+        let state = bench.first().await;
+        assert!(!state.take_close_pass(), "the first close looks");
+        assert!(!state.take_close_pass(), "and so does the next one");
+        assert!(!state.unsent_pending().await, "nothing waiting");
+        state.let_close();
+        assert!(state.take_close_pass(), "the close right after the look goes through");
+        assert!(!state.take_close_pass(), "once only");
+        state.confirm_exit();
+        assert!(state.take_close_pass() && state.take_close_pass(), "after «Cerrar sin enviar», always");
         state.shutdown().await;
     }
 }

@@ -37,10 +37,11 @@ fn address(b: u8) -> Address {
     }
 }
 
-/// A store with our addresses 1 and 2.
+/// A store with our addresses 1 and 2, its read marks going to the server (the app keeps them between its devices).
 fn fresh() -> (TempDir, LocalStore) {
     let dir = TempDir::new().unwrap();
     let store = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
+    store.set_marks_local(false).unwrap();
     store.insert_address(&address(1)).unwrap();
     store.insert_address(&address(2)).unwrap();
     (dir, store)
@@ -193,7 +194,8 @@ fn migration_v12_backfills_from_a_v11_store_and_loses_nothing() {
     assert_eq!((rows[0].0.as_slice(), rows[0].1.as_str()), (&[1u8; 32][..], "gone"));
     assert!((before..=after + 3600).contains(&rows[0].2), "set ahead 0-60 min: {}", rows[0].2);
     assert!(!s.has_delete_marks(&[1; 32], before - 1).unwrap(), "none goes before its moment");
-    // The deleted mail's read mark goes; the other stays.
+    // The deleted mail's read mark goes; the other stays (seen with the marks going to the server).
+    s.set_marks_local(false).unwrap();
     assert_eq!(s.pending_read_marks(&[1; 32], i64::MAX, 10).unwrap(), [ReadMark { server_id: "kept".into(), is_read: true }]);
     drop(s);
     // Opening again changes nothing (the migration runs once).
@@ -690,4 +692,90 @@ fn the_card_counts_what_a_restore_would_miss() {
     send(&s, 2, 3, false);
     s.abandon_address(&[2; 32], 5).unwrap();
     assert_eq!(s.backup_counts().unwrap(), BackupCounts::default(), "abandoned addresses do not count");
+}
+
+// ---------- Copies of «Enviados» that leave the server by the rule of received mail (`store::held::SENT`) ----------
+
+const C1: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+const C3: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+const NOBODY_ELSE: crate::store::DeleteRule = crate::store::DeleteRule { everyone: Some(Vec::new()), before: i64::MIN };
+
+#[test]
+fn a_copy_envelope_is_held_only_once_all_of_it_is_kept_here_and_then_leaves_by_the_rule() {
+    let (_d, s) = fresh();
+    let unit = |id: &str| crate::store::Unit::named(crate::store::SENT, [1; 32], id).unwrap();
+    // Restored from it: every mail it holds is in «Enviados» now.
+    record(&s, C1, &[1, 2], false);
+    // Opaque: something in it this app cannot read, never held.
+    record(&s, C2, &[3], true);
+    assert!(s.copy_envelope_kept(&[1; 32], C1).unwrap() && !s.copy_envelope_kept(&[1; 32], C2).unwrap());
+    assert!(!s.copy_envelope_kept(&[1; 32], C3).unwrap(), "not recorded");
+    assert!(s.hold_copy_envelope(&[1; 32], C1, Some(50), 60).unwrap());
+    assert!(!s.hold_copy_envelope(&[1; 32], C2, Some(50), 60).unwrap());
+    assert!(s.holds(&unit(C1)).unwrap() && !s.holds(&unit(C2)).unwrap());
+    // Another installation lacks it: it stays, until the week is over.
+    let other = crate::store::DeleteRule { everyone: Some(vec![[9; 16]]), before: 49 };
+    assert_eq!(s.release_copies(&[1; 32], &other, 70).unwrap(), 0);
+    assert!(marks(&s, 1).is_empty());
+    let week = crate::store::DeleteRule { everyone: None, before: 50 };
+    assert_eq!(s.release_copies(&[1; 32], &week, 70).unwrap(), 1);
+    assert_eq!(marks(&s, 1), [C1]);
+    assert_eq!(s.release_copies(&[1; 32], &NOBODY_ELSE, 70).unwrap(), 0, "asked once");
+    // Gone from the server: nothing kept about it, and «Enviados» stays whole.
+    s.deleted_on_server(&[1; 32], &[C1.into()]).unwrap();
+    assert!(!s.holds(&unit(C1)).unwrap());
+    assert_eq!(s.copy_envelope_rows(&[1; 32]).unwrap().0, 1, "only the opaque one");
+    assert_eq!(s.list_sent(&Default::default()).unwrap().len(), 3);
+}
+
+#[test]
+fn a_mail_deleted_here_still_counts_as_kept_for_its_envelope() {
+    let (_d, s) = fresh();
+    let (one, _two) = (send(&s, 1, 1, true), send(&s, 1, 2, true));
+    record(&s, C1, &[1, 2], false);
+    s.delete_sent_with(one, 800, 900).unwrap();
+    assert!(s.copy_envelope_kept(&[1; 32], C1).unwrap());
+}
+
+#[test]
+fn copies_that_never_go_up_are_dropped_and_release_the_envelope_they_would_have_repacked() {
+    let (_d, s) = fresh();
+    let (one, two) = (send(&s, 1, 1, true), send(&s, 1, 2, true));
+    record(&s, "b1", &[1, 2], false);
+    s.delete_sent_with(one, 800, 900).unwrap();
+    assert_eq!(s.copy_batches().unwrap()[0].copies, 1, "the repack of the live one");
+    let fresh_one = send(&s, 1, 3, false);
+    send(&s, 2, 4, false);
+    assert_eq!(s.backup_counts().unwrap().sent, 2);
+    // Only mailbox 1's go; the old envelope is let go, and nothing says the mails are on the server.
+    assert_eq!(s.skip_sent_copies(&[1; 32]).unwrap(), 2);
+    assert_eq!(s.copy_batches().unwrap().len(), 1, "mailbox 2's batch stays");
+    assert_eq!(marks(&s, 1), ["b1"]);
+    let copied = |id: i64| count(&s, &format!("SELECT count(*) FROM sent_messages WHERE id = {id} AND copied_at IS NOT NULL"));
+    assert_eq!((copied(two), copied(fresh_one)), (1, 0), "the repacked one was up before; the new one never went");
+    assert_eq!(s.backup_counts().unwrap().sent, 1);
+}
+
+#[test]
+fn migration_v29_keeps_what_is_held_and_takes_copy_envelopes() {
+    let dir = TempDir::new().unwrap();
+    {
+        let s = LocalStore::open_with_migrations(&db_path(&dir), &KEY, &scope(), &schema::MIGRATIONS[..28]).unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO held_units (kind, addr_key, unit, first_at, here, told, noted_at) VALUES (1, ?1, ?2, 5, 1, 1, 6)",
+                params![[1u8; 32], [3u8; 16]],
+            )
+            .unwrap();
+        let kind_four = "INSERT INTO held_units (kind, addr_key, unit, noted_at) VALUES (4, ?1, ?2, 6)";
+        assert!(s.conn().execute(kind_four, params![[1u8; 32], [4u8; 16]]).is_err(), "unknown before");
+    }
+    let s = LocalStore::open(&db_path(&dir), &KEY, &scope()).unwrap();
+    let mail = crate::store::Unit { kind: crate::store::MAIL, addr_key: [1; 32], id: [3; 16] };
+    assert!(s.holds(&mail).unwrap());
+    assert!(s.held_untold(10).unwrap().is_empty(), "told stays told");
+    let copy = crate::store::Unit { kind: crate::store::SENT, addr_key: [1; 32], id: [4; 16] };
+    s.hold(&copy, None, Some(5), 6).unwrap();
+    assert!(s.holds(&copy).unwrap());
 }

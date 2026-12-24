@@ -165,7 +165,8 @@ test('the "sent" drawing: only when the message went out and the drawings are on
   assert.equal(showSentDrawing('off', 'list'), false, 'off: nothing appears on sending');
   assert.equal(showSentDrawing('on', 'sent'), false, 'it did not go out (it opens in Enviados)');
   assert.equal(showSentDrawing('off', 'sent'), false);
-  assert.equal(showSentDrawing('on', 'turn'), false, 'it waits for its turn: it has not gone out');
+  assert.equal(showSentDrawing('on', 'turn'), true, 'queued waiting its turn: the drawing shows too');
+  assert.equal(showSentDrawing('off', 'turn'), false);
 });
 
 test('the "sent" drawing lasts its 5 s of the window in front: its time stops while the window is still', () => {

@@ -1,19 +1,27 @@
 //! What this installation holds of the mail still on the server, and which of the profile's other installations said
 //! they hold it too (migration v25). It is what lets mail leave the server before its
 //! time is over: once every installation has it, or a week after the first one downloaded it (`mail::devices`,
-//! [`DeleteRule`]). Nothing here is used unless the setting is on ([`LocalStore::holding_enabled`], off unless set).
+//! [`DeleteRule`]). Always on ([`LocalStore::holding_enabled`]).
 //!
 //! - A **unit** is what the server deletes in one piece: a message of a mailbox's list ([`MAIL`]), a tranche of its
 //!   drawer ([`TRANCHE`]) or a message left in the boxes of a conversation ([`BOXED`], with the boxes it takes and the
-//!   secret that collects each).
+//!   secret that collects each), or a copy envelope of our own sent mail in a mailbox's list ([`SENT`]).
 //! - `here`: stored on this installation **and read back**: a message's stored bytes are read again and compared with
-//!   the digest taken of them in memory when they were stored ([`LocalStore::verify_message`]). Only then is it told
+//!   the digest taken of them in memory when they were stored ([`LocalStore::verify_message`]); a copy envelope, once
+//!   recorded with every mail it holds in «Enviados» ([`LocalStore::copy_envelope_kept`]). Only then is it told
 //!   to the others, and only then may this installation ask the server to delete it.
 //! - `first_at`: when the first installation downloaded it, as far as this one knows, by the mail server's clock
 //!   (`NULL` until one is heard): the week counts from it.
 //!
-//! **The marks that stay between the installations** ([`LocalStore::marks_local`], off unless set): read marks stop
-//! going to the server.
+//! **Boxes leave one by one, each at its own time** (migration v36). A box is collected with a request
+//! that names it. Sent when its message may go, that request would follow the read of its group by seconds and tell
+//! the server which box of the 20 was wanted, and the boxes of one message, or of one opening, would be named
+//! together. So a message that may go only hands its boxes over ([`LocalStore::leave_boxes`]): each gets a moment of
+//! its own, hours to days away, kept in `box_leaves`, and is collected when that moment comes
+//! ([`LocalStore::leaves_due`]) by whichever session is open then.
+//!
+//! **The marks that stay between the installations** ([`LocalStore::marks_local`], always): read marks no longer go
+//! to the server.
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -23,9 +31,14 @@ use super::{Bytes32, LocalStore, Result};
 pub const MAIL: u8 = 1;
 pub const TRANCHE: u8 = 2;
 pub const BOXED: u8 = 3;
+/// A copy envelope of the profile's sent mail (`store::sent_copies`), in a mailbox's list: it leaves the server by the
+/// same rule as received mail, so «Enviados» is on every installation without staying there until its time is over.
+pub const SENT: u8 = 4;
 
+/// `meta` keys that only the tests write, with [`TEST_OFF`], to turn off what the app always does.
 const HOLDING_KEY: &str = "delete_when_held";
 const MARKS_LOCAL_KEY: &str = "marks_local";
+const TEST_OFF: &[u8] = b"0";
 /// A unit nobody deleted is forgotten after this long: the server's own time for it is over by then.
 const KEEP: i64 = 75 * 24 * 3600;
 
@@ -78,7 +91,7 @@ pub(super) fn note_digest(conn: &rusqlite::Connection, message_id: i64, raw: &[u
 pub(super) fn deletion_stays(tx: &Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> Result<bool> {
     let on = |key: &str| -> Result<bool> {
         let value: Option<Vec<u8>> = tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?;
-        Ok(value.as_deref() == Some(b"1"))
+        Ok(value.as_deref() != Some(TEST_OFF))
     };
     if !on(MARKS_LOCAL_KEY)? || !on(HOLDING_KEY)? {
         return Ok(false);
@@ -86,6 +99,17 @@ pub(super) fn deletion_stays(tx: &Transaction<'_>, addr_key: &Bytes32, server_id
     let Some(unit) = Unit::named(MAIL, *addr_key, server_id) else { return Ok(false) };
     let sql = "SELECT 1 FROM held_units WHERE kind = ?1 AND addr_key = ?2 AND unit = ?3 AND here = 1";
     Ok(tx.query_row(sql, params![unit.kind, unit.addr_key, unit.id], |r| r.get::<_, i64>(0)).optional()?.is_some())
+}
+
+/// Whether copy envelope `server_id` of `addr_key` is recorded here, readable in full, with every mail it holds in
+/// «Enviados» or deleted here ([`LocalStore::copy_envelope_kept`]).
+fn copy_kept(conn: &rusqlite::Connection, addr_key: &Bytes32, server_id: &str) -> Result<bool> {
+    let sql = "SELECT e.opaque = 0 AND NOT EXISTS (
+                 SELECT 1 FROM copy_members m WHERE m.addr_key = e.addr_key AND m.server_id = e.server_id
+                   AND NOT EXISTS (SELECT 1 FROM sent_messages s WHERE s.message_id = m.message_id AND s.addr_key = m.addr_key)
+                   AND NOT EXISTS (SELECT 1 FROM deleted_sent d WHERE d.message_id = m.message_id))
+               FROM copy_envelopes e WHERE e.addr_key = ?1 AND e.server_id = ?2";
+    Ok(super::first(conn, sql, params![addr_key, server_id], |r| r.get::<_, bool>(0))?.unwrap_or(false))
 }
 
 /// Reads the stored message `server_id` of `addr_key` back ([`LocalStore::verify_message`]); `None`: no such message.
@@ -134,6 +158,7 @@ fn due(tx: &Transaction<'_>, kind: u8, addr_key: Option<&Bytes32>, rule: &Delete
         let stored = match kind {
             MAIL => read_back(tx, &addr_key, &unit.name())? == Some(true),
             BOXED => read_back(tx, &addr_key, &unit.name())? != Some(false),
+            SENT => copy_kept(tx, &addr_key, &unit.name())?,
             _ => true,
         };
         if stored {
@@ -146,22 +171,26 @@ fn due(tx: &Transaction<'_>, kind: u8, addr_key: Option<&Bytes32>, rule: &Delete
 }
 
 impl LocalStore {
-    /// Whether mail leaves the server once every installation holds it, or a week after the first download (off unless
-    /// set).
+    /// Whether mail leaves the server once every installation holds it, or a week after the first download: always,
+    /// no longer a setting. Only the tests can turn it off ([`Self::set_holding_enabled`]), to see the paths of mail
+    /// that stays.
     pub fn holding_enabled(&self) -> Result<bool> {
-        Ok(self.get_meta(HOLDING_KEY)?.as_deref() == Some(b"1"))
+        Ok(self.get_meta(HOLDING_KEY)?.as_deref() != Some(TEST_OFF))
     }
 
+    #[cfg(test)]
     pub fn set_holding_enabled(&self, on: bool) -> Result<()> {
         self.set_switch(HOLDING_KEY, on)
     }
 
-    /// Whether read marks stay between the profile's installations and no longer go to the server (off unless set).
+    /// Whether read marks stay between the profile's installations and no longer go to the server: always, no longer a
+    /// setting. Only the tests can turn it off ([`Self::set_marks_local`]), to see the marks that went to the server.
     pub fn marks_local(&self) -> Result<bool> {
-        Ok(self.get_meta(MARKS_LOCAL_KEY)?.as_deref() == Some(b"1"))
+        Ok(self.get_meta(MARKS_LOCAL_KEY)?.as_deref() != Some(TEST_OFF))
     }
 
     /// Turned on, the read marks that were waiting for the server are forgotten: they never go.
+    #[cfg(test)]
     pub fn set_marks_local(&self, on: bool) -> Result<()> {
         self.set_switch(MARKS_LOCAL_KEY, on)?;
         if on {
@@ -170,8 +199,9 @@ impl LocalStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn set_switch(&self, key: &str, on: bool) -> Result<()> {
-        if on { self.set_meta(key, b"1") } else { self.exec("DELETE FROM meta WHERE key = ?1", [key]) }
+        if on { self.exec("DELETE FROM meta WHERE key = ?1", [key]) } else { self.set_meta(key, TEST_OFF) }
     }
 
     pub(super) fn forget_read_marks(&self) -> Result<()> {
@@ -184,6 +214,27 @@ impl LocalStore {
     /// (or brought by a copy), or not what was stored.
     pub fn verify_message(&self, addr_key: &Bytes32, server_id: &str) -> Result<bool> {
         Ok(read_back(&self.conn(), addr_key, server_id)? == Some(true))
+    }
+
+    /// Whether copy envelope `server_id` of our address `addr_key` is recorded here (`store::sent_copies`), readable in
+    /// full (not opaque), with every mail it holds in «Enviados» or deleted here: then nothing of it would be lost if
+    /// it left the server. One with a mail this app could not keep (over the limits, an abandoned address) is not.
+    pub fn copy_envelope_kept(&self, addr_key: &Bytes32, server_id: &str) -> Result<bool> {
+        copy_kept(&self.conn(), addr_key, server_id)
+    }
+
+    /// [`Self::hold`] for copy envelope `server_id` of `addr_key`'s list, if it is kept here
+    /// ([`Self::copy_envelope_kept`]) and not held yet. Returns whether it is held now.
+    pub fn hold_copy_envelope(&self, addr_key: &Bytes32, server_id: &str, at: Option<i64>, now: i64) -> Result<bool> {
+        let Some(unit) = Unit::named(SENT, *addr_key, server_id) else { return Ok(false) };
+        if self.holds(&unit)? {
+            return Ok(true);
+        }
+        if !self.copy_envelope_kept(addr_key, server_id)? {
+            return Ok(false);
+        }
+        self.hold(&unit, None, at, now)?;
+        Ok(true)
     }
 
     /// This installation holds `unit`, read back, downloaded at `at` by the mail server's clock if it is known.
@@ -254,7 +305,7 @@ impl LocalStore {
     /// Installation `device` says it holds these units of `addr_key`, heard at `at` by the mail server's clock if
     /// known: for one not known here, that is when it was first downloaded. Nothing is kept with the setting off.
     pub fn held_by(&self, kind: u8, addr_key: &Bytes32, ids: &[[u8; 16]], device: &[u8; 16], at: Option<i64>, now: i64) -> Result<()> {
-        if ![MAIL, TRANCHE, BOXED].contains(&kind) || !self.holding_enabled()? {
+        if ![MAIL, TRANCHE, BOXED, SENT].contains(&kind) || !self.holding_enabled()? {
             return Ok(());
         }
         self.write(|tx| {
@@ -281,14 +332,37 @@ impl LocalStore {
     }
 
     /// Queues the deletion on the server of the messages of `addr_key`'s list that `rule` lets go: they leave with the
-    /// mailbox's next batch of marks, like the ones the user deletes. Returns how many are waiting to go.
+    /// mailbox's next batch of marks, like the ones the user deletes. Returns how many were not waiting yet.
     pub fn release_mail(&self, addr_key: &Bytes32, rule: &DeleteRule, at: i64) -> Result<usize> {
         self.write(|tx| {
-            let units = due(tx, MAIL, Some(addr_key), rule, u32::MAX)?;
-            for (unit, _) in &units {
-                super::deletions::queue_delete_mark(tx, addr_key, &unit.name(), at)?;
+            let mut queued = 0;
+            for (unit, _) in due(tx, MAIL, Some(addr_key), rule, u32::MAX)? {
+                let name = unit.name();
+                let waiting = "SELECT 1 FROM delete_marks WHERE addr_key = ?1 AND server_id = ?2";
+                if super::first(tx, waiting, params![addr_key, name], |r| r.get::<_, i64>(0))?.is_none() {
+                    queued += 1;
+                }
+                // Asked again all the same: it also drops a read mark of it still waiting.
+                super::deletions::queue_delete_mark(tx, addr_key, &name, at)?;
             }
-            Ok(units.len())
+            Ok(queued)
+        })
+    }
+
+    /// Queues the deletion on the server of the copy envelopes of `addr_key`'s list that `rule` lets go ([`SENT`]),
+    /// with the mailbox's next batch of marks, as [`Self::release_mail`]. Returns how many were not waiting yet.
+    pub fn release_copies(&self, addr_key: &Bytes32, rule: &DeleteRule, at: i64) -> Result<usize> {
+        self.write(|tx| {
+            let mut queued = 0;
+            for (unit, _) in due(tx, SENT, Some(addr_key), rule, u32::MAX)? {
+                let name = unit.name();
+                let waiting = "SELECT 1 FROM delete_marks WHERE addr_key = ?1 AND server_id = ?2";
+                if super::first(tx, waiting, params![addr_key, name], |r| r.get::<_, i64>(0))?.is_none() {
+                    super::deletions::queue_delete_mark(tx, addr_key, &name, at)?;
+                    queued += 1;
+                }
+            }
+            Ok(queued)
         })
     }
 
@@ -302,6 +376,47 @@ impl LocalStore {
         })
     }
 
+    /// The message `unit` may leave the server: each of its `boxes` (id, collect secret and the moment drawn for it)
+    /// is kept to be collected at that moment, and nothing more is kept of the unit, all at once. A box already
+    /// waiting keeps the moment it had.
+    pub fn leave_boxes(&self, unit: &Unit, boxes: &[(Bytes32, Bytes32, i64)]) -> Result<()> {
+        self.write(|tx| {
+            for (id, secret, at) in boxes {
+                tx.execute("INSERT OR IGNORE INTO box_leaves (box_id, secret, leave_at) VALUES (?1, ?2, ?3)", params![id, secret, at])?;
+            }
+            forget(tx, unit)
+        })
+    }
+
+    /// Up to `limit` boxes whose moment to be collected has come by `now`, the earliest first: id, secret and moment.
+    pub fn leaves_due(&self, now: i64, limit: u32) -> Result<Vec<(Bytes32, Bytes32, i64)>> {
+        let sql = "SELECT box_id, secret, leave_at FROM box_leaves WHERE leave_at <= ?1 ORDER BY leave_at, box_id LIMIT ?2";
+        super::all(&self.conn(), sql, params![now, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    }
+
+    /// The box `id` is to be collected at `at` instead.
+    pub fn leave_at(&self, id: &Bytes32, at: i64) -> Result<()> {
+        self.exec("UPDATE box_leaves SET leave_at = ?2 WHERE box_id = ?1", params![id, at])
+    }
+
+    /// The server no longer has the box `id`: nothing is kept of it.
+    pub fn left(&self, id: &Bytes32) -> Result<()> {
+        self.exec("DELETE FROM box_leaves WHERE box_id = ?1", [id])
+    }
+
+    /// Tests: the boxes waiting to be collected, each with its moment, the earliest first.
+    #[cfg(test)]
+    pub fn leaves(&self) -> Result<Vec<(Bytes32, i64)>> {
+        let sql = "SELECT box_id, leave_at FROM box_leaves ORDER BY leave_at, box_id";
+        super::all(&self.conn(), sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// Tests: every box waiting to be collected is due now.
+    #[cfg(test)]
+    pub fn hurry_leaves(&self, now: i64) -> Result<()> {
+        self.exec("UPDATE box_leaves SET leave_at = ?1", [now])
+    }
+
     /// Forgets the units noted longer ago than the server keeps anything.
     pub fn prune_held(&self, now: i64) -> Result<()> {
         self.write(|tx| {
@@ -312,6 +427,8 @@ impl LocalStore {
                 [old],
             )?;
             tx.execute("DELETE FROM held_units WHERE noted_at < ?1", [old])?;
+            // A box not collected in all that time has expired on the server by itself.
+            tx.execute("DELETE FROM box_leaves WHERE leave_at < ?1", [old])?;
             Ok(())
         })
     }
@@ -394,15 +511,15 @@ mod tests {
     const NOBODY_ELSE: DeleteRule = DeleteRule { everyone: Some(Vec::new()), before: i64::MIN };
 
     #[test]
-    fn both_settings_are_off_until_turned_on() {
+    fn both_are_always_on_unless_a_test_turns_them_off() {
         let (_d, s) = store();
-        assert!(!s.holding_enabled().unwrap() && !s.marks_local().unwrap());
-        s.set_holding_enabled(true).unwrap();
-        s.set_marks_local(true).unwrap();
         assert!(s.holding_enabled().unwrap() && s.marks_local().unwrap());
         s.set_holding_enabled(false).unwrap();
         s.set_marks_local(false).unwrap();
         assert!(!s.holding_enabled().unwrap() && !s.marks_local().unwrap());
+        s.set_holding_enabled(true).unwrap();
+        s.set_marks_local(true).unwrap();
+        assert!(s.holding_enabled().unwrap() && s.marks_local().unwrap());
     }
 
     #[test]
@@ -474,8 +591,10 @@ mod tests {
         let id = mail(&s, A);
         let read = MessageFlags { is_read: Some(true), ..MessageFlags::default() };
         let delete = MessageFlags { deleted: Some(true), ..MessageFlags::default() };
+        s.set_marks_local(false).unwrap();
+        s.set_holding_enabled(false).unwrap();
         s.set_flags(id, &read).unwrap();
-        assert!(s.has_read_marks(&ME, i64::MAX).unwrap(), "as ever with the setting off");
+        assert!(s.has_read_marks(&ME, i64::MAX).unwrap(), "as ever with it off");
         s.set_marks_local(true).unwrap();
         assert!(!s.has_read_marks(&ME, i64::MAX).unwrap() && s.pending_read_marks(&ME, i64::MAX, 10).unwrap().is_empty());
         s.set_flags(id, &MessageFlags { is_read: Some(false), ..MessageFlags::default() }).unwrap();
