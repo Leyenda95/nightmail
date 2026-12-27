@@ -1041,8 +1041,7 @@ impl Channels {
         if run.get(..32) != Some(&first[..]) {
             return Ok(());
         }
-        let Ok(id) = <[u8; 16]>::try_from(&first[..16]) else { return Ok(()) };
-        let unit = Unit { kind: BOXED, addr_key: me, id };
+        let unit = boxed(me, &first);
         let (run, at, now) = (run.to_vec(), server_now.and_then(|t| i64::try_from(t).ok()), self.now());
         self.store
             .with(move |s| {
@@ -1085,8 +1084,7 @@ impl Channels {
                 let arrival = Arrival {
                     addr_key: me,
                     address: address.display,
-                    // Where a mailbox message has the server's id: the start of its first box's id, as unique.
-                    server_id: hex::encode(&first_box[..16]),
+                    server_id: boxed(me, &first_box).name(),
                     received_at: received_at - received_at.rem_euclid(60),
                     size_bucket: 4096,
                 };
@@ -1115,6 +1113,11 @@ impl Channels {
         }
         Ok(settled.unwrap_or(false))
     }
+}
+
+/// The message of ours that began at the box `first`.
+fn boxed(me: [u8; 32], first: &[u8; 32]) -> Unit {
+    Unit { kind: BOXED, addr_key: me, id: *first.first_chunk().expect("32 bytes") }
 }
 
 #[cfg(test)]

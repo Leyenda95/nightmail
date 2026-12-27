@@ -132,6 +132,20 @@ fn drop_duplicate(tx: &Transaction<'_>, addr_key: &Bytes32, server_id: &str) -> 
     super::deletions::queue_delete_mark(tx, addr_key, server_id, mark_set_now())
 }
 
+/// What the server id of a mail that came by private boxes starts with, and not to the mailbox: no id of the server's
+/// looks like it, and it is never told one. It would tie the mailbox to the box.
+const BOXED_ID: &str = "bx";
+
+/// What stands for the server id of a mail that came by private boxes: the start of its first box's id, as unique.
+pub(crate) fn boxed_id(first_box: &[u8; 16]) -> String {
+    format!("{BOXED_ID}{}", hex::encode(first_box))
+}
+
+/// Whether the mailbox never had it ([`boxed_id`]).
+pub(crate) fn never_in_mailbox(server_id: &str) -> bool {
+    server_id.starts_with(BOXED_ID)
+}
+
 /// (our address, sender `addrKey`, sender messageId): what deduplication goes by.
 pub(super) type DedupKey = (Bytes32, Bytes32, [u8; MESSAGE_ID_LENGTH]);
 

@@ -948,7 +948,11 @@ impl MailSync {
         let (valid, invalid): (Vec<String>, Vec<String>) =
             ids.map_err(|_| MailError::Store)?.into_iter().partition(|id| is_message_id(id));
         if !invalid.is_empty() {
-            log::warn!("mail: dropping {} delete marks with an invalid id", invalid.len());
+            // What came by private boxes was never in the mailbox: it is only wiped here.
+            let unknown = invalid.iter().filter(|id| !crate::store::never_in_mailbox(id)).count();
+            if unknown > 0 {
+                log::warn!("mail: dropping {unknown} delete marks with an invalid id");
+            }
             let dropping = move |store: &LocalStore| store.deleted_on_server(&addr_key, &invalid);
             self.store.with(dropping).await.map_err(|_| MailError::Store)?;
         }

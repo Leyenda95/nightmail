@@ -172,12 +172,15 @@ impl LocalStore {
         Ok(self.run(sql, params![addr_key, peer_key, first_box, ticket, run, server_at, now])? == 1)
     }
 
-    /// Up to `limit` tickets whose pieces are wanted and may be asked for at `now`, the oldest first.
+    /// Up to `limit` tickets whose pieces are wanted and may be asked for at `now`: first those that have failed the
+    /// fewest times, the conversations by turns, and the oldest of each. A pile of tickets of one correspondent, or whose
+    /// pieces are not there, does not hold back the rest.
     pub fn parcels_wanted(&self, now: i64, limit: u32) -> Result<Vec<ParcelIn>> {
         let conn = self.conn();
         let mut rows = conn.prepare(
             "SELECT id, addr_key, peer_key, first_box, ticket, run, server_at, tries, copy_of FROM parcel_in
-             WHERE state = ?1 AND next_try <= ?2 ORDER BY id LIMIT ?3",
+             WHERE state = ?1 AND next_try <= ?2
+             ORDER BY tries, ROW_NUMBER() OVER (PARTITION BY addr_key, peer_key, tries ORDER BY id), id LIMIT ?3",
         )?;
         let mut have = conn.prepare("SELECT position FROM parcel_piece WHERE parcel = ?1 ORDER BY position")?;
         let found = rows.query_map(params![WANTED, now, limit], |r| {
@@ -374,6 +377,25 @@ mod tests {
             s.parcel_out_finish(id).unwrap();
         }
         assert_eq!(s.parcel_out_counts().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn a_pile_of_tickets_does_not_hold_back_the_rest() {
+        let (_dir, s) = store();
+        let me = [1; 32];
+        let ticket = |n: u32| [&n.to_be_bytes()[..], &[7; 33]].concat();
+        let first_box = |n: u32| -> [u8; 32] { [&n.to_be_bytes()[..], &[3; 28]].concat().try_into().unwrap() };
+        let note = |peer: u8, n: u32| {
+            s.parcel_note((&me, &[peer; 32]), &first_box(n), &ticket(n), &[8; 64], None, 100).unwrap()
+        };
+        assert!((0..100).all(|n| note(2, n)) && note(9, 1000));
+        let turn =
+            |s: &LocalStore| s.parcels_wanted(100, 2).unwrap().into_iter().map(|p| p.peer_key[0]).collect::<Vec<_>>();
+        assert_eq!(turn(&s), [2, 9], "by turns, not after the pile");
+        // Those whose pieces are not there go behind.
+        let wanted = s.parcels_wanted(100, 200).unwrap();
+        wanted[..50].iter().for_each(|parcel| s.parcel_later(parcel.id, 100).unwrap());
+        assert!(s.parcels_wanted(100, 10).unwrap().iter().all(|parcel| parcel.tries == 0));
     }
 
     #[test]

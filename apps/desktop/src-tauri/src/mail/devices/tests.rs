@@ -1571,6 +1571,8 @@ async fn looking_at_the_devices_follows_the_news_and_asks_for_a_box_only_once_it
     // round reads it, with no round of the server or of the cover traffic in between.
     new.pair(PairRole::New).await.unwrap();
     new.round().await;
+    // Only the old one's reads count: a pairing asks by id, for yesterday's next box too just after midnight (UTC).
+    w.boxes.asked.lock().unwrap().clear();
     assert!(!old.pairing_active());
     old.round().await;
     assert!(old.pairing_active(), "the ask was read while looking");

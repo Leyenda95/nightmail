@@ -57,8 +57,10 @@ impl Unit {
         Some(Self { kind, addr_key, id })
     }
 
+    /// What `messages` or the server calls it. The server knows no message in boxes by its name
+    /// ([`super::inbox::boxed_id`]).
     pub fn name(&self) -> String {
-        hex::encode(self.id)
+        if self.kind == BOXED { super::boxed_id(&self.id) } else { hex::encode(self.id) }
     }
 }
 

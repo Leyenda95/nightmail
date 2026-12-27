@@ -16,6 +16,9 @@ type MailId = [u8; SENT_MESSAGE_ID_LENGTH];
 /// Rows nobody needs any more go after this long (seconds): longer than the server keeps a box.
 const KEEP: i64 = 90 * 24 * 3600;
 
+/// Receipts of one conversation waiting for the registry to answer, at most.
+const UNCHECKED: u32 = 200;
+
 /// What is known of a sent mail once the server took it for one recipient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Delivery {
@@ -197,10 +200,12 @@ impl LocalStore {
 
     // ---------- What we sent ----------
 
-    /// Keeps a receipt read from the conversation until its signature can be checked.
+    /// Keeps a receipt read from the conversation until its signature can be checked. No more than [`UNCHECKED`] of one
+    /// conversation: what the rest say is only not known.
     pub fn add_unchecked_receipt(&self, addr_key: &Bytes32, peer_key: &Bytes32, block: &[u8], now: i64) -> Result<()> {
-        let sql = "INSERT INTO receipts_unchecked (addr_key, peer_key, block, at) VALUES (?1, ?2, ?3, ?4)";
-        self.exec(sql, params![addr_key, peer_key, block, now])
+        let sql = "INSERT INTO receipts_unchecked (addr_key, peer_key, block, at) SELECT ?1, ?2, ?3, ?4
+                   WHERE (SELECT COUNT(*) FROM receipts_unchecked WHERE addr_key = ?1 AND peer_key = ?2) < ?5";
+        self.exec(sql, params![addr_key, peer_key, block, now, UNCHECKED])
     }
 
     pub fn unchecked_receipts(&self) -> Result<Vec<Unchecked>> {
@@ -346,6 +351,15 @@ mod tests {
         let changed = s.settle_receipt(&unchecked, ids, 100).unwrap();
         assert!(s.unchecked_receipts().unwrap().is_empty());
         changed
+    }
+
+    #[test]
+    fn receipts_waiting_to_be_checked_do_not_pile_up() {
+        let (_dir, s) = store();
+        (0..500).for_each(|_| s.add_unchecked_receipt(&ME, &BOB, b"block", 1).unwrap());
+        s.add_unchecked_receipt(&ME, &EVE, b"block", 1).unwrap();
+        let count: u32 = s.conn().query_row("SELECT COUNT(*) FROM receipts_unchecked", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, UNCHECKED + 1);
     }
 
     #[test]

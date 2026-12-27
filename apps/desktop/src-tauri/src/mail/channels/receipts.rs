@@ -262,8 +262,8 @@ impl Channels {
             .await
     }
 
-    /// Checks the receipts read against the registry's keys and takes the good ones. One whose sender cannot be
-    /// looked up now waits for the next time.
+    /// Checks the receipts read against the registry's keys and takes the good ones. While the registry does not answer
+    /// they wait for the next time; one from an address it does not have says nothing (whoever received a mail is there).
     pub(super) async fn check_receipts(&self, senders: &dyn SenderDirectory) -> Result<(), StoreError> {
         for unchecked in self.store.with(|s| s.unchecked_receipts()).await? {
             let (me, peer) = (unchecked.addr_key, unchecked.peer_key);
@@ -271,8 +271,8 @@ impl Channels {
                 Some(receipt) if receipt.address.len() <= MAX_SENT_ADDRESS_LENGTH => {
                     match senders.resolve_sender(&peer, receipt.address).await {
                         Ok(SenderRecord::Key(key)) => receipt.verified(&key, &peer, &me).then_some(receipt.ids),
-                        Ok(SenderRecord::Refused) => None,
-                        Ok(SenderRecord::NotYetRegistered) | Err(_) => continue,
+                        Ok(SenderRecord::Refused | SenderRecord::NotYetRegistered) => None,
+                        Err(_) => continue,
                     }
                 }
                 _ => None,

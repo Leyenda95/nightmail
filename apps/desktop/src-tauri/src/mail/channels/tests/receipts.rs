@@ -360,3 +360,26 @@ async fn a_receipt_due_while_a_mail_waits_for_its_turn_waits_for_that_mail() {
     bob.outbox.deliver_receipts(book).await;
     assert_eq!((boxes.counts().0, bob.owed(alice)), (5, 0));
 }
+
+/// The registry has no such address.
+struct Unknown;
+
+impl SenderDirectory for Unknown {
+    fn resolve_sender<'a>(&'a self, _: &'a [u8; 32], _: &'a str) -> BoxFuture<'a, SenderAnswer> {
+        Box::pin(async { Ok(SenderRecord::NotYetRegistered) })
+    }
+}
+
+#[tokio::test]
+async fn one_from_an_address_the_registry_does_not_have_is_not_checked_for_ever() {
+    let w = world(CONFIG, (true, true)).await;
+    let World { alice, bob, .. } = &w;
+    let kept = || alice.store.unchecked_receipts().unwrap().len();
+    let (me, peer) = (&alice.me.addr_key, &bob.me.addr_key);
+    let receipt = bob.channels.receipt_for(*peer, &bob.me.auth_seed, *me, 500).await;
+    alice.store.add_unchecked_receipt(me, peer, &receipt.block, local_now()).unwrap();
+    alice.channels.poll(&Down).await;
+    assert_eq!(kept(), 1, "while the registry does not answer it waits");
+    alice.channels.poll(&Unknown).await;
+    assert_eq!(kept(), 0);
+}
