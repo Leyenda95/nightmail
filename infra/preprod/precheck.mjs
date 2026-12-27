@@ -3,10 +3,12 @@
 //   - the Blockfrost key file is not mounted at /app/.env (config.ts reads it there),
 //   - the operator folder copied in is missing, incomplete or readable by others,
 //   - contracts.json does not describe the preprod registry,
-//   - the contracts compiled in this image are not the deployed ones (their verifier keys differ),
+//   - the contracts compiled in this image are not the deployed ones (their verifier keys differ; after an update of
+//     the contracts, the network is asked),
 //   - a wallet lock is left in the folder (a copy taken while a payer was running).
 // It also asks the preprod indexer whether the registry exists, and only warns when it cannot tell.
 // Exit 0: go on. Exit 1: refused (the reason is printed). Nothing secret is printed.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
@@ -72,23 +74,38 @@ if (contracts.network !== 'preprod' || !/^[0-9a-f]{64}$/.test(registry ?? '') ||
 if (contracts.pending && Object.keys(contracts.pending).length > 0) refuse('contracts.json records an unfinished deployment.');
 say(`registry ${registry}, deployed ${contracts.deployedAt}`);
 
-// 4. The contracts compiled in this image are the deployed ones (same fingerprint as infra/backend/deploy.sh).
-const managed = path.join(ROOT, 'contracts/managed');
-const verifiers = readdirSync(managed).sort().flatMap((c) => {
-  const keys = path.join(managed, c, 'keys');
-  return existsSync(keys) ? readdirSync(keys).filter((f) => f.endsWith('.verifier')).sort().map((f) => path.join(keys, f)) : [];
-});
+// 4. The contracts compiled in this image are the deployed ones (same fingerprint as infra/backend/deploy.sh). Only
+// those deployed on chain: SendStamp (managed/stamp) never is.
+const DEPLOYED = ['registry', 'token'];
 const hash = createHash('sha256');
-for (const file of verifiers) hash.update(readFileSync(file));
+for (const contract of DEPLOYED) {
+  const dir = path.join(ROOT, 'contracts/managed', contract, 'keys');
+  for (const file of readdirSync(dir).filter((f) => f.endsWith('.verifier')).sort()) hash.update(readFileSync(path.join(dir, file)));
+}
 const keys = hash.digest('hex');
 const recorded = existsSync(KEYS_FILE) ? readFileSync(KEYS_FILE, 'utf8').trim() : undefined;
-const expected = recorded ?? process.env['NIGHTMAIL_EXPECTED_CONTRACT_KEYS'];
+const expected = process.env['NIGHTMAIL_EXPECTED_CONTRACT_KEYS'] || recorded;
+const NOT_THESE = 'The app would make proofs the deployed contracts reject. Use an image built from the sources of the deployment.';
 if (!expected) refuse('no contract fingerprint to compare with (NIGHTMAIL_EXPECTED_CONTRACT_KEYS is unset).');
 if (keys !== expected) {
-  refuse(`the contracts in this image (keys ${keys.slice(0, 12)}…) are not the deployed ones (${expected.slice(0, 12)}…).`,
-    'The app would make proofs the deployed contracts reject. Use an image built from the sources of the deployment.');
+  refuse(`the contracts in this image (keys ${keys.slice(0, 12)}…) are not the expected ones (${expected.slice(0, 12)}…).`, NOT_THESE);
 }
-if (recorded === undefined) {
+if (recorded !== undefined && recorded !== keys) {
+  // Another version ran here before. Right only if the deployed contracts were updated to this one (contracts/README.md,
+  // "Maintenance"): the network says so, circuit by circuit. Its answer is needed, unlike in step 5.
+  say(`this server last ran with other contracts (keys ${recorded.slice(0, 12)}…): asking the network which ones are deployed`);
+  for (const contract of DEPLOYED) {
+    const asked = spawnSync(process.execPath, ['apps/server/src/bin/maintenance.ts', 'status', '--contract', contract],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120_000 });
+    if (asked.status === 0) continue;
+    for (const line of (asked.stdout ?? '').split('\n').filter((l) => /^ {2}\w+ .*(chain|compiled)/.test(l))) say(line.trim());
+    refuse(`the ${contract} contract on preprod could not be confirmed to be the one in this image.`,
+      'If the lines above say MISSING or ANOTHER KEY, update the contract first (contracts/README.md, "Maintenance").',
+      'If there are none, the network did not answer: check the connection and try again.');
+  }
+  say('the deployed contracts were updated to the ones in this image');
+}
+if (recorded !== keys) {
   writeFileSync(KEYS_FILE, `${keys}\n`, { mode: 0o600 });
   say('contract fingerprint recorded in the operator folder');
 }

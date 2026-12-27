@@ -71,10 +71,8 @@ x-backend: &backend
     NIGHTMAIL_NETWORK: preprod
     NIGHTMAIL_PROOF_SERVER_URL: http://proof-server:6300
     # Fingerprint of the contracts this image is built from (verifier keys, as infra/backend/deploy.sh computes it).
-    # The precheck refuses an image compiled from other contract sources than the deployed ones. Since 2026-12-12
-    # (bonos expire by period: issueBono and buyBono changed, advancePeriod is new) this is NOT
-    # the fingerprint of the registry deployed on preprod on 2026-12-04 (e21c8f59…2539): the registry has to be
-    # deployed again, or its circuits updated, before this image passes the precheck.
+    # The precheck refuses an image compiled from other contract sources. If the server ran before with other contracts,
+    # it also asks the network whether the deployed ones were updated to these.
     NIGHTMAIL_EXPECTED_CONTRACT_KEYS: aaf809d45ef42525133f21f26fb15c8ee76aa6b4ff4e4b8effa9fc64567b2912
     NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER: ${NIGHTMAIL_PAYER_EARLY_RELAY_ANSWER:-1}
 
@@ -89,6 +87,9 @@ services:
     <<: *hardening
     # Root, but only to change owners and modes and to move files between volumes.
     cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    # In the shared folder's group (SHARED_GID): otherwise the kernel drops the set-group-ID bit it gives that folder,
+    # and the server could not read what the payer leaves there.
+    group_add: ['1100']
     mem_limit: 256m
     pids_limit: 64
     entrypoint: ['/bin/sh', '/prepare-volumes.sh']
@@ -153,7 +154,13 @@ services:
     networks: [back]
     volumes:
       - operator:/app/.data/operator
-      - payer-shared:/run/nightmail-payer
+      # nocopy: Docker would give the folder, while it is empty, the owner and mode it has in the image, over the ones
+      # `prepare` gave it.
+      - type: volume
+        source: payer-shared
+        target: /run/nightmail-payer
+        volume:
+          nocopy: true
     environment:
       <<: *environment
       # Socket and contracts.json copy for the server, apart from the keys.
@@ -201,7 +208,12 @@ services:
     volumes:
       - server:/app/.data/server
       # The payer's socket and contracts.json, read-only (connecting to a socket works on a read-only mount).
-      - payer-shared:/run/nightmail-payer:ro
+      - type: volume
+        source: payer-shared
+        target: /run/nightmail-payer
+        read_only: true
+        volume:
+          nocopy: true
       # The onion addresses written by tor (no key), read-only.
       - onion-names:/run/nightmail-onion:ro
     environment:
