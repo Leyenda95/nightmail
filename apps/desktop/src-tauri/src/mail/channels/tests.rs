@@ -1095,6 +1095,8 @@ async fn with_the_cover_traffic_the_conversation_goes_on_its_writes_paced_and_it
         decoy_life: 1000,
         round_bounds: (Duration::from_millis(100), Duration::from_secs(3600)),
         recheck: Duration::from_secs(3600),
+        after_close: (Duration::from_millis(50), Duration::from_millis(150)),
+        late_file: (Duration::from_millis(100), Duration::from_millis(150)),
     };
     let boxes = Arc::new(BoxServer::default());
     let front = boxes.clone();

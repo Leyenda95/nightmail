@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use super::box_news::{self, Coverage, Tranche};
+use super::box_news::{self, Coverage, RoundFile, Tranche};
 use super::bulletin::{self, Bulletin, TagKey};
 use super::cover::{Cover, Turn};
 use super::random_between;
@@ -40,6 +40,8 @@ const BOX_POW_PATH: &str = "/v1/boxes/pow";
 /// The bulletin of news ([`super::bulletin`]): the last 2 hours, or the last 7 days (unsigned, like the time).
 const BULLETIN_PATH: &str = "/v1/bulletin";
 const BOX_NEWS_PATH: &str = "/v1/boxes/news";
+/// Every box of a round ([`RoundFile`]).
+const BOX_ROUND_PATH: &str = "/v1/boxes/round";
 /// A group of private boxes, whole (`crate::boxes::Group`).
 const BOX_GROUP_PATH: &str = "/v1/boxes/group";
 const BULLETIN_FULL_PATH: &str = "/v1/bulletin/full";
@@ -826,12 +828,26 @@ impl MailboxClient {
         self.transport.until_reachable(&self.base).await;
     }
 
-    /// The length of the server's rounds (`round` of `GET /v1/time`, on a Tor circuit of its own); `None` from a
+    /// The server's time and the length of its rounds (`GET /v1/time`, on a Tor circuit of its own); no length from a
     /// server that has none or does not say ([`super::cover`]).
-    pub(crate) async fn server_round(&self) -> Result<Option<Duration>, MailError> {
+    pub(crate) async fn server_rounds(&self) -> Result<(u64, Option<Duration>), MailError> {
         let response = self.transport.get(&self.base, TIME_PATH, &[], TIME_BODY_LIMIT, Isolation::Fresh).await?;
         let reply: TimeReply = serde_json::from_slice(&into_body(response)?).map_err(|_| MailError::Protocol)?;
-        Ok(reply.round.map(Duration::from_secs))
+        Ok((reply.time, reply.round.map(Duration::from_secs)))
+    }
+
+    /// `GET /v1/boxes/round/<n>`, unsigned, on a circuit of its own: every box of round `round`, of `length` seconds,
+    /// the same bytes for whoever asks, and the time the server answered at. `None`: it has no file of that round.
+    pub(crate) async fn box_round(&self, round: u64, length: u64) -> Result<Option<(RoundFile, Option<u64>)>, MailError> {
+        let own = self.transport.own_path();
+        let path = format!("{BOX_ROUND_PATH}/{round}");
+        let response = self.get_paid("box round", &path, box_news::ROUND_BODY_LIMIT, Isolation::Own(&own)).await?;
+        let date = response.date;
+        match into_body(response) {
+            Ok(body) => RoundFile::parse(&body, round, length).map(|file| Some((file, date))).ok_or(MailError::Protocol),
+            Err(MailError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// `GET /v1/boxes/news` (or `/<day>`), unsigned: a tranche of the news of the private boxes
@@ -1082,10 +1098,12 @@ impl MailboxClient {
         }
     }
 
-    /// Reads the box at `cap`'s position, which the news of the boxes list (`news`): by the group the server put it
-    /// in, asked for whole at a moment of its own, so that the request names no box ([`Cover::read_listed`]). Never by its id, whatever fails: an error is for the next round. `early`: whether a box listed
-    /// before its round, which is in no group yet, is read by its id (only the profile's own channel while its user
-    /// looks at their devices: the steps of a pairing); otherwise it waits for its round.
+    /// Reads the box at `cap`'s position, which the news of the boxes list (`news`): from the file of its round, if it
+    /// is one of the last, with no request; otherwise by the group the server put it in, asked for whole at a moment of
+    /// its own, so that the request names no box ([`Cover::read_listed`]). Never by its id, whatever fails: an error is
+    /// for the next round. `early`: whether a box listed before its round, which is in no group yet, is read by its id
+    /// (only the profile's own channel while its user looks at their devices: the steps of a pairing); otherwise it
+    /// waits for its round.
     pub(crate) async fn box_read_listed(
         &self,
         news: &Coverage,
@@ -1103,6 +1121,9 @@ impl MailboxClient {
     /// for the profile's own channel while its user looks at their devices or pairs one.
     pub(crate) async fn box_read_listed_now(&self, news: &Coverage, cap: &crate::boxes::ReadCap) -> Result<BoxAnswer, MailError> {
         let id = cap.box_id();
+        if let Some(found) = self.shaped().and_then(|cover| cover.kept(cap)) {
+            return Ok(found.into());
+        }
         match news.place(&id) {
             None => Ok(BoxAnswer::Absent),
             Some(box_news::Place::Early) => self.box_read_now(&id).await,

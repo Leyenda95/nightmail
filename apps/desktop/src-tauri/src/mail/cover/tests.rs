@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::boxes::{RECORD_LENGTH, WriteCap};
+use crate::mail::box_news::{Chain, RoundFile};
 use crate::mail::client::ClientConfig;
 use crate::mail::test_server::{Reply, Request, TestServer};
 use crate::transport::{BaseUrl, Transport, TransportConfig};
@@ -22,6 +23,8 @@ const QUICK: CoverConfig = CoverConfig {
     decoy_life: 1000,
     round_bounds: (Duration::from_millis(100), Duration::from_secs(3600)),
     recheck: Duration::from_secs(3600),
+    after_close: (Duration::from_millis(50), Duration::from_millis(150)),
+    late_file: (Duration::from_millis(100), Duration::from_millis(150)),
 };
 
 /// What the server saw, with when.
@@ -476,33 +479,36 @@ async fn what_the_cover_costs_in_data() {
     let fake_writes = (writes_a_day * per_fake, writes_a_day * answer, writes_a_day * (per_fake_tor + 514));
     let fixed_reads = (reads_a_day * per_read, reads_a_day * answer, reads_a_day * (cells(per_read) + 514));
 
-    // A server with the news in its default rounds of 30 s, quiet (240 tags: 1 made-up one a round for two hours) and
-    // at its cap (14,700 boxes a day: some 1,225 tags in two hours, and the made-up ones), with the fake writes off:
-    // the list each round and nothing else.
+    // A server with the news in its default rounds of 30 s, with the fake writes off: the file of each round, the list
+    // once an hour, and nothing else. Quiet: the 2 made-up entries of a round, 360 tags in a list of an hour and a half.
+    // At its cap (14,700 boxes a day): 5 boxes a round, so 6 entries, and 1,080 tags.
+    let (server, rounds) = rounds_server().await;
+    let (cover, _, stop) = running(&server.base, CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK });
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    stop.send(true).unwrap();
+    let (files, lists, others) = rounds.lock().unwrap().counts();
+    assert!(files >= 2 && (lists, others) == (1, 0), "nothing else goes out");
+    assert_eq!((cover.counts().decoy_reads, cover.counts().real_reads), (0, 0));
+    let requests = server.requests();
+    let size = |path: &str| request_bytes(requests.iter().find(|r| r.target.starts_with(path)).unwrap());
+    let (per_file, per_list) = (size("/v1/boxes/round/"), size("/v1/boxes/news"));
     let mut listed = Vec::new();
-    for tags in [240, 1465] {
-        let (server, seen, _) = server_with(true, Newer { round: Some(SERVER_ROUND_S), news: Some(tags) }).await;
-        let bounds = (Duration::from_millis(300), Duration::from_millis(300));
-        let cover = Arc::new(Cover::new(client(&server.base), CoverConfig { round_bounds: bounds, ..quick }, true));
-        let (stop, stopped) = watch::channel(false);
-        tokio::spawn(Arc::clone(&cover).run(stopped));
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        stop.send(true).unwrap();
-        let all: Vec<Request> = seen.all().into_iter().map(|(_, r)| r).collect();
-        let downloads: Vec<&Request> = all.iter().filter(|r| r.target == "/v1/boxes/news").collect();
-        assert!(downloads.len() >= 3 && all.iter().all(|r| r.target == "/v1/boxes/news" || r.target == "/v1/time"), "nothing else goes out");
-        assert_eq!((cover.counts().decoy_reads, cover.counts().fake_writes), (0, 0));
-        let per_download = downloads.iter().map(|r| request_bytes(r)).sum::<usize>() / downloads.len();
-        let body = 150 + tranche(tags).len();
-        let n = server_rounds_a_day;
-        listed.push((n * per_download, n * body, n * (cells(per_download) + cells(body))));
+    for (entries, tags) in [(2, 360), (6, 1080)] {
+        let held: Vec<([u8; 32], u32, Found)> = (0..entries).map(|n| ([n; 32], 1, Found::Gone(Vec::new()))).collect();
+        let (file, list) = (150 + RoundFile::body(Chain { run: 1, round: 1 }, 30, &held).len(), 150 + tranche(tags).len());
+        let (n, hours) = (server_rounds_a_day, 24);
+        listed.push((
+            n * per_file + hours * per_list,
+            n * file + hours * list,
+            n * (cells(per_file) + cells(file)) + hours * (cells(per_list) + cells(list)),
+        ));
     }
     let kb = |(up, down, tor): (usize, usize, usize)| format!("{} KB up, {} KB down, {} KB in Tor cells", up / 1000, down / 1000, tor / 1000);
     let sum = |a: (usize, usize, usize), b: (usize, usize, usize)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
     eprintln!("cover, a day with the defaults (HTTP bytes; Tor cells without circuit building):");
     eprintln!("  a fake write {per_fake} B ({per_fake_tor} B in Tor cells), {writes_a_day} a day: {}", kb(fake_writes));
     eprintln!("  a fixed read {per_read} B, {reads_a_day} a day: {}", kb(fixed_reads));
-    eprintln!("  the news, {server_rounds_a_day} downloads a day: quiet server {}; server at its cap {}", kb(listed[0]), kb(listed[1]));
+    eprintln!("  the news, {server_rounds_a_day} files a day and a list an hour: quiet server {}; server at its cap {}", kb(listed[0]), kb(listed[1]));
     eprintln!("  before the news (fixed reads + fake writes): {}", kb(sum(fixed_reads, fake_writes)));
     eprintln!("  news, fake writes OFF: quiet {}; at the cap {}", kb(listed[0]), kb(listed[1]));
     eprintln!("  news, fake writes ON:  quiet {}; at the cap {}", kb(sum(listed[0], fake_writes)), kb(sum(listed[1], fake_writes)));
@@ -849,4 +855,221 @@ fn a_fake_lookup_keeps_the_bits_and_draws_the_prefix() {
         let prefix = u16::from_str_radix(query.strip_prefix("bits=9&prefix=").unwrap(), 16).unwrap();
         assert_eq!(prefix & 0x007f, 0, "{query}");
     }
+}
+
+// ---------- The files of the rounds ----------
+
+/// A server with rounds of one second, their files and the list, by this computer's clock.
+#[derive(Default)]
+struct Rounds {
+    run: u64,
+    /// The boxes it published: the round of each, its id, its group and what it has of it.
+    published: Vec<(u64, [u8; 32], u32, Found)>,
+    /// Rounds without a file.
+    without: HashSet<u64>,
+    /// How many times each file is said not to be there before it is given.
+    late: usize,
+    asked: HashMap<u64, usize>,
+    /// Every download of the news fails.
+    down: bool,
+    seen: Vec<String>,
+}
+
+impl Rounds {
+    fn answer(&mut self, target: &str) -> Reply {
+        self.seen.push(target.to_owned());
+        let now = unix_now();
+        let ok = |body: Vec<u8>| Reply::new(200).body(body);
+        if target == "/v1/time" {
+            return Reply::new(200).body(format!(r#"{{"time":{now},"round":1}}"#));
+        }
+        if self.down {
+            return Reply::new(500);
+        }
+        if target == "/v1/boxes/news" {
+            let boxes: Vec<([u8; 32], u32)> =
+                self.published.iter().filter(|(round, ..)| *round <= now).map(|(_, id, group, _)| (*id, *group)).collect();
+            let list = crate::mail::box_news::Tranche::body(now, now - now % 3600 - 3600, now, &boxes);
+            return ok(crate::mail::box_news::Tranche::told(list, Chain { run: self.run, round: now }));
+        }
+        if let Some(round) = target.strip_prefix("/v1/boxes/round/") {
+            let round: u64 = round.parse().unwrap();
+            let asked = self.asked.entry(round).or_default();
+            *asked += 1;
+            if round > now || *asked <= self.late || self.without.contains(&round) {
+                return Reply::new(404);
+            }
+            let boxes: Vec<([u8; 32], u32, Found)> =
+                self.published.iter().filter(|(of, ..)| *of == round).map(|(_, id, group, held)| (*id, *group, held.clone())).collect();
+            return ok(RoundFile::body(Chain { run: self.run, round }, round, &boxes));
+        }
+        if let Some(group) = target.strip_prefix("/v1/boxes/group/") {
+            let group: u32 = group.parse().unwrap();
+            let boxes: Vec<([u8; 32], Found)> =
+                self.published.iter().filter(|(_, _, of, _)| *of == group).map(|(_, id, _, held)| (*id, held.clone())).collect();
+            return ok(Group::answer(&boxes));
+        }
+        Reply::new(404)
+    }
+
+    /// The requests of each kind seen so far: files, lists, and anything that says what is wanted.
+    fn counts(&self) -> (usize, usize, usize) {
+        let files = self.seen.iter().filter(|t| t.starts_with("/v1/boxes/round/")).count();
+        let lists = self.seen.iter().filter(|t| t.starts_with("/v1/boxes/news")).count();
+        let boxes = self.seen.iter().filter(|t| t.starts_with("/v1/boxes/")).count();
+        (files, lists, boxes - files - lists)
+    }
+}
+
+async fn rounds_server() -> (TestServer, Arc<Mutex<Rounds>>) {
+    let rounds = Arc::new(Mutex::new(Rounds { run: 1, ..Rounds::default() }));
+    let answering = Arc::clone(&rounds);
+    let server = TestServer::start(move |request: &Request| answering.lock().unwrap().answer(&request.target)).await;
+    (server, rounds)
+}
+
+const QUIET: CoverConfig = CoverConfig { write_mean: Duration::from_secs(3600), ..QUICK };
+
+/// A box published in the round that closes next but one: nobody can have asked for it yet.
+fn publish(rounds: &Arc<Mutex<Rounds>>, seed: u8) -> (ReadCap, BoxAnswer, u64) {
+    let writer = WriteCap::from_seed(&[seed; 32]);
+    let sealed = writer.seal(&[0; 32], &crate::boxes::split(b"hola")[0]).unwrap();
+    let round = unix_now() + 2;
+    let group = 100 + u32::from(seed);
+    rounds.lock().unwrap().published.push((round, sealed.id, group, Found::Record(sealed.record.clone())));
+    (writer.read_cap(), BoxAnswer::Record(sealed.record), round)
+}
+
+/// Until the news held list the box of `cap`.
+async fn listed(cover: &Cover, cap: &ReadCap) -> Arc<Coverage> {
+    for _ in 0..12 {
+        next_round(cover).await;
+        if let Some(news) = cover.coverage(0).await.filter(|news| news.has(&cap.box_id())) {
+            return news;
+        }
+    }
+    panic!("the box was never listed");
+}
+
+/// Everybody downloads the file of each round, with mail or without; what came is read from it, with no request that
+/// says something did.
+#[tokio::test]
+async fn a_box_is_read_from_the_file_of_its_round_and_nothing_more_is_asked() {
+    let (server, rounds) = rounds_server().await;
+    let (cover, shaped, stop) = running(&server.base, QUIET);
+    next_round(&cover).await;
+    assert_eq!(cover.round(), Duration::from_secs(1));
+    let (cap, record, _) = publish(&rounds, 1);
+    let news = listed(&cover, &cap).await;
+    assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+    assert_eq!(shaped.box_read_listed_now(&news, &cap).await.unwrap(), record, "nor while the user looks at their devices");
+    next_round(&cover).await;
+    let (files, lists, boxes) = rounds.lock().unwrap().counts();
+    assert!(files >= 2, "one a round: {files}");
+    assert_eq!((lists, boxes), (1, 0), "the list at the opening, and no box nor group");
+    assert_eq!((cover.counts().kept_reads, cover.counts().real_reads), (2, 0));
+
+    // Refreshed: the files first, then the list too.
+    cover.refresh();
+    next_round(&cover).await;
+    assert_eq!(rounds.lock().unwrap().counts().1, 2);
+    // While the news cannot be had nothing is read, what is kept neither.
+    rounds.lock().unwrap().down = true;
+    while !cover.news_down() {
+        next_round(&cover).await;
+    }
+    assert!(matches!(shaped.box_read_listed(&news, &cap, false).await, Err(MailError::Busy { .. })));
+    assert_eq!(rounds.lock().unwrap().counts().2, 0);
+    stop.send(true).unwrap();
+    // Nothing of the files outlives the run (the session locks).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(cover.news.find(&cap), None);
+}
+
+/// A round without its file (too large, or the server was stopped then) and one of a server that started again: the
+/// list says what came, and it is read by its group, never by its id. From there on the files are followed again.
+#[tokio::test]
+async fn what_a_missing_file_held_is_read_by_the_list_and_its_group() {
+    let (server, rounds) = rounds_server().await;
+    let (cover, shaped, stop) = running(&server.base, QUIET);
+    next_round(&cover).await;
+    for (seed, restart) in [(1, false), (2, true)] {
+        let lists = rounds.lock().unwrap().counts().1;
+        let (cap, record, round) = publish(&rounds, seed);
+        {
+            let mut rounds = rounds.lock().unwrap();
+            rounds.without.insert(round);
+            rounds.run += u64::from(restart);
+        }
+        let news = listed(&cover, &cap).await;
+        assert!(rounds.lock().unwrap().counts().1 > lists, "the list was asked for");
+        assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+        let (id, group) = (hex::encode(cap.box_id()), format!("/v1/boxes/group/{}", 100 + u32::from(seed)));
+        let seen = rounds.lock().unwrap().seen.clone();
+        assert!(seen.contains(&group) && !seen.iter().any(|target| target.contains(&id)));
+
+        let (cap, record, _) = publish(&rounds, seed + 10);
+        let before = cover.counts().kept_reads;
+        let news = listed(&cover, &cap).await;
+        assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+        assert_eq!(cover.counts().kept_reads, before + 1, "from its file again");
+    }
+    stop.send(true).unwrap();
+}
+
+/// The server may be a moment late with a file: it is asked for again before the list is.
+#[tokio::test]
+async fn a_file_that_is_late_is_asked_for_again() {
+    let (server, rounds) = rounds_server().await;
+    let (cover, shaped, stop) = running(&server.base, QUIET);
+    next_round(&cover).await;
+    let (cap, record, _) = publish(&rounds, 1);
+    rounds.lock().unwrap().late = 1;
+    let news = listed(&cover, &cap).await;
+    assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+    assert!(rounds.lock().unwrap().asked.values().any(|&times| times > 1));
+    stop.send(true).unwrap();
+}
+
+/// A box listed long ago, whose file is no longer kept, is read by its group.
+#[tokio::test]
+async fn a_box_whose_file_is_no_longer_kept_is_read_by_its_group() {
+    let (server, rounds) = rounds_server().await;
+    let (cover, shaped, stop) = running(&server.base, QUIET);
+    next_round(&cover).await;
+    let (cap, record, _) = publish(&rounds, 1);
+    let news = listed(&cover, &cap).await;
+    cover.news.forget_files();
+    assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+    assert_eq!((cover.counts().kept_reads, cover.counts().group_reads), (0, 1));
+    stop.send(true).unwrap();
+}
+
+/// The recent tranche once in every `recheck` too, whatever the files say, and the time with it; and a computer that
+/// slept begins again as an opening, with both.
+#[tokio::test]
+async fn the_list_is_downloaded_once_an_hour_and_after_the_computer_slept() {
+    let (server, rounds) = rounds_server().await;
+    let (cover, _, stop) = running(&server.base, CoverConfig { recheck: Duration::from_secs(4), ..QUIET });
+    next_round(&cover).await;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        next_round(&cover).await;
+    }
+    let (files, lists, _) = rounds.lock().unwrap().counts();
+    assert!((2..=4).contains(&lists) && files > lists, "{lists} lists, {files} files");
+    stop.send(true).unwrap();
+
+    let (cover, _, stop) = running(&server.base, QUIET);
+    next_round(&cover).await;
+    next_round(&cover).await;
+    let asked = |what: &str| rounds.lock().unwrap().seen.iter().filter(|target| *target == what).count();
+    let (times, lists) = (asked("/v1/time"), asked("/v1/boxes/news"));
+    let opened = *cover.hurried().borrow();
+    cover.news.clock.sleep(Duration::from_secs(8 * 3600));
+    next_round(&cover).await;
+    assert_eq!((asked("/v1/time"), asked("/v1/boxes/news")), (times + 1, lists + 1));
+    assert_eq!(*cover.hurried().borrow(), opened + 1);
+    assert!(!cover.news.clock.slept());
+    stop.send(true).unwrap();
 }

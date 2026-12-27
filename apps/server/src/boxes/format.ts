@@ -40,6 +40,18 @@
 // - The slots go in an order drawn for every answer, and the ones no box takes (a group still filling, boxes
 //   expired, a number no group has) are random bytes: an answer is 20 slots that look alike and are new each time.
 //   Whoever has no id cannot tell how many boxes a group holds, whether it exists, nor that a box came or went.
+//
+// **The boxes of a round, as every app reads them** (`GET /v1/boxes/round/<n>`; what a round holds: news.ts):
+//
+//   "NMR1" ‖ run (8) ‖ round (8) ‖ until (8) ‖ nonce (16) ‖ count (4) ‖
+//   count × (tag (8) ‖ masked group (3) ‖ slot (GROUP_SLOT_BYTES))                        sorted by tag; big-endian
+//   slot = as a group's, with key = SHA-256("nightmail/box-round/v1" ‖ id ‖ nonce)
+//
+// - The tag and the masked group are the ones of the news (news.ts), and `run` and `round` those of their header.
+//   `until` is when the round was published, in Unix seconds.
+// - One nonce for the whole file, drawn when it is built: the bytes are the same for whoever asks, whenever. A slot
+//   sealed for a file opens in no group's answer, and the other way round.
+// - The slot of a made-up tag is random bytes: whoever lacks the ids cannot tell it from a box's.
 import { createCipheriv, createHash, createPublicKey, randomBytes, randomInt, verify } from 'node:crypto';
 import { isUsableAuthPublicKey } from '@nightmail/core-ts';
 
@@ -135,6 +147,7 @@ export const GROUP_SLOT_BYTES = 1 + BOX_RECORD_BYTES + GROUP_TAG_BYTES;
 export const GROUP_MAGIC = Buffer.from('NMG1', 'latin1');
 export const GROUP_BYTES = GROUP_MAGIC.length + GROUP_NONCE_BYTES + GROUP_SLOTS * GROUP_SLOT_BYTES;
 const GROUP_DOMAIN = Buffer.from('nightmail/box-group/v1', 'utf8');
+const ROUND_DOMAIN = Buffer.from('nightmail/box-round/v1', 'utf8');
 const GROUP_RECORD = 1;
 const GROUP_GONE = 2;
 const NO_NONCE = Buffer.alloc(12);
@@ -142,8 +155,8 @@ const NO_NONCE = Buffer.alloc(12);
 /** A box of a group: its record, or (gone) what deleted it, null for a row from before that was kept. */
 export type GroupBox = { id: Uint8Array; record: Uint8Array | null; proof: Uint8Array | null };
 
-/** The slot of `box` in an answer with `nonce`. */
-export function groupSlot(box: GroupBox, nonce: Uint8Array): Buffer {
+/** What is held of `box`, sealed for whoever knows its id in an answer of `domain` with `nonce`. */
+function sealedSlot(domain: Uint8Array, box: GroupBox, nonce: Uint8Array): Buffer {
   const plain = Buffer.alloc(1 + BOX_RECORD_BYTES);
   if (box.record) {
     plain[0] = GROUP_RECORD;
@@ -153,10 +166,16 @@ export function groupSlot(box: GroupBox, nonce: Uint8Array): Buffer {
     plain[1] = box.proof?.length ?? 0;
     if (box.proof) plain.set(box.proof, 2);
   }
-  const key = createHash('sha256').update(GROUP_DOMAIN).update(box.id).update(nonce).digest();
+  const key = createHash('sha256').update(domain).update(box.id).update(nonce).digest();
   const cipher = createCipheriv('chacha20-poly1305', key, NO_NONCE, { authTagLength: GROUP_TAG_BYTES });
   return Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
 }
+
+/** The slot of `box` in a group's answer with `nonce`. */
+export const groupSlot = (box: GroupBox, nonce: Uint8Array): Buffer => sealedSlot(GROUP_DOMAIN, box, nonce);
+
+/** The slot of `box` in the file of a round with `nonce`. */
+export const roundSlot = (box: GroupBox, nonce: Uint8Array): Buffer => sealedSlot(ROUND_DOMAIN, box, nonce);
 
 /**
  * The answer for a group that holds `boxes` (at most GROUP_SLOTS; none: a group with nothing, or no group at all):
@@ -172,4 +191,31 @@ export function groupAnswer(boxes: readonly GroupBox[]): Buffer {
     [slots[i], slots[j]] = [slots[j]!, slots[i]!];
   }
   return Buffer.concat([GROUP_MAGIC, nonce, ...slots]);
+}
+
+export const ROUND_MAGIC = Buffer.from('NMR1', 'latin1');
+export const ROUND_HEADER_BYTES = 48;
+/** A tag (8), the masked group (3) and the slot. */
+export const ROUND_ENTRY_BYTES = 11 + GROUP_SLOT_BYTES;
+
+/** An entry of a round's file: `box` is null for a made-up tag. */
+export type RoundEntry = { tag: bigint; group: number; box: GroupBox | null };
+
+/** The file of round `round` (see the header), published at `until`. */
+export function roundFile(run: Uint8Array, round: number, until: number, entries: readonly RoundEntry[]): Buffer {
+  const nonce = randomBytes(GROUP_NONCE_BYTES);
+  const body = Buffer.alloc(ROUND_HEADER_BYTES + entries.length * ROUND_ENTRY_BYTES);
+  ROUND_MAGIC.copy(body, 0);
+  body.set(run, 4);
+  body.writeBigUInt64BE(BigInt(round), 12);
+  body.writeBigUInt64BE(BigInt(until), 20);
+  nonce.copy(body, 28);
+  body.writeUInt32BE(entries.length, 44);
+  [...entries].sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0)).forEach(({ tag, group, box }, i) => {
+    const at = ROUND_HEADER_BYTES + i * ROUND_ENTRY_BYTES;
+    body.writeBigUInt64BE(tag, at);
+    body.writeUIntBE(group, at + 8, 3);
+    (box ? roundSlot(box, nonce) : randomBytes(GROUP_SLOT_BYTES)).copy(body, at + 11);
+  });
+  return body;
 }

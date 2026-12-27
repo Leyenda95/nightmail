@@ -37,42 +37,49 @@
 //! rates, a day and an installation with the app open (HTTP bytes; in Tor cells, without building circuits, in
 //! brackets). A fake write every 20 seconds: some 37 MB up and 0.9 MB down (41 MB; a fake write is 7.7 to 9.6 KB, as
 //! often as not with a stamp header). 16 fixed reads every 5 minutes, on a server without the news: 0.7 MB up and 0.9
-//! MB down (4.7 MB). The news instead of them, a download every round of the server's (30 seconds by default): 0.3 MB
-//! up, and down 6 MB on a quiet server (8.9 MB) to 34 MB on one at its cap of boxes (37 MB). So with the news and the
-//! fake writes off, 6 to 34 MB down and next to nothing up. (Measured with entries of 8 bytes; they are 11 since the
-//! boxes are read by groups, so reckon some three eighths more: 8 to 47 MB. And every box received is now
-//! a download of 83.5 KB, its group, instead of 4.2 KB: 100 boxes a day, 8 MB.) And what goes through boxes is slower: a real write waits
-//! 20 seconds on average for its moment, and a read waits for the next round and then its moment in it (with the
-//! server's rounds of 30 seconds, a reply in a conversation arrives some one to two minutes after it was sent; with no
-//! rounds on the server, 5 to 10).
+//! MB down (4.7 MB). The news instead of them, the file of every round of the server's (30 seconds by default) and a
+//! list an hour: 0.3 MB up, and down 25 MB on a quiet server (28 MB) to 73 MB on one at its cap of boxes (77 MB). So
+//! with the news and the fake writes off, 25 to 73 MB down and next to nothing up; a box received adds nothing to it,
+//! unless it is older than the files kept: then its group, 83.5 KB. And what goes through boxes is slower: a real
+//! write waits 20 seconds on average for its moment, then for its round to close, and is read a few seconds later
+//! (with the server's rounds of 30 seconds, a reply in a conversation is reckoned to arrive some 40 seconds after it
+//! was sent, and what Tor takes; with no rounds on the server, 5 to 10 minutes).
 //!
 //! A server without the sink (an older one, or `NIGHTMAIL_ROUNDS=off`) answers the fake writes 404: they stop for the
 //! session, while the pace and the shape of the reads go on. With the setting off nothing of this runs and every box
 //! request goes at once, as before. Tombstones would go at once in any case (nothing sends any now).
 //!
-//! **The rounds and the news** change four things:
+//! **The rounds and the news** change these things:
 //!
 //! - **The round is the server's.** `/v1/time` tells how long its rounds are; this one's are as long, within
-//!   [`CoverConfig::round_bounds`], and [`CoverConfig::round`] if the server does not say. Asked when the cover starts
-//!   and every [`CoverConfig::recheck`].
-//! - **With the news of the boxes, no fixed reads and no decoys.** Each round begins by downloading the recent tranche
-//!   of the news ([`super::box_news`]: the same bytes for everybody). While the server has them, a round has no
-//!   moments and no decoy is asked: the loops ask only for the boxes the news announce (and, once, for the ones the
-//!   news cannot answer for), each at a moment of its own drawn in what is left of the round ([`Cover::read`]), so
-//!   that the boxes of one person are not asked together. **An announced box is not asked for by its id**:
-//!   the news say which group of 20 it is in, in a way only its reader can tell, and the group is downloaded
-//!   whole ([`Cover::read_listed`]), once a round however many of its boxes are wanted, at a moment of its own. A
-//!   group that cannot be had is not replaced by a read by id: it is asked again the next round. A server without the news (`404`) is asked again every
-//!   [`CoverConfig::recheck`], and until then everything above stays as it was. **So with the news the reads are not
-//!   padded**: whoever watches the connection sees one more download, of a group's length (83.5 KB),
-//!   when mail is received; the news and the bulletin only blur it. Every group answers with the same length, real
-//!   or not, so a decoy read of one would now look the same; none is sent (not decided).
+//!   [`CoverConfig::round_bounds`], and [`CoverConfig::round`] if the server does not say. Asked when the cover starts,
+//!   every [`CoverConfig::recheck`] and when the computer slept.
+//! - **With the news of the boxes, no fixed reads and no decoys.** Each round begins by downloading the file of the
+//!   server's round that has just closed ([`super::box_news`]: its boxes whole, the same bytes for everybody), and any
+//!   missed before it. While the server has the news, a round has no moments and no decoy is asked. **What a file holds
+//!   is read from it** ([`Cover::kept`]) and asks for nothing: every installation makes the same downloads, with mail
+//!   or without, and neither whoever watches the connection nor the server sees that something came. The recent
+//!   tranche of the news is downloaded at the opening, at a refresh, once every [`CoverConfig::recheck`] and whenever
+//!   the files do not continue what is held.
+//! - **An announced box that is in no file kept** (written while this installation was closed, or in a round without a
+//!   file) is not asked for by its id either: the news say which group of 20 it is in, in a way only its reader can
+//!   tell, and the group is downloaded whole ([`Cover::read_listed`]), once a round however many of its boxes are
+//!   wanted, at a moment of its own drawn in what is left of the round, so that the boxes of one person are not asked
+//!   together. A group that cannot be had is not replaced by a read by id: it is asked again the next round. Those
+//!   reads are not padded: whoever watches the connection sees one more download, of a group's length (83.5 KB). So
+//!   are the reads the news cannot answer for, once each. A server without the news (`404`) is asked again every
+//!   [`CoverConfig::recheck`], and until then everything above stays as it was.
 //! - **A round without its news reads nothing**. If the download fails, or a server that had the news
 //!   says it has none ([`Cover::expect_news`]), no box is read that round, announced or not ([`Cover::news_down`]: a
 //!   read is refused, not sent), and the round keeps the shape of one with nothing to read. Asking box by box instead
 //!   would show the server every conversation's next box, and whoever runs it can make a download fail.
-//! - **The rounds have no fixed period**: each lasts between half and one and a half times the
-//!   server's ([`round_length`]), so an installation is not followed by the phase of its downloads.
+//! - **With the news, the rounds begin when the server's close**: 1 to 5 seconds later ([`CoverConfig::after_close`],
+//!   drawn each time), by the server's clock ([`super::round_clock`]). The phase of the downloads is the same for every
+//!   installation, so it tells none from another; the price is that all of them ask in the same few seconds, and that
+//!   whoever watches a connection knows when to expect it. A server that tells one installation another time gives it
+//!   a phase of its own until it hears the right one (that module's header). Without the news, or until the server's
+//!   time is known, each round lasts between half and one and a half times its length ([`round_length`]), so an
+//!   installation is not followed by the phase of its requests.
 //! - **The fake writes have a setting of their own**, off unless set ([`Cover::set_fakes`]): the real writes keep
 //!   their pace either way. Off, a moment with nothing waiting sends nothing, so whoever watches the connection sees
 //!   a write go out only when the user (or the app for them: a receipt, what the profile's installations tell each
@@ -95,7 +102,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use super::box_news::{Coverage, News, Place, Refreshed};
+use super::box_news::{Coverage, Followed, News, Place, Refreshed};
 use super::client::{BoxAnswer, MailError, MailboxClient};
 use super::{random_below, random_between};
 use crate::boxes::{Found, Group, ReadCap};
@@ -112,8 +119,14 @@ pub struct CoverConfig {
     /// The shortest and the longest round taken from the server's word: a server cannot make this app ask every few
     /// seconds, nor stop it from asking.
     pub round_bounds: (Duration, Duration),
-    /// How often the server is asked again how long its rounds are, and for the news of the boxes it did not have.
+    /// How often the server is asked again how long its rounds are and what time it is, and for the news of the boxes
+    /// it did not have; and at least how often the recent tranche is downloaded besides the files of the rounds. No
+    /// more than an hour: the tranche always goes back that far, so nothing of what the files left out is missed.
     pub recheck: Duration,
+    /// How long after a round of the server closes its file is downloaded, drawn each time.
+    pub after_close: (Duration, Duration),
+    /// The wait before asking again for the file of the round just closed, when it was not there yet.
+    pub late_file: (Duration, Duration),
     /// Requests in every round, real ones and decoys.
     pub reads_per_round: usize,
     /// Mean gap between two write moments.
@@ -128,6 +141,8 @@ impl Default for CoverConfig {
             round: Duration::from_secs(300),
             round_bounds: (Duration::from_secs(30), Duration::from_secs(3600)),
             recheck: Duration::from_secs(3600),
+            after_close: (Duration::from_secs(1), Duration::from_secs(5)),
+            late_file: (Duration::from_secs(2), Duration::from_secs(3)),
             reads_per_round: 16,
             write_mean: Duration::from_secs(20),
             decoy_life: 24,
@@ -329,10 +344,13 @@ pub struct CoverCounts {
     pub fake_writes: u64,
     /// Of `real_reads`, the downloads of groups of boxes.
     pub group_reads: u64,
+    /// Boxes found in the files of the rounds: no request.
+    pub kept_reads: u64,
 }
 
 #[derive(Default)]
 struct Counters {
+    kept_reads: AtomicU64,
     group_reads: AtomicU64,
     real_reads: AtomicU64,
     decoy_reads: AtomicU64,
@@ -405,10 +423,20 @@ pub fn round_length(round: Duration) -> Duration {
     random_between(round / 2, round * 3 / 2)
 }
 
+/// How many times more the file of the round just closed is asked for when it is not there yet.
+const LATE_TRIES: usize = 2;
+
 /// What a read is answered while the news of the boxes cannot be had ([`Cover::news_down`]): nothing was asked, and
 /// it is for the next round.
 fn news_down_answer(round: Duration) -> MailError {
     MailError::Busy { retry_after: round.as_secs().max(1) }
+}
+
+/// Diagnosis: when a written box was first read here (a box is written once). Nothing of its id.
+fn read_something(found: &Found) {
+    if let Found::Record(record) = found {
+        log::info!("boxes: read a box with something in it ({} bytes)", record.len());
+    }
 }
 
 /// A uniform number in (0, 1].
@@ -450,6 +478,7 @@ impl Drop for Stopped<'_> {
         cover.with_news.store(false, Ordering::SeqCst);
         cover.news_down.store(false, Ordering::SeqCst);
         cover.groups.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        cover.news.forget_files();
     }
 }
 
@@ -611,7 +640,7 @@ impl Cover {
         if !self.active() || !self.with_news() {
             return None;
         }
-        self.learn_news_on(Some(on)).await;
+        self.learn_news_on(on).await;
         self.coverage(need).await
     }
 
@@ -671,6 +700,7 @@ impl Cover {
             real_writes: c.real_writes.load(Ordering::SeqCst),
             fake_writes: c.fake_writes.load(Ordering::SeqCst),
             group_reads: c.group_reads.load(Ordering::SeqCst),
+            kept_reads: c.kept_reads.load(Ordering::SeqCst),
         }
     }
 
@@ -729,25 +759,37 @@ impl Cover {
         }
     }
 
-    /// The box at `cap`'s position, which `news` list, read by its group ([`MailboxClient::box_read_listed`]): the whole group is asked for, at a moment of its own, and what it holds for this box is taken out of
-    /// it here. The request names the group, never the box. Whatever fails, nothing is asked by id: the error stands
-    /// until the next round. A box whose tag is listed and that its group does not hold has expired meanwhile.
+    /// The box at `cap`'s position as the file of its round has it, if that file is one of the last
+    /// ([`News::find`]): nothing is asked of the server, so nothing shows that something came.
+    pub fn kept(&self, cap: &ReadCap) -> Option<Found> {
+        let found = self.news.find(cap).filter(|_| !self.news_down())?;
+        self.counters.kept_reads.fetch_add(1, Ordering::SeqCst);
+        read_something(&found);
+        Some(found)
+    }
+
+    /// The box at `cap`'s position, which `news` list: at once from the file of its round ([`Self::kept`]), or by its
+    /// group ([`MailboxClient::box_read_listed`]). The whole group is asked for, at a moment of its own, and what it
+    /// holds for this box is taken out of it here: the request names the group, never the box. Whatever fails, nothing
+    /// is asked by id: the error stands until the next round. A box whose tag is listed and that its group does not
+    /// hold has expired meanwhile.
     ///
     /// `early`: a box listed before its round is in no group yet ([`Place::Early`]); `true` reads it by its id (a
     /// step of a pairing), `false` leaves it for its round, as one not listed.
     pub async fn read_listed(&self, news: &Coverage, cap: &ReadCap, early: bool) -> Result<BoxAnswer, MailError> {
         let id = cap.box_id();
-        let group = match news.place(&id) {
+        let place = news.place(&id);
+        if let (Some(_), Some(found)) = (place, self.kept(cap)) {
+            return Ok(found.into());
+        }
+        let group = match place {
             None => return Ok(BoxAnswer::Absent),
             Some(Place::Early) if early => return self.read(&id).await,
             Some(Place::Early) => return Ok(BoxAnswer::Absent),
             Some(Place::Group(group)) => group,
         };
         let found = cap.find_in(&*self.group(group).await?);
-        if let Found::Record(record) = &found {
-            // Diagnosis: when a written box was first read here (a box is written once). Nothing of its id.
-            log::info!("boxes: read a box with something in it ({} bytes)", record.len());
-        }
+        read_something(&found);
         Ok(found.into())
     }
 
@@ -918,33 +960,76 @@ impl Cover {
         reads.decoys[at].id
     }
 
-    /// Asks the server how long its rounds are; what it says is taken within the bounds, and the configured length
-    /// if it says nothing. An answer that did not come changes nothing (`false`: it is asked again next round).
+    /// Asks the server how long its rounds are and what time it is; what it says is taken within the bounds, and the
+    /// configured length if it says nothing. Rounds shorter than the bounds are looked at several together, so that
+    /// this app's still end with one of the server's; longer ones are not followed by their files. An answer that did
+    /// not come changes nothing (`false`: it is asked again next round).
     async fn learn_round(&self) -> bool {
         let (shortest, longest) = self.config.round_bounds;
-        let round = match self.raw.server_round().await {
-            Ok(Some(told)) => told.clamp(shortest, longest.max(shortest)),
-            Ok(None) => self.config.round,
-            Err(_) => return false,
+        let Ok((time, told)) = self.raw.server_rounds().await else { return false };
+        let followed = told.filter(|told| !told.is_zero() && *told <= longest);
+        let round = match (followed, told) {
+            (Some(told), _) => millis(told) * millis(shortest).div_ceil(millis(told)).max(1),
+            (None, Some(told)) => millis(told.clamp(shortest, longest.max(shortest))),
+            (None, None) => millis(self.config.round),
         };
-        self.round_ms.store(millis(round), Ordering::SeqCst);
+        self.news.clock.set_length(followed.map(|told| told.as_secs()));
+        self.news.clock.heard(time);
+        self.round_ms.store(round, Ordering::SeqCst);
         true
     }
 
-    /// Downloads the recent tranche of the news. `true`: the server has none, and never had (as far as this
-    /// installation knows): the rounds keep their fixed shape, and it is asked again every [`CoverConfig::recheck`].
+    /// Downloads the files of the rounds closed since the last one had ([`News::follow`]). `wait`: the one that has
+    /// just closed is asked for again if it is not there yet. `false`: the recent tranche has to say what came.
+    async fn follow(&self, wait: bool) -> bool {
+        for tried in 0..=LATE_TRIES {
+            match self.news.follow(&self.raw).await {
+                Followed::Here => return true,
+                Followed::Cut | Followed::Failed => return false,
+                Followed::Late if !wait => return false,
+                Followed::Late if tried < LATE_TRIES => {
+                    let (min, max) = self.config.late_file;
+                    tokio::time::sleep(random_between(min, max)).await;
+                }
+                Followed::Late => {}
+            }
+        }
+        self.news.unfollow();
+        false
+    }
+
+    /// A turn of the news: the files of the rounds, and the recent tranche too when they do not say it all, when it is
+    /// a refresh (`hurry`) or when none was downloaded for nearly [`CoverConfig::recheck`] (`listed`: the last one).
+    /// The tranche repeats whole hours, so it brings whatever the files may have left out.
+    async fn turn_of_news(&self, hurry: bool, listed: &mut Option<Instant>) -> bool {
+        let followed = self.follow(!hurry).await;
+        // Two rounds early: by the next turn it would be too late.
+        let due = listed.is_none_or(|at| at.elapsed() + 2 * self.round() >= self.config.recheck);
+        if followed && !hurry && !due {
+            return self.took_news(Refreshed::Here);
+        }
+        let refreshed = self.news.refresh(&self.raw).await;
+        if refreshed == Refreshed::Here {
+            *listed = Some(Instant::now());
+        }
+        // The files said what came: a tranche that failed besides is asked for again the next round.
+        self.took_news(if followed && refreshed == Refreshed::Failed { Refreshed::Here } else { refreshed })
+    }
+
+    /// Downloads the recent tranche of the news, on the circuit `on`. `true`: the server has none, and never had (as
+    /// far as this installation knows): the rounds keep their fixed shape, and it is asked again every [`CoverConfig::recheck`].
     ///
     /// A download that failed, or a `404` from a server that had them, is neither: this round nothing is read
     /// ([`Self::news_down`]), and the next one asks again. A server that had the news and has dropped them for good
     /// is one this app no longer reads boxes from: it is said in the log, and not worked around, since a `404` is as
     /// easy to send as any other answer.
-    async fn learn_news(&self) -> bool {
-        self.learn_news_on(None).await
+    async fn learn_news_on(&self, on: &OwnPath) -> bool {
+        let refreshed = self.news.refresh_on(&self.raw, Some(on)).await;
+        self.took_news(refreshed)
     }
 
-    /// [`Self::learn_news`] on the circuit `on` (`None`: one of its own).
-    async fn learn_news_on(&self, on: Option<&OwnPath>) -> bool {
-        let refreshed = self.news.refresh_on(&self.raw, on).await;
+    /// What a download of the news came to ([`Self::learn_news_on`]).
+    fn took_news(&self, refreshed: Refreshed) -> bool {
         // What the groups held was read before these news: a box they announce may have come since.
         self.groups.lock().unwrap_or_else(|e| e.into_inner()).clear();
         match refreshed {
@@ -980,6 +1065,8 @@ impl Cover {
         // answered: one that did not, Tor not ready yet, would leave the configured 5 minutes for an hour).
         let mut asked: Option<Instant> = None;
         let mut missing = false;
+        // When the recent tranche was last downloaded.
+        let mut listed: Option<Instant> = None;
         // The first round of a run is a refresh, as the opening is for the mailboxes
         // (`schedule::Schedule::refreshing_at_opening`).
         let mut hurry = true;
@@ -992,13 +1079,22 @@ impl Cover {
                 asked = Some(Instant::now());
             }
             if again || !missing {
-                missing = self.learn_news().await;
+                missing = self.turn_of_news(hurry, &mut listed).await;
+            }
+            // A list that does not say its round, or not one of these: their length may be another now.
+            if self.news.clock.length().is_some() && self.with_news() && !self.news_down() && !self.news.follows() {
+                asked = None;
             }
             // A refresh asked while the list was being downloaded is this round: the list is as fresh as it gets.
             hurry |= self.refresh_asked.swap(false, Ordering::SeqCst);
             let start = Instant::now();
-            let round = round_length(self.round());
-            *self.span_end.lock().unwrap_or_else(|e| e.into_inner()) = Some(start + round * SPAN.0 / SPAN.1);
+            // With the news, the next turn is right after the server's next round; a time never heard, or no news, and
+            // the rounds are of no fixed length.
+            let next = if self.newsy() { self.news.clock.next_turn(self.round(), self.config.after_close) } else { None };
+            let round = next.map_or_else(|| round_length(self.round()), |next| next.saturating_duration_since(start));
+            // A turn close to the next one gives its reads as long as the shortest round, or they would go together.
+            let span = round.max(self.round() / 2) * SPAN.0 / SPAN.1;
+            *self.span_end.lock().unwrap_or_else(|e| e.into_inner()) = Some(start + span);
             if self.newsy() {
                 self.close_shape();
             } else {
@@ -1055,7 +1151,10 @@ impl Cover {
             let end = start + round;
             hurry = self.round_ends(end).await;
             // The computer slept: the next round is an opening's, with its own window for the reads.
-            hurry |= end.elapsed() >= OVERSLEPT;
+            if end.elapsed() >= OVERSLEPT || self.news.clock.slept() {
+                hurry = true;
+                asked = None;
+            }
         }
     }
 

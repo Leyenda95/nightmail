@@ -33,8 +33,9 @@
 //!
 //! **Reading by the news of the boxes** (`super::box_news`; only while the cover traffic runs and the server
 //! has them): each day of the channel keeps the server's time at which it had nothing left to read. A day whose mark
-//! the news held reach back to asks nothing unless the tag of its next box is listed, and then reads it by the group
-//! of 20 boxes the server put it in, asked for whole: the request names no box (`super::channels`). Any
+//! the news held reach back to asks nothing unless the tag of its next box is listed, and then reads it from the file
+//! of its round, or by the group of 20 boxes the server put it in, asked for whole: no request names the box
+//! (`super::channels`). Any
 //! other day (a new one, the first round after a long while) is read box by box as before and marked. The mark moves
 //! only when the day was read to its end, and is kept with the rest of the round's state. Still by its id: a box
 //! the news cannot answer for, the steps of a pairing (written to be read before their round, when they are in no
@@ -1562,7 +1563,7 @@ impl ProfileSync {
                 whole = true;
                 break;
             }
-            // Announced: by its group, never by its id. Not answered for by the news: box by box.
+            // Announced: from its round's file or by its group, never by its id. Not answered for by the news: box by box.
             let answer = match announced {
                 Some(news) => self.read_listed(news, &cap).await,
                 None => self.read_box(&cap.box_id()).await,

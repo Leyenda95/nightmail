@@ -11,7 +11,7 @@ import { type Admission, AdmissionSpent, type Ticket } from '../src/api/admissio
 import { type BoxLimits, Boxes, parseBoxRoute } from '../src/api/boxes.ts';
 import { createApiServer } from '../src/api/mailbox-api.ts';
 import { json } from '../src/api/reply.ts';
-import { BOX_RECORD_BYTES, collectTagFor, collectTagOf, groupSlot, isSignedRecord, isStampFor, isTombstone, signedBy } from '../src/boxes/format.ts';
+import { BOX_RECORD_BYTES, collectTagFor, collectTagOf, groupSlot, isSignedRecord, isStampFor, isTombstone, roundSlot, signedBy } from '../src/boxes/format.ts';
 import { BoxStore, DEFAULT_BOX_RETENTION_S } from '../src/boxes/store.ts';
 import { StampNullifiers } from '../src/stamp/nullifiers.ts';
 import { type StampMode, StampService } from '../src/stamp/stamps.ts';
@@ -409,6 +409,8 @@ type Vectors = {
   refused: { name: string; record: string; signed: boolean }[];
   /** The SHA-256 of the slots of the first box (its record) and the second (gone, collected) in a group's answer with `nonce`. */
   group: { nonce: string; recordSlot: string; goneSlot: string };
+  /** The same two in the file of a round with `nonce`. */
+  round: { nonce: string; recordSlot: string; goneSlot: string };
 };
 const VECTORS = JSON.parse(readFileSync(new URL('../../../packages/test-vectors/crypto/box.json', import.meta.url), 'utf8')) as Vectors;
 
@@ -535,6 +537,10 @@ test('the vectors the app writes (packages/test-vectors/crypto/box.json) pass th
   const digest = (slot: Buffer) => createHash('sha256').update(slot).digest('hex');
   assert.equal(digest(groupSlot({ id: first!.id, record: first!.record, proof: null }, nonce)), vectors.group.recordSlot);
   assert.equal(digest(groupSlot({ id: second!.id, record: null, proof: second!.secret }, nonce)), vectors.group.goneSlot);
+  // And those of the file of a round.
+  const ofRound = Buffer.from(vectors.round.nonce, 'hex');
+  assert.equal(digest(roundSlot({ id: first!.id, record: first!.record, proof: null }, ofRound)), vectors.round.recordSlot);
+  assert.equal(digest(roundSlot({ id: second!.id, record: null, proof: second!.secret }, ofRound)), vectors.round.goneSlot);
 });
 
 test('a box with another collect tag: the server takes what its writer signed, and the reader\'s secret does not collect it', () => {

@@ -44,13 +44,16 @@ type Tranche = { now: number; from: number; until: number; tags: string[] };
 
 function parse(body: Buffer | undefined): Tranche {
   assert.ok(body);
-  assert.equal(body.subarray(0, 4).toString('latin1'), 'NMC2');
-  const count = body.readUInt32BE(28);
+  assert.equal(body.subarray(0, 4).toString('latin1'), 'NMC3');
+  const count = body.readUInt32BE(44);
   assert.equal(body.length, NEWS_HEADER_BYTES + count * NEWS_ENTRY_BYTES);
   const tags = Array.from({ length: count }, (_, i) => body.subarray(NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES, NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES + NEWS_TAG_BYTES).toString('hex'));
   assert.deepEqual(tags, [...tags].sort(), 'sorted by their bytes');
   return { now: Number(body.readBigUInt64BE(4)), from: Number(body.readBigUInt64BE(12)), until: Number(body.readBigUInt64BE(20)), tags };
 }
+
+/** A recent tranche without the run and round of its server, which a start begins anew. */
+const withoutRun = (body: Buffer) => Buffer.concat([body.subarray(0, 28), body.subarray(44)]);
 
 const tagOf = (box: TestBox) => boxNewsTag(box.id).toString('hex');
 
@@ -121,7 +124,7 @@ test('round: each one adds a multiple of the padding, also an empty one, so the 
   assert.equal(size(T0 + 1200), 40, 'the next step');
   assert.ok(has(parse(news.serve((T0 + 1200) * 1000)), one[0]!));
   assert.equal(news.size, 40);
-  assert.deepEqual([padForRound(10), padForRound(30), padForRound(299), padForRound(300), padForRound(3600)], [4, 4, 4, 8, 8]);
+  assert.deepEqual([padForRound(10), padForRound(30), padForRound(299), padForRound(300), padForRound(3600)], [2, 2, 2, 8, 8]);
   db.close();
 });
 
@@ -142,7 +145,8 @@ test('restart: the same list again, made-up tags and all, and what waited is lis
 
   db = openDatabase(file);
   ({ store, news } = open(db, T0 + 2 * HOUR_S + 30, { padTo: 8 }));
-  assert.deepEqual(news.serve(at), recent, 'byte for byte');
+  assert.deepEqual(withoutRun(news.serve(at)!), withoutRun(recent), 'byte for byte, but for the run and round, which begin anew');
+  assert.notDeepEqual(news.serve(at), recent);
   assert.deepEqual(news.serve(at, DAY), day);
   assert.ok(!has(parse(news.serve(at, DAY)), waiting), 'still waiting');
   assert.equal(news.publish(T0 + 2 * HOUR_S + 31), 1);
@@ -462,7 +466,7 @@ test('group: each tag brings its box\'s group, readable only with the id; a made
   assert.ok(read.size > 15, 'as many groups as boxes, to whoever lacks their ids');
   // The same after a restart, made-up tags and all.
   const again = new BoxNews(db, store, T0 + 61, { padTo: 8, cacheMs: 0 });
-  assert.deepEqual(again.serve((T0 + 61) * 1000), body);
+  assert.deepEqual(withoutRun(again.serve((T0 + 61) * 1000)!), withoutRun(body));
   db.close();
 });
 

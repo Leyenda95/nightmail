@@ -40,9 +40,13 @@
 //                                  signature or a secret that is not the box's; a repeat finds it gone (200).
 //   GET  /v1/boxes/news            only with NIGHTMAIL_ROUNDS=on too (404 without it): the news of the boxes, the same
 //   GET  /v1/boxes/news/<day>      bytes for whoever asks (boxes/news.ts: the format, the tranches and their use).
+//   GET  /v1/boxes/round/<n>       only with NIGHTMAIL_ROUNDS=on too: every box of the round that ended at `n` times its
+//                                  length, whole, the same bytes for whoever asks (boxes/news.ts, boxes/format.ts):
+//                                  what every app downloads after each round, with mail or without. 404 for a round
+//                                  not over yet, older than those kept, from before a restart, or too large.
 //
 // Limits: a cap from everyone on writes (watched by the proof of work, which writes without a stamp always pay), one on reads, one on removals, one on the
-// downloads of the news and one on the reads of groups, these four free while they have room and then with the proof of work (admission.ts
+// downloads of the news, one on those of the rounds and one on the reads of groups, these five free while they have room and then with the proof of work (admission.ts
 // `FreeFirstAdmission`: 428 with a challenge); nothing per client (the server reads no IP) and nothing per box or
 // channel (it knows none). A group is 20 times a box: its cap is a twentieth of the boxes' (the same bytes a minute),
 // and past it the work asked starts a level higher (GROUP_POW_LEVEL: four times a box's).
@@ -81,6 +85,8 @@ export type BoxLimits = {
   removals: OpenLimit;
   /** Downloads of the news of the boxes, from everyone; past it, with the proof of work. */
   news: OpenLimit;
+  /** Downloads of the boxes of a round, from everyone; past it, with the proof of work. */
+  rounds: OpenLimit;
   /** Reads of groups of boxes, from everyone; past it, with the proof of work, from GROUP_POW_LEVEL. */
   groups: OpenLimit;
   /** Failed stamp checks on writes, from everyone (as `stampFailures` of a delivery). */
@@ -99,11 +105,16 @@ export const DEFAULT_BOX_LIMITS: BoxLimits = {
   // With the news, an app only asks for the boxes they announce; without them, 16 a round of 5 minutes.
   reads: { limit: 60_000, windowMs: 60_000, paid: 6000 },
   removals: { limit: 6000, windowMs: 60_000, paid: 600 },
-  // As the bulletin of the mailboxes: an app downloads the recent tranche once a round (30 s): 3000 apps at once, and
-  // half as many again paying.
+  // As the bulletin of the mailboxes. An app downloads the recent tranche once an hour, and whenever a round's file
+  // cannot be had: then all of them do, once a round (30 s): 3000 apps at once, and half as many again paying.
   news: { limit: 6000, windowMs: 60_000, paid: 3000 },
+  // One an app and round, for as many apps as the news. A cap of its own: the rounds are asked for all at once, seconds
+  // after each ends, and must not use up the news, which are what is left when a round cannot be had. Some 8.4 KB each
+  // on a quiet server (50 MB a minute at the cap).
+  rounds: { limit: 6000, windowMs: 60_000, paid: 3000 },
   // A group is the bytes of 20 boxes (83 KB): a twentieth of `reads`, the same 250 MB a minute at most. An app asks
-  // for one for each box the news announce to it; a store at its cap takes in some 10 boxes a minute.
+  // for one for each box of its own that is in none of the rounds it keeps, mostly at its opening; a store
+  // at its cap takes in some 10 boxes a minute.
   groups: { limit: 3000, windowMs: 60_000, paid: 300 },
   stampFailures: { limit: 600, windowMs: HOUR_MS },
   bodyTimeoutMs: 10_000,
@@ -116,6 +127,8 @@ export type BoxRoute =
   | { kind: 'collect'; id: string }
   /** The news of the boxes: the recent tranche, or the one of a UTC day. */
   | { kind: 'news'; day?: number }
+  /** Every box of a round. */
+  | { kind: 'round'; round: number }
   /** The proof of work a write without a stamp needs now. */
   | { kind: 'pow' }
   /** A group of boxes, whole. */
@@ -127,6 +140,7 @@ export const GROUP_POW_LEVEL = 2;
 const POW_PATH = '/v1/boxes/pow';
 const BOX_PATH = /^\/v1\/boxes\/([0-9a-f]{64})(\/tombstone|\/collect|\/now)?$/;
 const NEWS_PATH = /^\/v1\/boxes\/news(?:\/([1-9][0-9]{0,5}))?$/;
+const ROUND_PATH = /^\/v1\/boxes\/round\/([1-9][0-9]{0,10})$/;
 const GROUP_PATH = /^\/v1\/boxes\/group\/([1-9][0-9]{0,7})$/;
 
 export function parseBoxRoute(url: string | undefined): BoxRoute | undefined {
@@ -134,6 +148,8 @@ export function parseBoxRoute(url: string | undefined): BoxRoute | undefined {
   if (url === POW_PATH) return { kind: 'pow' };
   const news = NEWS_PATH.exec(url);
   if (news) return news[1] === undefined ? { kind: 'news' } : { kind: 'news', day: Number(news[1]) };
+  const round = ROUND_PATH.exec(url);
+  if (round) return { kind: 'round', round: Number(round[1]) };
   const group = GROUP_PATH.exec(url);
   if (group) return Number(group[1]) <= MAX_GROUP ? { kind: 'group', group: Number(group[1]) } : undefined;
   const match = BOX_PATH.exec(url);
@@ -146,7 +162,7 @@ export function parseBoxRoute(url: string | undefined): BoxRoute | undefined {
 export type BoxDeps = {
   store: BoxStore;
   /** The news of the boxes (with rounds; default: none, and its paths answer 404 like any unknown one). */
-  news?: Pick<BoxNews, 'serve' | 'listNow'>;
+  news?: Pick<BoxNews, 'serve' | 'serveRound' | 'listNow'>;
   log: Logger;
   now: () => number;
   /** The mail service's proof of work (the same service deliveries use, a gate of its own). */
@@ -222,6 +238,7 @@ export class Boxes {
   private readonly reads: FreeFirstAdmission;
   private readonly removals: FreeFirstAdmission;
   private readonly newsReads: FreeFirstAdmission;
+  private readonly roundReads: FreeFirstAdmission;
   private readonly groupReads: FreeFirstAdmission;
   private readonly admissions: readonly Admission[];
   private readonly powAdmission: PowAdmission;
@@ -231,9 +248,10 @@ export class Boxes {
   constructor(deps: BoxDeps) {
     this.deps = deps;
     this.limits = { ...DEFAULT_BOX_LIMITS, ...deps.limits };
-    const { writes, reads, removals, news, groups, stampFailures } = this.limits;
+    const { writes, reads, removals, news, rounds, groups, stampFailures } = this.limits;
     const readPow = deps.readPow ?? deps.pow;
     this.newsReads = new FreeFirstAdmission(readPow, 'box-news', news, deps.log);
+    this.roundReads = new FreeFirstAdmission(readPow, 'box-rounds', rounds, deps.log);
     this.groupReads = new FreeFirstAdmission(readPow, 'box-groups', groups, deps.log, GROUP_POW_LEVEL);
     this.writes = new GlobalCap('box-writes', writes, deps.log);
     this.reads = new FreeFirstAdmission(readPow, 'box-reads', reads, deps.log);
@@ -292,7 +310,8 @@ export class Boxes {
       if (req.method !== 'GET') return methodNotAllowed('GET');
       return json(200, { pow: this.powAdmission.challenge(time) });
     }
-    if (route.kind === 'news') return this.news(req, route.day, time);
+    if (route.kind === 'news') return this.common(req, this.newsReads, time, (news) => news.serve(time, route.day));
+    if (route.kind === 'round') return this.common(req, this.roundReads, time, (news) => news.serveRound(route.round));
     if (route.kind === 'group') return this.group(req, route.group, time);
     const id = Buffer.from(route.id, 'hex');
     if (route.kind === 'box' && req.method === 'GET' && !route.now) return this.read(req, id, time);
@@ -301,14 +320,14 @@ export class Boxes {
     return this.removals.check(req.headers, time) ?? this.remove(req, id, route.kind);
   }
 
-  /** The news of the boxes: the same bytes for whoever asks. */
-  private news(req: IncomingMessage, day: number | undefined, time: number): Reply {
+  /** What the news serve, the same bytes for whoever asks: a tranche, or the boxes of a round. */
+  private common(req: IncomingMessage, admission: FreeFirstAdmission, time: number, serve: (news: Pick<BoxNews, 'serve' | 'serveRound'>) => Buffer | undefined): Reply {
     const { news } = this.deps;
     if (!news) return NOT_FOUND;
     if (req.method !== 'GET') return methodNotAllowed('GET');
-    const refused = this.newsReads.check(req.headers, time);
+    const refused = admission.check(req.headers, time);
     if (refused) return refused;
-    const body = news.serve(time, day);
+    const body = serve(news);
     return body ? { status: 200, type: CONTENT_TYPE, body } : NOT_FOUND;
   }
 

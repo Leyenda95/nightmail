@@ -71,7 +71,7 @@ const roundS = Number(process.env['NIGHTMAIL_ROUND_S'] ?? 10);
 // The news of the boxes, as the mail server wires them: with boxes and rounds. NIGHTMAIL_TEST_BOX_NEWS=off leaves them
 // out, to try an app against a server older than them.
 const boxNews = boxStore && withRounds && process.env['NIGHTMAIL_TEST_BOX_NEWS'] !== 'off'
-  ? new BoxNews(db, boxStore, Math.floor(Date.now() / 1000), { padTo: padForRound(roundS) })
+  ? new BoxNews(db, boxStore, Math.floor(Date.now() / 1000), { roundS, padTo: padForRound(roundS) })
   : undefined;
 const stopRounds = held
   ? startRounds(roundS, (s) => {

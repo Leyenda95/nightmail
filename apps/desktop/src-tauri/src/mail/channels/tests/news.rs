@@ -11,6 +11,8 @@ const QUICK: CoverConfig = CoverConfig {
     round: Duration::from_millis(200),
     round_bounds: (Duration::from_millis(100), Duration::from_secs(3600)),
     recheck: Duration::from_secs(3600),
+    after_close: (Duration::from_millis(50), Duration::from_millis(150)),
+    late_file: (Duration::from_millis(100), Duration::from_millis(150)),
     reads_per_round: 4,
     write_mean: Duration::from_millis(15),
     decoy_life: 1000,
@@ -925,8 +927,10 @@ async fn a_box_passed_because_it_was_listed_is_never_written_again() {
 
 /// A conversation against the real Mailbox API with boxes and rounds of 10 seconds, the shortest it takes
 /// (`apps/server/test/serve-mailbox-api.ts`), each profile with its cover traffic as in the app: with the news of the
-/// boxes, and against a server older than them (`NIGHTMAIL_TEST_BOX_NEWS=off`).
-async fn a_conversation_through_the_real_server_with_rounds(news: bool) {
+/// boxes, and against a server older than them (`NIGHTMAIL_TEST_BOX_NEWS=off`). `files`: with the app's rounds the
+/// server's own, so that each box is read from the file of its round; otherwise the app's are shorter, and it reads by
+/// the list and the groups.
+async fn a_conversation_through_the_real_server_with_rounds(news: bool, files: bool) {
     use std::io::BufRead;
 
     let (a, b) = (TestBox::new(0xa1), TestBox::new(0xb0));
@@ -962,8 +966,10 @@ async fn a_conversation_through_the_real_server_with_rounds(news: bool) {
     crate::mail::fake_mailbox::hand_in_keys(&base, &[&a, &b]).await;
 
     let book = Book(vec![entry(&a, ALICE), entry(&b, BOB)]);
-    // The app's rounds follow the server's within its bounds: here at most a second, so as not to wait for each.
-    let quick = CoverConfig { round_bounds: (Duration::from_millis(500), Duration::from_secs(1)), ..QUICK };
+    // The app's rounds follow the server's within its bounds: at most a second without the files, so as not to wait for
+    // each.
+    let longest = Duration::from_secs(if files { 10 } else { 1 });
+    let quick = CoverConfig { round_bounds: (Duration::from_millis(500), longest), ..QUICK };
     let with_cover = |me: TestBox, address: &'static str| {
         let (cover, stop) = running_with(&base, quick);
         let mut peer = peer_with(&base, me, address, CONFIG, true, Some(cover.clone()));
@@ -988,7 +994,7 @@ async fn a_conversation_through_the_real_server_with_rounds(news: bool) {
 
     alice.send(&book, &bob, "hola", "primera").await;
     until(1, &bob, &book, true).await;
-    assert_eq!(bob.its_cover().round(), Duration::from_secs(1), "the round the server tells (10 s), within the bounds");
+    assert_eq!(bob.its_cover().round(), longest, "the round the server tells (10 s), within the bounds");
     bob.send(&book, &alice, "re: hola", "respuesta").await;
     until(1, &alice, &book, false).await;
     alice.send(&book, &bob, "sigue", "por el canal").await;
@@ -1001,7 +1007,13 @@ async fn a_conversation_through_the_real_server_with_rounds(news: bool) {
         let (cover, counts) = (peer.its_cover(), peer.its_cover().counts());
         assert_eq!(cover.with_news(), news);
         assert_eq!(counts.decoy_reads > 0, !news, "decoys only without the news: {counts:?}");
-        assert_eq!(counts.group_reads > 0, news, "with the news the boxes come by their groups: {counts:?}");
+        assert_eq!(counts.group_reads > 0, news && !files, "with the list alone the boxes come by their groups: {counts:?}");
+        assert_eq!(counts.kept_reads > 0, files, "with the files, from them: {counts:?}");
+        if files {
+            // By their ids, only the past weeks of the conversation just learned, once each: none of what came.
+            let weeks = CONFIG.look_back.as_secs().div_ceil(7 * 24 * 3600);
+            assert!(counts.real_reads <= weeks, "nothing is asked that says something came: {counts:?}");
+        }
         assert_eq!(peer.marks().is_empty(), !news);
         assert_eq!(counts.fake_writes, 0, "off unless set");
     }
@@ -1029,13 +1041,19 @@ async fn a_conversation_through_the_real_server_with_rounds(news: bool) {
 #[tokio::test]
 #[ignore = "needs node and the repo's node_modules (see the comment)"]
 async fn a_conversation_goes_through_the_real_server_by_the_news_of_the_boxes() {
-    a_conversation_through_the_real_server_with_rounds(true).await;
+    a_conversation_through_the_real_server_with_rounds(true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs node and the repo's node_modules (see the comment)"]
+async fn a_conversation_goes_through_the_real_server_by_the_files_of_its_rounds() {
+    a_conversation_through_the_real_server_with_rounds(true, true).await;
 }
 
 #[tokio::test]
 #[ignore = "needs node and the repo's node_modules (see the comment)"]
 async fn a_conversation_goes_through_the_real_server_without_the_news() {
-    a_conversation_through_the_real_server_with_rounds(false).await;
+    a_conversation_through_the_real_server_with_rounds(false, false).await;
 }
 
 /// A measurement, by hand: what a round costs a profile with many conversations, with the news on. Alice

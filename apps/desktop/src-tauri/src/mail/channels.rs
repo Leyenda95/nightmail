@@ -68,7 +68,8 @@
 //! **Reading by the news of the boxes** ([`super::box_news`]; only while the cover traffic runs and the
 //! server has them). Each week of a conversation keeps the server's time at which it had nothing left to read. A week
 //! whose mark the news held reach back to asks nothing unless the tag of its next box is listed; then that box, and
-//! the ones after it that are listed too, are read, each by the group of 20 boxes the server put it in, asked for
+//! the ones after it that are listed too, are read: from the file of their round, which every app downloads, or if it
+//! is no longer kept each by the group of 20 boxes the server put it in, asked for
 //! whole at a moment of its own (the request names a group, never a box; boxes that share a group
 //! share one download; a group that cannot be had is asked again at the next round, and nothing is asked by id
 //! instead). A week without a mark the news
@@ -884,7 +885,7 @@ impl Channels {
     /// stored, and whether it got to the end.
     ///
     /// `news`: the news of the boxes held, and whether they answer for this week. If they do, a box is read only
-    /// when its tag is listed (with the listed ones after it), by its group and never by its id
+    /// when its tag is listed (with the listed ones after it), from its round's file or by its group, and never by its id
     /// ([`MailboxClient::box_read_listed`]), and the week ends at the first box that is not. Either way a week read to its end is marked as clean at the news' last moment: they
     /// were taken before anything was asked.
     async fn read_week(

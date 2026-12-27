@@ -31,7 +31,7 @@
 //   instead of asking for the same box again and again. The price: whoever downloads the list sees, between
 //   two rounds, that one such box was written just then (the server already knew), nothing of whose.
 // - **Padding**: each round adds made-up tags until what it added is a multiple of `padTo` (8 for rounds of 5
-//   minutes or longer, 4 for shorter ones: `padForRound`; at least that many, also in a round with no box). Without
+//   minutes or longer, 2 for shorter ones: `padForRound`; at least that many, also in a round with no box). Without
 //   them, whoever downloads the list every round would count the real writes of each round, and so tell apart real
 //   writes from cover traffic on a quiet server; with them a round tells only its step of `padTo`. A made-up tag is
 //   `HMAC-SHA256(secret, "nightmail/box-news/pad/v1" ‖ hour (8) ‖ n (4))`, first 8 bytes; only how many each hour
@@ -45,15 +45,35 @@
 //   /v1/boxes/news/<day>    one UTC day (`day` = Unix seconds / 86400, in decimal), today's included. 404 for a day
 //                           wholly before what is held, or after today.
 //
-//       "NMC2" ‖ now (8) ‖ from (8) ‖ until (8) ‖ count (4) ‖ count × (tag (8) ‖ masked group (3))
-//                                                                             (big-endian; times in Unix seconds)
+//       "NMC3" ‖ now (8) ‖ from (8) ‖ until (8) ‖ run (8) ‖ round (8) ‖ count (4) ‖
+//       count × (tag (8) ‖ masked group (3))                                  (big-endian; times in Unix seconds)
 //
+//   `run` and `round`, in the recent one: the last round whose file (below) is all in the tranche. Zeros in a day.
 //   `now` is the server's time. `from` is a whole hour: the tranche holds the tag of every box made readable (or
 //   gone) from `from` up to `until`, that the server still holds. `until` is `now`, or the first second of the next
 //   day for a day already over. `from` is later than the tranche's own start when older boxes have expired or the
 //   list was cut for size (`maxTags`: the oldest hours go first).
 //
+// The boxes of one round, whole (`GET /v1/boxes/round/<n>`; the format: boxes/format.ts):
+//
+// - **Why**: with the list alone, an app with mail downloads a group right after a round and one without does not, and
+//   whoever watches a connection sees who receives. Every app downloads the file of every round instead, the same
+//   bytes, and finds its boxes in it: receiving asks for nothing more.
+// - `n` is the multiple of the round's length at which it ends (Unix seconds / `roundS`). The file has an entry for
+//   every tag of the round, made-up ones too, with the padding of the list and no other: were they padded apart, one
+//   would tell the real count of the other.
+// - **No holes**: file `n` holds everything published after file `n - 1` was built, up to its own. What a publication
+//   lists without building a file (the one at the start, or one under a number already used because the clock stepped
+//   back a little) waits for the next file, and is in the recent tranche meanwhile. A number nobody published at (the
+//   server was stopped or busy) has no file: 404, and the reader takes the recent tranche.
+// - `run`: 8 random bytes, drawn at each start and whenever the clock goes back past the files kept. Numbers follow
+//   each other only inside a run, so a file never seems to continue what another run had published.
+// - Kept in memory only, the last `ROUNDS_KEPT` and at most `ROUNDS_KEPT_BYTES`. A file past `maxRoundBytes` is not
+//   served. One served never changes: a box deleted later stays in it, sealed, for whoever knows its id.
+//
 // How a reader uses it (app):
+// - After each round it downloads its file, and those it lacks since the last one it took in. If one is missing or is of
+//   another run, and once an hour in any case, the recent tranche.
 // - It keeps the `until` of the last tranche it took in. The next recent tranche continues it if its `from` is not
 //   later than that `until` (a tranche always holds the whole hour its `from` is in, so the hour of that `until` comes
 //   again). If it is later (the app was away, or the list was cut), there is a hole: it downloads the days from that
@@ -74,15 +94,22 @@
 // and its group, as by reading it.
 import { createHmac, hash, randomBytes } from 'node:crypto';
 import type { Database } from '../storage/db.ts';
+import { DEFAULT_ROUND_S } from '../mailbox/rounds.ts';
+import { ROUND_ENTRY_BYTES, ROUND_HEADER_BYTES, type RoundEntry, roundFile } from './format.ts';
 import { type BoxStore, DEFAULT_BOX_RETENTION_S, DEFAULT_MAX_BOXES, MAX_GROUP } from './store.ts';
 
-export const NEWS_MAGIC = Buffer.from('NMC2', 'latin1');
-export const NEWS_HEADER_BYTES = 32;
+export const NEWS_MAGIC = Buffer.from('NMC3', 'latin1');
+export const NEWS_HEADER_BYTES = 48;
 export const NEWS_TAG_BYTES = 8;
 /** The masked group after each tag. */
 export const NEWS_GROUP_BYTES = 3;
 export const NEWS_ENTRY_BYTES = NEWS_TAG_BYTES + NEWS_GROUP_BYTES;
 const SECRET_BYTES = 32;
+const RUN_BYTES = 8;
+/** Files of rounds kept (10 minutes of rounds of 30 s: an app a few rounds behind catches up by them). */
+export const ROUNDS_KEPT = 20;
+/** Bytes of those files at most: past it the oldest go. The writes taken in an hour (4800) are 20 MB. */
+export const ROUNDS_KEPT_BYTES = 64 * 1_048_576;
 const HOUR_S = 3600;
 const DAY_HOURS = 24;
 const TAG_LABEL = Buffer.from('nightmail/box-news/v1', 'utf8');
@@ -102,6 +129,10 @@ CREATE TABLE IF NOT EXISTS box_news_pad (
 export type BoxNewsOptions = {
   /** Whole hours before the current one in the recent tranche (default 1). */
   recentHours?: number;
+  /** Seconds in a round: a round's number is its end divided by this (default 30). */
+  roundS?: number;
+  /** The largest file of a round served (default 8 MiB, some 2000 boxes): a larger one takes an app longer than a round. */
+  maxRoundBytes?: number;
   /** Each round adds a multiple of this many tags, never none (default 8; 0: no padding). */
   padTo?: number;
   /** Most tags kept; past it the oldest hours are dropped and `from` moves up (default 2,000,000: 22 MB). */
@@ -110,15 +141,15 @@ export type BoxNewsOptions = {
   cacheMs?: number;
 };
 
-export const DEFAULT_BOX_NEWS = { recentHours: 1, padTo: 8, maxTags: 2_000_000, cacheMs: 2000 } as const;
+export const DEFAULT_BOX_NEWS = { recentHours: 1, roundS: DEFAULT_ROUND_S, maxRoundBytes: 8 * 1_048_576, padTo: 8, maxTags: 2_000_000, cacheMs: 2000 } as const;
 
 /**
- * The padding for rounds of `roundS` seconds: 8 tags a round from 5 minutes up, 4 for shorter rounds. Never fewer
- * than 4, so that a round with 1, 2 or 3 real writes looks like an empty one also with short rounds. An idle server
- * adds 4 made-up tags a round: with the default round (30 s) some 11,500 a day (127 KB a day; the recent tranche,
- * of 1 to 2 hours, holds at most some 960, under 11 KB).
+ * The padding for rounds of `roundS` seconds: 8 tags a round from 5 minutes up, 2 for shorter rounds, so that a round
+ * with 1 or 2 real writes looks like an empty one. Every made-up tag costs each app 4.2 KB in the file of its round:
+ * with 2 and the default round (30 s), 24 MB a day on an idle server. In the list, some 5,800 tags a day (63 KB; the
+ * recent tranche, of 1 to 2 hours, holds at most some 480, under 6 KB).
  */
-export const padForRound = (roundS: number): number => (roundS >= 300 ? 8 : 4);
+export const padForRound = (roundS: number): number => (roundS >= 300 ? 8 : 2);
 
 /**
  * The `maxTags` that holds every box of a full store and the padding of every round they may still be listed for
@@ -146,9 +177,12 @@ type Built = { at: number; body: Buffer };
 /** A day already over, as built: good while `fromHour` (where what is held begins, within it) stays the same. */
 type BuiltDay = { fromHour: number; body: Buffer };
 
+/** What the news use of the store. */
+type NewsStore = Pick<BoxStore, 'publish' | 'keptFromHour' | 'row'>;
+
 export class BoxNews {
   private readonly db: Database;
-  private readonly store: Pick<BoxStore, 'publish' | 'keptFromHour'>;
+  private readonly store: NewsStore;
   private readonly secret: Buffer;
   private readonly options: Required<BoxNewsOptions>;
   /** The tags of each hour (Unix hours), made-up ones included, as 64-bit numbers in no order, each with its group. */
@@ -168,14 +202,24 @@ export class BoxNews {
   private readonly days = new Map<number, BuiltDay>();
   /** The boxes readable before their round (`listNow`), until that round lists them with the rest: in no group. */
   private readonly early = new Map<bigint, number>();
+  /** See the header: the numbers of the rounds follow each other within one. */
+  private run = randomBytes(RUN_BYTES);
+  /** The last round whose file is all listed. It moves with the files, never with the clock alone. */
+  private round: number;
+  /** Listed since that file was built, for the next one: boxes by their ids, and made-up tags. */
+  private pending: { ids: Uint8Array[]; pads: Entry[] } = { ids: [], pads: [] };
+  /** The files of the last rounds, by number, oldest first. */
+  private readonly files = new Map<number, Buffer>();
 
   /** Reads (or creates) the secret and works out the tags of the boxes held. `store` must be one with rounds (`held`). */
-  constructor(db: Database, store: Pick<BoxStore, 'publish' | 'keptFromHour'>, nowSeconds: number, options: BoxNewsOptions = {}) {
+  constructor(db: Database, store: NewsStore, nowSeconds: number, options: BoxNewsOptions = {}) {
     this.db = db;
     this.store = store;
     this.options = { ...DEFAULT_BOX_NEWS, ...options };
-    const { recentHours, padTo, maxTags } = this.options;
-    if (![recentHours, padTo, maxTags].every(Number.isSafeInteger) || recentHours < 1 || padTo < 0 || maxTags < 1) throw new RangeError('box news: invalid options');
+    const { recentHours, padTo, maxTags, roundS, maxRoundBytes } = this.options;
+    const whole = [recentHours, padTo, maxTags, roundS, maxRoundBytes].every(Number.isSafeInteger);
+    if (!whole || recentHours < 1 || padTo < 0 || maxTags < 1 || roundS < 1) throw new RangeError('box news: invalid options');
+    this.round = Math.floor(nowSeconds / roundS);
     db.exec(SCHEMA);
     db.prepare('INSERT OR IGNORE INTO box_news_secret (one, secret) VALUES (1, ?)').run(randomBytes(SECRET_BYTES));
     this.secret = Buffer.from((db.prepare('SELECT secret FROM box_news_secret WHERE one = 1').get() as { secret: Uint8Array }).secret);
@@ -302,18 +346,26 @@ export class BoxNews {
 
   /**
    * The round: publishes what waits in the store (`BoxStore.publish`) and lists it, with its padding, before anyone
-   * can be served. Returns how many boxes became readable.
+   * can be served. Returns how many boxes became readable. The file of the round is built here too, once and for all.
    */
   publish(nowSeconds: number): number {
     const { padTo } = this.options;
     let roundHour: number | undefined;
+    let ids: readonly Uint8Array[] = [];
+    let made: Entry[] = [];
     const readable = this.store.publish(nowSeconds, (hour, added) => {
       roundHour = hour;
-      const pads = padTo === 0 ? 0 : Math.max(padTo, Math.ceil(added / padTo) * padTo) - added;
+      ids = added;
+      const pads = padTo === 0 ? 0 : Math.max(padTo, Math.ceil(added.length / padTo) * padTo) - added.length;
+      const before = (this.db.prepare('SELECT pads FROM box_news_pad WHERE stored_hour = ?').get(hour) as { pads: number } | undefined)?.pads ?? 0;
+      made = Array.from({ length: pads }, (_, n) => this.pad(hour, before + n));
       const sql = 'INSERT INTO box_news_pad (stored_hour, pads) VALUES (?, ?) ON CONFLICT (stored_hour) DO UPDATE SET pads = pads + excluded.pads';
       if (pads > 0) this.db.prepare(sql).run(hour, pads);
       this.db.prepare('DELETE FROM box_news_pad WHERE stored_hour < ?').run(this.oldestKept(nowSeconds));
     });
+    // Before anything that may fail: what is published and in no file must never be missed in silence.
+    for (const id of ids) this.pending.ids.push(id);
+    for (const pad of made) this.pending.pads.push(pad);
     if (roundHour !== undefined) {
       this.load(roundHour);
       // A clock set back may add to a day that looked over.
@@ -323,7 +375,47 @@ export class BoxNews {
     this.early.clear();
     this.built.clear();
     this.prune(nowSeconds);
+    this.closeRound(nowSeconds);
     return readable;
+  }
+
+  /**
+   * Builds the file of the round that ends at `nowSeconds` with everything listed since the last one. Under a number
+   * already used it builds nothing, and what was listed waits for the next (see the header).
+   */
+  private closeRound(nowSeconds: number): void {
+    const { roundS, maxRoundBytes } = this.options;
+    const round = Math.floor(nowSeconds / roundS);
+    if (round < this.round - ROUNDS_KEPT) {
+      // The clock went back past everything kept: the numbers to come were used, for other boxes.
+      this.files.clear();
+      this.run = randomBytes(RUN_BYTES);
+      this.round = round;
+      return;
+    }
+    if (round <= this.round) return;
+    const { ids, pads } = this.pending;
+    if (ROUND_HEADER_BYTES + (ids.length + pads.length) * ROUND_ENTRY_BYTES <= maxRoundBytes) {
+      const entries: RoundEntry[] = pads.map(([tag, group]) => ({ tag, group, box: null }));
+      for (const id of ids) {
+        const box = this.store.row(id);
+        if (box) entries.push({ tag: boxNewsTag(id).readBigUInt64BE(), group: boxNewsGroup(id, box.grp), box });
+      }
+      this.files.set(round, roundFile(this.run, round, nowSeconds, entries));
+    }
+    this.pending = { ids: [], pads: [] };
+    this.round = round;
+    let bytes = [...this.files.values()].reduce((sum, file) => sum + file.length, 0);
+    for (const [old, file] of this.files) {
+      if (old > round - ROUNDS_KEPT && bytes <= ROUNDS_KEPT_BYTES) break;
+      this.files.delete(old);
+      bytes -= file.length;
+    }
+  }
+
+  /** The file of round `round`, the same bytes each time; undefined if there is none (see the header). */
+  serveRound(round: number): Buffer | undefined {
+    return this.files.get(round);
   }
 
   /**
@@ -331,6 +423,7 @@ export class BoxNews {
    * One that reaches the present also holds the boxes readable before their round (`listNow`).
    */
   private build(nowSeconds: number, fromHour: number, endHour: number | undefined, until: number): Buffer {
+    const recent = endHour === undefined;
     const parts: Listed[] = [];
     for (const [hour, listed] of this.hours) if (hour >= fromHour && (endHour === undefined || hour < endHour)) parts.push(listed);
     if (this.early.size > 0 && (endHour === undefined || endHour * HOUR_S > nowSeconds)) {
@@ -351,7 +444,11 @@ export class BoxNews {
     body.writeBigUInt64BE(BigInt(nowSeconds), 4);
     body.writeBigUInt64BE(BigInt(fromHour * HOUR_S), 12);
     body.writeBigUInt64BE(BigInt(until), 20);
-    body.writeUInt32BE(count, 28);
+    if (recent) {
+      this.run.copy(body, 28);
+      body.writeBigUInt64BE(BigInt(this.round), 36);
+    }
+    body.writeUInt32BE(count, 44);
     order.forEach((place, i) => {
       body.writeBigUInt64BE(tags[place]!, NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES);
       body.writeUIntBE(groups[place]!, NEWS_HEADER_BYTES + i * NEWS_ENTRY_BYTES + NEWS_TAG_BYTES, NEWS_GROUP_BYTES);

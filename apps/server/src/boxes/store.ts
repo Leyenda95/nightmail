@@ -236,6 +236,12 @@ export class BoxStore {
     return this.db.prepare(sql).all(grp, GROUP_SIZE) as GroupRow[];
   }
 
+  /** The box `id` as a group's row, with its group (0: none yet); undefined if it is not held. */
+  row(id: Uint8Array): (GroupRow & { grp: number }) | undefined {
+    const sql = 'SELECT id, record, proof, coalesce(grp, 0) AS grp FROM private_box WHERE id = ?';
+    return this.db.prepare(sql).get(id) as (GroupRow & { grp: number }) | undefined;
+  }
+
   /** The group being filled and how many rows it has (see the header); before the first one, as if it were full. */
   private filling(): { grp: number; filled: number } {
     const row = this.db.prepare('SELECT grp, filled FROM box_group WHERE one = 1').get() as { grp: number; filled: number } | undefined;
@@ -321,9 +327,9 @@ export class BoxStore {
   /**
    * The round (with `held`): every box waiting becomes readable, stored with the round's hour, and the ones their
    * writers took back meanwhile are stored as gone, all in one transaction. Returns how many became readable.
-   * `alsoInTransaction` hears, in that transaction, of the hour and of how many rows the round added.
+   * `alsoInTransaction` hears, in that transaction, of the hour and of the ids of the rows the round added.
    */
-  publish(nowSeconds: number, alsoInTransaction?: (hour: number, added: number) => void): number {
+  publish(nowSeconds: number, alsoInTransaction?: (hour: number, added: readonly Uint8Array[]) => void): number {
     if (!this.held) return 0;
     return this.publishHeld(nowSeconds, alsoInTransaction);
   }
@@ -337,24 +343,24 @@ export class BoxStore {
     const exists = (table: string) => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
     if (!['held_box', 'held_gone', 'held_now'].every(exists)) return 0;
     let added = 0;
-    this.publishHeld(nowSeconds, (_hour, rows) => (added = rows));
+    this.publishHeld(nowSeconds, (_hour, rows) => (added = rows.length));
     this.rows = this.count();
     return added;
   }
 
-  private publishHeld(nowSeconds: number, alsoInTransaction?: (hour: number, added: number) => void): number {
+  private publishHeld(nowSeconds: number, alsoInTransaction?: (hour: number, added: readonly Uint8Array[]) => void): number {
     const hour = this.roundHour(nowSeconds);
     return inTransaction(this.db, () => {
       this.tick(nowSeconds);
       const into = 'INSERT INTO private_box (id, stored_hour, record, proof) SELECT id, ?,';
       // What this round adds, put in the groups in a random order: whoever writes chooses their ids, and by their
       // order would choose where in the round to stand.
-      const added = shuffled(this.db.prepare('SELECT id FROM held_box WHERE id NOT IN (SELECT id FROM private_box)').all() as { id: Uint8Array }[]);
-      const gone = Number(this.db.prepare(`${into} NULL, proof FROM held_gone WHERE true ON CONFLICT (id) DO NOTHING`).run(hour).changes);
+      const added = shuffled(this.db.prepare('SELECT id FROM held_box WHERE id NOT IN (SELECT id FROM private_box)').all() as { id: Uint8Array }[]).map((row) => row.id);
+      this.db.prepare(`${into} NULL, proof FROM held_gone WHERE true ON CONFLICT (id) DO NOTHING`).run(hour);
       const readable = Number(this.db.prepare(`${into} record, NULL FROM held_box WHERE true ON CONFLICT (id) DO NOTHING`).run(hour).changes);
-      this.place(added.map((row) => row.id));
+      this.place(added);
       this.db.exec('DELETE FROM held_box; DELETE FROM held_gone; DELETE FROM held_now');
-      alsoInTransaction?.(hour, gone + readable);
+      alsoInTransaction?.(hour, added);
       return readable;
     });
   }

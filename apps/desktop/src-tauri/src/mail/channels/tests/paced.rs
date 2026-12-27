@@ -21,6 +21,8 @@ pub(super) fn every(ms: u64) -> CoverConfig {
         round: Duration::from_millis(500),
         round_bounds: (Duration::from_millis(100), Duration::from_secs(3600)),
         recheck: Duration::from_secs(3600),
+        after_close: (Duration::from_millis(50), Duration::from_millis(150)),
+        late_file: (Duration::from_millis(100), Duration::from_millis(150)),
         reads_per_round: 1,
         write_mean: Duration::from_millis(ms),
         decoy_life: 1000,

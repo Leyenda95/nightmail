@@ -32,7 +32,8 @@
 //! - **Read by groups** ([`Group`], [`ReadCap::find_in`]): a box the server announces is not asked for
 //!   by its id but with the group of 20 the server put it in, whole. Each slot of the answer is sealed under its own
 //!   box's id, so a reader opens only its own, and gets there what the box's own path would give: the record, or
-//!   what deleted the box. The record is then opened as ever ([`ReadCap::open`]).
+//!   what deleted the box. The record is then opened as ever ([`ReadCap::open`]). The boxes of a whole round come in
+//!   slots like those, under a domain of their own ([`ReadCap::find_in_round`]).
 //!
 //! Record layout and the server's side: `apps/server/src/boxes/format.ts`. Vectors:
 //! `packages/test-vectors/crypto/box.json` (written by the tests here, checked by the server's).
@@ -249,11 +250,13 @@ impl ReadCap {
 /// Boxes in a group: what one read brings, whichever of them was wanted.
 pub const GROUP_SLOTS: usize = 20;
 const GROUP_MAGIC: &[u8; 4] = b"NMG1";
-const GROUP_NONCE_LENGTH: usize = 16;
-const GROUP_SLOT_LENGTH: usize = 1 + RECORD_LENGTH + TAG_LENGTH;
+pub const GROUP_NONCE_LENGTH: usize = 16;
+/// Bytes of a box in a group's answer, or in the file of a round.
+pub const GROUP_SLOT_LENGTH: usize = 1 + RECORD_LENGTH + TAG_LENGTH;
 /// Bytes of a group's answer, always: its header and [`GROUP_SLOTS`] slots.
 pub const GROUP_LENGTH: usize = GROUP_MAGIC.len() + GROUP_NONCE_LENGTH + GROUP_SLOTS * GROUP_SLOT_LENGTH;
 const GROUP_DOMAIN: &[u8] = b"nightmail/box-group/v1";
+const ROUND_DOMAIN: &[u8] = b"nightmail/box-round/v1";
 const GROUP_RECORD: u8 = 1;
 const GROUP_GONE: u8 = 2;
 
@@ -284,6 +287,55 @@ pub enum Found {
     Absent,
 }
 
+/// What opens the slot of the box `id` in an answer of `domain` with `nonce`.
+fn slot_key(domain: &[u8], id: &[u8; 32], nonce: &[u8; GROUP_NONCE_LENGTH]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(Sha256::new().chain_update(domain).chain_update(id).chain_update(nonce).finalize().into())
+}
+
+/// What `slot` holds, if it was sealed with `key`.
+fn open_slot(key: &[u8; 32], slot: &[u8]) -> Option<Found> {
+    let (sealed, tag) = slot.split_at_checked(1 + RECORD_LENGTH).filter(|(_, tag)| tag.len() == TAG_LENGTH)?;
+    let mut plain = sealed.to_vec();
+    ChaCha20Poly1305::new(Key::from_slice(key))
+        .decrypt_in_place_detached(Nonce::from_slice(&[0; NONCE_LENGTH]), &[], &mut plain, Tag::from_slice(tag))
+        .ok()?;
+    let content = &plain[1..];
+    Some(match plain[0] {
+        GROUP_RECORD => Found::Record(content.to_vec()),
+        GROUP_GONE => Found::Gone(content.get(1..1 + usize::from(content[0])).unwrap_or_default().to_vec()),
+        _ => Found::Absent,
+    })
+}
+
+/// Tests: the slot a server seals for the box `id`, holding `held` of it.
+#[cfg(test)]
+fn seal_slot(domain: &[u8], id: &[u8; 32], nonce: &[u8; GROUP_NONCE_LENGTH], held: &Found) -> Vec<u8> {
+    let mut plain = vec![0u8; 1 + RECORD_LENGTH];
+    match held {
+        Found::Record(record) => {
+            plain[0] = GROUP_RECORD;
+            plain[1..].copy_from_slice(record);
+        }
+        Found::Gone(proof) => {
+            plain[0] = GROUP_GONE;
+            plain[1] = u8::try_from(proof.len()).expect("a proof of 64 bytes at most");
+            plain[2..2 + proof.len()].copy_from_slice(proof);
+        }
+        Found::Absent => panic!("a slot holds a box"),
+    }
+    let tag = ChaCha20Poly1305::new(Key::from_slice(slot_key(domain, id, nonce).as_ref()))
+        .encrypt_in_place_detached(Nonce::from_slice(&[0; NONCE_LENGTH]), &[], &mut plain)
+        .expect("a slot's length");
+    plain.extend_from_slice(&tag);
+    plain
+}
+
+/// Tests: the slot of the box `id` in the file of a round with `nonce`.
+#[cfg(test)]
+pub fn round_slot(id: &[u8; 32], nonce: &[u8; GROUP_NONCE_LENGTH], held: &Found) -> Vec<u8> {
+    seal_slot(ROUND_DOMAIN, id, nonce, held)
+}
+
 impl Group {
     /// `None` for anything that is not a whole answer (one cut on the way included).
     pub fn parse(body: &[u8]) -> Option<Self> {
@@ -294,32 +346,10 @@ impl Group {
         Some(Self { nonce: nonce.try_into().ok()?, slots: slots.to_vec() })
     }
 
-    fn key(&self, id: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(Sha256::new().chain_update(GROUP_DOMAIN).chain_update(id).chain_update(self.nonce).finalize().into())
-    }
-
     /// Tests: the slot a server makes for the box `id` in an answer with `nonce`, holding `held` of it.
     #[cfg(test)]
     pub fn slot(id: &[u8; 32], nonce: &[u8; GROUP_NONCE_LENGTH], held: &Found) -> Vec<u8> {
-        let mut plain = vec![0u8; 1 + RECORD_LENGTH];
-        match held {
-            Found::Record(record) => {
-                plain[0] = GROUP_RECORD;
-                plain[1..].copy_from_slice(record);
-            }
-            Found::Gone(proof) => {
-                plain[0] = GROUP_GONE;
-                plain[1] = u8::try_from(proof.len()).expect("a proof of 64 bytes at most");
-                plain[2..2 + proof.len()].copy_from_slice(proof);
-            }
-            Found::Absent => panic!("a slot holds a box"),
-        }
-        let key = Sha256::new().chain_update(GROUP_DOMAIN).chain_update(id).chain_update(nonce).finalize();
-        let tag = ChaCha20Poly1305::new(Key::from_slice(&key))
-            .encrypt_in_place_detached(Nonce::from_slice(&[0; NONCE_LENGTH]), &[], &mut plain)
-            .expect("a slot's length");
-        plain.extend_from_slice(&tag);
-        plain
+        seal_slot(GROUP_DOMAIN, id, nonce, held)
     }
 
     /// Tests: the answer a server gives for a group that holds `boxes` (each its id and what the server has of it),
@@ -345,24 +375,14 @@ impl ReadCap {
     /// What comes out is as much the server's word as the answer of the box's own path was: the record is opened
     /// with [`Self::open`] and a "gone" checked with [`Self::gone`], as ever.
     pub fn find_in(&self, group: &Group) -> Found {
-        let key = group.key(&self.position().id);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
-        for slot in group.slots.chunks_exact(GROUP_SLOT_LENGTH) {
-            let (sealed, tag) = slot.split_at(1 + RECORD_LENGTH);
-            let mut plain = sealed.to_vec();
-            let opened =
-                cipher.decrypt_in_place_detached(Nonce::from_slice(&[0; NONCE_LENGTH]), &[], &mut plain, Tag::from_slice(tag));
-            if opened.is_err() {
-                continue;
-            }
-            let content = &plain[1..];
-            return match plain[0] {
-                GROUP_RECORD => Found::Record(content.to_vec()),
-                GROUP_GONE => Found::Gone(content.get(1..1 + usize::from(content[0])).unwrap_or_default().to_vec()),
-                _ => Found::Absent,
-            };
-        }
-        Found::Absent
+        let key = slot_key(GROUP_DOMAIN, &self.position().id, &group.nonce);
+        group.slots.chunks_exact(GROUP_SLOT_LENGTH).find_map(|slot| open_slot(&key, slot)).unwrap_or(Found::Absent)
+    }
+
+    /// What `slot`, of a round's file with `nonce`, holds for the box at the current position: as much the server's
+    /// word as [`Self::find_in`]. `None`: it is not sealed under this box's id.
+    pub fn find_in_round(&self, nonce: &[u8; GROUP_NONCE_LENGTH], slot: &[u8]) -> Option<Found> {
+        open_slot(&slot_key(ROUND_DOMAIN, &self.position().id, nonce), slot)
     }
 }
 

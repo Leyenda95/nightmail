@@ -483,7 +483,7 @@ test('with NIGHTMAIL_BOXES=on and NIGHTMAIL_ROUNDS=on: the news of the boxes and
   const tag = boxNewsTag(id).toString('hex');
   const tagsOf = async (res: Response) => {
     const body = Buffer.from(await res.arrayBuffer());
-    return Array.from({ length: body.readUInt32BE(28) }, (_, i) => body.subarray(NEWS_HEADER_BYTES + NEWS_ENTRY_BYTES * i, NEWS_HEADER_BYTES + NEWS_ENTRY_BYTES * i + 8).toString('hex'));
+    return Array.from({ length: body.readUInt32BE(44) }, (_, i) => body.subarray(NEWS_HEADER_BYTES + NEWS_ENTRY_BYTES * i, NEWS_HEADER_BYTES + NEWS_ENTRY_BYTES * i + 8).toString('hex'));
   };
 
   const first = await run({ boxes: true, rounds: true, roundS: 3600 });

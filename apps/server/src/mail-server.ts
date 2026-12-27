@@ -420,7 +420,7 @@ export async function startMailServer(options: MailServerOptions): Promise<Runni
     // The news of the boxes are told round by round: without rounds there are none, and the apps ask box by box.
     const boxNews = boxStore && options.rounds
       ? new BoxNews(db, boxStore, Math.floor(now() / 1000), {
-        padTo: padForRound(roundS), maxTags: maxTagsFor(roundS, boxStore.maxBoxes, boxStore.retentionS), ...options.boxNews,
+        roundS, padTo: padForRound(roundS), maxTags: maxTagsFor(roundS, boxStore.maxBoxes, boxStore.retentionS), ...options.boxNews,
       })
       : undefined;
     if (boxNews) log.info(`boxes: news on, ${boxNews.size} tags listed`);
