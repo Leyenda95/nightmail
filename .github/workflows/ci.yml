@@ -48,6 +48,11 @@ jobs:
       - name: Lint (desktop interface, oxlint)
         run: npm run lint -w apps/desktop
 
+      # Several packages test against the simulator build of the contracts, and they run before the contracts' own tests,
+      # which would compile it.
+      - name: Simulator build of the contracts
+        run: npm run compile:sim -w contracts
+
       # The same as the first half of the root `npm test` (the second half, cargo test, is the rust job).
       - name: Unit tests (every workspace)
         run: npm test --workspaces --if-present
