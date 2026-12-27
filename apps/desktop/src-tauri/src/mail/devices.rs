@@ -848,14 +848,20 @@ impl ProfileSync {
         if !self.enabled() || self.signed_out() {
             return self.signed_out();
         }
-        let others = self.store.with(|s| s.device_overview()).await.map_or(true, |seen| !seen.peers.is_empty() || seen.ghosts > 0);
-        if !others {
-            return false;
-        }
+        // Before anything is waited for: a round that began meanwhile would leave a sign out just written for the next
+        // one, and end this wait without it.
         if !self.first_done.load(Ordering::SeqCst) {
             self.settling.store(true, Ordering::SeqCst);
             // A round already waiting for its moment goes on at once.
             self.urgent.send_replace(true);
+        }
+        let others = self.store.with(|s| s.device_overview()).await.map_or(true, |seen| !seen.peers.is_empty() || seen.ghosts > 0);
+        if !others {
+            // Nobody to hear: the first round is in no hurry. (One that has already taken it ends it by itself.)
+            if self.settling.swap(false, Ordering::SeqCst) && !self.pairing_active() {
+                self.urgent.send_replace(false);
+            }
+            return false;
         }
         let mut rounds = self.rounds.subscribe();
         let _ = tokio::time::timeout(wait, rounds.wait_for(|&n| n > 0 || self.signed_out())).await;

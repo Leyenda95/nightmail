@@ -1166,10 +1166,9 @@ async fn an_unlock_hears_at_once_a_sign_out_written_a_moment_before() {
     let mut opened = cover.hurried();
     tokio::spawn(cover.clone().run(stopped));
     opened.changed().await.unwrap();
-    let started = std::time::Instant::now();
     let (heard, _) = tokio::join!(devices.settle_at_unlock(Duration::from_secs(60)), devices.round());
     assert!(heard);
-    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    assert_eq!(cover.counts().real_reads, 0, "none at a moment of the cover traffic");
 }
 
 /// The same with the sign out already in its group: the group is asked for at once, not at a moment of its own.
