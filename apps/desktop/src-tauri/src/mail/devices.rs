@@ -78,6 +78,9 @@ use crate::store::{
 };
 
 const DAY: i64 = 24 * 3600;
+/// A day's boxes are written by the clock of the installation that writes them, not the server's: none is there before
+/// the day begins by the server's clock, give or take this.
+const DAY_SLACK: u64 = DAY.unsigned_abs();
 /// Mail leaves the server this long after its first download, whoever lacks it.
 pub const HELD_WAIT: i64 = 7 * DAY;
 /// An installation no longer heard still counts as one that may come back for this long after
@@ -760,6 +763,11 @@ impl Drop for RoundEnd<'_> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// When `day` begins, in Unix seconds.
+fn day_start(day: u32) -> u64 {
+    u64::from(day).saturating_mul(DAY.unsigned_abs())
 }
 
 impl ProfileSync {
@@ -1451,13 +1459,23 @@ impl ProfileSync {
         // The news of the boxes, taken before anything is asked, back to the oldest mark of the days to read.
         let need = days.clone().filter_map(|day| kept.clean.get(&day).copied()).min().unwrap_or(0);
         // Not while two devices wait for each other: their rounds go one after the other, faster than the news come.
-        let coverage = match &look {
+        let mut coverage = match &look {
             _ if direct => None,
             Some(look) => self.client.box_coverage_now(need, look).await,
             None => self.client.box_coverage(need).await,
         };
+        // Marks later than the news (the server's clock was set back) are no marks: those days are asked of the news
+        // from their start, not box by box ([`Coverage::answers`]).
+        let ahead = coverage.as_deref().and_then(|news| {
+            let set_back = |day: &u32| kept.clean.get(day).is_some_and(|&clean| news.ends_before(clean));
+            days.clone().filter(set_back).map(|day| day_start(day).saturating_sub(DAY_SLACK).max(1)).min()
+        });
+        if let Some(need) = ahead {
+            coverage = self.client.box_coverage(need).await;
+        }
         // Not at the usual moments, and the news could not be had: nothing is asked this round (as any round without its news), or whoever runs the server would get the channel's next box asked every two seconds by failing them.
-        let blind = urgent && !direct && coverage.is_none() && self.client.box_news_down();
+        // Nor when the days before could not be had for a mark later than the news.
+        let blind = (urgent && !direct || ahead.is_some()) && coverage.is_none() && self.client.box_news_down();
         for day in days {
             if blind {
                 whole = false;
@@ -1530,7 +1548,8 @@ impl ProfileSync {
     async fn read_day(&self, kept: &mut Kept, day: u32, round: &mut Round, news: Option<&Coverage>) -> Result<(), ()> {
         let mut index = kept.days.get(&day).copied().unwrap_or(0);
         let mut cap = self.cap(day, index).read_cap();
-        let announced = news.filter(|news| kept.clean.get(&day).is_some_and(|&clean| news.covers(clean)));
+        let clean = kept.clean.get(&day).copied();
+        let announced = news.filter(|news| clean.is_some() && news.answers(clean, day_start(day), DAY_SLACK));
         let mut whole = false;
         for _ in 0..self.config.max_reads {
             if announced.is_some_and(|news| !news.has(&cap.box_id())) {

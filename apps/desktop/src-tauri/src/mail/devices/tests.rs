@@ -60,6 +60,8 @@ pub(crate) struct BoxServer {
     down: std::sync::atomic::AtomicBool,
     /// A server with the news of the boxes (`apps/server/src/boxes/news.ts`): every box written is listed.
     news: std::sync::atomic::AtomicBool,
+    /// Seconds the clock of the news has been set back.
+    news_behind: std::sync::atomic::AtomicU64,
     /// Boxes asked for (`GET`), whether they were there or not.
     asked: Mutex<Vec<[u8; 32]>>,
     /// The boxes that have had their round, in the order they had it: 20 after 20, they are the groups
@@ -128,10 +130,17 @@ impl BoxServer {
         }
         if rest == "news" && self.news.load(Ordering::SeqCst) {
             // The recent tranche; everything here was written in the last moments.
-            let now = u64::try_from(local_now()).unwrap();
+            let now = u64::try_from(local_now()).unwrap() - self.news_behind.load(Ordering::SeqCst);
             let listed: Vec<([u8; 32], u32)> = self.boxes.lock().unwrap().keys().map(|id| (*id, self.group_of(id))).collect();
             let body = crate::mail::box_news::Tranche::body(now, now - now % 3600 - 3600, now, &listed);
             return Some(Reply::new(200).body(body));
+        }
+        if let Some(day) = rest.strip_prefix("news/").filter(|_| self.news.load(Ordering::SeqCst)) {
+            // A whole day, with nothing in it but what the recent tranche lists.
+            let now = u64::try_from(local_now()).unwrap() - self.news_behind.load(Ordering::SeqCst);
+            let start = day.parse::<u64>().ok()? * 86_400;
+            let end = now.min(start + 86_400);
+            return Some(Reply::new(200).body(crate::mail::box_news::Tranche::body(now, start, end, &[])));
         }
         if let Some(group) = rest.strip_prefix("group/").filter(|_| self.news.load(Ordering::SeqCst)) {
             // The group whole, each box sealed under its id (`apps/server/src/api/boxes.ts`).
@@ -1380,6 +1389,34 @@ async fn with_the_news_the_profiles_channel_asks_only_for_the_boxes_announced() 
     for cover in [&laptop_cover, &desktop_cover] {
         assert!(cover.with_news() && cover.counts().decoy_reads == 0);
     }
+}
+
+/// The server tells an earlier time than before: the marks of the days are later than its news. No box of the channel
+/// is asked for by its id then, and what the others wrote is still read.
+#[tokio::test]
+async fn a_server_whose_clock_is_set_back_gets_no_box_of_the_channel_asked_for_by_its_id() {
+    let w = world(true).await;
+    w.boxes.news.store(true, Ordering::SeqCst);
+    let alice = TestBox::new(0xa1);
+    let (laptop, laptop_cover, _stop_laptop) = covered(&w._server.base, &alice);
+    let (desktop, desktop_cover, _stop_desktop) = covered(&w._server.base, &alice);
+    for _ in 0..3 {
+        turn(&laptop, &laptop_cover).await;
+        turn(&desktop, &desktop_cover).await;
+    }
+    w.boxes.news_behind.store(120, Ordering::SeqCst);
+    w.boxes.asked.lock().unwrap().clear();
+    for _ in 0..2 {
+        assert_eq!(turn(&desktop, &desktop_cover).await.read, 0);
+    }
+    assert_eq!(w.boxes.asked.lock().unwrap().len(), 0, "no box is asked for by its id");
+
+    laptop.store.conversation_open(&laptop.me.addr_key, &w.bob.me.addr_key, 1).unwrap();
+    assert_eq!(turn(&laptop, &laptop_cover).await.written, 1);
+    w.boxes.news_behind.store(240, Ordering::SeqCst);
+    w.boxes.asked.lock().unwrap().clear();
+    assert_eq!(turn(&desktop, &desktop_cover).await.read, 1);
+    assert_eq!(w.boxes.asked.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]

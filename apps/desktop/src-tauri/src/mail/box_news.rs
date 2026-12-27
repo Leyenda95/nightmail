@@ -25,9 +25,11 @@
 //! **What it is good for.** A reader keeps, for each chain of boxes it follows, the server's time at which that chain
 //! had nothing left to read (`conversation_reads.news_until`, the profile's own channel in its state). A chain whose
 //! mark falls inside the stretch ([`Coverage::covers`]) needs no request unless the tag of its next box is in it. Any
-//! other chain (a new one, one restored, one whose mark is older than what the server still lists, a mark from the
-//! future) is asked box by box, as before the news, and marked then. The times are all the server's, read from the
-//! tranches: this computer's clock decides nothing here.
+//! other chain (a new one, one restored, one whose mark is older than what the server still lists) is asked box by
+//! box, as before the news, and marked then. A mark later than the stretch's end (the server's clock was set back)
+//! says nothing of what was written since: the news are taken back to where the chain could begin, as if it had no
+//! mark ([`Coverage::answers`]), or whoever runs the server could have every chain's next box asked for by telling an
+//! earlier time. The times are all the server's, read from the tranches: this computer's clock decides nothing here.
 //!
 //! **Never lose mail.** The stretch is taken before anything is asked, so a box published between the download and
 //! the request shows in the next tranche, which must continue this one. A mark only moves once everything the stretch
@@ -169,6 +171,20 @@ impl Coverage {
     /// Not for a time never set, nor for one later than the stretch's end, which is no time of this server's.
     pub fn covers(&self, clean_at: u64) -> bool {
         clean_at > 0 && self.from <= clean_at && clean_at <= self.until
+    }
+
+    /// Whether the news answer for a chain with nothing left to read at `clean_at` (`None`: never marked) that nobody
+    /// could write before `start`, give or take `slack`. A mark later than the stretch's end counts as none.
+    pub fn answers(&self, clean_at: Option<u64>, start: u64, slack: u64) -> bool {
+        match clean_at {
+            Some(clean) if !self.ends_before(clean) => self.covers(clean),
+            _ => self.began_before(start, slack),
+        }
+    }
+
+    /// Whether the stretch ends before `clean_at`: the server's clock was set back since that mark.
+    pub fn ends_before(&self, clean_at: u64) -> bool {
+        self.until < clean_at
     }
 
     /// Whether a chain that nobody could write before `start` is all in the stretch, with `slack` for the clocks.

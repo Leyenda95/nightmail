@@ -798,7 +798,16 @@ impl Channels {
             None => None,
         };
         let need = weeks.iter().filter_map(|&(i, period)| reach(i, period)).min().unwrap_or(0);
-        let coverage = if weeks.is_empty() { None } else { self.client.box_coverage(need).await };
+        let mut coverage = if weeks.is_empty() { None } else { self.client.box_coverage(need).await };
+        // Marks later than the news (the server's clock was set back) are no marks: those weeks are asked of the news
+        // from their start, not box by box ([`Coverage::answers`]).
+        let ahead = coverage.as_deref().and_then(|news| {
+            let set_back = |&&(i, period): &&(usize, u32)| mark(i, period).is_some_and(|clean| news.ends_before(clean));
+            weeks.iter().filter(set_back).map(|&(_, period)| week_start(period).saturating_sub(WEEK_SLACK).max(1)).min()
+        });
+        if let Some(need) = ahead {
+            coverage = self.client.box_coverage(need).await;
+        }
         // The news could not be had this round (the download failed, or a day of it): nothing is read, neither the
         // announced boxes nor box by box, and no conversation counts as read. The next round asks again.
         let weeks = if !weeks.is_empty() && self.client.box_news_down() {
@@ -815,10 +824,7 @@ impl Channels {
         }
         // Whether the news answer for a week: its mark is in them, or nobody could write it before they began.
         let announced = |i: usize, period: u32| {
-            coverage.is_some_and(|news| match mark(i, period) {
-                Some(clean) => news.covers(clean),
-                None => news.began_before(week_start(period), WEEK_SLACK),
-            })
+            coverage.is_some_and(|news| news.answers(mark(i, period), week_start(period), WEEK_SLACK))
         };
         // Several at once: with the cover traffic running each read takes a moment of its own in
         // the round, at random among the decoys, instead of one after the other.

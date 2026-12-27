@@ -374,6 +374,36 @@ async fn while_the_news_fail_or_vanish_no_box_is_asked_for_and_the_mail_comes_wh
     }
 }
 
+/// The server tells an earlier time than before (its clock was set back, or whoever runs it says so): the marks kept
+/// are later than its news. Asking box by box then showed the next box of every conversation: the news are taken back
+/// to the start of the week instead, no box is asked for by its id, and nothing written since is missed.
+#[tokio::test]
+async fn a_server_whose_clock_is_set_back_gets_no_box_asked_for_by_its_id() {
+    let w = world(true).await;
+    let World { book, alice, bob, boxes, .. } = &w;
+    w.settle().await;
+    let marked = bob.marks();
+    boxes.desk.lock().unwrap().ahead -= 120;
+    let from = w.mark();
+    assert_eq!(bob.turn(book).await, 0);
+    assert_eq!(w.asked(from), Vec::<[u8; 32]>::new(), "nothing new: no box is asked for");
+    assert!(w.downloads(from).1 >= 1, "the days back to the start of the week were taken");
+    assert!(bob.marks().last() < marked.last(), "the mark is of the server's time as it is now");
+    // The next round too. (How many days it downloads is not said: this computer's clock, which the fake server goes
+    // by, may jump back on its own meanwhile.)
+    let after = w.mark();
+    assert_eq!(bob.turn(book).await, 0);
+    assert_eq!(w.asked(after).len(), 0);
+
+    // Set back again, with a mail written just after: it comes, by its group.
+    boxes.desk.lock().unwrap().ahead -= 120;
+    alice.send(book, bob, "con el reloj atrasado", "uno").await;
+    let from = w.mark();
+    assert_eq!(bob.turn(book).await, 1);
+    assert_eq!(w.asked(from), Vec::<[u8; 32]>::new());
+    assert_eq!(bob.subjects(), ["hola", "con el reloj atrasado"]);
+}
+
 /// A conversation that has just begun has no mark, and its first box of the week is not there yet.
 /// Asked for box by box, as it was, that box was asked right after the first mail was delivered (by its sender) or
 /// downloaded (by its recipient), and whoever runs the server could tie it to that address when it was written later.

@@ -104,6 +104,17 @@ async fn server(tranches: impl Fn(&str) -> Reply + Send + Sync + 'static) -> (Te
 
 const DAY: u64 = 86_400;
 
+/// A mark later than the stretch's end is no mark: the news answer only if they reach where the chain could begin.
+#[test]
+fn a_mark_later_than_the_news_counts_as_none() {
+    let held = Coverage::of(Tranche::parse(&body(9000, 7200, 9000, &[])).unwrap());
+    assert!(held.answers(Some(8000), 0, 0) && !held.answers(Some(7000), 8000, 0), "a mark of theirs decides alone");
+    for clean in [None, Some(9001)] {
+        assert!(held.answers(clean, 7300, 100) && !held.answers(clean, 7299, 100), "{clean:?}");
+    }
+    assert!(held.ends_before(9001) && !held.ends_before(9000));
+}
+
 #[tokio::test]
 async fn the_recent_tranche_continues_the_stretch_or_starts_it_again() {
     let now = std::sync::Arc::new(Mutex::new(100 * DAY + 5000));
