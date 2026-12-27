@@ -33,7 +33,7 @@ path_of() {
 }
 answered() { # <name> <HTTP code>
   case "$1:$2" in
-    correo:200) grep -Eq '^\{"time":[0-9]+\}$' /tmp/onion-body ;;
+    correo:200) grep -Eq '^\{"time":[0-9]+[,}]' /tmp/onion-body ;;
     emisor:405 | emisor:429 | direcciones:405 | direcciones:429) true ;;
     *) false ;;
   esac

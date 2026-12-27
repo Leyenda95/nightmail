@@ -68,6 +68,16 @@ test('locking forgets the background sync (its end never arrives) and the resume
   assert.deepEqual(reduce(after, sync(null)).walletSync, { percent: null });
 });
 
+test('a retry that finishes an address or finds a plan has the lists read again; one that finishes nothing does not', () => {
+  const resumed = (addresses: number, bonosIncluded: number): AppEvent => ({
+    kind: 'resumed',
+    report: { bonosIncluded, bonosError: null, addresses, needsName: [], failed: [] },
+  });
+  assert.equal(run([{ kind: 'resumeStarted' }, resumed(1, 0)]).syncTick, INITIAL.syncTick + 1, 'the address shows up');
+  assert.equal(run([{ kind: 'resumeStarted' }, resumed(0, 1)]).syncTick, INITIAL.syncTick + 1, 'the plan too');
+  assert.equal(run([{ kind: 'resumeStarted' }, resumed(0, 0)]).syncTick, INITIAL.syncTick);
+});
+
 test('Tor: the latest state is kept and locking does not forget it (Tor belongs to the app, not the session)', () => {
   assert.equal(INITIAL.tor, null);
   const connecting: AppEvent = {

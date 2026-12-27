@@ -162,14 +162,16 @@ const DUST = 10n ** 15n;
  * Default per-transaction fee caps (config.ts reads overrides from the environment). A purchase cost the payer 0.53
  * and 0.81 DUST on the devnet (it depends on where the bono lands in the tree), estimated up to 1.05; a mint 0.33; a
  * plain call 0.31 to 0.4 in the 4.0 rehearsal, and up to 0.716 (createAlias; registerMailbox 0.341) in the end-to-end
- * run (the fee depends on the bytes written, so on where the key lands in the tries). About
- * 1.4 to 1.8 times the worst case seen (it was 2 DUST for calls and purchases and
- * 1 for mints): 1 DUST for a call, 1.5 for a purchase, 0.6 for a mint. A client choosing an inflated gas budget can
+ * run (the fee depends on the bytes written, so on where the key lands in the tries). The caps of a purchase (1.5 DUST)
+ * and a mint (0.6) are about 1.4 to 1.8 times the worst case seen. On preprod a plain call is estimated at about 0.9
+ * and, for 5 to 8 in 100 addresses, at 0.38 more: their keys split a node of a trie. An address always lands in the
+ * same place, so a cap under that would refuse it for good. Hence 2 DUST for a call, with room for a split in each of
+ * the two tries it writes. A client choosing an inflated gas budget can
  * then make a transaction cost the operator at most that, instead of five times a real one.
  * The fee follows the transcript gas the client declares (a budget it chooses, up to the block limit: about 22 DUST),
  * so every kind needs one. The hourly and daily caps count each transaction by its real fee, not as one.
  */
-export const DEFAULT_MAX_FEE: Record<SponsorKind, bigint> = { call: 1n * DUST, purchase: 3n * DUST / 2n, mint: 6n * DUST / 10n };
+export const DEFAULT_MAX_FEE: Record<SponsorKind, bigint> = { call: 2n * DUST, purchase: 3n * DUST / 2n, mint: 6n * DUST / 10n };
 /** Outcome of a transaction the wallet got as far as signing. */
 type Paid = { status: string; sent: SentTx };
 

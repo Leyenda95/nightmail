@@ -17,7 +17,8 @@ import { IDLE_PASS, nextPass, withoutResume, type PassStep, type ResumePass } fr
 export interface CoreState {
   /** Latest progress stage per operation. */
   progress: Record<number, Progress>;
-  /** Rises with each `synced` and `addressesChanged`: used to refresh the inbox, the archive and the plan. */
+  /** Rises with each `synced` and `addressesChanged`, and with a `resumed` that finished something: used to refresh the
+   *  inbox, the archive, the addresses and the plan. */
   syncTick: number;
   /** Rises with each `pendingChanged` (a half-done slot starts or stops running): re-reads "En proceso". */
   pendingTick: number;
@@ -100,7 +101,13 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
     case 'resumeStarted':
       return step(state, 'started');
     case 'resumed':
-      return { ...step(state, 'finished'), resume: ev.report, resumeError: null };
+      return {
+        ...step(state, 'finished'),
+        resume: ev.report,
+        resumeError: null,
+        // An address finished or a plan found: the lists and the quota are read again, as with `addressesChanged`.
+        syncTick: state.syncTick + (ev.report.addresses > 0 || ev.report.bonosIncluded > 0 ? 1 : 0),
+      };
     case 'resumeFailed':
       return { ...step(state, 'finished'), resumeError: ev.error };
     case 'recovered':

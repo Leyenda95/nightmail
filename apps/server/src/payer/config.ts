@@ -11,7 +11,7 @@
 //   NIGHTMAIL_PAYER_ISSUE_DUST_PER_HOUR      hard cap on what `issue` pays per hour
 //   NIGHTMAIL_PAYER_DUST_PER_DAY             hard cap on what the payer pays in the last 24 hours, every kind together
 //                                            (default 1000), kept on disk across restarts (spend-log.ts)
-//   NIGHTMAIL_PAYER_CALL_MAX_FEE             most one plain call may cost (DUST, up to 3 decimals; default 1)
+//   NIGHTMAIL_PAYER_CALL_MAX_FEE             most one plain call may cost (DUST, up to 3 decimals; default 2)
 //   NIGHTMAIL_PAYER_PURCHASE_MAX_FEE         most one purchase may cost (default 1.5)
 //   NIGHTMAIL_PAYER_MINT_MAX_FEE             most one test-token mint may cost (default 0.6)
 //                                            (defaults: DEFAULT_MAX_FEE in payer.ts, with the measurements; "0" pays none of that kind)

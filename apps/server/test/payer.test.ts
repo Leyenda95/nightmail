@@ -605,13 +605,13 @@ test('purchase: a real fee over the per-transaction cap once balanced → fee-ov
   assert.match(w.warnings.join('\n'), /purchase: the fee \(0\.000000000000051 DUST\) is over the per-transaction cap/);
 });
 
-test('plain calls: default per-transaction cap of 1 DUST (the fee follows gas the client declares), configurable', async (t) => {
-  assert.equal(DEFAULT_MAX_FEE.call, 1n * D);
+test('plain calls: default per-transaction cap of 2 DUST (the fee follows gas the client declares), configurable', async (t) => {
+  assert.equal(DEFAULT_MAX_FEE.call, 2n * D);
   const plain = world(t, { limits: { relayDustPerHour: 100n * D } });
-  plain.fee = 1n * D;
-  plain.estimate = 1n * D;
+  plain.fee = 2n * D;
+  plain.estimate = 2n * D;
   assert.equal(((await plain.payer.relay(TX)) as { status: string }).status, 'SucceedEntirely', 'exactly the cap is paid');
-  plain.estimate = 1n * D + 1n;
+  plain.estimate = 2n * D + 1n;
   assert.deepEqual(await plain.payer.relay(TX), { error: 'fee-over-cap' }, 'an inflated gas budget is not paid');
   assert.equal(plain.sends.length, 1);
   const raised = world(t, { limits: { relayDustPerHour: 100n * D, maxFeePerTx: { call: 3n * D } } });

@@ -38,13 +38,14 @@ A signer's machine needs this repository at the announced commit with `npm ci --
 
 **When a change is prepared**, in this order: change the contract and compile; `npm run circuits -w packages/midnight` (puts the new keys first in `registry-circuits.json` and keeps the earlier ones); add the next counter to that deployment's `counters` in the same file; write the proposal and publish it; release the app and the server image; collect the signatures after the wait; `submit --apply`; `status`. Once no supported app is older than the change, the earlier keys and counters can be removed from the file.
 
-### The update pending on preprod (bonos that expire)
+### The update applied on preprod (bonos that expire)
 
-The registry on preprod (`e542c238…d2d1`) was deployed before bonos expired: its `issueBono` and `buyBono` are the earlier ones and it has no `advancePeriod`. Its state has the same shape (the `period` field was reserved from the start), so it does not need to be deployed again. With the contracts of this commit compiled (`npm run compile -w contracts`, fingerprint `aaf809d4…2912`), on the machine that holds the operator folder:
+The registry on preprod (`e542c238…d2d1`) was deployed before bonos expired. On 27 December 2026 it was updated in place, at the same address and with the same state: `advancePeriod` was added and `issueBono` and `buyBono` were replaced. Its maintenance counter is now 1 and its six circuits match the contracts compiled here (fingerprint `aaf809d4…2912`). Leaves issued before the update have no expiry and stay good; bonos issued after it expire by period.
+
+These were the steps, first rehearsed on the local network. They run on the machine that holds the operator folder, with `NIGHTMAIL_NETWORK=preprod`, and serve as the example for the next one:
 
 ```bash
-export NIGHTMAIL_NETWORK=preprod
-npm run maintenance -w apps/server -- status          # advancePeriod MISSING, issueBono and buyBono ANOTHER KEY, counter 0
+npm run maintenance -w apps/server -- status          # what is missing or has another key, and the counter
 npm run maintenance -w apps/server -- propose-upgrade --out upgrade.json --reason "bonos that expire by period"
 npm run maintenance -w apps/server -- show upgrade.json --key .data/operator/preprod/maintenance-key-registry
 npm run maintenance -w apps/server -- sign upgrade.json --key .data/operator/preprod/maintenance-key-registry --out upgrade.sig.json
@@ -54,7 +55,7 @@ npm run maintenance -w apps/server -- submit upgrade.json upgrade.sig.json --app
 npm run maintenance -w apps/server -- status          # everything "as compiled", counter 1; exit code 0
 ```
 
-The proposal must have exactly five steps: insert `advancePeriod`, remove and insert `buyBono`, remove and insert `issueBono`. `registry-circuits.json` already lists both versions of those two keys and counters 0 and 1 for that address, so the app of this commit accepts the contract before and after. Leaves issued before the update have no expiry and stay good; bonos issued after it expire by period. This exact update is rehearsed on a local ledger with the keys of the deployed contract in `apps/server/test/maintenance.test.ts` ("the pending upgrade"); it has not been run against a node, so try it first on the local network (`tools/dev/up.sh`), where `status` must end the same way. The alternative is a fresh deployment (`deploy-contracts` with an empty operator folder), which loses the test addresses and bonos and needs the new addresses written into the app (`apps/desktop/src-tauri/src/network.rs`) and into `registry-circuits.json`.
+`apps/server/test/maintenance.test.ts` ("the pending upgrade") repeats this update on a local ledger with the keys the contract had.
 
 ### Moving to a new contract
 
