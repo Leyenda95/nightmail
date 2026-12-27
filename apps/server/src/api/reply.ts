@@ -18,6 +18,8 @@ export const rateLimited = (limit: RateLimit): Reply =>
 /** A client has this long, and what the body takes at this pace, to receive an answer; never over the route's own deadline. */
 const SEND_GRACE_MS = 30_000;
 const SEND_BYTES_PER_S = 10 * 1024;
+/** What is left of a request answered before its body was all in is discarded for this long before closing. */
+const DISCARD_MS = 1000;
 
 /**
  * The deadline to send `length` bytes, `mostMs` at most: in proportion to the body, so that a place to send
@@ -53,5 +55,13 @@ export function send(res: ServerResponse, reply: Reply, timeoutMs: number): void
     Connection: 'close',
     ...reply.headers,
   });
-  res.end(reply.body);
+  const req = res.req;
+  if (req.complete || req.destroyed) return void res.end(reply.body);
+  // Closing with unread data resets the connection, and the client may never read the reply.
+  res.write(reply.body);
+  const end = () => res.end();
+  const discard = setTimeout(end, DISCARD_MS);
+  discard.unref();
+  res.once('close', () => clearTimeout(discard));
+  req.once('end', end).resume();
 }

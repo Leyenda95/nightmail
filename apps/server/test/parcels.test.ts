@@ -399,7 +399,7 @@ test('answers: the time to send one goes with its size, and lets a slow connecti
   // And it is the one a client that does not read is cut at.
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const cut = { destroyed: false, released: 0 };
-  const res = Object.assign(new EventEmitter(), { writeHead: () => {}, end: () => {}, destroy: () => { cut.destroyed = true; } });
+  const res = Object.assign(new EventEmitter(), { req: { complete: true }, writeHead: () => {}, end: () => {}, destroy: () => { cut.destroyed = true; } });
   send(res as unknown as http.ServerResponse, { ...json(200, {}), release: () => { cut.released += 1; } }, most);
   t.mock.timers.tick(29_000);
   assert.deepEqual(cut, { destroyed: false, released: 0 });

@@ -817,3 +817,40 @@ test('POST delete counts against the per-address limit', async () => {
   assert.equal(answer.headers['retry-after'], '60');
   assert.equal(api.store.list(juan.addrKey, 0, 10).messages.length, 1, 'the limited request deleted nothing');
 });
+
+/** Sends the head of a request with a body of `length` bytes and its first ones; the rest is up to the test. */
+async function halfSent(port: number, length: number): Promise<{ socket: net.Socket; text: () => string; errors: string[]; ended: Promise<number> }> {
+  const socket = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+  const errors: string[] = [];
+  let text = '';
+  socket.on('data', (d) => { text += d.toString('latin1'); }).on('error', (e: NodeJS.ErrnoException) => errors.push(e.code ?? e.message));
+  const started = Date.now();
+  const ended = new Promise<number>((resolve) => { for (const e of ['end', 'close']) socket.once(e, () => resolve(Date.now() - started)); });
+  await once(socket, 'connect');
+  socket.write(`POST /nowhere HTTP/1.1\r\nHost: ${HOST}\r\nContent-Length: ${length}\r\n\r\n`);
+  socket.write(Buffer.alloc(1024));
+  await once(socket, 'data');
+  return { socket, text: () => text, errors, ended };
+}
+
+test('a request refused before its body is all in gets its answer, not a cut connection', async () => {
+  const api = await apiWith([]);
+  const client = await halfSent(api.port, 4 * 1024);
+  for (let i = 0; i < 3; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    client.socket.write(Buffer.alloc(1024));
+  }
+  await client.ended;
+  client.socket.end();
+  await once(client.socket, 'close');
+  assert.match(client.text(), /^HTTP\/1\.1 404 .*\{"error":"not_found"\}$/s);
+  assert.deepEqual(client.errors, []);
+});
+
+test('a refused request that never sends the rest of its body does not hold the connection', async () => {
+  const api = await apiWith([]);
+  const client = await halfSent(api.port, 4 * 1024);
+  const took = await client.ended;
+  client.socket.destroy();
+  assert.ok(took >= 900 && took < 5000, `closed after ${took} ms`);
+});
