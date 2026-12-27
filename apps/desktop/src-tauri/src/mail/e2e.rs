@@ -38,7 +38,7 @@ use crate::envelope::{MAX_PLAINTEXT_LENGTH, is_usable_kem_public_key, open_envel
 pub const MAGIC: &[u8; 13] = b"nightmail:e2e";
 /// The mail version written: a list of recipients (README §4.1). `0x02` and `0x03` are the sent copy and batch.
 pub const VERSION: u8 = 0x05;
-/// The mail version with one recipient and `inReplyTo` (app 0.4.x and 6.A): still read, never written.
+/// The mail version with one recipient and `inReplyTo` (app 0.4.x): still read, never written.
 pub const VERSION_4: u8 = 0x04;
 /// The first mail version, with one recipient and without `inReplyTo`: still read, never written.
 pub const VERSION_1: u8 = 0x01;
