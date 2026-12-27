@@ -10,9 +10,11 @@
 # Kit layout (the app finds the sidecar next to its executable, SidecarConfig::packaged in supervisor.rs):
 #   NightMail.exe                 the app, built by build.ps1 -ForRelease (release build with the app's Blockfrost key)
 #   node\node.exe                 official Node.js, pinned by SHA-256
-#   sidecar\index.mjs             the sidecar and @nightmail/midnight bundled by rolldown (kit-sidecar.rolldown.mjs)
-#   sidecar\node_modules\         the sidecar's production dependencies as installed from the lockfile, plus
-#                                 @nightmail\contracts\managed (registry, token and stamp) without the operator-only keys
+#   sidecar\index.mjs             the sidecar and the libraries it uses, in one file (sidecar-bundle.mjs), with their
+#                                 licenses in THIRD-PARTY-LICENSES.txt
+#   sidecar\node_modules\         the packages that cannot be in that file (WebAssembly and what it needs), as installed
+#                                 from the lockfile, plus @nightmail\contracts\managed (registry, token and stamp)
+#                                 without the operator-only keys
 #   iniciar.ps1, Iniciar NightMail.cmd   the start script (Docker + WebView2 checks, local proof server, the app)
 #   SHA256SUMS.txt                every file of the kit (sha256sum -c format)
 #
@@ -79,8 +81,7 @@ $sourceKeys = Get-ContractKeys $Managed
 if ($sourceKeys -ne $ExpectedContractKeys) {
     Fail "contracts\managed has the fingerprint '$sourceKeys', not the preprod one $ExpectedContractKeys. Copy the compiled contracts from WSL (contracts/managed)."
 }
-$rolldown = Join-Path $Repo 'node_modules\.bin\rolldown.cmd'
-if (-not (Test-Path -LiteralPath $rolldown)) { Fail 'node_modules\.bin\rolldown.cmd is missing: run npm ci in this checkout.' }
+if (-not (Test-Path -LiteralPath (Join-Path $Repo 'node_modules\rolldown'))) { Fail 'node_modules\rolldown is missing: run npm ci in this checkout.' }
 if (Get-Process -Name 'NightMail' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Kit\*" }) {
     Fail "the app of the kit in $Kit is open: close it first."
 }
@@ -137,23 +138,8 @@ try {
     $zip.Dispose()
 }
 
-# 4. The sidecar bundle.
-Step 'Bundling the sidecar (rolldown)'
-$env:NIGHTMAIL_KIT_SIDECAR_OUT = Join-Path $Sidecar 'index.mjs'
-Push-Location $Repo
-try {
-    & cmd.exe /c "`"$rolldown`" -c tools\dev\kit-sidecar.rolldown.mjs" | Out-Null
-    $code = $LASTEXITCODE
-} finally {
-    Pop-Location
-    Remove-Item Env:NIGHTMAIL_KIT_SIDECAR_OUT -ErrorAction SilentlyContinue
-}
-if ($code -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $Sidecar 'index.mjs'))) { Fail "rolldown failed ($code)." }
-
-# 5. The sidecar's production dependencies, as npm installed them from the lockfile. Each package is copied without
-# its own node_modules (nested packages are listed on their own), types or source maps. Our workspace packages are
-# not copied: @nightmail/midnight is in the bundle and the contracts come next.
-Step 'Copying the sidecar dependencies (npm ls --omit=dev)'
+# 4. node_modules is what the lockfile says, before anything of it goes into the kit.
+Step 'Checking the sidecar dependencies (npm ls --omit=dev)'
 # The lockfile itself leaves out a few packages that only the light-client path of @substrate/connect would load
 # (smoldot, @polkadot-api/substrate-client): npm ls reports them as missing, in the repository too, and the sidecar
 # never loads them. Only "missing" reports of those two packages are shown and accepted; any other problem (another
@@ -161,7 +147,7 @@ Step 'Copying the sidecar dependencies (npm ls --omit=dev)'
 $npmErr = Join-Path $env:TEMP "nightmail-kit-npm-ls-$PID.txt"
 Push-Location $Repo
 try {
-    $listed = @(& cmd.exe /c "npm ls --omit=dev --all --parseable -w apps/midnight-sidecar 2>`"$npmErr`"")
+    & cmd.exe /c "npm ls --omit=dev --all --parseable -w apps/midnight-sidecar 2>`"$npmErr`"" | Out-Null
     $code = $LASTEXITCODE
 } finally {
     Pop-Location
@@ -174,17 +160,17 @@ if ($code -ne 0 -and ($notMissing.Count -gt 0 -or $problems.Count -eq 0)) {
     Fail "npm ls reports a problem in node_modules (exit $code): run npm ci and try again."
 }
 $problems | ForEach-Object { Write-Host "Accepted (also missing in the repository): $($_ -replace '^npm error missing: ', '')" }
-$roots = @((Join-Path $Repo 'node_modules'), (Join-Path $Repo 'apps\midnight-sidecar\node_modules')) | ForEach-Object { "$_\" }
-$copied = 0
-foreach ($p in ($listed | Sort-Object -Unique)) {
-    $root = $roots | Where-Object { $p.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
-    if (-not $root) { continue }  # the workspace itself
-    $rel = $p.Substring($root.Length)
-    if ($rel -like '@nightmail\*') { continue }
-    Copy-Tree $p (Join-Path $Sidecar "node_modules\$rel") @('/XD', 'node_modules', '/XF', '*.map', '*.d.ts', '*.d.mts', '*.d.cts')
-    $copied++
+
+# 5. The sidecar bundle, and the packages it leaves outside. Each one is copied without its own node_modules (nested
+# packages are listed on their own), types or source maps. The contracts come next.
+Step 'Bundling the sidecar'
+$outside = @(& node.exe (Join-Path $PSScriptRoot 'sidecar-bundle.mjs') $Sidecar)
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $Sidecar 'index.mjs'))) { Fail "the sidecar could not be bundled ($LASTEXITCODE)." }
+if ($outside.Count -eq 0) { Fail 'the bundle lists no package outside it.' }
+Step 'Copying the packages outside the bundle'
+foreach ($rel in ($outside -replace '/', '\')) {
+    Copy-Tree (Join-Path $Repo "node_modules\$rel") (Join-Path $Sidecar "node_modules\$rel") @('/XD', 'node_modules', '/XF', '*.map', '*.d.ts', '*.d.mts', '*.d.cts')
 }
-if ($copied -lt 20) { Fail "only $copied packages found by npm ls: is node_modules installed?" }
 
 # 6. The compiled contracts the app uses, without the operator's proving keys; same fingerprint as preprod.
 Step 'Copying the compiled contracts'

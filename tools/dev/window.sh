@@ -47,6 +47,15 @@ for pid in $(pgrep -fx "$BIN"); do
 done
 NIGHTMAIL_NODE="$(command -v node)"
 export NIGHTMAIL_NODE
+# The sidecar as one file, which starts in a fraction of the time. Made again every time, so the window never runs an
+# old one; if that fails, the app runs the sidecar's sources.
+BUNDLE="$ROOT/apps/midnight-sidecar/target/window"
+unset NIGHTMAIL_SIDECAR_DIR
+if "$NIGHTMAIL_NODE" tools/dev/sidecar-bundle.mjs "$BUNDLE" --launcher >/dev/null; then
+  export NIGHTMAIL_SIDECAR_DIR="$BUNDLE"
+else
+  echo "WARNING: the sidecar could not be bundled: the app runs its sources, which start slower."
+fi
 LOG="$STATE/window${PERFIL:+-$PERFIL}.log"
 mkdir -p "$STATE/profiles" "$STATE/perfiles"
 chmod 700 "$STATE/profiles" "$STATE/perfiles"

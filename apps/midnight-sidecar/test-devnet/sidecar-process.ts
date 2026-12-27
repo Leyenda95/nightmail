@@ -1,12 +1,14 @@
 // The sidecar as a process, as the core launches it: a minimal JSON-RPC client over stdio for the devnet tests
 // (prove.devnet.ts, wallet.devnet.ts, buy-bono.devnet.ts) and the server's end-to-end test
-// (apps/server/test-e2e/flow.e2e.ts).
+// (apps/server/test-e2e/flow.e2e.ts). As the app does, it runs the sidecar of NIGHTMAIL_SIDECAR_DIR if it is set: to run
+// them against the bundle, the folder that `tools/dev/sidecar-bundle.mjs <folder> --launcher` wrote.
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
+const root = path.resolve(process.env['NIGHTMAIL_SIDECAR_DIR'] || fileURLToPath(new URL('..', import.meta.url)));
 const init = JSON.parse(readFileSync(new URL('../../../packages/test-vectors/rpc/initialize.json', import.meta.url), 'utf8'));
 
 export type RpcError = { code: number; message: string; data?: unknown };

@@ -49,11 +49,16 @@ services:
         condition: service_healthy
 
   # Bound to 127.0.0.1 only: the proof server has permissive CORS and receives
-  # the witnesses (credential secrets).
+  # the witnesses (credential secrets). Without -v: it logs every request in full, about 22 MB per proof.
   proof-server:
     image: midnightntwrk/proof-server:9.0.2
     container_name: nightmail-devnet-proof-server
-    command: ['midnight-proof-server -v']
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '5'
+    command: ['midnight-proof-server']
     ports:
       - '127.0.0.1:6300:6300'
     environment:

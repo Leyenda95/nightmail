@@ -96,7 +96,6 @@ $env:NIGHTMAIL_NETWORK = 'undeployed'
 $env:NIGHTMAIL_PROFILE_DIR = $ProfileDir
 # Devnet contracts: read straight from the WSL checkout, or the copy demo.ps1 took from the Docker backend.
 $env:NIGHTMAIL_CONTRACTS_FILE = $ContractsFile
-$env:NIGHTMAIL_SIDECAR_DIR = Join-Path $Repo 'apps\midnight-sidecar'
 if (-not (Test-Path $env:NIGHTMAIL_CONTRACTS_FILE)) {
     Write-Host "ERROR: $($env:NIGHTMAIL_CONTRACTS_FILE) not found (devnet contracts). $StartHint"
     exit 1
@@ -107,6 +106,16 @@ if ($null -eq $node) {
     exit 1
 }
 $env:NIGHTMAIL_NODE = $node.Source
+# The sidecar as one file, which starts in a fraction of the time. Made again every time, so the window never runs an
+# old one; if that fails, the app runs the sidecar's sources.
+$bundle = Join-Path $Repo 'apps\midnight-sidecar\target\window'
+& $node.Source (Join-Path $PSScriptRoot 'sidecar-bundle.mjs') $bundle --launcher | Out-Null
+if ($LASTEXITCODE -eq 0) {
+    $env:NIGHTMAIL_SIDECAR_DIR = $bundle
+} else {
+    Write-Host 'WARNING: the sidecar could not be bundled: the app runs its sources, which start slower.'
+    $env:NIGHTMAIL_SIDECAR_DIR = Join-Path $Repo 'apps\midnight-sidecar'
+}
 
 New-Item -ItemType Directory -Force $State | Out-Null
 $log = Join-Path $State "window$LogSuffix.log"
