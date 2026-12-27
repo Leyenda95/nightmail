@@ -13,6 +13,8 @@
 //! skipped and counted instead of aborting. Issuer receipts are local: a paid bono still queued is not visible until
 //! it is inserted.
 
+use std::time::Duration;
+
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -22,6 +24,10 @@ use crate::orchestrator::{OrchError, Orchestrator, Progress, Result, SlotId, byt
 use crate::protocol::HashOp;
 use crate::store::{BonoLeaf, BonoStatus, Plan, Slot, SlotKey, SlotKind, SlotPatch, SlotStatus};
 
+/// When the chain is searched again after a finished restore, counted from its end. The indexer only shows finalized
+/// blocks (15-20 s behind, or more), so what another installation created seconds before the restore was not there yet.
+/// The second search covers a longer delay, or a first one that failed.
+pub const SEARCH_AGAIN: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(5 * 60)];
 /// Consecutive leafless bonos after which scanning stops (provisional value).
 pub const GAP: u32 = 3;
 /// Candidate leaves per bono looked for at a time: first `k` ∈ {0, 1} (purchase or free plan, plus one plan upgrade),
@@ -64,6 +70,16 @@ struct Found {
 impl std::fmt::Debug for Found {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         crate::orchestrator::bonos::debug_leaf(f, "Found", (self.n, self.k, to_protocol_plan(self.plan)))
+    }
+}
+
+/// Runs `search` at each of `times` ([`SEARCH_AGAIN`]) still ahead, the restore having finished `ago`. What one finds,
+/// or whether it fails, changes nothing for the next.
+pub async fn search_again<F: Future<Output = ()>>(times: &[Duration], ago: Duration, mut search: impl FnMut() -> F) {
+    let now = tokio::time::Instant::now();
+    for &at in times.iter().filter(|at| **at > ago) {
+        tokio::time::sleep_until(now + (at - ago)).await;
+        search().await;
     }
 }
 

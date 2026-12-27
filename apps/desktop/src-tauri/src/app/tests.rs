@@ -564,6 +564,118 @@ async fn restore_leaves_recovery_pending_until_recover_succeeds() {
     assert_eq!(bad.status().await, AppStatus { has_seed: false, network_chosen: false, unlocked: false });
 }
 
+/// A sidecar over a registry that holds the free plan of whoever asks (the first leaf of its first bono) from the moment
+/// the file named by its first argument exists: until then the indexer has not reached that block. It writes one byte
+/// to that file's name plus `.searches` for each search of the chain (`Orchestrator::recover`).
+const LATE_PLAN_SIDECAR: &str = r#"
+import { createHash } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import { appendFileSync, existsSync } from 'node:fs';
+const [file, protocolVersion] = process.argv.slice(2);
+const methods = ['contract.hashes', 'contract.snapshot', 'contract.findBonos', 'contract.proveCall', 'chain.head',
+  'wallet.open', 'wallet.close', 'wallet.sync', 'wallet.faucet', 'wallet.buyBono', 'wallet.releasePurchase'];
+const answer = (id, body) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...body }) + '\n');
+const ops = new Map();
+let secret;
+const hash = (op) => {
+  if (op.op === 'idK') secret ??= op.s;
+  const value = createHash('sha256').update(JSON.stringify(op)).digest('hex');
+  ops.set(value, op);
+  return value;
+};
+const issued = (leaf) => {
+  const { id, plan, validUntil } = ops.get(leaf);
+  const { s, k } = ops.get(id);
+  return s === secret && k === 0 && plan === 'free' && validUntil === 2;
+};
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  const shown = existsSync(file);
+  if (method === 'initialize') return answer(id, { result: { protocolVersion, sidecarVersion: '0.0.0-test', methods } });
+  if (method === 'contract.hashes') {
+    // How each search of the chain starts: the first leaf of many bonos.
+    const [{ op, k }] = params.ops;
+    if (op === 'idK' && k === 0 && params.ops.length > 2) appendFileSync(`${file}.searches`, '.');
+    return answer(id, { result: { ctx: '00', results: params.ops.map(hash) } });
+  }
+  if (method === 'contract.findBonos') {
+    const positions = params.leaves.map((leaf) => (shown && issued(leaf) ? 0 : null));
+    return answer(id, { result: { blockHeight: 10, leafCount: shown ? 1 : 0, period: 1, positions } });
+  }
+  if (method === 'contract.snapshot') {
+    return answer(id, { result: {
+      blockHeight: 10, blockHash: '00'.repeat(32), blockTimestamp: Date.now(), price: '1', oldPrices: [],
+      bonos: { leafCount: shown ? 1 : 0, root: '0' }, period: 1, totals: { slotNullifiers: 0, addresses: 0 },
+      slotNullifiers: [], addresses: [], next: null,
+    } });
+  }
+  answer(id, { error: { code: -32000, message: 'not here' } });
+});
+"#;
+
+/// A profile restored seconds after its plan was issued elsewhere, on [`LATE_PLAN_SIDECAR`]: the restore ends well
+/// without the plan, and the search that follows finds it and tells the UI, with no unlock in between. Locked before
+/// that search and opened again, it still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_restore_did_not_find_yet_is_found_soon_after_without_unlocking_again() {
+    tokio::join!(plan_found_after_a_restore(false), plan_found_after_a_restore(true));
+}
+
+async fn plan_found_after_a_restore(locks: bool) {
+    use crate::mail::test_server::{Reply, Request, TestServer};
+
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let announced = || events.lock().unwrap().iter().filter(|e| matches!(e, AppEvent::AddressesChanged)).count();
+    let (dir, sidecar_dir) = (private_tempdir(), tempfile::tempdir().unwrap());
+    let (script, plan) = (sidecar_dir.path().join("sidecar.mjs"), sidecar_dir.path().join("plan"));
+    let searches = || std::fs::read(sidecar_dir.path().join("plan.searches")).map_or(0, |s| s.len());
+    std::fs::write(&script, LATE_PLAN_SIDECAR).unwrap();
+    let launch = crate::supervisor::SidecarConfig {
+        program: "node".into(),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            plan.to_string_lossy().into_owned(),
+            crate::protocol::PROTOCOL_VERSION.into(),
+        ],
+        working_dir: sidecar_dir.path().to_path_buf(),
+    };
+    // It has no time to tell and no mail: only so that nothing waits for it.
+    let server = TestServer::start(|_: &Request| Reply::new(404)).await;
+    let times = [Duration::from_secs(5), Duration::from_secs(8)];
+    let config = config_on(dir.path(), &format!("http://{}", server.base.host()));
+    let config = AppConfig { search_again: times, ..config };
+    let supervisor = Arc::new(SidecarSupervisor::new(Ok(launch), InitializeParams::new(config.network, false)));
+    let transport = Arc::new(Transport::direct(&TransportConfig::default()).unwrap());
+    let seen = Arc::clone(&events);
+    let app = App::new(config, supervisor, transport, Arc::new(move |e| seen.lock().unwrap().push(e)));
+
+    let phrase = format!("{} art", ["abandon"; 23].join(" "));
+    app.restore_seed(secret(&phrase), secret("uno")).await.unwrap();
+    assert_eq!(app.recover(1).await.unwrap(), crate::recovery::RecoveryReport::default(), "nothing yet");
+    assert_eq!(announced(), 1, "a finished restore: plan and addresses are read again");
+    if locks {
+        app.lock().await.unwrap();
+        app.unlock(secret("uno")).await.unwrap();
+        // The search of the unlock itself comes too soon as well.
+        wait_long(|| searches() == 2).await;
+    }
+    assert!(app.session().await.unwrap().plan().await.unwrap().bonos.is_empty());
+    std::fs::write(&plan, b"").unwrap();
+    wait_long(|| announced() == 2).await;
+    let session = app.session().await.unwrap();
+    assert_eq!(session.plan().await.unwrap().bonos.len(), 1, "the plan, and no address");
+    assert!(session.store.list_addresses().unwrap().is_empty());
+    // The second search finds nothing new and says nothing; there is no third.
+    if !locks {
+        wait_long(|| searches() == 3).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((searches(), announced()), (3, 2));
+    }
+    drop(session);
+    app.shutdown().await;
+}
+
 fn resume_failures(events: &StdMutex<Vec<AppEvent>>) -> usize {
     events.lock().unwrap().iter().filter(|e| matches!(e, AppEvent::ResumeFailed { .. })).count()
 }

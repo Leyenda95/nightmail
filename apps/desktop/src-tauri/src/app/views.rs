@@ -780,8 +780,8 @@ pub enum AppEvent {
     ExitDeferred { busy: BusyKind },
     /// An unfinished slot started or stopped running: re-read the list.
     PendingChanged,
-    /// The address list changed (one was abandoned, or one shown as created never reached the chain): re-read
-    /// addresses, plan, messages and the lost addresses.
+    /// The address list or the plan changed (an address abandoned, or shown as created and never on the chain; or what
+    /// a restore or a later search of the chain found): re-read addresses, plan, messages and the lost addresses.
     AddressesChanged,
     /// An alarm about the keys of an address was written down (`list_key_alarms`): read them again.
     KeyAlarm,

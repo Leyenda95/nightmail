@@ -1,9 +1,11 @@
 //! Restore against the fake sidecar: one profile creates things through the orchestrator and another, clean profile
 //! with the same seed restores them from the chain.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::orchestrator::fakes::*;
-use crate::protocol::{AddressEntry, AddressKind};
+use crate::protocol::{AddressEntry, AddressKind, codes};
 use crate::store::Address;
 
 fn set(world: &Shared, f: impl FnOnce(&mut World)) {
@@ -245,4 +247,63 @@ async fn renewed_leaves_are_restored_with_the_period_each_is_good_until() {
     // The restored profile goes on where the other was: its next renewal is the next leaf.
     set(&a.world, |w| w.period = 6);
     assert_eq!(b.orch.request_free_plan().await.map(|bono| (bono.n, bono.k)), Ok((0, 3)));
+}
+
+/// The searches after a restore, on a stopped clock: each runs at its time, counted from the end of the restore; one
+/// that takes long does not move the next, and those already past are not made up for.
+#[tokio::test(start_paused = true)]
+async fn the_searches_after_a_restore_run_once_each_at_their_times() {
+    async fn run(ago: u64, took: u64) -> Vec<u64> {
+        let (start, seen) = (tokio::time::Instant::now(), std::cell::RefCell::new(Vec::new()));
+        search_again(&SEARCH_AGAIN, Duration::from_secs(ago), || async {
+            seen.borrow_mut().push(ago + start.elapsed().as_secs());
+            tokio::time::sleep(Duration::from_secs(took)).await;
+        })
+        .await;
+        seen.into_inner()
+    }
+    assert_eq!(run(0, 0).await, [60, 300]);
+    assert_eq!(run(0, 100).await, [60, 300], "a slow search does not put the next one off");
+    assert_eq!(run(20, 0).await, [60, 300], "opened again 20 s after the restore");
+    assert_eq!(run(60, 0).await, [300]);
+    assert_eq!(run(300, 0).await, [0u64; 0], "nothing left");
+    assert_eq!(run(3600, 0).await, [0u64; 0]);
+}
+
+/// Restored seconds after its address was created on another computer: the indexer, behind the node, does not show it
+/// yet. The first search after the restore finds it; if that one fails, the next does.
+#[tokio::test]
+async fn an_address_created_just_before_the_restore_is_found_by_a_later_search() {
+    for first_fails in [false, true] {
+        let a = harness().await;
+        a.orch.request_free_plan().await.unwrap();
+        set(&a.world, |w| (w.live, w.indexer_lag_ms) = (true, 20_000));
+        let alias = a.orch.create_alias().await.unwrap();
+
+        let b = harness_on(a.world.clone(), config()).await;
+        // The clock both computers share, where the first one left it.
+        b.env.now.store(a.env.now.load(Ordering::SeqCst), Ordering::SeqCst);
+        let restored_at = b.env.now.load(Ordering::SeqCst);
+        let report = b.orch.recover().await.unwrap();
+        assert_eq!((report.bonos, report.addresses), (1, 0), "not in the finalized state yet");
+
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let found = std::cell::RefCell::new(Vec::new());
+        search_again(&SEARCH_AGAIN, Duration::ZERO, || async {
+            let now = restored_at + start.elapsed().as_secs() as i64;
+            b.env.now.store(now, Ordering::SeqCst);
+            if first_fails && found.borrow().is_empty() {
+                set(&b.world, |w| w.script_find.push_back(remote(codes::CONTRACT_NOT_FOUND, serde_json::json!({}))));
+            }
+            let addresses = b.orch.recover().await.map(|r| r.addresses);
+            found.borrow_mut().push(addresses);
+        })
+        .await;
+        tokio::time::resume();
+        let first = if first_fails { Err(OrchError::MidnightUnavailable) } else { Ok(1) };
+        assert_eq!(found.into_inner(), [first, Ok(1)]);
+        let listed = b.store.list_addresses().unwrap();
+        assert_eq!(listed.iter().map(|a| a.display.clone()).collect::<Vec<_>>(), [alias.display]);
+    }
 }

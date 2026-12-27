@@ -122,6 +122,8 @@ const RESTORE_TIME_WAIT: std::time::Duration = crate::deadlines::RESTORE_TIME_WA
 const RESTORING_WINDOW: i64 = 15 * 60;
 /// `meta` mark: the seed was restored and `recover` has not yet completed successfully.
 const RECOVERY_PENDING: &str = "app.recovery-pending";
+/// `meta` key: when the last `recover` finished here (local Unix seconds, decimal text): [`searches_after_restore`].
+const RECOVERED_AT: &str = "app.recovered-at";
 
 /// How a session opens ([`App::open`]): unlocking resumes unfinished work (or a pending restore); a restore marks the
 /// restore as pending first. All three start the background wallet sync ([`wallet_at_open`]).
@@ -340,6 +342,8 @@ pub struct Session {
     resume_wake: Notify,
     /// Tells the `resume` loop that an operation found our server not serving (see `ResumeLoop::server`).
     server_wake: Notify,
+    /// A restore has just finished ([`searches_after_restore`]).
+    recovered: Notify,
     /// The confirm loop is alive ([`confirm`]).
     confirming: std::sync::atomic::AtomicBool,
     /// Lock read-mark and sent-copy tasks alive ([`LockMarks`]): a lock left alone waits for them before closing.
@@ -1169,6 +1173,7 @@ impl App {
             resuming: Default::default(),
             resume_wake: Notify::new(),
             server_wake: Notify::new(),
+            recovered: Notify::new(),
             confirming: Default::default(),
             marks_at_lock: Default::default(),
             marks_refused: Default::default(),
@@ -2153,6 +2158,17 @@ async fn resume_in_background(session: Arc<Session>) {
     }
 }
 
+/// After a finished restore, searches the chain again at the times of [`crate::recovery::SEARCH_AGAIN`]. One task per
+/// opening, so never two series at once: a lock drops it, and the next opening runs the searches still ahead.
+async fn searches_after_restore(session: Arc<Session>) {
+    loop {
+        if let Some(ago) = session.since_recovered().await {
+            crate::recovery::search_again(&session.config.search_again, ago, || session.rediscover()).await;
+        }
+        session.recovered.notified().await;
+    }
+}
+
 /// What the UI is told of an orchestrator event (`None`: nothing). The wallet sync at session open ([`wallet_at_open`],
 /// under the reserved operation id `BACKGROUND_OP`, which the UI never uses) has its own events,
 /// apart from the operations the UI starts: its percentage, then its end. Its other stages (a retry) are only logged.
@@ -2578,6 +2594,7 @@ impl Session {
         if resume {
             self.spawn(resume_in_background(Arc::clone(self)));
         }
+        self.spawn(searches_after_restore(Arc::clone(self)));
         self.spawn(wallet_at_open(Arc::clone(self)));
         self.spawn(Arc::clone(self).resume_upload());
     }
@@ -2782,28 +2799,46 @@ impl Session {
     // ---------- Restore ----------
 
     /// Rebuilds from the chain. A lock drops it (`NotUnlocked`): the "restore pending" mark stays until a scan
-    /// completes, so the next unlock starts it again.
+    /// completes, so the next unlock starts it again. Once done, the UI reads plan and addresses again, and the chain
+    /// is searched again a little later ([`searches_after_restore`]).
     pub async fn recover(&self, op: u64) -> Result<RecoveryReport> {
         let _op = self.enter("recover")?;
         let report = self
             .unless_locked(async {
                 let orch = self.orchestrator().await?;
                 let report = logged("recover", op, orch.recover()).await?;
-                self.store.with(|s| s.set_meta(RECOVERY_PENDING, b"")).await?;
+                let now = local_now().to_string();
+                self.store
+                    .with(move |s| {
+                        s.set_meta(RECOVERED_AT, now.as_bytes()).and_then(|()| s.set_meta(RECOVERY_PENDING, b""))
+                    })
+                    .await?;
                 Ok(report)
             })
             .await?;
         self.addresses_changed();
+        self.recovered.notify_one();
+        (self.sink)(AppEvent::AddressesChanged);
         Ok(report)
     }
 
-    /// On unlock, looks on the chain for addresses of this profile that this computer does not know: those created on
-    /// another computer with the same 24 words since this one restored it. The same scan as a restore (idempotent, and
-    /// searched locally on the whole contract state: no lookup leaves the app), quiet: only logged, under
-    /// [`BACKGROUND_OP`] (the UI shows none of its progress). New addresses are announced; if one of them is a mailbox
-    /// without a readable name, the UI asks for it as after a restore.
+    /// How long ago the last restore here finished ([`RECOVERED_AT`]; a clock set back since then counts as just now).
+    async fn since_recovered(&self) -> Option<std::time::Duration> {
+        let at = self.store.with(|s| s.get_meta(RECOVERED_AT)).await.ok()??;
+        let at: i64 = std::str::from_utf8(&at).ok()?.parse().ok()?;
+        Some(std::time::Duration::from_secs(u64::try_from(local_now().saturating_sub(at)).unwrap_or(0)))
+    }
+
+    /// On unlock, and a little after a restore, looks on the chain for what this computer does not know of this
+    /// profile: the plan and the addresses created on another computer with the same 24 words. The same scan as a
+    /// restore (idempotent, and searched locally on the whole contract state: no lookup leaves the app), quiet: only
+    /// logged, under [`BACKGROUND_OP`] (the UI shows none of its progress). What is new is announced, also if the scan
+    /// failed halfway; if there is a new mailbox without a readable name, the UI also asks for it as after a restore.
     async fn rediscover(&self) {
-        let count = |s: &crate::store::LocalStore| s.list_addresses().map(|a| a.len());
+        let count = |s: &crate::store::LocalStore| {
+            let leaves = s.list_bonos()?.iter().filter(|b| b.status == BonoStatus::Included).count();
+            Ok((s.list_addresses()?.len(), leaves))
+        };
         let Ok(before) = self.store.with(count).await else { return };
         let found = self
             .unless_locked(async {
@@ -2811,14 +2846,20 @@ impl Session {
                 Ok(logged("rediscover", BACKGROUND_OP, orch.recover()).await?)
             })
             .await;
-        let Ok(report) = found else { return };
         let Ok(after) = self.store.with(count).await else { return };
         if after == before || *self.stop.borrow() {
             return;
         }
-        log::info!("[accounts] {} address(es) of this profile found on the chain", after.saturating_sub(before));
+        let (addresses, leaves) = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
+        log::info!("[accounts] found on the chain: {addresses} address(es) and {leaves} plan(s) of this profile");
         self.addresses_changed();
-        (self.sink)(if report.needs_name.is_empty() { AppEvent::AddressesChanged } else { AppEvent::Recovered { report } });
+        (self.sink)(AppEvent::AddressesChanged);
+        if let Ok(report) = found
+            && addresses > 0
+            && !report.needs_name.is_empty()
+        {
+            (self.sink)(AppEvent::Recovered { report });
+        }
     }
 
     // ---------- Plan and addresses ----------

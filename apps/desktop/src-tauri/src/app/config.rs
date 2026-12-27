@@ -57,6 +57,8 @@ pub struct AppConfig {
     pub card_token: String,
     pub pacing: Pacing,
     pub sync: SyncConfig,
+    /// When the chain is searched again after a restore ([`crate::recovery::SEARCH_AGAIN`]; tests shorten it).
+    pub search_again: [std::time::Duration; 2],
     /// When each address is fetched ([`crate::mail::schedule`]).
     pub polling: ScheduleConfig,
     /// The pace of each mailbox's requests in a round ([`crate::mail::client`]; tests shorten it).
@@ -218,6 +220,7 @@ impl AppConfig {
             // does not change it. Provisional.
             pacing: Pacing::default(),
             sync: SyncConfig::default(),
+            search_again: crate::recovery::SEARCH_AGAIN,
             // Each address at its own random moment: the same on every network, the local
             // devnet included.
             polling: ScheduleConfig::DEFAULT,
