@@ -25,6 +25,11 @@ foreach ($n in @($env:USERNAME, $env:USERPROFILE, $env:HOME)) {
 
 # Latin-1 maps every byte to one character, so offsets stay byte offsets.
 $latin1 = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+# The dictionary built into Brotli (RFC 7932, appendix A) runs common words together, "usuario" among them, which is
+# also the name of many Spanish accounts. Only those two exact runs are blanked, keeping the offsets.
+foreach ($run in @('mensajeusuariotrabajo', 'contactousuariosprograma')) {
+    $latin1 = $latin1.Replace($run, '.' * $run.Length)
+}
 $utf16 = @(
     [System.Text.Encoding]::Unicode.GetString($bytes),
     [System.Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
