@@ -49,7 +49,7 @@ Private providers protect what your mail says. Midnight lets NightMail also prot
 
 ### Working today
 
-- Create a profile (24 words and a password) and restore it on a clean computer: your mailboxes, your aliases and the mail still on the server are recovered. Your history comes from another of your devices or from a copy (Settings, "Copy of your history").
+- Create a profile, with 24 words or a passkey and a password for the computer, and restore it on a clean one: your mailboxes, your aliases and the mail still on the server are recovered. Your history comes from another of your devices or from a copy (Settings, "Copy of your history").
 - Get a plan: free (1 mailbox and 2 aliases) or Night Plus, the paid one (5 mailboxes and 20 aliases in total). Payment is simulated or made with the NightMail token, a shielded token on the Midnight network. Your wallet holds only that token: it has no NIGHT and no DUST, and you do not request or wait for any. NightMail's sponsor pays the network fee of the purchase.
 - **Plans expire and are renewed.** A plan is good for the period in which you get it, about a month, and the next one. Renewing the free plan is free. With an expired plan you keep your addresses and still receive mail, but the server may limit or reject what you send. The free plan sends up to 50 messages a day and Night Plus up to 500.
 - Create mailboxes (with a custom name) and random aliases, **with no link between them in the keys, the chain or the payment** (the server could still infer a link from timing habits, see [SECURITY.md](SECURITY.md#what-we-see-and-what-we-dont)).
@@ -89,7 +89,7 @@ There are two ways to try NightMail:
 - **On preprod,** Midnight's public test network, with the portable kit for Windows. Nothing to build.
 - **On a local Midnight network** in Docker, with everything (network, server and app) on your own computer. This is the way for development.
 
-If you come from an earlier version: addresses created before 0.5.0 can no longer send or receive. Their mail can still be read, and the app asks you to create a new address. The app and the server must both be 0.5.0.
+If you come from an earlier version: addresses created before 0.5.0 can no longer send or receive. Their mail can still be read, and the app asks you to create a new address. The app and the server must both be 0.6.0.
 
 ### Preprod: portable kit for Windows
 
@@ -142,7 +142,7 @@ It checks what is missing and tells you how to install it, sets everything up th
 
 ### First steps in the app
 
-1. **Create a profile.** Click **Create a new profile**, choose a name and a password, and write the 24 words down on paper. Check **I've saved my recovery phrase** and click **Create profile**.
+1. **Create a profile.** Click **Create a new profile** and choose **Mnemonic**. Choose a name and a password, and write the 24 words down on paper. Check **I've saved my recovery phrase** and click **Create profile**. On Windows you can choose **Passkey** instead, on an iPhone, iPad or Android device or on a security key. The passkey domain is a test one: if it changes, the passkeys created until then stop working, so keep the 24 words too (**Settings**).
 
    <img src="assets/screenshots/onboarding-phrase.png" alt="The recovery phrase screen with the 24 words" width="640">
 2. **Get the free plan.** In **Plan & wallet**, click **Request the free plan**.
