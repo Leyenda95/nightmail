@@ -392,13 +392,14 @@ function useBulk(picked: readonly number[], rows: readonly ConversationRow[], fi
     });
     working.current = false;
     if (!ok) return;
-    finish({ kind, n: target.length });
+    finish({ kind, n: messages.length });
     onBulkDone(target, shown);
   }
 
   const dialog = confirming ? (
     <DeleteDialog
-      count={picked.length}
+      // The messages that go, not the rows: a row stands for its whole conversation.
+      count={membersOf(rows, picked).length}
       // It closes before deleting: focus returns to "Borrar" and, if it succeeds, goes to the next row (`nav.ts`).
       onYes={() => {
         setConfirming(false);

@@ -88,6 +88,16 @@ test('in bulk (selection): closes the open one if it was removed and focus goes 
   }
 });
 
+test('the open message is deleted and its conversation goes on: the next one opens, in the same list and view', () => {
+  for (const layout of LAYOUTS) {
+    const open = run(layout, { type: 'open', id: 4, list: 'archivo' });
+    assert.deepEqual(navigate(open, { type: 'replaced', id: 4, next: 3 }, layout), { ...open, openId: 3, focus: { to: 'lector' } });
+    // Another one was opened, or it was closed, meanwhile: nothing.
+    assert.equal(navigate(open, { type: 'replaced', id: 9, next: 3 }, layout), open, layout);
+    assert.equal(navigate(START, { type: 'replaced', id: 4, next: 3 }, layout), START, layout);
+  }
+});
+
 test('late archive or delete: if another message was already opened, it is not closed and focus does not move', () => {
   for (const layout of LAYOUTS) {
     const other = run(layout, { type: 'open', id: 4 }, { type: 'open', id: 5 });

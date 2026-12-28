@@ -101,6 +101,8 @@ interface InboxViewProps {
   onFlags: () => void;
   onLoaded: (ids: number[]) => void;
   onGone: (id: number) => void;
+  /** A sent message was deleted from its conversation: "Enviados" is re-read. */
+  onSentDeleted: (id: number) => void;
   domain: string | null;
   onReply: (seed: ReplySeed) => void;
   /** The core's count of new mail in the session (`mailArrived`): only that mail drops into the list (`useArrivals`). */
@@ -134,13 +136,14 @@ function useArrivals(inbox: MessageView[] | null, archived: MessageView[] | null
 
 /** Inbox: the list and the reader according to the layout (`panes`). With two panels the list is hidden, still mounted. With no
  *  messages (and none open), an empty state at full width in their place. */
-function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, unread, archived, restoring, fetching, planKey, onNav, onFlags, onLoaded, onGone, domain, onReply, arrived }: InboxViewProps) {
+function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, unread, archived, restoring, fetching, planKey, onNav, onFlags, onLoaded, onGone, onSentDeleted, domain, onReply, arrived }: InboxViewProps) {
   // Only the message opened from the inbox (the archive's is shown by `ArchiveView`).
   const openId = openHere(nav, 'bandeja');
   const show = panes({ openId }, layout);
   const { listWidth } = usePrefs();
   const onOpen = useCallback((id: number) => onNav({ type: 'open', id }), [onNav]);
   const onClose = useCallback(() => onNav({ type: 'close' }), [onNav]);
+  const onReplaced = useCallback((id: number, next: number) => onNav({ type: 'replaced', id, next }), [onNav]);
   // Several archived or deleted at once from the selection: re-read and, if the open one was among them, close it (`nav.ts`).
   const onBulkDone = useCallback(
     (removed: number[], ids: number[]) => {
@@ -196,7 +199,7 @@ function InboxView({ nav, layout, hidden, inbox, spinning, onSync, addresses, un
       {/* key: when the message changes, the reader mounts again (so it does not show the previous one while the new one
           loads, nor Archive/Delete on an id different from the one in view). The reader brings its own panel (`nm-lector`). */}
       {show.reader === 'mensaje' && openId !== null && (
-        <Reader key={openId} id={openId} archived={false} domain={domain} onReply={onReply} backToList={layout === 'dos'} onChanged={onFlags} onClose={onClose} onGone={onGone} />
+        <Reader key={openId} id={openId} archived={false} domain={domain} onReply={onReply} backToList={layout === 'dos'} onChanged={onFlags} onClose={onClose} onGone={onGone} onReplaced={onReplaced} onSentDeleted={onSentDeleted} />
       )}
     </div>
   );
@@ -325,6 +328,11 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
     setCompose(null);
     onNav(view === 'bandeja' && nav.addrKey !== null ? { type: 'filter', addrKey: nav.addrKey } : { type: 'go', view });
   };
+  /** Deleted outside "Enviados": its list is re-read and, if it was open there, it closes. */
+  const onSentDeleted = useCallback((id: number) => {
+    setSentTick((n) => n + 1);
+    setSentOpen((open) => (open === id ? null : open));
+  }, []);
   const onDiscard = () => {
     if (!compose) return;
     leave(compose.returnTo);
@@ -361,7 +369,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
       onNo={() => setWaiting(null)}
     />
   );
-  return { compose, onNew, onReply, onChange, onDiscard, onSent, dialog, sentOpen, setSentOpen, sentTick, notice, dismissNotice: () => setNotice(null), sentDrawing, closeSentDrawing };
+  return { compose, onNew, onReply, onChange, onDiscard, onSent, dialog, sentOpen, setSentOpen, onSentDeleted, sentTick, notice, dismissNotice: () => setNotice(null), sentDrawing, closeSentDrawing };
 }
 
 export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNoticeState; onLocked: () => void }) {
@@ -598,6 +606,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             onFlags={onFlags}
             onLoaded={onLoaded}
             onGone={onGone}
+            onSentDeleted={composer.onSentDeleted}
             domain={domain}
             onReply={composer.onReply}
           />
@@ -613,6 +622,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             addresses={addresses}
             onNav={onNav}
             onFlags={onFlags}
+            onSentDeleted={composer.onSentDeleted}
             domain={domain}
             onReply={composer.onReply}
           />

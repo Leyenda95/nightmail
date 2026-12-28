@@ -46,6 +46,9 @@ export type NavAction =
   /** Message `id` was archived, taken out of the archive or deleted. `ids`: the list as it was shown (with it still in).
    *  If it is no longer the open one (another was opened meanwhile), nothing changes. */
   | { type: 'gone'; id: number; ids: readonly number[] }
+  /** Message `id` was deleted and its conversation goes on: `next`, of the same list, opens in its place. If `id` is no
+   *  longer the open one, nothing changes; the view never does. */
+  | { type: 'replaced'; id: number; next: number }
   /** Several of list `list` were archived, taken out of the archive or deleted at once (selection). `ids`: the list as
    *  it was shown. If the open one is among them, it closes; focus goes to the row that takes the place of the first
    *  (or to the list title if none remain). */
@@ -144,6 +147,8 @@ export function navigate(nav: Nav, action: NavAction, layout: Layout): Nav {
       return closed(nav);
     case 'gone':
       return gone(nav, action.id, action.ids);
+    case 'replaced':
+      return nav.openId === action.id ? { ...nav, openId: action.next, focus: { to: 'lector' } } : nav;
     case 'removed':
       return removedMany(nav, action.removed, action.ids, action.list);
     case 'dropped':

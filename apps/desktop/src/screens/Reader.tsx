@@ -23,7 +23,7 @@ import { bodyKind, canToggle, focusTarget, usableText, type BodyKind } from '../
 import { notAuthenticReason, senderSeal } from '../seal.ts';
 import { cleanToSrcDoc, sanitizeHtml } from '../sanitize.ts';
 import { Attachments } from './Attachments.tsx';
-import { conversationTargets } from '../conversation.ts';
+import { conversationTargets, itemAfter, nextOpen, threadItems, withoutItem, type ThreadItem } from '../conversation.ts';
 import { Conversation } from './Conversation.tsx';
 import { ErrorAviso } from './common.tsx';
 import { DeleteDialog } from './DeleteDialog.tsx';
@@ -39,6 +39,10 @@ interface Props {
   onClose: () => void;
   /** After archiving it, taking it out of the archive or deleting it (focus goes to the row that takes its place, not its own). */
   onGone: (id: number) => void;
+  /** The open message `id` was deleted and `next`, of its conversation, opens in its place. */
+  onReplaced: (id: number, next: number) => void;
+  /** One of ours was deleted from the conversation: "Enviados" is re-read. */
+  onSentDeleted: (id: number) => void;
   /** Opened from the archive: "Sacar del archivo" instead of "Archivar", and "<- Archivo". */
   archived: boolean;
   /** The mail domain: only a sender of it can be answered (`null` if unknown). */
@@ -48,6 +52,10 @@ interface Props {
 }
 
 type Marks = { archived?: boolean; deleted?: boolean };
+
+/** What "Borrar" is asking about: the conversation (or the message alone), by the ids counted in the dialog, or one
+ *  message of the conversation. */
+type Deleting = { kind: 'all'; ids: number[] } | { kind: 'one'; item: ThreadItem };
 
 /** Is anything left to show after sanitising? (visible text or some image) */
 function hasVisibleContent(clean: string): boolean {
@@ -134,10 +142,12 @@ function useView(detail: MessageDetail | null, asText: boolean): View {
 }
 
 /** Loads message `id`, marks it read and knows how to archive it, take it out of the archive or delete it. */
-function useMessage({ id, archived, onChanged, onGone }: Pick<Props, 'id' | 'archived' | 'onChanged' | 'onGone'>) {
+function useMessage({ id, archived, onChanged, onGone, onReplaced, onSentDeleted }: Pick<Props, 'id' | 'archived' | 'onChanged' | 'onGone' | 'onReplaced' | 'onSentDeleted'>) {
   const [detail, setDetail] = useState<MessageDetail | null>(null);
   // Its conversation (`null` until read, or if it cannot be read: then the message alone).
   const [thread, setThread] = useState<ThreadView | null>(null);
+  // Its conversation was read, or could not be: until then nobody knows how many messages an action reaches.
+  const [threadRead, setThreadRead] = useState(false);
   // The load failed: the message is not shown, but it can still be archived or deleted (flags do not need the body;
   // otherwise a message that fails to load would stay in the list forever).
   const [failed, setFailed] = useState(false);
@@ -157,6 +167,7 @@ function useMessage({ id, archived, onChanged, onGone }: Pick<Props, 'id' | 'arc
       const conversation = await api.getThread(id).catch(() => null);
       if (cancelled) return;
       setThread(conversation);
+      setThreadRead(true);
       // Only the message that is open is read; the folded ones of its conversation, when they are opened (`Conversation`).
       if (!d.summary.isRead) {
         await run(() => api.setFlagsMany([id], { isRead: true }));
@@ -168,15 +179,16 @@ function useMessage({ id, archived, onChanged, onGone }: Pick<Props, 'id' | 'arc
     };
   }, [id, run, onChanged]);
 
-  async function mark(flags: Marks) {
+  // "Archivar", "Sacar del archivo" and "Borrar" act on the whole conversation in this list.
+  const targets = useMemo(() => conversationTargets(thread, id, archived), [thread, id, archived]);
+
+  async function mark(flags: Marks, ids: readonly number[] = targets) {
     // "Archivar" and "Borrar" are not disabled meanwhile (a disabled button loses focus and never recovers it):
     // a second press while the first still runs does nothing.
     if (marking.current) return;
     marking.current = true;
-    // "Archivar", "Sacar del archivo" and "Borrar" act on the whole conversation in this list.
-    const targets = conversationTargets(thread, id, archived);
     const ok = await run(async () => {
-      await api.setFlagsMany(targets, flags);
+      await api.setFlagsMany([...ids], flags);
       return true;
     });
     marking.current = false;
@@ -184,6 +196,34 @@ function useMessage({ id, archived, onChanged, onGone }: Pick<Props, 'id' | 'arc
       onChanged();
       onGone(id);
     }
+  }
+
+  /** Deletes one message of the conversation, received or sent. The reader goes on with what is left: the same message,
+   *  or the newest one of this list if the open one was deleted. `true` if it was deleted and the reader stays. */
+  async function removeOne(item: ThreadItem): Promise<boolean> {
+    if (marking.current) return false;
+    marking.current = true;
+    const messageId = item.message.id;
+    const ok = await run(async () => {
+      await (item.kind === 'sent' ? api.deleteSent(messageId) : api.setFlagsMany([messageId], { deleted: true }));
+      return true;
+    });
+    if (!ok) {
+      marking.current = false;
+      return false;
+    }
+    if (item.kind === 'sent') onSentDeleted(messageId);
+    else onChanged();
+    const left = await api.getThread(id).catch(() => thread && withoutItem(thread, item));
+    marking.current = false;
+    if (item.kind === 'received' && messageId === id) {
+      const next = nextOpen(left, id, archived);
+      if (next === null) onGone(id);
+      else onReplaced(id, next);
+      return false;
+    }
+    setThread(left);
+    return true;
   }
 
   /** A folded received message of the conversation was opened: it is read now. */
@@ -194,7 +234,7 @@ function useMessage({ id, archived, onChanged, onGone }: Pick<Props, 'id' | 'arc
     [run, onChanged],
   );
 
-  return { detail, thread, failed, error, mark, readFolded };
+  return { detail, thread, loaded: threadRead || failed, targets, error, mark, removeOne, readFolded };
 }
 
 /**
@@ -263,10 +303,12 @@ function ReplyButton({ detail, live, domain, all = false, onReply }: { detail: M
 interface BarProps {
   /** "Responder", once the message has loaded. */
   reply: ReactNode;
-  /** Loading has finished (well or with an error): it can be archived (or taken out of the archive) and deleted. */
+  /** Loading has finished, its conversation included (well or with an error): it can be archived (or taken out of the archive) and deleted. */
   loaded: boolean;
   /** From the archive: "Sacar del archivo" and "<- Archivo". */
   archived: boolean;
+  /** "Archivar" and "Borrar" reach more than the open message: "Borrar" says so. */
+  several: boolean;
   toggle: boolean;
   asText: boolean;
   onMark: (flags: Marks) => void;
@@ -296,7 +338,7 @@ function BackToList({ loaded, archived, onClose }: { loaded: boolean; archived: 
 
 /** Reader bar. "Cerrar" (or "<- Bandeja de entrada") is always there and in the same place, and is the last Tab stop before
  *  the mail; the rest appears when loading finishes. "Borrar" asks first (no trash). */
-function Bar({ reply, loaded, archived, toggle, asText, onMark, onDelete, onToggle, backToList, onClose }: BarProps) {
+function Bar({ reply, loaded, archived, several, toggle, asText, onMark, onDelete, onToggle, backToList, onClose }: BarProps) {
   const words = t().screensMail.reader;
   return (
     <div className={backToList ? 'nm-lector__barra nm-lector__barra--volver' : 'nm-lector__barra'}>
@@ -309,7 +351,7 @@ function Bar({ reply, loaded, archived, toggle, asText, onMark, onDelete, onTogg
           </button>
           <button type="button" className={BUTTON} onClick={onDelete}>
             <Icon name="trash" className="nm-ic" />
-            {words.delete}
+            {several ? words.deleteConversation : words.delete}
           </button>
         </>
       )}
@@ -589,19 +631,37 @@ function Body({ kind, srcDoc, text, bodyRef }: BodyProps) {
   );
 }
 
-export function Reader({ id, onChanged, backToList, onClose, onGone, archived, domain, onReply }: Props) {
-  const { detail, thread, failed, error, mark, readFolded } = useMessage({ id, archived, onChanged, onGone });
+export function Reader({ id, onChanged, backToList, onClose, onGone, onReplaced, onSentDeleted, archived, domain, onReply }: Props) {
+  const { detail, thread, loaded, targets, error, mark, removeOne, readFolded } = useMessage({ id, archived, onChanged, onGone, onReplaced, onSentDeleted });
   const [asText, setAsText] = useState(false);
   const view = useView(detail, asText);
   const live = useLiveSeal(detail?.summary ?? null);
   const { lector, setBody } = useReaderFocus(view.kind);
-  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState<Deleting | null>(null);
   const entrance = useEntrance(READER_ENTRY);
+  // The row of a message deleted from the conversation leaves with the focus: it goes to the row that takes its place or,
+  // with no conversation left to show, to the reader. Only if nothing else took it meanwhile.
+  const focusAfter = useRef<{ row: string | null } | null>(null);
+  useEffect(() => {
+    const after = focusAfter.current;
+    if (after === null) return;
+    focusAfter.current = null;
+    if (document.activeElement !== document.body) return;
+    const row = after.row === null ? null : lector.current?.querySelector<HTMLElement>(`[data-nm-borrar="${after.row}"]`);
+    (row ?? lector.current)?.focus();
+  }, [thread, lector]);
   // It closes before deleting: focus returns to "Borrar" and, if it succeeds, Main sends it to the neighbouring row.
-  const deleteNow = () => {
-    setConfirming(false);
-    void mark({ deleted: true });
+  const deleteNow = async () => {
+    setDeleting(null);
+    if (deleting === null) return;
+    if (deleting.kind === 'all') {
+      await mark({ deleted: true }, deleting.ids);
+      return;
+    }
+    focusAfter.current = { row: thread && itemAfter(threadItems(thread), deleting.item) };
+    if (!(await removeOne(deleting.item))) focusAfter.current = null;
   };
+  const sentWords = t().screensMail.sent;
 
   return (
     <article
@@ -620,17 +680,18 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
             </>
           )
         }
-        loaded={detail !== null || failed}
+        loaded={loaded}
         archived={archived}
+        several={targets.length > 1}
         toggle={view.toggle}
         asText={asText}
         onMark={mark}
-        onDelete={() => setConfirming(true)}
+        onDelete={() => setDeleting({ kind: 'all', ids: targets })}
         onToggle={() => setAsText((v) => !v)}
         backToList={backToList}
         onClose={onClose}
       />
-      {thread && <Conversation thread={thread} currentId={id} onRead={readFolded} />}
+      {thread && <Conversation thread={thread} currentId={id} onRead={readFolded} onDelete={(item) => setDeleting({ kind: 'one', item })} />}
       {detail && <Header detail={detail} live={live} domain={domain} />}
       {detail && view.kind !== 'ilegible' && <DevNotice />}
       <RemoteImagesNote count={view.remoteImages} />
@@ -645,7 +706,14 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, archived, d
         </>
       )}
       {/* Confirm "Borrar": at the end, so it does not come between the bar and its notices. */}
-      {confirming && <DeleteDialog onYes={deleteNow} onNo={() => setConfirming(false)} />}
+      {deleting && (
+        <DeleteDialog
+          count={deleting.kind === 'all' ? deleting.ids.length : 1}
+          words={deleting.kind === 'one' && deleting.item.kind === 'sent' ? { title: sentWords.deleteTitle, text: sentWords.deleteText, button: sentWords.delete } : undefined}
+          onYes={() => void deleteNow()}
+          onNo={() => setDeleting(null)}
+        />
+      )}
     </article>
   );
 }

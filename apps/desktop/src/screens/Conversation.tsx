@@ -7,7 +7,7 @@ import { api } from '../api.ts';
 import type { ThreadView } from '../bindings/ThreadView.ts';
 import { Icon } from '../components/Icon.tsx';
 import { statusIcon, statusText } from '../compose.ts';
-import { isUnread, threadItems, type ThreadItem } from '../conversation.ts';
+import { isUnread, itemKey, threadItems, type ThreadItem } from '../conversation.ts';
 import { formatReceived, formatShortDate, senderAddress } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { classes } from '../pieces.ts';
@@ -15,18 +15,17 @@ import { classes } from '../pieces.ts';
 /** The text of a folded message, read when it is opened: `null` while it is read. */
 type Texts = Record<string, string | null>;
 
-const keyOf = (item: ThreadItem) => `${item.kind}:${item.message.id}`;
-
 async function loadText(item: ThreadItem): Promise<string> {
   if (item.kind === 'sent') return (await api.getSent(item.message.id)).body;
   const detail = await api.getMessage(item.message.id);
   return detail.text ?? '';
 }
 
-function Item({ item, current, unread, text, onToggle }: { item: ThreadItem; current: boolean; unread: boolean; text: string | null | undefined; onToggle: () => void }) {
+function Item({ item, current, unread, text, onToggle, onDelete }: { item: ThreadItem; current: boolean; unread: boolean; text: string | null | undefined; onToggle: () => void; onDelete: () => void }) {
   const words = t().screensMail.reader;
   const bodyId = useId();
   const who = item.kind === 'sent' ? words.conversationYou : senderAddress(item.message.from);
+  const deleteLabel = item.kind === 'sent' ? words.conversationDeleteOwn : words.conversationDelete(who);
   const open = text !== undefined;
   const preview = item.kind === 'received' ? item.message.preview : null;
   const head = (
@@ -45,22 +44,34 @@ function Item({ item, current, unread, text, onToggle }: { item: ThreadItem; cur
   );
   return (
     <li className={classes('nm-hilo__item', current && 'nm-hilo__item--actual', unread && 'nm-hilo__item--nuevo')}>
-      {current ? (
-        <div className="nm-hilo__cab" aria-current="true">
-          {head}
-        </div>
-      ) : (
+      <div className="nm-hilo__fila">
+        {current ? (
+          <div className="nm-hilo__cab" aria-current="true">
+            {head}
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="nm-hilo__cab"
+            aria-expanded={open}
+            aria-controls={open ? bodyId : undefined}
+            aria-label={open ? words.conversationHide(who) : words.conversationShow(who)}
+            onClick={onToggle}
+          >
+            {head}
+          </button>
+        )}
         <button
           type="button"
-          className="nm-hilo__cab"
-          aria-expanded={open}
-          aria-controls={open ? bodyId : undefined}
-          aria-label={open ? words.conversationHide(who) : words.conversationShow(who)}
-          onClick={onToggle}
+          className="button button-small button-ghost-weak button-for-icon nm-btn nm-hilo__borrar"
+          data-nm-borrar={itemKey(item)}
+          title={deleteLabel}
+          aria-label={deleteLabel}
+          onClick={onDelete}
         >
-          {head}
+          <Icon name="trash" className="nm-ic" />
         </button>
-      )}
+      </div>
       {open && (
         <div id={bodyId} className="nm-hilo__texto">
           {text === null ? words.conversationLoading : text.trim() === '' ? words.conversationEmpty : text}
@@ -71,8 +82,9 @@ function Item({ item, current, unread, text, onToggle }: { item: ThreadItem; cur
 }
 
 /** The conversation, only when it has more than the open message. Only what is read is marked read: opening the
- *  conversation marks the open message (`Reader`), and opening a folded unread one marks that one (`onRead`). */
-export function Conversation({ thread, currentId, onRead }: { thread: ThreadView; currentId: number; onRead: (id: number) => void }) {
+ *  conversation marks the open message (`Reader`), and opening a folded unread one marks that one (`onRead`). Each
+ *  message has its own "Borrar" (`onDelete`: the reader asks first). */
+export function Conversation({ thread, currentId, onRead, onDelete }: { thread: ThreadView; currentId: number; onRead: (id: number) => void; onDelete: (item: ThreadItem) => void }) {
   const items = threadItems(thread);
   const [texts, setTexts] = useState<Texts>({});
   // Received messages read in this reader: the thread was loaded before, so their `isRead` is old.
@@ -80,7 +92,7 @@ export function Conversation({ thread, currentId, onRead }: { thread: ThreadView
   if (items.length < 2) return null;
 
   async function toggle(item: ThreadItem) {
-    const key = keyOf(item);
+    const key = itemKey(item);
     if (texts[key] !== undefined) {
       setTexts(({ [key]: _, ...rest }) => rest);
       return;
@@ -107,12 +119,13 @@ export function Conversation({ thread, currentId, onRead }: { thread: ThreadView
       <ol className="nm-hilo__lista">
         {items.map((item) => (
           <Item
-            key={keyOf(item)}
+            key={itemKey(item)}
             item={item}
             current={item.kind === 'received' && item.message.id === currentId}
             unread={item.message.id !== currentId && isUnread(item, read)}
-            text={texts[keyOf(item)]}
+            text={texts[itemKey(item)]}
             onToggle={() => void toggle(item)}
+            onDelete={() => onDelete(item)}
           />
         ))}
       </ol>

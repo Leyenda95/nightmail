@@ -28,12 +28,14 @@ interface Props {
   addresses: AddressView[] | null;
   onNav: (action: NavAction) => void;
   onFlags: () => void;
+  /** A sent message was deleted from its conversation: "Enviados" is re-read. */
+  onSentDeleted: (id: number) => void;
   /** The mail domain and "Responder", for the reader. */
   domain: string | null;
   onReply: (seed: ReplySeed) => void;
 }
 
-export function ArchiveView({ nav, layout, hidden, archive, syncError, syncing, spinning, onSync, addresses, onNav, onFlags, domain, onReply }: Props) {
+export function ArchiveView({ nav, layout, hidden, archive, syncError, syncing, spinning, onSync, addresses, onNav, onFlags, onSentDeleted, domain, onReply }: Props) {
   const openId = openHere(nav, 'archivo');
   const show = panes({ openId }, layout);
   const { listWidth } = usePrefs();
@@ -55,6 +57,7 @@ export function ArchiveView({ nav, layout, hidden, archive, syncError, syncing, 
     [onFlags, onNav],
   );
   const onGone = useCallback((id: number) => onNav({ type: 'gone', id, ids: shownIds.current }), [onNav]);
+  const onReplaced = useCallback((id: number, next: number) => onNav({ type: 'replaced', id, next }), [onNav]);
   const some = (messages?.length ?? 0) > 0;
   return (
     <div className={classes('nm-paneles', layout === 'dos' && 'nm-paneles--dos')} style={listWidthStyle(layout === 'tres', listWidth)} hidden={hidden}>
@@ -81,7 +84,7 @@ export function ArchiveView({ nav, layout, hidden, archive, syncError, syncing, 
       />
       {show.reader === 'hueco' && <div className="nm-lector">{some && <p className="nm-lector__hueco">{t().screensMail.screens.pickMessage}</p>}</div>}
       {show.reader === 'mensaje' && openId !== null && (
-        <Reader key={openId} id={openId} archived domain={domain} onReply={onReply} backToList={layout === 'dos'} onChanged={onFlags} onClose={onClose} onGone={onGone} />
+        <Reader key={openId} id={openId} archived domain={domain} onReply={onReply} backToList={layout === 'dos'} onChanged={onFlags} onClose={onClose} onGone={onGone} onReplaced={onReplaced} onSentDeleted={onSentDeleted} />
       )}
     </div>
   );

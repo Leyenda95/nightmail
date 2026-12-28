@@ -1506,7 +1506,15 @@
 .nm-hilo__titulo { margin: 0; padding: 0.5rem 0.75rem; border-block-end: 1px solid var(--border-weak); color: var(--text-weak); font-size: 0.8125rem; font-weight: normal; }
 .nm-hilo__lista { margin: 0; padding: 0; list-style: none; }
 .nm-hilo__item + .nm-hilo__item { border-block-start: 1px solid var(--border-weak); }
+.nm-hilo__fila { display: flex; align-items: flex-start; }
+/* Transparent at rest, not `display: none`: it keeps its place and Tab still reaches it. */
+.nm-hilo__borrar { flex: none; margin: 0.25rem 0.375rem 0 0; opacity: 0; }
+.nm-hilo__item:hover .nm-hilo__borrar,
+.nm-hilo__borrar:focus-visible { opacity: 1; }
+@media (hover: none) { .nm-hilo__borrar { opacity: 1; } }
 .nm-hilo__cab {
+  flex: 1;
+  min-inline-size: 0;
   display: grid;
   grid-template-columns: minmax(0, auto) 1fr;
   align-items: baseline;
