@@ -48,11 +48,12 @@ export default {
   profileName: {
     title: 'Profile name',
     text: (max: number): string =>
-      `Shown in the profile list before unlocking and stored unencrypted on this device. Up to ${max} characters. If you leave it empty, Profile and its number are shown.`,
+      `Shown in the profile list before unlocking and stored unencrypted on this device. Up to ${max} characters.`,
     label: 'Name',
     save: 'Save name',
     saving: 'Saving…',
     saved: 'Profile name saved.',
+    empty: 'Enter a name.',
     tooLong: (max: number): string => `Use ${max} characters at most.`,
     failed: "Couldn't save the profile name. Try again.",
     loadFailed: "Couldn't read the profile name. Open Settings again.",
@@ -88,7 +89,7 @@ export default {
   devices: {
     title: 'Your devices',
     text:
-      'The devices where you have opened this profile with its 24 words. They tell each other what you read, delete, ' +
+      'The devices where you have opened this profile. They tell each other what you read, delete, ' +
       'star, archive and send, and which mail each one has stored. They do not pass each other the history they already ' +
       'had: for that, use Pass your history to a new device or a copy.',
     none: 'No other device has been seen yet.',
@@ -139,8 +140,8 @@ export default {
   copies: {
     title: 'Copy of your history',
     text:
-      'The 24 words do not recover your history: keep a copy in case you lose this device. It opens with those words, ' +
-      'so do not keep it next to them.',
+      'Neither the 24 words nor your passkey recover your history: keep a copy in case you lose this device. It opens with ' +
+      'either of them, so do not keep it next to the words.',
     never: "You haven't made a copy yet.",
     today: 'Last copy: today.',
     daysAgo: (days: number): string => `Last copy: ${days === 1 ? '1 day' : `${days} days`} ago.`,
@@ -252,7 +253,7 @@ export default {
   password: {
     title: 'Password',
     text:
-      'Protects your recovery phrase on this device. If you forget it, you can only get back in with the 24 words. ' +
+      'Protects your recovery phrase on this device. If you forget it, you can only get back in with the 24 words or your passkey. ' +
       'If you change the password, an old backup of this device still opens with the old password.',
     changed: 'Password changed.',
     changedNext: 'Next time, unlock NightMail with the new one.',

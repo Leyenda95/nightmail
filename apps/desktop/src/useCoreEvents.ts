@@ -143,6 +143,9 @@ export function reduce(state: CoreState, ev: AppEvent): CoreState {
     case 'signedOut':
       // Handled by `leaveSignedOut` (`signedOut.ts`): the whole UI starts again without this profile.
       return state;
+    case 'passkey':
+      // Only for the screen with the code (`PasskeyCode.tsx`), which listens by itself.
+      return state;
   }
 }
 

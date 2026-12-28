@@ -154,8 +154,8 @@ function stringLeaves(v: unknown): string[] {
 
 /** The quotes of each language: "..." guillemets in Spanish and curly quotes in English. */
 const QUOTED: Record<'en' | 'es', RegExp> = { en: /“([^“”]+)”/g, es: /«([^«»]+)»/g };
-/** Quoted but not the name of a screen, a section or a field (real quotations, examples). Empty for now. */
-const QUOTED_ALLOWED = new Set<string>([]);
+/** Quoted but not the name of a screen, a section or a field (real quotations, examples): what is typed in a weak password. */
+const QUOTED_ALLOWED = new Set<string>(['abc', '123']);
 
 /** The quoted texts of a language's dictionary. */
 const quotedIn = (locale: 'en' | 'es') =>

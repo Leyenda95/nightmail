@@ -52,7 +52,7 @@ export default {
     noSeed: parts(
       'Todavía no hay una frase semilla en este dispositivo.',
       null,
-      'Crea una o restaura la tuya con sus 24 palabras.',
+      'Crea un perfil o restaura el tuyo.',
     ),
     seedExists: parts('Ya hay una frase semilla en este dispositivo.', null, 'Desbloquea con tu contraseña.'),
     wrongPassword: parts('Contraseña incorrecta.', null, RETRY),
@@ -62,12 +62,6 @@ export default {
       'Revisa que estén las 24 palabras, en su orden y sin erratas.',
     ),
     emptyPassword: parts('La contraseña no puede estar vacía.', null, 'Escribe una contraseña.'),
-    // Only for a new password (create, restore, change): too short, among the most common, or trivial.
-    weakPassword: parts(
-      'Esa contraseña es demasiado fácil de adivinar.',
-      null,
-      'Usa al menos 10 caracteres que no sean una palabra o serie conocida. Mejor, una frase de cuatro o más palabras.',
-    ),
     // The user said "No" in the system's own question (outside the window): nothing was done.
     declined: parts('No se ha hecho nada.', null, null),
     // «Máxima privacidad» never connects without Tor.
@@ -347,6 +341,52 @@ export default {
   },
 
   // It almost always appears before choosing a slot, but can also arrive on finishing a mailbox ALREADY reserved.
+  // Only for a new password (create, restore, change). Also the notice under its field while it is typed (`weakText`).
+  weakPassword: {
+    problem: {
+      word: 'Una palabra sola es fácil de adivinar.',
+      name: 'Un nombre solo es fácil de adivinar.',
+      repeats: 'Las repeticiones son fáciles de adivinar.',
+      sequence: 'Las secuencias como «abc» o «123» son fáciles de adivinar.',
+      keys: 'Las teclas seguidas son fáciles de adivinar.',
+      date: 'Las fechas son fáciles de adivinar.',
+      common: 'Es una contraseña muy común.',
+      similar: 'Se parece a una contraseña muy común.',
+      other: 'La contraseña no es lo bastante segura.',
+    },
+    action: 'Añade una o dos palabras más. Mejor si son poco comunes.',
+  },
+
+  // What went wrong asking for the passkey, next to a «Reintentar» button (`PasskeyCode.tsx`).
+  passkey: {
+    bluetoothOff: parts('El Bluetooth de este equipo está desactivado.', null, 'Actívalo y vuelve a intentarlo.'),
+    noBluetooth: parts('Este equipo no tiene un Bluetooth compatible.', null, 'Elige otro método de acceso.'),
+    expired: parts('Se ha acabado el tiempo.', null, null),
+    noSignal: parts('Este equipo no recibe ninguna señal de Bluetooth.', null, 'Desactívalo, actívalo y vuelve a intentarlo.'),
+    refused: parts('No se ha confirmado en tu iPhone, iPad o Android.', null, null),
+    noNetwork: parts('No se ha podido conectar con tu dispositivo.', null, 'Comprueba tu conexión a internet.'),
+    noTor: parts('Tor todavía no está listo.', null, 'Espera un momento y vuelve a intentarlo.'),
+    disconnected: parts('Se ha cortado la conexión con tu dispositivo.', null, null),
+    noPrf: parts('Esta passkey no funciona con NightMail.', null, 'Usa otro iPhone, iPad o Android, o la frase semilla.'),
+    noPasskey: parts('No hay ninguna passkey de NightMail en tu iPhone, iPad o Android.', null, null),
+    otherKind: parts('Esa passkey no es de un perfil de NightMail.', null, 'Elige otra.'),
+    cancelled: parts('Se ha cancelado.', null, null),
+    busy: parts('Hay otra petición abierta.', null, 'Cierra también la ventana de Windows.'),
+    notAKey: parts('Eso no era una llave de seguridad.', null, null),
+    unsuitableKey: parts('Esta llave no sirve para NightMail.', null, null),
+    keyFull: parts('La llave no tiene hueco libre.', null, null),
+    /** Also a reason this version does not know. */
+    failed: parts('Algo ha fallado con tu iPhone, iPad o Android.', null, null),
+  },
+  // The same reasons when it was asked of a security key; the rest are said as above.
+  securityKey: {
+    refused: parts('No se ha confirmado con la llave.', null, null),
+    // Windows may leave its window open.
+    expired: parts('Se ha acabado el tiempo.', null, 'Cierra también la ventana de Windows.'),
+    noPasskey: parts('La llave no tiene ninguna passkey de NightMail.', null, null),
+    failed: parts('Algo ha fallado con la llave.', null, null),
+  },
+
   nameRejected: {
     what: (problem: string) => `Ese nombre ${problem}.`,
     problem: {

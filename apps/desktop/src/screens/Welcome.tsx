@@ -1,16 +1,18 @@
-// Front screen (no session): welcome, create a profile (first its new seed phrase, then its name and password),
-// restore and unlock. On the left, the fixed night panel (also in the light theme; with the night's primitive
+// Front screen (no session): welcome, create a profile (first its name and password, then its new seed phrase),
+// restore (both also with a passkey on the phone or on a security key) and unlock. On the left, the fixed night panel (also in the light theme; with the night's primitive
 // colours, no nested theme) with the animated drawing of each step; on the right, the form of each step and, in the
 // top corner, the language (Settings only shows after unlocking). Under the logo, the rotating slogans. From here too,
 // the other accounts on this device (the back arrow of the unlock step, `Accounts.tsx`).
-import { useEffect, useState, type ReactNode } from 'react';
-import { accountNameTooLong, asksNetwork, hasOtherAccounts, MAX_ACCOUNT_NAME } from '../accounts.ts';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { accessMethods, onlyOption, passkeyDevices, passkeyOff, phoneOff, type AccessMethod } from '../accessMethod.ts';
+import { accountNameEmpty, accountNameTooLong, asksNetwork, hasOtherAccounts, MAX_ACCOUNT_NAME } from '../accounts.ts';
 import { api, nextOp } from '../api.ts';
 import type { AccountView } from '../bindings/AccountView.ts';
 import type { AppStatus } from '../bindings/AppStatus.ts';
 import type { RecoveryReport } from '../bindings/RecoveryReport.ts';
 import type { SeedDraft } from '../bindings/SeedDraft.ts';
 import { Campo } from '../components/Campo.tsx';
+import { Casilla } from '../components/Casilla.tsx';
 import { CopyButton } from '../components/Copiable.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { Languages } from '../components/Languages.tsx';
@@ -18,10 +20,17 @@ import { Logo } from '../components/Logo.tsx';
 import { Escena } from '../components/dibujos/Escena.tsx';
 import { Noche } from '../components/Noche.tsx';
 import { Progreso } from '../components/Progreso.tsx';
+import { canSaveAgain } from '../createProfile.ts';
 import { frontDrawing, type DrawingId } from '../dibujos.ts';
+import { describeError } from '../errors.ts';
 import { seedWordCount, seedWords } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { NightOpening, useOpeningShown } from '../nightOpening.ts';
+import { usePasskeyAvailability } from '../passkey.ts';
+import type { PasskeyDevice } from '../bindings/PasskeyDevice.ts';
+import type { PasskeyDevices } from '../bindings/PasskeyDevices.ts';
+import { usePasswordCheck } from '../passwordCheck.ts';
+import { errorCode } from '../pending.ts';
 import { useQuietEntry, useSwitchedIn, type NextStep } from '../profileSwitch.ts';
 import { progressParts } from '../progress.ts';
 import { phraseProblem } from '../seedCheck.ts';
@@ -31,7 +40,8 @@ import type { CoreEvents } from '../useCoreEvents.ts';
 import { AccountChooser, NewProfile } from './Accounts.tsx';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
-import { mismatchText, pairMismatch, pairReady, shortText, strengthHint, wrongPasswordShake } from './password.ts';
+import { mismatchText, pairMismatch, pairReady, weakText, weakTexts, wrongPasswordShake } from './password.ts';
+import { PasskeyCode } from './PasskeyCode.tsx';
 import { RecoveryResult, RecoveryRetry } from './Recovery.tsx';
 import { useAction } from './useAction.ts';
 
@@ -184,16 +194,35 @@ function Unlock({ onDone, onAccounts }: { onDone: () => void; onAccounts: () => 
   );
 }
 
-/** The new words, the first step of creating (nothing is saved yet). "Volver" goes back to the menu and drops them;
- *  "La he apuntado" goes on to the name and the password. */
-function ShowPhrase({ phrase, onBack, onWritten }: { phrase: string; onBack: () => void; onWritten: () => void }) {
+/** Focus goes to the title of a step with no field to type in: what was clicked to get here is gone. */
+function useTitleFocus() {
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => title.current?.focus(), []);
+  return title;
+}
+
+interface ShowPhraseProps {
+  phrase: string;
+  busy: boolean;
+  error: string | null;
+  onBack: () => void;
+  onCreate: () => void;
+}
+
+/** The new words, the last step of creating (nothing is saved yet). "Crear perfil" saves them, once the box says they
+ *  are kept somewhere; "Volver" drops them. */
+function ShowPhrase({ phrase, busy, error, onBack, onCreate }: ShowPhraseProps) {
+  const [saved, setSaved] = useState(false);
+  const title = useTitleFocus();
+  const ready = saved && !busy;
   const s = t().onboarding.welcome.showPhrase;
   return (
     <Portada paso="frase">
-      <Back onBack={onBack} disabled={false} />
-      <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.title}</h1>
+      <Back onBack={onBack} disabled={busy} />
+      <h1 ref={title} tabIndex={-1} className="nm-portada__titulo nm-portada__titulo--s">
+        {s.title}
+      </h1>
       <p>{s.text}</p>
-      <p>{s.history}</p>
       {/* The words come from the BIP-39 list in English, in both languages: a screen reader reads them in English. */}
       <ol className="nm-semilla nm-semilla--3" lang="en">
         {seedWords(phrase).map((word, i) => (
@@ -201,9 +230,15 @@ function ShowPhrase({ phrase, onBack, onWritten }: { phrase: string; onBack: () 
         ))}
       </ol>
       <CopyButton text={seedWords(phrase).join(' ')} label={s.copy} secret />
-      <button type="button" className={PRIMARY} onClick={onWritten}>
-        {s.written}
-      </button>
+      <form className="nm-pila nm-pila--l" onSubmit={onSubmitWith(() => ready && onCreate())}>
+        <Casilla state={saved ? 'all' : 'none'} label={s.saved} onChange={() => setSaved(!saved)}>
+          {s.saved}
+        </Casilla>
+        <button type="submit" className={PRIMARY} disabled={!ready}>
+          {busy ? s.busy : s.submit}
+        </button>
+      </form>
+      <ErrorAviso message={error} />
     </Portada>
   );
 }
@@ -211,24 +246,35 @@ function ShowPhrase({ phrase, onBack, onWritten }: { phrase: string; onBack: () 
 interface PairProps {
   /** What goes before the passwords in the same form (the phrase, when restoring). */
   before?: ReactNode;
+  /** The profile name typed so far. */
+  name: string;
   /** Label of the first password. */
   label: string;
   /** Something else missing before it can be sent (the empty phrase). */
   blocked?: boolean;
   busy: boolean;
   submitLabel: string;
-  busyLabel: string;
+  /** Label while busy, if it takes long enough to be read. */
+  busyLabel?: string;
   onSubmit: (password: string) => void | Promise<void>;
 }
 
-/** A password and its repetition; the button only activates if they match. It empties them on submit. */
-function PasswordPair({ before, label, blocked = false, busy, submitLabel, busyLabel, onSubmit }: PairProps) {
+/** A password and its repetition; the button only activates if they match. While the core refuses
+ *  the password its field says so, and the button stays off. It is asked once more on submit (the answer may not have
+ *  come yet): refused, both stay typed to add to them. Accepted, it empties them. */
+function PasswordPair({ before, name, label, blocked = false, busy, submitLabel, busyLabel = submitLabel, onSubmit }: PairProps) {
   const [one, setOne] = useState('');
   const [two, setTwo] = useState('');
+  const id = useId();
+  const { weak, accepts } = usePasswordCheck(one, name);
   const mismatch = pairMismatch(one, two);
-  const ready = !busy && !blocked && pairReady(one, two);
+  const ready = !busy && !blocked && !weak && pairReady(one, two);
   async function submit() {
     const p = one;
+    if (!(await accepts(p, name))) {
+      document.getElementById(id)?.focus();
+      return;
+    }
     setOne('');
     setTwo('');
     await onSubmit(p);
@@ -237,16 +283,17 @@ function PasswordPair({ before, label, blocked = false, busy, submitLabel, busyL
     <form className="nm-pila nm-pila--l" onSubmit={onSubmitWith(() => ready && void submit())}>
       {before}
       <Campo
+        id={id}
         label={label}
         type="password"
         value={one}
         onChange={setOne}
         autoFocus={before === undefined}
-        help={strengthHint()}
-        error={shortText(one)}
+        error={weak ? weakText(weak) : null}
+        errorRoom={weakTexts()}
       />
       <Campo
-        label={t().onboarding.welcome.repeatPassword}
+        label={t().onboarding.welcome.confirmPassword}
         type="password"
         value={two}
         onChange={setTwo}
@@ -259,7 +306,10 @@ function PasswordPair({ before, label, blocked = false, busy, submitLabel, busyL
   );
 }
 
-/** The optional profile name, before the passwords when creating or restoring. */
+/** Whether a profile can be created or restored with this name. */
+const nameServes = (name: string): boolean => !accountNameEmpty(name) && !accountNameTooLong(name);
+
+/** The profile name, before the passwords when creating or restoring. */
 function ProfileNameField({ value, onChange, autoFocus = false }: { value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
   const s = t().onboarding.profileName;
   return (
@@ -267,16 +317,14 @@ function ProfileNameField({ value, onChange, autoFocus = false }: { value: strin
       label={s.label}
       value={value}
       onChange={onChange}
-      error={accountNameTooLong(value) ? s.tooLong(MAX_ACCOUNT_NAME) : null}
+      error={value !== '' && accountNameEmpty(value) ? s.empty : accountNameTooLong(value) ? s.tooLong(MAX_ACCOUNT_NAME) : null}
       autoFocus={autoFocus}
     />
   );
 }
 
-/** Saves the name of the profile just created or restored (its session is open now). Left empty, the core fixes the
- *  number of its automatic name now ("Perfil 4" when there were 3), shown later in the language of each moment. Best
- *  effort: if it fails, the list shows the automatic name with the current numbering, and creating or restoring must
- *  not stop for that. */
+/** Saves the name of the profile just created or restored (its session is open now). Best effort: if
+ *  it fails, the list shows the automatic name ("Perfil 4"), and creating or restoring must not stop for that. */
 async function saveProfileName(name: string): Promise<void> {
   try {
     await api.setAccountName(name);
@@ -285,79 +333,143 @@ async function saveProfileName(name: string): Promise<void> {
   }
 }
 
-/** Creating a profile: first the new words (the core keeps them only in memory, `draftSeed`), then the optional name and
- *  the password, which save them (`createSeed`). Nothing is written to disk before that last step. "Volver" on the words
- *  drops them (`discardSeedDraft`) and goes to the menu; on the password, back to the same words. While the draft lives the
- *  core answers the same words and id, so asking twice (React's development double effect) shows the same ones. Once
- *  saved, the session is open and `onDone` leaves this screen (the words go with it). */
+/** Creating a profile: first the name and the password, checked by the core (`PasswordPair`), then the new
+ *  words (the core keeps them only in memory, `draftSeed`), and "Crear perfil" saves them (`createSeed`). Nothing is
+ *  written to disk before that. The password is kept only while the words are in view: it goes once they are saved, if
+ *  saving can no longer work, or on leaving them. "Volver" on the words, or leaving this screen in any other way, also
+ *  drops them (`discardSeedDraft`), so the next ones are new. */
 function Create({ onBack, onDone }: { onBack: () => void; onDone: () => void }) {
-  const [draft, setDraft] = useState<SeedDraft | null>(null);
-  const [written, setWritten] = useState(false);
   const [name, setName] = useState('');
+  const [draft, setDraft] = useState<SeedDraft | null>(null);
+  // Empty with the words still in view: they are saved, and `onDone` is about to leave this screen.
+  const [password, setPassword] = useState('');
   const { busy, error, run, setError } = useAction();
+  const draftId = useRef<number | null>(null);
+  const mounted = useRef(false);
+  const dropDraft = useCallback(() => {
+    if (draftId.current !== null) void api.discardSeedDraft(draftId.current).catch(() => undefined);
+    draftId.current = null;
+  }, []);
   useEffect(() => {
-    let cancelled = false;
-    void run(() => api.draftSeed()).then((d) => {
-      if (!cancelled && d) setDraft(d);
-    });
+    mounted.current = true;
     return () => {
-      cancelled = true;
+      mounted.current = false;
+      dropDraft();
     };
-  }, [run]);
-  function leave() {
-    if (draft !== null) void api.discardSeedDraft(draft.id).catch(() => undefined);
+  }, [dropDraft]);
+  function backToPassword() {
+    dropDraft();
+    setPassword('');
     setDraft(null);
-    onBack();
   }
-  async function create(password: string) {
-    if (draft === null) return;
-    const id = draft.id;
-    const ok = await run(async () => {
-      await api.createSeed(id, password);
+  async function goOn(chosen: string) {
+    const made = await run(() => api.draftSeed());
+    if (!made) return;
+    draftId.current = made.id;
+    // This screen is gone (the core locked by itself): nobody will see these words.
+    if (!mounted.current) return dropDraft();
+    setPassword(chosen);
+    setDraft(made);
+  }
+  async function create(id: number) {
+    const save = async () => {
+      try {
+        await api.createSeed(id, password, name);
+      } catch (e) {
+        if (!canSaveAgain(errorCode(e))) backToPassword();
+        throw e;
+      }
+      draftId.current = null;
+      setPassword('');
+      await saveProfileName(name);
       return true;
-    });
-    if (!ok) return;
-    await saveProfileName(name);
-    onDone();
+    };
+    const ok = await run(save, (failed) => (failed === 'notFound' ? t().onboarding.welcome.showPhrase.lost : null));
+    if (ok) onDone();
   }
-  if (draft === null) {
-    // Until the words arrive (at once, they are local) the box stays empty; if they cannot be made, why and the way back.
+  if (draft !== null) {
     return (
-      <Portada paso="frase-espera">
-        {error !== null && (
-          <>
-            <Back onBack={onBack} disabled={busy} />
-            <ErrorAviso message={error} />
-          </>
-        )}
-      </Portada>
+      <ShowPhrase
+        phrase={draft.phrase}
+        busy={busy || password === ''}
+        error={error}
+        onBack={() => {
+          setError(null);
+          backToPassword();
+        }}
+        onCreate={() => void create(draft.id)}
+      />
     );
-  }
-  if (!written) {
-    return <ShowPhrase phrase={draft.phrase} onBack={leave} onWritten={() => setWritten(true)} />;
   }
   const s = t().onboarding.welcome.create;
   return (
     <Portada paso="clave">
-      <Back
-        onBack={() => {
-          setError(null);
-          setWritten(false);
-        }}
-        disabled={busy}
-      />
+      <Back onBack={onBack} disabled={busy} />
       <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.title}</h1>
       <p>{s.text}</p>
       <PasswordPair
         before={<ProfileNameField value={name} onChange={setName} autoFocus />}
+        name={name}
         label={s.password}
-        blocked={accountNameTooLong(name)}
+        blocked={!nameServes(name)}
         busy={busy}
         submitLabel={s.submit}
-        busyLabel={s.busy}
-        onSubmit={create}
+        onSubmit={goOn}
       />
       <ErrorAviso message={error} />
+    </Portada>
+  );
+}
+
+type RecoveryState = { step: 'running'; op: number } | { step: 'report'; report: RecoveryReport } | { step: 'failed' };
+
+/** What follows saving the words of a restored profile, whatever they came from: `recover`. `state` is `null` before it
+ *  starts. */
+function useRecovery() {
+  const [state, setState] = useState<RecoveryState | null>(null);
+  const { what, run } = useAction();
+  async function start() {
+    const op = nextOp();
+    setState({ step: 'running', op });
+    const report = await run(() => api.recover(op));
+    // On failure the seed is already stored and the session open: the recovery stays pending.
+    setState(report ? { step: 'report', report } : { step: 'failed' });
+  }
+  return { state, what, start, setReport: (report: RecoveryReport) => setState({ step: 'report', report }) };
+}
+
+interface RecoveringProps {
+  state: RecoveryState;
+  what: string | null;
+  events: CoreEvents;
+  onReport: (report: RecoveryReport) => void;
+  onDone: () => void;
+}
+
+function Recovering({ state, what, events, onReport, onDone }: RecoveringProps) {
+  const s = t().onboarding.welcome.restore;
+  if (state.step === 'report') {
+    return (
+      <Portada paso="informe">
+        <RecoveryResult report={state.report} onDone={onDone} />
+      </Portada>
+    );
+  }
+  if (state.step === 'failed') {
+    return (
+      <Portada paso="reintento">
+        <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.notFinished}</h1>
+        <RecoveryRetry message={what} onReport={onReport} />
+      </Portada>
+    );
+  }
+  // `recover` running: the stage is the one the core sends; until the first, the search one (it is what it does).
+  const parts = progressParts(events.progress[state.op] ?? { stage: 'recovering', n: 0 });
+  return (
+    <Portada paso="progreso">
+      <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.recoveringTitle}</h1>
+      <p>{s.recoveringText}</p>
+      <Progreso stage={parts.stage} note={parts.note ?? undefined} />
     </Portada>
   );
 }
@@ -365,15 +477,12 @@ function Create({ onBack, onDone }: { onBack: () => void; onDone: () => void }) 
 function Restore({ events, onBack, onDone }: { events: CoreEvents; onBack: () => void; onDone: () => void }) {
   const [phrase, setPhrase] = useState('');
   const [name, setName] = useState('');
-  const [report, setReport] = useState<RecoveryReport | null>(null);
-  // The seed was already stored and the session is open, but `recover` failed: the recovery stays pending.
-  const [restored, setRestored] = useState(false);
-  const [op, setOp] = useState<number | null>(null);
-  const { busy, error, code, what, run } = useAction();
+  const { busy, error, code, run } = useAction();
+  const recovery = useRecovery();
 
   async function submit(password: string) {
     const ok = await run(async () => {
-      await api.restoreSeed(phrase, password);
+      await api.restoreSeed(phrase, password, name);
       return true;
     });
     // If it fails (a typo in the phrase) what was typed is kept to correct it; on leaving the screen it is discarded.
@@ -381,39 +490,12 @@ function Restore({ events, onBack, onDone }: { events: CoreEvents; onBack: () =>
     if (!ok) return;
     setPhrase('');
     await saveProfileName(name);
-    const myOp = nextOp();
-    setOp(myOp);
-    const r = await run(() => api.recover(myOp));
-    if (r) setReport(r);
-    else setRestored(true);
+    await recovery.start();
   }
 
   const s = t().onboarding.welcome.restore;
-  if (report) {
-    return (
-      <Portada paso="informe">
-        <RecoveryResult report={report} onDone={onDone} />
-      </Portada>
-    );
-  }
-  if (restored) {
-    return (
-      <Portada paso="reintento">
-        <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.notFinished}</h1>
-        <RecoveryRetry message={what} onReport={setReport} />
-      </Portada>
-    );
-  }
-  if (op !== null) {
-    // `recover` running: the stage is the one the core sends; until the first, the search one (it is what it does).
-    const parts = progressParts(events.progress[op] ?? { stage: 'recovering', n: 0 });
-    return (
-      <Portada paso="progreso">
-        <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.recoveringTitle}</h1>
-        <p>{s.recoveringText}</p>
-        <Progreso stage={parts.stage} note={parts.note ?? undefined} />
-      </Portada>
-    );
+  if (recovery.state !== null) {
+    return <Recovering state={recovery.state} what={recovery.what} events={events} onReport={recovery.setReport} onDone={onDone} />;
   }
   // An invalid phrase belongs to the phrase field; the rest goes apart. If some word does not exist, which one is said (from
   // what is typed now); otherwise the whole phrase fails (order, word count) and the general notice applies.
@@ -437,14 +519,109 @@ function Restore({ events, onBack, onDone }: { events: CoreEvents; onBack: () =>
       <p>{s.text}</p>
       <PasswordPair
         before={phraseField}
+        name={name}
         label={s.password}
-        blocked={phrase.trim() === '' || accountNameTooLong(name)}
+        blocked={phrase.trim() === '' || !nameServes(name)}
         busy={busy}
         submitLabel={s.submit}
         busyLabel={s.busy}
         onSubmit={submit}
       />
       <ErrorAviso message={phraseError ? null : error} />
+    </Portada>
+  );
+}
+
+interface WithPasskeyProps {
+  step: NextStep;
+  device: PasskeyDevice;
+  events: CoreEvents;
+  onBack: () => void;
+  onDone: () => void;
+}
+
+/** Creating or restoring with a passkey: the name and the password first, and then the phone or the security key, which
+ *  ends it. Nothing is written to disk before it answers. The password is kept while it is asked, to try again without
+ *  typing it; the core only leaves here the number of its draft (`passkey.ts`). */
+function WithPasskey({ step, device, events, onBack, onDone }: WithPasskeyProps) {
+  const creating = step === 'create';
+  const [told, setTold] = useState(creating);
+  const [name, setName] = useState('');
+  // `null`: the passkey is not being asked for.
+  const [password, setPassword] = useState<string | null>(null);
+  const [refused, setRefused] = useState<unknown>(null);
+  // Cancelled here with the window of Windows open: it may stay.
+  const [windowLeft, setWindowLeft] = useState(false);
+  const recovery = useRecovery();
+  const s = t().onboarding.welcome;
+  if (!told) return <PasskeyIntro device={device} onBack={onBack} onNext={() => setTold(true)} />;
+  if (recovery.state !== null) {
+    return <Recovering state={recovery.state} what={recovery.what} events={events} onReport={recovery.setReport} onDone={onDone} />;
+  }
+  if (password !== null) {
+    const save = async (draft: number) => {
+      await (creating ? api.createSeed(draft, password, name) : api.restoreDraft(draft, password, name));
+      setPassword('');
+      await saveProfileName(name);
+    };
+    return (
+      <Portada paso="codigo">
+        <PasskeyCode
+          device={device}
+          ask={() => (creating ? api.passkeyCreate(name, device) : api.passkeyRead(device))}
+          save={save}
+          saving={creating ? s.showPhrase.busy : s.restore.busy}
+          done={() => (creating ? onDone() : void recovery.start())}
+          back={(error) => {
+            setPassword(null);
+            setRefused(error);
+          }}
+          onCancel={(asked) => {
+            setPassword(null);
+            setWindowLeft(asked && device === 'key');
+          }}
+        />
+      </Portada>
+    );
+  }
+  return (
+    <Portada paso="clave">
+      <Back onBack={creating ? onBack : () => setTold(false)} disabled={false} />
+      <h1 className="nm-portada__titulo nm-portada__titulo--s">{s.create.title}</h1>
+      <p>{s.passkey.passwordText}</p>
+      <PasswordPair
+        before={<ProfileNameField value={name} onChange={setName} autoFocus />}
+        name={name}
+        label={s.create.password}
+        blocked={!nameServes(name)}
+        busy={false}
+        submitLabel={creating ? s.create.submit : s.passkey.restoreSubmit}
+        onSubmit={(chosen) => {
+          setRefused(null);
+          setWindowLeft(false);
+          setPassword(chosen);
+        }}
+      />
+      <ErrorAviso message={refused === null ? null : describeError(refused)} />
+      <ErrorAviso tone="atencion" message={windowLeft ? s.passkey.key.closeWindow : null} />
+    </Portada>
+  );
+}
+
+/** Before restoring with a passkey: what the phone or the security key will ask for. */
+function PasskeyIntro({ device, onBack, onNext }: { device: PasskeyDevice; onBack: () => void; onNext: () => void }) {
+  const title = useTitleFocus();
+  const s = t().onboarding.welcome.passkey;
+  return (
+    <Portada paso="aviso-passkey">
+      <Back onBack={onBack} disabled={false} />
+      <h1 ref={title} tabIndex={-1} className="nm-portada__titulo nm-portada__titulo--s">
+        {s.introTitle}
+      </h1>
+      <p>{s.introText[device]}</p>
+      <button type="button" className={PRIMARY} onClick={onNext}>
+        {s.continue}
+      </button>
     </Portada>
   );
 }
@@ -489,6 +666,94 @@ function Menu({ onCreate, onRestore, onAccounts, initial }: MenuProps) {
           {s.restore}
         </button>
       </div>
+    </Portada>
+  );
+}
+
+type OptionIcon = 'word-list' | 'fingerprint' | 'qr' | 'security-key';
+
+interface OptionRowProps {
+  icon: OptionIcon;
+  words: { title: string; text: string };
+  /** Why it cannot be chosen now. */
+  off: string | null;
+  onPick: () => void;
+}
+
+/** What cannot be chosen now says why in place of its text, and stays reachable with the keyboard to be read. */
+function OptionRow({ icon, words, off, onPick }: OptionRowProps) {
+  return (
+    <li className="nm-cuentas__fila">
+      <button type="button" className="nm-cuenta" aria-disabled={off !== null || undefined} onClick={() => off === null && onPick()}>
+        <Icon name={icon} size={20} className="nm-cuenta__icono" />
+        <span className="nm-cuenta__txt">
+          <span className="nm-cuenta__nombre">{words.title}</span>
+          <span className="nm-cuenta__fecha">{off ?? words.text}</span>
+        </span>
+      </button>
+    </li>
+  );
+}
+
+interface OptionStepProps<T> {
+  step: NextStep;
+  passkey: PasskeyDevices;
+  onPick: (option: T) => void;
+  onBack: () => void;
+}
+
+const METHOD_ICON: Record<AccessMethod, OptionIcon> = { phrase: 'word-list', passkey: 'fingerprint' };
+
+/** How to open the profile on any device, before creating or restoring it; skipped when there is only one method. */
+function MethodStep({ step, passkey, onPick, onBack }: OptionStepProps<AccessMethod>) {
+  const title = useTitleFocus();
+  const s = t().onboarding.welcome.method;
+  const why = passkeyOff(passkey);
+  return (
+    <Portada paso="metodo">
+      <Back onBack={onBack} disabled={false} />
+      <h1 ref={title} tabIndex={-1} className="nm-portada__titulo nm-portada__titulo--s">
+        {step === 'create' ? s.createTitle : s.restoreTitle}
+      </h1>
+      <ul className="nm-cuentas">
+        {accessMethods(passkey).map((method) => (
+          <OptionRow
+            key={method}
+            icon={METHOD_ICON[method]}
+            words={s.methods[method]}
+            off={method === 'passkey' && why !== null ? s.passkeyOff[why] : null}
+            onPick={() => onPick(method)}
+          />
+        ))}
+      </ul>
+    </Portada>
+  );
+}
+
+const DEVICE_ICON: Record<PasskeyDevice, OptionIcon> = { phone: 'qr', key: 'security-key' };
+
+/** Where the passkey is, or will be; skipped when there is only one place. */
+function DeviceStep({ step, passkey, onPick, onBack }: OptionStepProps<PasskeyDevice>) {
+  const title = useTitleFocus();
+  const s = t().onboarding.welcome.device;
+  const why = phoneOff(passkey);
+  return (
+    <Portada paso="dispositivo">
+      <Back onBack={onBack} disabled={false} />
+      <h1 ref={title} tabIndex={-1} className="nm-portada__titulo nm-portada__titulo--s">
+        {step === 'create' ? s.createTitle : s.restoreTitle}
+      </h1>
+      <ul className="nm-cuentas">
+        {passkeyDevices(passkey).map((device) => (
+          <OptionRow
+            key={device}
+            icon={DEVICE_ICON[device]}
+            words={s.devices[device]}
+            off={device === 'phone' && why !== null ? s.phoneOff[why] : null}
+            onPick={() => onPick(device)}
+          />
+        ))}
+      </ul>
     </Portada>
   );
 }
@@ -563,7 +828,30 @@ function WelcomeStep({ status, events, onDone, chooser, onChooser, notice = null
   const [mode, setMode] = useState<Mode>(next ?? 'menu');
   // Creating or restoring was clicked on a profile with no network yet: its network goes first.
   const [asking, setAsking] = useState<NextStep | null>(null);
-  const back = () => setMode('menu');
+  const [picked, setPicked] = useState<AccessMethod | null>(null);
+  const [device, setDevice] = useState<PasskeyDevice | null>(null);
+  // Asked until everything is chosen.
+  const choosing = picked === null || (picked === 'passkey' && device === null);
+  const passkey = usePasskeyAvailability(!chooser && !status.hasSeed && choosing);
+  const only = passkey === null ? null : onlyOption(accessMethods(passkey));
+  const onlyDevice = passkey === null ? null : onlyOption(passkeyDevices(passkey));
+  const method = picked ?? only;
+  const toMenu = () => setMode('menu');
+  // Back from the first step of a method: to choosing it, or to the menu if there was nothing to choose.
+  const back = () => {
+    setPicked(null);
+    if (only !== null) toMenu();
+  };
+  const pick = (chosen: AccessMethod) => {
+    setPicked(chosen);
+    // The only place there is.
+    setDevice(chosen === 'passkey' ? onlyDevice : null);
+  };
+  // Back from the first step with a passkey: to choosing its place, or the method if there was nothing to choose.
+  const backToDevice = () => {
+    setDevice(null);
+    if (onlyDevice !== null) back();
+  };
   const start = (step: NextStep) => (asksNetwork(status) ? setAsking(step) : setMode(step));
   if (chooser) return <AccountsScreen onBack={() => onChooser(false)} notice={notice} initial={chooserAccounts} />;
   if (status.hasSeed) return <Unlock onDone={onDone} onAccounts={() => onChooser(true)} />;
@@ -575,6 +863,15 @@ function WelcomeStep({ status, events, onDone, chooser, onChooser, notice = null
       onDone();
     };
     return <NetworkStep next={asking} onBack={() => setAsking(null)} onDone={chosen} />;
+  }
+  if (mode !== 'menu' && method === null) {
+    // Empty until it is known what to offer: the core answers at once.
+    if (passkey === null) return <Portada paso="metodo-espera">{null}</Portada>;
+    return <MethodStep step={mode} passkey={passkey} onPick={pick} onBack={toMenu} />;
+  }
+  if (mode !== 'menu' && method === 'passkey' && passkey !== null) {
+    if (device === null) return <DeviceStep step={mode} passkey={passkey} onPick={setDevice} onBack={back} />;
+    return <WithPasskey step={mode} device={device} events={events} onBack={backToDevice} onDone={onDone} />;
   }
   if (mode === 'create') return <Create onBack={back} onDone={onDone} />;
   if (mode === 'restore') return <Restore events={events} onBack={back} onDone={onDone} />;

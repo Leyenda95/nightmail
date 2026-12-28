@@ -56,11 +56,12 @@ export default {
   profileName: {
     title: 'Nombre del perfil',
     text: (max: number): string =>
-      `Se ve en la lista de perfiles antes de desbloquear y se guarda sin cifrar en este dispositivo. Hasta ${max} caracteres. Si lo dejas vacío, se muestra Perfil y su número.`,
+      `Se ve en la lista de perfiles antes de desbloquear y se guarda sin cifrar en este dispositivo. Hasta ${max} caracteres.`,
     label: 'Nombre',
     save: 'Guardar el nombre',
     saving: 'Guardando…',
     saved: 'Nombre del perfil guardado.',
+    empty: 'Escribe un nombre.',
     tooLong: (max: number): string => `Usa como máximo ${max} caracteres.`,
     failed: 'No se ha podido guardar el nombre del perfil. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer el nombre del perfil. Vuelve a abrir Ajustes.',
@@ -97,7 +98,7 @@ export default {
   devices: {
     title: 'Tus equipos',
     text:
-      'Los equipos en los que has abierto este perfil con sus 24 palabras. Se avisan entre sí de lo que lees, borras, ' +
+      'Los equipos en los que has abierto este perfil. Se avisan entre sí de lo que lees, borras, ' +
       'destacas, archivas y envías, y de qué correo ha guardado cada uno. No se pasan por sí solos el historial que ya ' +
       'tenían: para eso sirve Pasar el historial a un equipo nuevo o una copia.',
     none: 'Todavía no se ha visto ningún otro equipo.',
@@ -150,8 +151,8 @@ export default {
   copies: {
     title: 'Copia del historial',
     text:
-      'Las 24 palabras no recuperan tu historial: guarda una copia por si pierdes este equipo. Se abre con esas palabras, ' +
-      'así que no la guardes junto a ellas.',
+      'Ni las 24 palabras ni tu passkey recuperan tu historial: guarda una copia por si pierdes este equipo. Se abre con ' +
+      'cualquiera de las dos, así que no la guardes junto a las palabras.',
     never: 'Todavía no has hecho ninguna copia.',
     today: 'Última copia: hoy.',
     daysAgo: (days: number): string => `Última copia: hace ${days === 1 ? '1 día' : `${days} días`}.`,
@@ -274,7 +275,7 @@ export default {
   password: {
     title: 'Contraseña',
     text:
-      'Protege tu frase semilla en este dispositivo. Si la olvidas, solo podrás volver a entrar con las 24 palabras. ' +
+      'Protege tu frase semilla en este dispositivo. Si la olvidas, solo podrás volver a entrar con las 24 palabras o con tu passkey. ' +
       'Si cambias la contraseña, una copia de seguridad antigua de este dispositivo se sigue abriendo con la ' +
       'contraseña antigua.',
     changed: 'Contraseña cambiada.',

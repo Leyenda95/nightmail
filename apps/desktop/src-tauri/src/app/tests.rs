@@ -57,7 +57,7 @@ fn make_quiet_timed_app_on(dir: &std::path::Path, server: &str) -> (App, TimedEv
 /// A closed port, so tests do not depend on a real NightMail server that may be running on the machine.
 const CLOSED: &str = "http://127.0.0.1:9";
 
-fn build_app(dir: &std::path::Path, sink: EventSink) -> App {
+pub(crate) fn build_app(dir: &std::path::Path, sink: EventSink) -> App {
     build_app_on(dir, sink, CLOSED)
 }
 
@@ -1827,6 +1827,78 @@ async fn discarding_the_draft_drops_its_words() {
     app.restore_seed(secret(&restore_phrase), secret("clave")).await.unwrap();
     app.lock().await.unwrap();
     assert_eq!(app.create_seed(second.id, secret("clave")).await.unwrap_err(), AppError::Core(CoreError::NotFound));
+    app.shutdown().await;
+}
+
+/// A draft of a profile that already existed, as if its words had just been recovered.
+fn hold_draft_to_restore(app: &App, secret: &[u8; 32]) -> (u32, String) {
+    let drafted = app.drafted(Origin::Existing, keys::Draft::from_passkey(secret));
+    let (id, phrase) = (drafted.id, drafted.draft.phrase().to_string());
+    *app.draft() = Some(drafted);
+    (id, phrase)
+}
+
+/// Restoring from a draft does what restoring from typed words does: the same account, its network pinned and the
+/// restore pending. A failed save writes nothing and keeps the draft for the next try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_is_restored_as_typed_words_are() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    let (id, phrase) = hold_draft_to_restore(&app, &[7; 32]);
+    assert_eq!(app.restore_draft(id, secret("")).await.unwrap_err(), AppError::Core(CoreError::EmptyPassword));
+    assert_eq!(app.restore_draft(id + 1, secret("clave")).await.unwrap_err(), AppError::Core(CoreError::NotFound));
+    assert_eq!(app.status().await, AppStatus { has_seed: false, network_chosen: false, unlocked: false });
+    assert_eq!(pinned_network(dir.path()), None);
+
+    app.restore_draft(id, secret("clave")).await.unwrap();
+    assert_eq!(app.status().await, AppStatus { has_seed: true, network_chosen: true, unlocked: true });
+    assert_eq!(pinned_network(dir.path()).as_deref(), Some(Network::Undeployed.id()));
+    let session = app.session().await.unwrap();
+    assert!(session.recovery_pending().await.unwrap(), "the chain is still to be read");
+    drop(session);
+    assert!(app.draft().is_none(), "saved: its words leave memory");
+    assert_eq!(app.reveal_seed(secret("clave")).await.unwrap().phrase, phrase);
+    app.lock().await.unwrap();
+    assert_eq!(app.restore_draft(id, secret("clave")).await.unwrap_err(), AppError::Core(CoreError::SeedExists));
+    app.shutdown().await;
+}
+
+/// New words are only created and recovered ones only restored: a restored profile saved as new would never look for its
+/// addresses, and recovered words are never shown nor copied as if they were new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_is_only_saved_the_way_it_came() {
+    let dir = private_tempdir();
+    let (app, _) = make_app(dir.path());
+    let not_found = AppError::Core(CoreError::NotFound);
+    let (old, phrase) = hold_draft_to_restore(&app, &[7; 32]);
+    assert_eq!(app.create_seed(old, secret("clave")).await.unwrap_err(), not_found);
+    assert!(!app.may_copy_phrase(&phrase));
+
+    let new = app.draft_seed().await.unwrap();
+    assert_ne!((new.id, &new.phrase), (old, &phrase), "other words");
+    assert!(app.may_copy_phrase(&new.phrase));
+    assert_eq!(app.restore_draft(old, secret("clave")).await.unwrap_err(), not_found, "replaced");
+    assert_eq!(app.restore_draft(new.id, secret("clave")).await.unwrap_err(), not_found);
+
+    let (old, _) = hold_draft_to_restore(&app, &[7; 32]);
+    app.discard_seed_draft(old);
+    assert_eq!(app.restore_draft(old, secret("clave")).await.unwrap_err(), not_found, "discarded");
+    assert!(!dir.path().join(keys::SEED_FILE_NAME).exists());
+    app.shutdown().await;
+}
+
+/// As with typed words, nothing is written while the network has no contract, and the draft stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_is_not_restored_while_the_network_has_no_contract() {
+    let dir = private_tempdir();
+    let config = AppConfig::from_spec(&UNPUBLISHED, dir.path().to_path_buf(), |_| None, None).unwrap();
+    let app = app_with(config, Arc::new(|_| {}));
+    let (id, _) = hold_draft_to_restore(&app, &[7; 32]);
+    let err = app.restore_draft(id, secret("clave")).await.unwrap_err();
+    assert_eq!(err, AppError::Orch(OrchError::ServerUnreachable));
+    assert_eq!(app.status().await, AppStatus { has_seed: false, network_chosen: false, unlocked: false });
+    assert!(!dir.path().join("networks").exists(), "no database, so no restore pending mark");
+    assert!(app.draft().is_some());
     app.shutdown().await;
 }
 

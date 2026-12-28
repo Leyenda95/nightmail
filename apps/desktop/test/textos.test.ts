@@ -247,8 +247,9 @@ const EN_CONSOLATION =
 // The light is seen, not named: "light(s)", "lit", "glow", "shine", "switch/turn on/off". "lightweight",
 // "highlight" and "Switch to Night Plus" do not fall.
 const EN_LIGHT = /\b(lights?|lit|glow\w*|shin(e|es|ing|y)|shone|(switch|turn)(es|ed|ing|s)? (it |them )?(on|off))\b/i;
-// The only exception: the name of the light theme in Settings ("Light", like "Claro").
-const EN_LIGHT_ALLOWED = new Set(['Light']);
+// The only exceptions: the name of the light theme in Settings ("Light", like "Claro") and the device's Bluetooth, which
+// is turned on in the literal sense.
+const EN_LIGHT_ALLOWED = new Set(['Light', "Turn on the device's Bluetooth and scan the code with its camera."]);
 const EN_ROUND = /\brounds?\b/i;
 const EN_HALF_DONE = /\bhalf[- ]?(done|finished|made)\b|\bhalfway\b/i;
 const EN_REVEAL = /\breveal/i;

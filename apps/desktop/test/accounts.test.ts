@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  accountNameEmpty,
   accountNameTooLong,
   accountRows,
   asksNetwork,
@@ -165,6 +166,17 @@ test('the limit counts characters, not UTF-16 units, and ignores what cleaning r
   assert.equal(accountNameTooLong(''), false);
 });
 
+test('a name is needed: nothing, only spaces or only invisible characters do not count', () => {
+  for (const text of ['', '   ', ' \t\n ', '\u200B\uFEFF ']) assert.equal(accountNameEmpty(text), true, JSON.stringify(text));
+  for (const text of ['a', ' Casa ', 'Perfil 2']) assert.equal(accountNameEmpty(text), false, text);
+  const card = readFileSync(new URL('../src/screens/ProfileNameCard.tsx', import.meta.url), 'utf8');
+  assert.match(card, /if \(!busy && problem === null && own !== null\) void save\(\);/);
+  assert.match(card, /disabled=\{problem !== null\}/);
+  const welcome = readFileSync(new URL('../src/screens/Welcome.tsx', import.meta.url), 'utf8');
+  assert.match(welcome, /blocked=\{!nameServes\(name\)\}/, 'creating');
+  assert.match(welcome, /blocked=\{phrase\.trim\(\) === '' \|\| !nameServes\(name\)\}/, 'restoring');
+});
+
 /** Runs `fn` in English and returns to the tests' Spanish. */
 function inEnglish<T>(fn: () => T): T {
   prefs.setLocale('en');
@@ -204,13 +216,13 @@ test('Settings: the field starts with the name shown now and keeps what the user
   const auto: AccountView = { ...account('main', 1, true), autoNumber: 2 };
   assert.equal(profileNameDraft(auto, null), 'Perfil 2', 'untouched: the automatic name in Spanish');
   assert.equal(inEnglish(() => profileNameDraft(auto, null)), 'Profile 2', 'and in English after switching');
-  assert.equal(profileNameDraft(auto, ''), '', 'emptied by the user: stays empty (saving it brings back the automatic name)');
+  assert.equal(profileNameDraft(auto, ''), '', 'emptied by the user: stays empty (it cannot be saved like that)');
   assert.equal(profileNameDraft(auto, 'Casa'), 'Casa');
   // After saving, the core answers the profile as listed now and the field shows that.
   const renamed: AccountView = { ...auto, name: 'Casa' };
   assert.equal(profileNameDraft(renamed, null), 'Casa');
   assert.equal(inEnglish(() => profileNameDraft(renamed, null)), 'Casa');
-  // Emptied and saved: automatic again with the same number.
+  // Saved as "Perfil 2": automatic again.
   assert.equal(profileNameDraft({ ...renamed, name: null }, null), 'Perfil 2');
 });
 
@@ -226,23 +238,27 @@ test('the Settings profile name texts, in both languages, always say perfil or p
   const es = t().settings.profileName;
   assert.equal(es.title, 'Nombre del perfil');
   assert.equal(es.save, 'Guardar el nombre');
-  assert.match(es.text(40), /Hasta 40 caracteres\..*Perfil y su n\u00FAmero/);
+  assert.match(es.text(40), /Hasta 40 caracteres\.$/);
   const en = inEnglish(() => t().settings.profileName);
   assert.equal(en.title, 'Profile name');
   assert.equal(en.save, 'Save name');
-  assert.match(en.text(40), /Up to 40 characters\..*Profile and its number/);
+  assert.match(en.text(40), /Up to 40 characters\.$/);
   for (const text of [es.text(40), es.saved, es.failed, es.loadFailed]) assert.match(text, /perfil/i);
   for (const text of [en.text(40), en.saved, en.failed, en.loadFailed]) assert.match(text, /profile/i);
 });
 
 test('the profile name texts, in both languages', () => {
   const es = t().onboarding.profileName;
-  assert.equal(es.label, 'Nombre del perfil (opcional)');
+  assert.equal(es.label, 'Nombre del perfil');
+  assert.equal(es.empty, 'Escribe un nombre.');
+  assert.equal(t().settings.profileName.empty, es.empty);
   assert.equal(es.tooLong(40), 'Usa como máximo 40 caracteres.');
   prefs.setLocale('en');
   try {
     const en = t().onboarding.profileName;
-    assert.equal(en.label, 'Profile name (optional)');
+    assert.equal(en.label, 'Profile name');
+    assert.equal(en.empty, 'Enter a name.');
+    assert.equal(t().settings.profileName.empty, en.empty);
     assert.equal(en.tooLong(40), 'Use 40 characters at most.');
   } finally {
     prefs.setLocale('es');
@@ -293,12 +309,12 @@ test('deleting: a wrong or empty password goes to the field, the rest has its ow
   assert.equal(deleteProfileError(null), null);
 });
 
-test('the delete texts, in both languages: this computer only and the 24 words', () => {
+test('the delete texts, in both languages: this computer only, and the 24 words or the passkey', () => {
   const es = t().onboarding.deleteProfile;
   assert.equal(es.title, 'Eliminar perfil de este ordenador');
   assert.equal(es.cardButton, 'Eliminar perfil de este ordenador');
   assert.equal(es.submit, 'Eliminar perfil');
-  assert.equal(es.words, 'Si no tienes apuntadas las 24 palabras, perderás este perfil para siempre y toda su información.');
+  assert.equal(es.words, 'Si no tienes las 24 palabras ni tu passkey, perderás este perfil para siempre y toda su información.');
   assert.equal(es.which('Perfil 2'), 'Perfil: Perfil 2');
   assert.equal(es.inUse, 'Este perfil está abierto en otra ventana de NightMail. Cierra esa ventana y vuelve a intentarlo.');
   prefs.setLocale('en');
@@ -307,7 +323,7 @@ test('the delete texts, in both languages: this computer only and the 24 words',
     assert.equal(en.title, 'Delete profile from this computer');
     assert.equal(en.cardButton, 'Delete profile from this computer');
     assert.equal(en.submit, 'Delete profile');
-    assert.equal(en.words, 'If you have not written down the 24 words, you will lose this profile and all its information for good.');
+    assert.equal(en.words, 'If you have neither the 24 words nor your passkey, you will lose this profile and all its information for good.');
     assert.equal(en.deleted('Profile 2'), 'Profile deleted: Profile 2.');
   } finally {
     prefs.setLocale('es');

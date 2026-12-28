@@ -101,6 +101,8 @@ const CORE_CODES = ['CopyError', 'CoreError', 'OrchError', 'CommandError', 'Link
 const REASONS: Record<string, string[]> = {
   nameRejected: union('NameProblem'),
   callRejected: union('CallProblem'),
+  weakPassword: [...source('../src/bindings/PasswordWeakness.ts').split('export type')[1].matchAll(/"(\w+)"/g)].map((m) => m[1]),
+  passkey: [...source('../src/bindings/PasskeyError.ts').split('export type')[1].matchAll(/"(\w+)"/g)].map((m) => m[1]),
   wallet: union('WalletProblem'),
 };
 const ASSETS = union('FundsAsset');
@@ -123,8 +125,8 @@ test('errors: the table covers exactly the codes and reasons of the core binding
   for (const [code, reasons] of Object.entries(REASONS)) {
     const unknown = errorParts({ code, reason: 'motivo-nuevo' }).what;
     for (const reason of reasons) {
-      // `other` IS the text for the unknown in `callRejected`.
-      if (reason !== 'other') assert.notEqual(errorParts({ code, reason }).what, unknown, `${code} ${reason}`);
+      // `other` (and `failed`, of a passkey) IS the text for the unknown.
+      if (reason !== 'other' && !(code === 'passkey' && reason === 'failed')) assert.notEqual(errorParts({ code, reason }).what, unknown, `${code} ${reason}`);
     }
   }
   for (const asset of ASSETS) {

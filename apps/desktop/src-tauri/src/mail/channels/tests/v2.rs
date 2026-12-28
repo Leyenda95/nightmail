@@ -311,6 +311,7 @@ fn offers_and_channel_secrets_are_named_only_where_this_list_says() {
             "mail/devices/pairing.rs",  // X25519 inside the profile's own channel: it adds to the backpack's key
             "pack.rs",                  // the backpack
             "parcel.rs",                // the pieces of a long mail, key of one use that travels in a box
+            "passkey/cable/noise.rs",   // the channel with the phone: it only carries the request for its passkey
         ],
         "something seals or agrees on a key somewhere new: see the golden rule in this file's header"
     );

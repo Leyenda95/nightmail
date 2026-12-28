@@ -48,7 +48,7 @@ mod unsent;
 mod upload_all;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 use zeroize::Zeroizing;
@@ -206,6 +206,8 @@ impl StoreScope {
 
 pub struct LocalStore {
     conn: Mutex<Connection>,
+    /// Dropped after `conn`, as fields drop in order ([`LocalStore::files_open`]).
+    files_open: Arc<()>,
 }
 
 impl LocalStore {
@@ -229,7 +231,7 @@ impl LocalStore {
         configure(&conn)?;
         bind_scope(&conn, &scope)?; // before migrating: a database from another scope is left untouched
         schema::migrate_with(&conn, migrations)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), files_open: Arc::new(()) })
     }
 
     /// Orderly close: checkpoints the WAL into the main file and releases the connection.
@@ -237,6 +239,12 @@ impl LocalStore {
         let conn = self.conn.into_inner().unwrap_or_else(|e| e.into_inner());
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         conn.close().map_err(|_| StoreError::Db)
+    }
+
+    /// Its strong count is 0 only once the files are closed. That of the store itself reaches 0 before they are, and
+    /// Windows does not remove an open file.
+    pub fn files_open(&self) -> Weak<()> {
+        Arc::downgrade(&self.files_open)
     }
 
     /// Runs `f` on a blocking thread (`spawn_blocking`): how async code uses the store.

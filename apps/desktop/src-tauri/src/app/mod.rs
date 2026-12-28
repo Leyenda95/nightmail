@@ -15,6 +15,7 @@
 mod backup;
 pub mod config;
 mod confirm;
+mod passkeys;
 #[cfg(test)]
 mod e2e;
 mod kem;
@@ -170,14 +171,16 @@ pub struct App {
     ever_opened: std::sync::atomic::AtomicBool,
     /// Queues password changes (each reads and replaces the seed file).
     password_change: Mutex<()>,
-    /// The words of a profile being created, with their `id`, between [`App::draft_seed`] and saving or discarding
-    /// them. Only in memory, wiped when dropped, discarded, saved, or on [`App::shutdown`] (on exit the process ends
-    /// without running `Drop`).
-    seed_draft: std::sync::Mutex<Option<(u32, keys::Draft)>>,
+    /// The profile being created or restored, until it is saved or discarded. Only in memory, wiped when dropped,
+    /// discarded, saved, or on [`App::shutdown`] (on exit the process ends without running `Drop`).
+    seed_draft: std::sync::Mutex<Option<Drafted>>,
+    /// The passkey being asked to the phone, if one is ([`passkeys`]).
+    passkeys: crate::passkey::Requests,
     /// Last draft `id` handed out.
     draft_ids: std::sync::atomic::AtomicU32,
-    /// The database of the last session opened, to know when nothing holds it any more ([`App::shutdown_released`]).
-    last_store: std::sync::Mutex<std::sync::Weak<LocalStore>>,
+    /// Whether the database of the last session opened has its files open ([`LocalStore::files_open`]), to know when they
+    /// are closed ([`App::shutdown_released`]).
+    last_store: std::sync::Mutex<std::sync::Weak<()>>,
     /// The session locked a moment ago that is still winding down ([`App::lock`]), until it has closed.
     closing: std::sync::Mutex<Option<Closing>>,
     /// The app is exiting or this profile is being closed for good ([`App::close_for_good`]): no session opens or
@@ -185,6 +188,24 @@ pub struct App {
     ending: std::sync::atomic::AtomicBool,
     /// Another installation of the profile signed this one out ([`App::signed_out`]).
     signed_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The words of a profile not saved yet, with their `id`.
+struct Drafted {
+    id: u32,
+    origin: Origin,
+    draft: keys::Draft,
+}
+
+/// Where the words of a draft come from, which decides how they are saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// New, shown to the user ([`App::draft_seed`]): saved with [`App::create_seed`].
+    Words,
+    /// Of a passkey just created, not shown: saved with [`App::create_seed`] too.
+    NewPasskey,
+    /// They already had a profile: saved with [`App::restore_draft`].
+    Existing,
 }
 
 /// A locked session still winding down. Only a weak reference: once closed, nothing here keeps its keys in memory.
@@ -468,6 +489,7 @@ impl App {
             ever_opened: Default::default(),
             password_change: Mutex::new(()),
             seed_draft: std::sync::Mutex::new(None),
+            passkeys: Default::default(),
             draft_ids: Default::default(),
             last_store: Default::default(),
             closing: Default::default(),
@@ -545,30 +567,27 @@ impl App {
     /// First step of creating a profile: 24 new words to show before the password exists. They stay only in this
     /// process's memory ([`keys::Draft`], wiped on drop) and nothing is written until [`App::create_seed`]. Asked again
     /// before that (or before [`App::discard_seed_draft`]) it answers the same words and `id`, so a screen that asks
-    /// twice can never show words other than the ones that will be saved.
+    /// twice can never show words other than the ones that will be saved. A draft of any other origin is replaced: its
+    /// words are never shown as new ones.
     pub async fn draft_seed(&self) -> Result<SeedDraft> {
         let _slot = self.new_seed_slot(|| self.seed_exists()).await?;
         let mut held = self.draft();
-        let (id, draft) = held.get_or_insert_with(|| {
-            let id = self.draft_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-            (id, keys::Draft::new())
-        });
+        if held.as_ref().is_some_and(|d| d.origin != Origin::Words) {
+            *held = None;
+        }
+        let Drafted { id, draft, .. } = held.get_or_insert_with(|| self.drafted(Origin::Words, keys::Draft::new()));
         let mut phrase = draft.phrase();
         // Moved without copying: the `Zeroizing` buffer goes into `SeedDraft` (wiped on drop).
         Ok(SeedDraft { id: *id, phrase: std::mem::take(&mut *phrase) })
     }
 
     /// Second step: saves the words of draft `draft` sealed with the password and opens the session. Another `id`
-    /// (discarded, replaced or already saved) is `NotFound`. If saving fails (empty password, disk) the draft stays,
-    /// so the same words can be saved on the next try. Once saved the draft is dropped: the words live on only in
-    /// `seed.v1`, encrypted. The session may fail to open afterwards: the seed is saved and the app stays locked.
+    /// (discarded, replaced, already saved or to be restored) is `NotFound`. If saving fails (empty password, disk) the
+    /// draft stays, so the same words can be saved on the next try. Once saved the draft is dropped: the words live on
+    /// only in `seed.v1`, encrypted. The session may fail to open afterwards: the seed is saved and the app stays locked.
     pub async fn create_seed(&self, draft: u32, password: Secret) -> Result<()> {
-        let other = || self.draft().as_ref().is_none_or(|(id, _)| *id != draft).then_some(CoreError::NotFound);
-        let mut slot = self.new_seed_slot(other).await?;
-        let chosen = match &*self.draft() {
-            Some((id, held)) if *id == draft => held.duplicate(),
-            _ => return Err(AppError::Core(CoreError::NotFound)),
-        };
+        let mut slot = self.new_seed_slot(|| self.draft_to_save(draft, false).err()).await?;
+        let chosen = self.draft_to_save(draft, false)?;
         let (dir, network) = (self.config.seed_dir().to_path_buf(), self.config.network);
         let keys = blocking(move || with_pinned_network(&dir, network, |dir| keys::create(dir, &chosen, &password.0)))
             .await?;
@@ -583,7 +602,7 @@ impl App {
     /// Drops draft `draft` (back from its screen). Another `id` leaves the current one as is.
     pub fn discard_seed_draft(&self, draft: u32) {
         let mut held = self.draft();
-        if held.as_ref().is_some_and(|(id, _)| *id == draft) {
+        if held.as_ref().is_some_and(|d| d.id == draft) {
             *held = None;
         }
     }
@@ -596,14 +615,27 @@ impl App {
         if keys::validate_phrase(text).is_err() {
             return false;
         }
-        if self.draft().as_ref().is_some_and(|(_, draft)| draft.is_phrase(text)) {
+        if self.draft().as_ref().is_some_and(|d| d.origin == Origin::Words && d.draft.is_phrase(text)) {
             return true;
         }
         self.session.try_lock().is_ok_and(|session| session.is_some())
     }
 
-    fn draft(&self) -> std::sync::MutexGuard<'_, Option<(u32, keys::Draft)>> {
+    fn draft(&self) -> std::sync::MutexGuard<'_, Option<Drafted>> {
         self.seed_draft.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `draft` with an `id` of its own.
+    fn drafted(&self, origin: Origin, draft: keys::Draft) -> Drafted {
+        let id = self.draft_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        Drafted { id, origin, draft }
+    }
+
+    /// A copy of draft `id` to save it, if it is the current one and is saved this way (`restores`: [`App::restore_draft`]).
+    fn draft_to_save(&self, id: u32, restores: bool) -> std::result::Result<keys::Draft, CoreError> {
+        let held = self.draft();
+        let wanted = held.as_ref().filter(|d| d.id == id && (d.origin == Origin::Existing) == restores);
+        wanted.map(|d| d.draft.duplicate()).ok_or(CoreError::NotFound)
     }
 
     fn forget_draft(&self) {
@@ -670,15 +702,32 @@ impl App {
     /// other actions that need the contract, before anything is written. Otherwise the "restore pending" mark would
     /// stay in the database of `networks/<network>/none`, which the profile leaves once the contract is published.
     pub async fn restore_seed(&self, phrase: Secret, password: Secret) -> Result<()> {
-        let mut slot = self.new_seed_slot(|| self.seed_exists()).await?;
+        let slot = self.new_seed_slot(|| self.seed_exists()).await?;
+        self.restore_in(slot, move |dir| keys::restore(dir, &phrase.0, &password.0)).await
+    }
+
+    /// [`App::restore_seed`] from draft `draft` instead of typed words. Another `id` (discarded, replaced, already saved
+    /// or of new words) is `NotFound`. If nothing was saved the draft stays, for the next try.
+    pub async fn restore_draft(&self, draft: u32, password: Secret) -> Result<()> {
+        let refused = || self.seed_exists().or_else(|| self.draft_to_save(draft, true).err());
+        let slot = self.new_seed_slot(refused).await?;
+        let chosen = self.draft_to_save(draft, true)?;
+        self.restore_in(slot, move |dir| keys::create(dir, &chosen, &password.0)).await
+    }
+
+    /// Saves the seed with `write` and opens it in `slot` with the restore pending ([`App::restore_seed`]).
+    async fn restore_in(
+        &self,
+        mut slot: tokio::sync::MutexGuard<'_, Option<Arc<Session>>>,
+        write: impl FnOnce(&std::path::Path) -> std::result::Result<KeyManager, keys::KeyError> + Send + 'static,
+    ) -> Result<()> {
         if self.config.contract.is_none() {
             return Err(AppError::Orch(OrchError::ServerUnreachable));
         }
         let (dir, network) = (self.config.seed_dir().to_path_buf(), self.config.network);
-        let keys = blocking(move || with_pinned_network(&dir, network, |dir| keys::restore(dir, &phrase.0, &password.0)))
-            .await?;
-        let session = self.open(keys, Opening::Restore).await?;
+        let keys = blocking(move || with_pinned_network(&dir, network, write)).await?;
         self.forget_draft();
+        let session = self.open(keys, Opening::Restore).await?;
         self.put(&mut slot, session);
         Ok(())
     }
@@ -877,6 +926,7 @@ impl App {
     /// does not open a new one while the app exits.
     async fn close_for_good(&self, wallet: WalletClose) {
         self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.passkeys.cancel();
         self.forget_draft();
         let _change = tokio::time::timeout(SHUTDOWN_WAIT, self.password_change.lock()).await;
         let session = self.session.lock().await.take();
@@ -920,7 +970,7 @@ impl App {
 
     /// Puts the open session in place.
     fn put(&self, slot: &mut Option<Arc<Session>>, session: Arc<Session>) {
-        *self.last_store.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&session.store);
+        *self.last_store.lock().unwrap_or_else(|e| e.into_inner()) = session.store.files_open();
         *slot = Some(session);
         self.ever_opened.store(true, std::sync::atomic::Ordering::Relaxed);
     }

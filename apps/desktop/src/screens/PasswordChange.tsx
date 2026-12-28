@@ -8,13 +8,14 @@ import { Dialogo } from '../components/Dialogo.tsx';
 import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
 import { t } from '../i18n/index.ts';
+import { usePasswordCheck } from '../passwordCheck.ts';
 import {
   changeErrorPlace,
   changeProblem,
   mismatchText,
   pairMismatch,
-  shortText,
-  strengthHint,
+  weakText,
+  weakTexts,
   wrongPasswordShake,
   type ChangeField,
   type ChangeFields,
@@ -37,7 +38,8 @@ export function PasswordChange({ onClose, onChanged }: Props) {
   // Whether a submit was attempted with a problem in the fields. The problem and its text are derived when painting (from `fields`, which
   // does not change until edited, and editing clears it): so the text follows the language.
   const [checked, setChecked] = useState(false);
-  const problem = checked ? changeProblem(fields) : null;
+  const { weak, accepts } = usePasswordCheck(fields.next);
+  const problem = checked ? changeProblem(fields, weak) : null;
   const { busy, error, code, failures, run } = useAction();
   const formId = useId();
   const ids = { current: useId(), next: useId(), repeat: useId() };
@@ -53,10 +55,14 @@ export function PasswordChange({ onClose, onChanged }: Props) {
 
   async function submit() {
     if (busy) return;
-    const found = changeProblem(fields);
+    const found = changeProblem(fields, weak);
     setChecked(found !== null);
     if (found) {
       focus(found.field);
+      return;
+    }
+    if (!(await accepts(fields.next))) {
+      focus('next');
       return;
     }
     const { current, next } = fields;
@@ -113,8 +119,8 @@ export function PasswordChange({ onClose, onChanged }: Props) {
           type="password"
           value={fields.next}
           onChange={(v) => edit('next', v)}
-          help={strengthHint()}
-          error={fieldError('next') ?? shortText(fields.next)}
+          error={fieldError('next') ?? (weak ? weakText(weak) : null)}
+          errorRoom={weakTexts()}
         />
         <Campo
           id={ids.repeat}

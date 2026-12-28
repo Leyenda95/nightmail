@@ -33,7 +33,11 @@ test("the front screen: each step has its own drawing, and the others keep the b
   assert.equal(frontDrawing('progreso'), 'recuperando', '"Recuperando tus direcciones": "Tus luces vuelven a encenderse"');
   // While a step waits for its content its drawing is already the one it becomes (it does not change under the box).
   assert.equal(frontDrawing('menu-espera'), 'elegir');
-  assert.equal(frontDrawing('frase-espera'), 'frase');
+  assert.equal(frontDrawing('metodo'), 'elegir', 'choosing the method keeps the drawing of the menu');
+  assert.equal(frontDrawing('metodo-espera'), 'elegir');
+  assert.equal(frontDrawing('dispositivo'), 'elegir', 'and so does choosing where the passkey is kept');
+  assert.equal(frontDrawing('aviso-passkey'), 'restaurar', 'before restoring with a passkey');
+  assert.equal(frontDrawing('codigo'), frontDrawing('clave'), 'the code for the phone keeps the drawing of the password');
   for (const step of [undefined, 'cuentas', 'perfil-nuevo', 'informe', 'reintento', 'toString', 'constructor']) {
     assert.equal(frontDrawing(step), null, String(step));
   }
@@ -46,10 +50,13 @@ test('Welcome.tsx: each step passes the step name that gives its drawing', () =>
   const steps = (code: string) => [...code.matchAll(/<Portada paso="([^"]+)">/g)].map((m) => m[1]);
   assert.deepEqual(steps(between('function Unlock(', 'function ShowPhrase(')), ['desbloquear']);
   assert.deepEqual(steps(between('function ShowPhrase(', 'interface PairProps')), ['frase']);
-  // Create: waiting for the words, then the name and the password (the words are `ShowPhrase`).
-  assert.deepEqual(steps(between('function Create(', 'function Restore(')), ['frase-espera', 'clave']);
-  assert.deepEqual(steps(between('function Restore(', 'interface MenuProps')), ['informe', 'reintento', 'progreso', 'restaurar']);
-  assert.deepEqual(steps(between('function Menu(', 'function NetworkStep(')), ['menu-espera', 'menu']);
+  // Create: the name and the password (the words are `ShowPhrase`).
+  assert.deepEqual(steps(between('function Create(', 'type RecoveryState')), ['clave']);
+  assert.deepEqual(steps(between('function Recovering(', 'function Restore(')), ['informe', 'reintento', 'progreso']);
+  assert.deepEqual(steps(between('function Restore(', 'interface WithPasskeyProps')), ['restaurar']);
+  assert.deepEqual(steps(between('function WithPasskey(', 'interface MenuProps')), ['codigo', 'clave', 'aviso-passkey']);
+  assert.deepEqual(steps(between('function Menu(', 'function MethodStep(')), ['menu-espera', 'menu']);
+  assert.deepEqual(steps(between('function MethodStep(', 'function NetworkStep(')), ['metodo', 'dispositivo']);
   // The network step of creating or restoring on a first run: the same step as "Nuevo perfil", with the brand's night.
   assert.deepEqual(steps(between('function NetworkStep(', 'type Mode = ')), ['perfil-nuevo']);
   assert.equal(frontDrawing('perfil-nuevo'), null);

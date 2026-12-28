@@ -380,6 +380,25 @@ fn close_checkpoints_the_wal() {
     assert_eq!(open_in(&dir).get_meta("a").unwrap(), Some(b"b".to_vec()));
 }
 
+/// Once `files_open` says so the files can be removed at once, also on Windows, whichever thread drops the store.
+#[test]
+fn the_files_can_be_removed_once_they_are_closed() {
+    for orderly in [false, true].repeat(20) {
+        let (dir, store) = fresh();
+        store.set_meta("a", b"b").unwrap();
+        let open = store.files_open();
+        assert_eq!(open.strong_count(), 1);
+        let closing = std::thread::spawn(move || if orderly { store.close().unwrap() } else { drop(store) });
+        while open.strong_count() > 0 {
+            std::hint::spin_loop();
+        }
+        for file in std::fs::read_dir(dir.path().join("sub")).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        closing.join().unwrap();
+    }
+}
+
 #[test]
 fn debug_output_hides_personal_data() {
     let mut a = address(1);

@@ -143,6 +143,28 @@ impl TestServer {
         self.connections.load(Ordering::SeqCst)
     }
 
+    /// The number of connections and the requests, once every connection has sent its own: one is counted when accepted
+    /// and its request only when read, and a live session keeps opening them. Fails at once if a connection was reused.
+    pub async fn one_request_each(&self) -> (usize, Vec<Request>) {
+        let started = std::time::Instant::now();
+        loop {
+            // In this order: a request read here had its connection counted before.
+            let requests = self.requests();
+            let connections = self.connection_count();
+            if connections == requests.len() {
+                return (connections, requests);
+            }
+            let late = started.elapsed() > std::time::Duration::from_secs(5);
+            assert!(
+                connections > requests.len() && !late,
+                "{connections} connections, {} requests: {:?}",
+                requests.len(),
+                requests.iter().map(|r| &r.target).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
     }

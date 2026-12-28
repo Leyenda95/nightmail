@@ -39,6 +39,8 @@ import type { TorView } from './bindings/TorView.ts';
 import type { UploadStatus } from './bindings/UploadStatus.ts';
 import type { WalletView } from './bindings/WalletView.ts';
 import { currentLocale } from './i18n/locale.ts';
+import type { PasskeyDevice } from './bindings/PasskeyDevice.ts';
+import type { PasskeyDevices } from './bindings/PasskeyDevices.ts';
 
 let opCounter = 0;
 /** Increasing id of a long-running operation (picked by the UI; progress events carry it). */
@@ -61,13 +63,22 @@ export const api = {
   // "Reintentar ahora" while Tor's last attempt failed: the next one starts now (`false`: Tor is not failed any more,
   // nothing changes). The new state arrives as the `tor` event.
   torRetry: () => invoke<boolean>('tor_retry'),
-  // Creating a profile: the words first (kept only in the core's memory), then the password saves them.
+  // Creating a profile: the password is checked first (also while it is typed, `passwordCheck.ts`), then the words are made (kept only in the core's memory), and
+  // saving them takes that password.
+  checkNewPassword: (password: string, name?: string) => invoke<void>('check_new_password', { password, name }),
   draftSeed: () => invoke<SeedDraft>('draft_seed'),
-  createSeed: (draft: number, password: string) => invoke<void>('create_seed', { draft, password }),
+  createSeed: (draft: number, password: string, name: string) => invoke<void>('create_seed', { draft, password, name }),
+  // The profile whose words come from a passkey on the phone or on a security key: asking for it leaves a draft, saved
+  // like the words of a new profile (`createSeed`) or as a restore (`restoreDraft`). They end when the device does.
+  passkeyAvailable: () => invoke<PasskeyDevices>('passkey_available'),
+  passkeyCreate: (name: string, device: PasskeyDevice) => invoke<number>('passkey_create', { name, device }),
+  passkeyRead: (device: PasskeyDevice) => invoke<number>('passkey_read', { device }),
+  passkeyCancel: () => invoke<void>('passkey_cancel'),
+  restoreDraft: (draft: number, password: string, name: string) => invoke<void>('restore_draft', { draft, password, name }),
   discardSeedDraft: (draft: number) => invoke<void>('discard_seed_draft', { draft }),
   unlock: (password: string) => invoke<void>('unlock', { password }),
   lock: () => invoke<void>('lock'),
-  restoreSeed: (phrase: string, password: string) => invoke<void>('restore_seed', { phrase, password }),
+  restoreSeed: (phrase: string, password: string, name: string) => invoke<void>('restore_seed', { phrase, password, name }),
   recover: (op: number) => invoke<RecoveryReport>('recover', { op }),
   revealSeed: (password: string) => invoke<SeedPhrase>('reveal_seed', { password }),
   changePassword: (current: string, next: string) => invoke<void>('change_password', { current, new: next }),

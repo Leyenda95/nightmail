@@ -142,7 +142,7 @@ It checks what is missing and tells you how to install it, sets everything up th
 
 ### First steps in the app
 
-1. **Create a profile.** Click **Create my recovery phrase** and write the 24 words down on paper. Click **I've written it down** and choose a password.
+1. **Create a profile.** Click **Create a new profile**, choose a name and a password, and write the 24 words down on paper. Check **I've saved my recovery phrase** and click **Create profile**.
 
    <img src="assets/screenshots/onboarding-phrase.png" alt="The recovery phrase screen with the 24 words" width="640">
 2. **Get the free plan.** In **Plan & wallet**, click **Request the free plan**.

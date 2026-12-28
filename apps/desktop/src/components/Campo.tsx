@@ -30,6 +30,9 @@ interface Props extends ControlProps {
   help?: string;
   /** Error message; while there is one, the field is marked invalid. */
   error?: string | null;
+  /** An error that comes and goes while typing: room for the longest of these texts is kept under the field, so what
+   *  follows does not move. */
+  errorRoom?: readonly string[];
   /** Confirmation ("... está disponible"). */
   ok?: string | null;
   /** Each new value shakes the field once (a wrong password: `wrongPasswordShake`); `undefined`, still. */
@@ -72,7 +75,7 @@ function Control({ value, onChange, type = 'text', multiline = false, suffix, pl
   );
 }
 
-export function Campo({ label, id: fixedId, help, error, ok, shake, ...control }: Props) {
+export function Campo({ label, id: fixedId, help, error, errorRoom, ok, shake, ...control }: Props) {
   const generated = useId();
   const id = fixedId ?? generated;
   const ids = { help: `${id}-ayuda`, error: `${id}-error`, ok: `${id}-ok` };
@@ -82,6 +85,12 @@ export function Campo({ label, id: fixedId, help, error, ok, shake, ...control }
   const onAnimationEnd = (e: AnimationEvent<HTMLDivElement>) => {
     if (e.target === e.currentTarget && e.animationName === SHAKE_ANIMATION) setPlayed(shake);
   };
+  const errorLine = error ? (
+    <span id={ids.error} className="nm-campo__error" role="alert">
+      <Icon name="exclamation-circle" className="nm-ic" />
+      <span>{error}</span>
+    </span>
+  ) : null;
   return (
     <div className={classes('nm-campo', shaking && 'nm-campo--sacude')} onAnimationEnd={shaking ? onAnimationEnd : undefined}>
       <label className="nm-campo__label" htmlFor={id}>
@@ -93,11 +102,18 @@ export function Campo({ label, id: fixedId, help, error, ok, shake, ...control }
           {help}
         </span>
       )}
-      {error && (
-        <span id={ids.error} className="nm-campo__error" role="alert">
-          <Icon name="exclamation-circle" className="nm-ic" />
-          <span>{error}</span>
-        </span>
+      {errorRoom === undefined ? (
+        errorLine
+      ) : (
+        <div className="nm-campo__hueco">
+          {errorRoom.map((text) => (
+            <span key={text} className="nm-campo__error nm-campo__error--hueco" aria-hidden="true">
+              <Icon name="exclamation-circle" className="nm-ic" />
+              <span>{text}</span>
+            </span>
+          ))}
+          {errorLine}
+        </div>
       )}
       {ok && (
         <span id={ids.ok} className="nm-campo__ok" role="status">

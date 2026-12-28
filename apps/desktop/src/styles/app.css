@@ -246,6 +246,10 @@
 .nm-campo__ayuda { color: var(--text-hint); font-size: 0.8125rem; }
 .nm-campo__error { display: flex; align-items: flex-start; gap: 0.375rem; color: var(--signal-danger); font-size: 0.8125rem; font-weight: var(--nm-font-weight-semibold); }
 .nm-campo__error .nm-ic { margin-block-start: 0.1rem; }
+/* The error over unseen copies of all its texts, in the same cell: the field is as tall with any of them as without. */
+.nm-campo__hueco { display: grid; grid-template-columns: minmax(0, 1fr); }
+.nm-campo__hueco > * { grid-area: 1 / 1; }
+.nm-campo__error--hueco { visibility: hidden; }
 .nm-campo__ok { display: flex; align-items: center; gap: 0.375rem; color: var(--signal-success); font-size: 0.8125rem; font-weight: var(--nm-font-weight-semibold); }
 .nm-campo .textarea { font-family: var(--nm-font-mono); min-block-size: 6.5rem; line-height: 1.6; resize: none; }
 /* The base stylesheet only brings the error border for `.field`; the `.textarea`'s is set here, with the same rule. */
@@ -1011,6 +1015,24 @@
 .nm-portada__caja > p { color: var(--text-weak); font-size: 0.9375rem; line-height: 1.55; }
 /* With the box in front: it weighs (0,2,0) and wins over `.nm-portada__caja > p` (0,1,1), which would otherwise override it. */
 .nm-portada__caja > .nm-portada__pie { color: var(--text-hint); font-size: 0.8125rem; }
+/* The code for the phone (PasskeyCode.tsx): white behind it in both themes. The box keeps its size once scanned. */
+.nm-qr {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  inline-size: min(100%, 17rem);
+  aspect-ratio: 1;
+  border: 1px solid var(--border-weak);
+  border-radius: var(--border-radius-lg);
+  overflow: hidden;
+  color: var(--signal-success);
+}
+.nm-qr--codigo { background: #fff; }
+.nm-qr--codigo > svg { display: block; inline-size: 100%; block-size: 100%; }
+/* Already scanned: the instruction goes and its room stays. */
+.nm-qr__hecho { visibility: hidden; }
+/* Room for the longest status, so the button under it does not move. */
+.nm-qr__estado { min-block-size: 4rem; }
 .nm-volver { justify-self: start; margin-inline-start: -0.75rem; }
 /* "Nuevo perfil": the networks one under the other; the ones not available yet are shown off, with "Pronto". */
 .nm-elecciones--una { grid-template-columns: minmax(0, 1fr); }
@@ -1040,6 +1062,9 @@
   cursor: pointer;
 }
 .nm-cuenta__txt { display: grid; gap: 0.125rem; min-inline-size: 0; }
+/* A way in has its icon before the text, which then starts next to it and takes the rest of the row. */
+.nm-cuenta__icono { flex: none; }
+.nm-cuenta__icono + .nm-cuenta__txt { flex: 1; }
 .nm-cuenta__nombre { font-weight: var(--nm-font-weight-semibold); overflow-wrap: anywhere; }
 .nm-cuenta__fecha { color: var(--text-weak); font-size: 0.8125rem; }
 /* Its network (only when it is not the local one) and "Usado recientemente", together on the right. */
@@ -1056,6 +1081,10 @@
   background: var(--background-norm);
 }
 .nm-cuentas__fila:hover { border-color: var(--border-norm); background: var(--interaction-default-hover); }
+/* A way in that cannot be chosen now: muted and still, with its reason as legible as any other text. */
+.nm-cuentas__fila:has(.nm-cuenta[aria-disabled='true']),
+.nm-cuentas__fila:has(.nm-cuenta[aria-disabled='true']):hover { border-color: var(--border-weak); border-style: dashed; background: transparent; }
+.nm-cuenta[aria-disabled='true'] { color: var(--text-weak); cursor: default; }
 .nm-cuentas__fila:has(.nm-cuenta[aria-current]) { border-color: var(--border-norm); }
 /* The trash can is drawn only over the profile under the pointer, to lighten the screen. At rest it is transparent, NOT
    display:none or visibility:hidden, so it keeps its space (the box never resizes) and stays reachable with Tab: it shows
@@ -1216,7 +1245,7 @@
 .nm-cierre > .nm-cierre__aviso { flex: none; background: transparent; }
 
 /* Multi-message selection */
-/* Hand-drawn checkbox (Inbox.tsx, `Casilla`): the base stylesheet leaves the native one at opacity 0; here the native one sits on top of the
+/* Hand-drawn checkbox (Casilla.tsx): the base stylesheet leaves the native one at opacity 0; here the native one sits on top of the
    box, the same size, for the click and the screen reader. It shows in both themes with the field tokens. */
 .nm-casilla { display: inline-flex; align-items: center; gap: 0.625rem; min-inline-size: 0; cursor: pointer; }
 .nm-casilla__caja { position: relative; flex: none; display: grid; place-items: center; inline-size: 1rem; block-size: 1rem; border: 1px solid var(--field-norm); border-radius: var(--border-radius-sm); background: var(--background-norm); }

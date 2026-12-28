@@ -29,7 +29,11 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use reqwest::header::{CONTENT_TYPE, DATE, HeaderMap, HeaderName, RETRY_AFTER};
+use reqwest::StatusCode;
+use reqwest::header::{
+    CONNECTION, CONTENT_TYPE, DATE, HeaderMap, HeaderName, ORIGIN, RETRY_AFTER, SEC_WEBSOCKET_ACCEPT,
+    SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+};
 use rustls_platform_verifier::BuilderVerifierExt;
 use url::{Host, Position, Url};
 
@@ -479,13 +483,13 @@ impl Transport {
     }
 
     /// The client for a request to `base`, and which of its addresses to use, waiting up to `wait` for Tor if it is
-    /// not ready.
+    /// not ready. The last value is whether it goes through Tor.
     async fn target<'b>(
         &self,
         base: &'b BaseUrl,
         isolation: Isolation<'_>,
         wait: Duration,
-    ) -> Result<(reqwest::Client, &'b Origin), TransportError> {
+    ) -> Result<(reqwest::Client, &'b Origin, bool), TransportError> {
         let (client, origin, through_tor) = self.route(base, isolation, wait).await?;
         if let Isolation::Own(own) = isolation
             && !own.keeps(if through_tor { ROUTE_TOR } else { ROUTE_DIRECT })
@@ -493,10 +497,10 @@ impl Transport {
             log::info!("transport: the route changed within one operation; its request is not sent");
             return Err(TransportError::NoTor);
         }
-        Ok((client, origin))
+        Ok((client, origin, through_tor))
     }
 
-    /// [`Self::target`], and whether it goes through Tor.
+    /// [`Self::target`], whatever route its path took before.
     async fn route<'b>(
         &self,
         base: &'b BaseUrl,
@@ -566,9 +570,9 @@ impl Transport {
     ) -> Result<Prepared<'b>, TransportError> {
         base.join(path)?;
         let started = Instant::now();
-        let (client, origin) = self.target(base, isolation, self.tor_wait()).await?;
+        let (client, origin, through_tor) = self.target(base, isolation, self.tor_wait()).await?;
         let left = self.tor.as_ref().map(|paths| paths.config.total_timeout.saturating_sub(started.elapsed()));
-        Ok(Prepared { client, url: origin.join(path)?, host: &origin.host, left })
+        Ok(Prepared { client, url: origin.join(path)?, host: &origin.host, left, through_tor })
     }
 
     /// `GET base ‖ path` with these headers, on `isolation`'s circuit; the body may not exceed `max_body` bytes.
@@ -620,7 +624,7 @@ impl Transport {
         max_body: usize,
         isolation: Isolation<'_>,
     ) -> Result<HttpResponse, E> {
-        let Prepared { client, url, host, left } = self.prepare(base, path, isolation).await?;
+        let Prepared { client, url, host, left, .. } = self.prepare(base, path, isolation).await?;
         let headers = sign(host)?;
         let request = headers.into_iter().fold(client.request(method, url), |r, (k, v)| r.header(k, v));
         send(request, left, max_body).await.map_err(E::from)
@@ -738,6 +742,45 @@ impl Transport {
         send(request, p.left, max_body).await
     }
 
+    /// Opens a WebSocket (RFC 6455) of `protocol` to `base ‖ path`, on `isolation`'s circuit, and gives the connection
+    /// once the server has accepted it. The frames are the caller's.
+    pub async fn websocket(
+        &self,
+        base: &BaseUrl,
+        path: &str,
+        protocol: &'static str,
+        isolation: Isolation<'_>,
+    ) -> Result<reqwest::Upgraded, TransportError> {
+        let p = self.prepare(base, path, isolation).await?;
+        let started = Instant::now();
+        let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+        let request = p
+            .client
+            .get(p.url)
+            .header(ORIGIN, format!("wss://{}", p.host))
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header(SEC_WEBSOCKET_VERSION, "13")
+            .header(SEC_WEBSOCKET_KEY, &key)
+            .header(SEC_WEBSOCKET_PROTOCOL, protocol);
+        let opened = async {
+            let response = request.send().await.map_err(|e| classify(&e))?;
+            if !accepts_websocket(response.status(), response.headers(), &key, protocol) {
+                log::warn!("transport: the server did not open the WebSocket (HTTP {})", response.status().as_u16());
+                return Err(TransportError::Network);
+            }
+            response.upgrade().await.map_err(|_| TransportError::Network)
+        };
+        let opened = match p.left {
+            Some(left) => tokio::time::timeout(left, opened).await.unwrap_or(Err(TransportError::Timeout)),
+            None => opened.await,
+        };
+        let way = if p.through_tor { "through Tor" } else { "without Tor" };
+        let how = opened.as_ref().map_or_else(ToString::to_string, |_| "open".into());
+        log::info!("transport: WebSocket to {} {way}: {how} in {} ms", p.host, started.elapsed().as_millis());
+        opened
+    }
+
     /// Whether the server answers `GET base ‖ path` within `within` (through Tor, at least [`TOR_ANSWER_WAIT`],
     /// including the wait for Tor). Any status below 500 counts (404, 405 and 429 too). A 5xx does not: a proxy in
     /// front of a dead service answers 502 or 503. The body is not read. On the circuit of the health checks.
@@ -749,7 +792,7 @@ impl Transport {
         let within =
             if self.tor.is_some() && main.place != Place::Loopback { within.max(TOR_ANSWER_WAIT) } else { within };
         let started = Instant::now();
-        let Ok((client, origin)) = self.target(base, Isolation::HEALTH, within).await else { return false };
+        let Ok((client, origin, _)) = self.target(base, Isolation::HEALTH, within).await else { return false };
         let Ok(url) = origin.join(path) else { return false };
         let left = within.saturating_sub(started.elapsed());
         client.get(url).timeout(left).send().await.is_ok_and(|r| r.status().as_u16() < 500)
@@ -762,6 +805,7 @@ struct Prepared<'b> {
     url: Url,
     host: &'b str,
     left: Option<Duration>,
+    through_tor: bool,
 }
 
 /// Adds the proof-of-work header when there is one.
@@ -789,6 +833,20 @@ async fn send(
 /// Before headers arrive: deadline expired or network failure.
 fn classify(error: &reqwest::Error) -> TransportError {
     if error.is_timeout() { TransportError::Timeout } else { TransportError::Network }
+}
+
+/// Whether the server took the WebSocket asked for with `key` (RFC 6455 §4.1), with that protocol.
+fn accepts_websocket(status: StatusCode, headers: &HeaderMap, key: &str, protocol: &str) -> bool {
+    let says = |name: &HeaderName, value: &str| {
+        let mut words = header_text(headers, name).unwrap_or_default().split(',');
+        words.any(|word| word.trim().eq_ignore_ascii_case(value))
+    };
+    let accepted = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+    status == StatusCode::SWITCHING_PROTOCOLS
+        && says(&UPGRADE, "websocket")
+        && says(&CONNECTION, "upgrade")
+        && header_text(headers, &SEC_WEBSOCKET_ACCEPT) == Some(accepted.as_str())
+        && header_text(headers, &SEC_WEBSOCKET_PROTOCOL) == Some(protocol)
 }
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {

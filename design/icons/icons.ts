@@ -101,6 +101,10 @@ export const ICONS = {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.25 1.75h-4a2 2 0 0 0-2 2v8.5a2 2 0 0 0 2 2h5.5a2 2 0 0 0 2-2v-7z"/><path d="M9.25 1.75v2.5a1 1 0 0 0 1 1h2.5"/></g>',
   },
+  'fingerprint': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.75 9.5V8a6.25 6.25 0 0 1 12.5 0c0 1.6-.15 3-.5 4.25"/><path d="M3.75 13c.35-1.4.5-3 .5-5a3.75 3.75 0 0 1 7.5 0c0 2.4-.25 4.4-.9 6.25"/><path d="M8 8c0 2.4-.3 4.4-1 6.25"/></g>',
+  },
   'inbox': {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.75 8.75L3.41 3.78A1.5 1.5 0 0 1 4.83 2.75H11.17A1.5 1.5 0 0 1 12.59 3.78L14.25 8.75V11.25a2 2 0 0 1-2 2H3.75a2 2 0 0 1-2-2z"/><path d="M1.75 8.75H6a2 2 0 0 0 4 0h4.25"/></g>',
@@ -137,6 +141,14 @@ export const ICONS = {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.75 3v9.5M3 7.75h9.5"/></g>',
   },
+  'qr': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="1.75" width="4.5" height="4.5" rx="1"/><rect x="9.75" y="1.75" width="4.5" height="4.5" rx="1"/><rect x="1.75" y="9.75" width="4.5" height="4.5" rx="1"/><circle cx="10" cy="10" r="1" fill="currentColor" stroke="none"/><circle cx="14" cy="10" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="10" cy="14" r="1" fill="currentColor" stroke="none"/><circle cx="14" cy="14" r="1" fill="currentColor" stroke="none"/></g>',
+  },
+  'security-key': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8.25 11.75H5.5a3.75 3.75 0 0 1 0-7.5h2.75a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2z"/><path d="M10.25 6.25h3a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1h-3"/><circle cx="6" cy="8" r="1" fill="currentColor" stroke="none"/></g>',
+  },
   'squares': {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.75" y="5.75" width="8.5" height="8.5" rx="2"/><path d="M3.25 10.25a1.5 1.5 0 0 1-1.5-1.5v-5a2 2 0 0 1 2-2h5a1.5 1.5 0 0 1 1.5 1.5"/></g>',
@@ -152,6 +164,10 @@ export const ICONS = {
   'wallet': {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.25 5.75v-1.5a1.5 1.5 0 0 0-1.5-1.5h-7a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h8.5a2 2 0 0 0 2-2v-3.5a2 2 0 0 0-2-2H1.75"/><circle cx="10.75" cy="9.5" r="1" fill="currentColor" stroke="none"/></g>',
+  },
+  'word-list': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="2.75" cy="3.25" r="1" fill="currentColor" stroke="none"/><circle cx="2.75" cy="7.75" r="1" fill="currentColor" stroke="none"/><circle cx="2.75" cy="12.25" r="1" fill="currentColor" stroke="none"/><path d="M6.25 3.25h8M6.25 7.75h5.5M6.25 12.25h7"/></g>',
   },
 } as const satisfies Record<string, IconDef>;
 

@@ -10,20 +10,25 @@ import type { Drawings } from './prefs.ts';
 export const DRAWINGS = ['arranque', 'elegir', 'frase', 'restaurar', 'clave', 'nombre', 'recuperando', 'primera', 'enviado', 'vacia'] as const;
 export type DrawingId = (typeof DRAWINGS)[number];
 
-/** The drawing of each front-screen step (`paso` of `Portada`, Welcome.tsx). The steps that wait for their content
- *  ("menu-espera", "frase-espera") already carry the drawing of the step they become, so it does not change under the
- *  box. Steps not listed (the profile list, "Nuevo perfil", the recovery result) keep the night of the brand (`Noche`). */
+/** The drawing of each front-screen step (`paso` of `Portada`, Welcome.tsx). The step that waits for its content
+ *  ("menu-espera") already carries the drawing of the step it becomes, so it does not change under the box. Choosing the
+ *  method ("metodo") and where the passkey is kept ("dispositivo") keep the menu's, and asking for the passkey ("codigo"), the password's. Steps not listed (the profile list, "Nuevo perfil", the recovery result) keep the night of the brand (`Noche`). */
 export const FRONT_DRAWINGS: Readonly<Record<string, DrawingId>> = {
   // Create or restore: one new light, one that comes back.
   menu: 'elegir',
   'menu-espera': 'elegir',
+  metodo: 'elegir',
+  'metodo-espera': 'elegir',
+  dispositivo: 'elegir',
   // The 24 words just made.
   frase: 'frase',
-  'frase-espera': 'frase',
   // The single step where the profile name and the password are chosen.
   clave: 'nombre',
+  codigo: 'nombre',
   // Typing the 24 words to restore.
   restaurar: 'restaurar',
+  // Before restoring with a passkey.
+  'aviso-passkey': 'restaurar',
   // "Desbloquea NightMail": yours, sheltered in the grass.
   desbloquear: 'clave',
   // "Recuperando tus direcciones": your addresses come back one by one.

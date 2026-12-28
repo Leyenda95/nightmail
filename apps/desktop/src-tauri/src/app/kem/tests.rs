@@ -241,9 +241,10 @@ async fn the_keys_left_pending_when_the_app_closed_go_up_apart_and_each_on_its_o
     }
     // Each on a connection of its own: the server saw as many connections as requests, the session's other ones
     // (the mail of the two addresses) included.
-    let others: Vec<String> =
-        server.requests().iter().filter(|r| !r.target.starts_with("/v1/kem/")).map(|r| r.target.clone()).collect();
-    assert_eq!(server.connection_count(), 3 + others.len(), "{others:?}");
+    let (connections, requests) = server.one_request_each().await;
+    let others: Vec<&str> =
+        requests.iter().filter(|r| !r.target.starts_with("/v1/kem/")).map(|r| r.target.as_str()).collect();
+    assert_eq!(connections, 3 + others.len(), "{others:?}");
     // What went up is each address's own key, the one its registry record names.
     for key in [7u8, 8] {
         let target = target(&session, key).await;
@@ -328,8 +329,9 @@ async fn each_new_key_goes_at_once(with_an_old_one: bool) {
         let again = tries[1] - tries[0];
         assert!((Duration::from_secs(4)..Duration::from_secs(7)).contains(&again), "{key}: as asked: {again:?}");
     }
-    let others = server.requests().iter().filter(|r| !r.target.starts_with("/v1/kem/")).count();
-    assert_eq!(server.connection_count(), 6 + others, "each on a connection of its own");
+    let (connections, requests) = server.one_request_each().await;
+    let others = requests.iter().filter(|r| !r.target.starts_with("/v1/kem/")).count();
+    assert_eq!(connections, 6 + others, "each on a connection of its own");
     app.shutdown().await;
 }
 
@@ -475,7 +477,7 @@ async fn with_the_orchestrator_running_a_key_is_looked_for_in_its_group_first_an
     // The look of one address and that of the other are apart, each request on a connection of its own, unsigned.
     let looks: Vec<Instant> = seen.iter().filter(|(_, method, _)| method == "GET").map(|(at, _, _)| *at).collect();
     assert!(looks[1] - looks[0] >= between.0, "never right after another address: {:?}", looks[1] - looks[0]);
-    assert_eq!(server.connection_count(), server.requests().len());
+    server.one_request_each().await;
     for request in server.requests().iter().filter(|r| r.target.starts_with("/v1/kem")) {
         for header in ["authorization", "cookie", "x-nightmail-signature"] {
             assert!(request.header(header).is_none(), "{header}: nothing says who asks");

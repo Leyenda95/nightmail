@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-passkey-cancel"
+description = "Enables the passkey_cancel command without any pre-configured scope."
+commands.allow = ["passkey_cancel"]
+
+[[permission]]
+identifier = "deny-passkey-cancel"
+description = "Denies the passkey_cancel command without any pre-configured scope."
+commands.deny = ["passkey_cancel"]

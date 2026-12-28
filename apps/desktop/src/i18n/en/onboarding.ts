@@ -4,7 +4,6 @@ import type { Messages } from '../index.ts';
 
 const PASSWORD = 'Password';
 const CANCEL = 'Cancel';
-const CREATE_PHRASE = 'Create my recovery phrase';
 const RETRYING = 'Retrying…';
 const COPY_PHRASE = 'Copy';
 
@@ -25,12 +24,34 @@ export default {
   welcome: {
     back: 'Back',
     menu: {
-      title: 'No accounts or sign-ups here.',
-      text:
-        'Your identity is 24 words that live only on this device. With them you create addresses that no one can ' +
-        'link to each other. Not even us.',
-      create: CREATE_PHRASE,
-      restore: 'I already have a phrase',
+      title: 'Start your journey without signing up.',
+      text: 'Access the most private experience on the internet.',
+      create: 'Create a new profile',
+      restore: 'I already have a profile',
+    },
+    method: {
+      createTitle: 'Secure your profile',
+      restoreTitle: 'Choose your access method',
+      methods: {
+        phrase: { title: 'Mnemonic', text: 'Recovery phrase (24 words)' },
+        passkey: { title: 'Passkey', text: 'Use a password manager' },
+      },
+      passkeyOff: {
+        bluetoothOff: 'Enable Bluetooth on this computer to use it.',
+        noBluetooth: 'This computer has no compatible Bluetooth.',
+      },
+    },
+    device: {
+      createTitle: 'Where will you keep it?',
+      restoreTitle: 'Where is your passkey?',
+      devices: {
+        phone: { title: 'iPhone, iPad, or Android device', text: 'Scan a QR code' },
+        key: { title: 'Security key', text: 'Connect it to this computer' },
+      },
+      phoneOff: {
+        bluetoothOff: 'Enable Bluetooth on this computer to use it.',
+        noBluetooth: 'This computer has no compatible Bluetooth.',
+      },
     },
     unlock: {
       title: 'Unlock NightMail',
@@ -41,28 +62,57 @@ export default {
     },
     create: {
       title: 'Choose a password',
-      text:
-        'It protects your recovery phrase on this device. No one else knows it: if you forget it, you can only get ' +
-        'back in with the 24 words.',
-      password: PASSWORD,
-      submit: CREATE_PHRASE,
-      busy: 'Creating your recovery phrase…',
+      text: 'If you forget it, you can only get back in with the recovery phrase from the next step.',
+      password: 'Create password',
+      submit: 'Continue',
+    },
+    passkey: {
+      introTitle: 'Authentication required',
+      introText: {
+        phone: 'Scan the code with your device and confirm with your fingerprint, face or PIN.',
+        key: 'Have your key and its PIN at hand.',
+      },
+      continue: 'Continue',
+      passwordText: 'If you forget it, you can only get back in with your passkey.',
+      restoreSubmit: 'Create profile',
+      title: 'Continue on your iPhone, iPad, or Android',
+      failedTitle: "Couldn't continue",
+      text: "Turn on the device's Bluetooth and scan the code with its camera.",
+      qrAlt: 'QR code to scan with your device',
+      status: {
+        opening: 'Preparing the code…',
+        scan: 'Waiting for your device…',
+        again: 'One more step. Scan this code too.',
+        connecting: 'Device detected. Connecting…',
+        confirm: 'Confirm on your iPhone, iPad, or Android.',
+      },
+      notices: {
+        nothingHeard: 'This computer is not picking up any Bluetooth signal. Check that it is enabled.',
+        phoneNotHeard: "Your device hasn't been detected. Bring it closer and enable its Bluetooth.",
+        otherCode: 'Your device scanned another code. Scan this one.',
+      },
+      key: {
+        title: 'Continue in the Windows window',
+        opening: 'Opening the Windows window…',
+        waiting: 'Waiting for your key…',
+        step: (step: number, steps: number) => `Step ${step} of ${steps}`,
+        closeWindow: 'Close the Windows window too.',
+      },
+      cancel: CANCEL,
+      retry: 'Try again',
     },
     showPhrase: {
       title: 'Your recovery phrase',
-      text: 'Keep it somewhere safe and offline. Whoever has these 24 words can access your profile. We cannot recover it for you.',
-      history:
-        'These words recover your addresses and the mail still on the server, not your history. To keep it, make a copy from time to time in ' +
-        'Settings.',
+      text: 'Never disclose your secret phrase. Anyone can take over your profile with it.',
       copy: COPY_PHRASE,
-      written: "I've written it down",
+      saved: "I've saved my recovery phrase",
+      submit: 'Create profile',
+      busy: 'Creating your profile…',
+      lost: "That recovery phrase can't be used any more. Choose the password again to create another one.",
     },
     restore: {
-      title: 'Restore from your phrase',
-      text:
-        "Enter your 24 words in order, separated by spaces. They don't leave this device. You recover your addresses and the " +
-        'mail still on the server, not the history. Mail is deleted from the server once all your devices have it, or after a ' +
-        'week: that mail and the history come from another device, a recent copy or a file.',
+      title: 'Restore your profile',
+      text: 'Paste or type your 24 words in order, separated by spaces.',
       phrase: 'Recovery phrase',
       password: 'Password for this device',
       submit: 'Restore',
@@ -73,7 +123,7 @@ export default {
         "We're searching Midnight for the vouchers and addresses that come from your recovery phrase. It can take a " +
         "while, so don't close the app.",
     },
-    repeatPassword: 'Repeat the password',
+    confirmPassword: 'Confirm password',
   },
   accounts: {
     // Another device of the profile signed this one out: the profile is gone from here (`signedOut.ts`).
@@ -157,20 +207,17 @@ export default {
     repeatNext: 'Repeat the new password.',
     same: 'The new password is the same as the current one.',
     notChanged: "The password hasn't been changed.",
-    tooShort: (min: number): string => `Use at least ${min} characters.`,
-    hint: (min: number): string =>
-      `At least ${min} characters. Better, a phrase of four or more words that only you know: if someone copies the ` +
-      "files on this computer, this password is all that protects your 24 words.",
   },
   profileName: {
-    label: 'Profile name (optional)',
+    label: 'Profile name',
+    empty: 'Enter a name.',
     tooLong: (max: number): string => `Use ${max} characters at most.`,
   },
   deleteProfile: {
     trashLabel: (name: string): string => `Delete ${name} from this computer`,
     title: 'Delete profile from this computer',
     which: (name: string): string => `Profile: ${name}`,
-    words: 'If you have not written down the 24 words, you will lose this profile and all its information for good.',
+    words: 'If you have neither the 24 words nor your passkey, you will lose this profile and all its information for good.',
     password: "This profile's password",
     empty: "Enter this profile's password.",
     cancel: CANCEL,
@@ -182,7 +229,7 @@ export default {
     notFound: 'This profile is no longer on this computer.',
     deleted: (name: string): string => `Profile deleted: ${name}.`,
     cardTitle: 'Delete profile',
-    cardText: 'Erases this profile from this computer. Before doing so, check that you have written down its 24 words.',
+    cardText: 'Erases this profile from this computer. Before doing so, check that you have its 24 words or your passkey.',
     cardButton: 'Delete profile from this computer',
   },
 } satisfies Messages['onboarding'];

@@ -1,8 +1,9 @@
 // Inbox: the message list for all addresses or the one chosen in the sidebar, and what replaces it when empty.
 // Data comes from `useMessages`; the rules, from `inbox.ts`.
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
+import { Casilla } from '../components/Casilla.tsx';
 import { Copiable } from '../components/Copiable.tsx';
 import { Escena } from '../components/dibujos/Escena.tsx';
 import { Icon } from '../components/Icon.tsx';
@@ -16,7 +17,7 @@ import { planKind, type PlanKind } from '../payment.ts';
 import { classes } from '../pieces.ts';
 import { prefs, usePrefs } from '../prefs.ts';
 import { clampListWidth, LIST_WIDTH_DEFAULT, LIST_WIDTH_MAX, LIST_WIDTH_MIN, LIST_WIDTH_VAR, listWidthMax, stepListWidth, widthFromPointer } from '../resize.ts';
-import { allState, bulkFlags, chosen, clickIntent, doneText, listKeyAction, NONE, select, selectedText, type AllState, type BulkKind, type SelectionAction } from '../selection.ts';
+import { allState, bulkFlags, chosen, clickIntent, doneText, listKeyAction, NONE, select, selectedText, type BulkKind, type SelectionAction } from '../selection.ts';
 import { senderSeal } from '../seal.ts';
 import { ErrorAviso } from './common.tsx';
 import { DeleteDialog } from './DeleteDialog.tsx';
@@ -28,40 +29,6 @@ function useRescueFocus(titleId = LIST_TITLE_ID) {
   useEffect(() => {
     if (focusOrphaned(document.activeElement, document.body)) document.getElementById(titleId)?.focus();
   }, [titleId]);
-}
-
-/** Hand-drawn checkbox (the base stylesheet leaves the native one transparent): the native one stays on top, for the click and the
- *  screen reader (checked or "half", `indeterminate`). `onChange` receives whether Shift was held (range). */
-function Casilla({ state, label, id, focusable = true, className, onChange, children }: {
-  state: AllState;
-  label: string;
-  id?: string;
-  focusable?: boolean;
-  className?: string;
-  onChange: (shift: boolean) => void;
-  children?: ReactNode;
-}) {
-  const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    if (ref.current) ref.current.indeterminate = state === 'some';
-  }, [state]);
-  return (
-    <label className={classes('nm-casilla', className)}>
-      <span className={classes('nm-casilla__caja', state !== 'none' && 'nm-casilla__caja--si')}>
-        <input
-          ref={ref}
-          id={id}
-          type="checkbox"
-          tabIndex={focusable ? undefined : -1}
-          checked={state === 'all'}
-          aria-label={label}
-          onChange={(e) => onChange((e.nativeEvent as MouseEvent).shiftKey === true)}
-        />
-        {state !== 'none' && <Icon name={state === 'some' ? 'minus' : 'checkmark'} className="nm-ic" />}
-      </span>
-      {children}
-    </label>
-  );
 }
 
 /** Choosing a row: toggle it or the range from the last one touched. */

@@ -107,10 +107,6 @@ test('every step of a pairing has its sentence for each of the two devices, in b
   assert.equal(spacedCode('004913'), '004 913');
 });
 
-test('making a profile says that the 24 words do not bring the history back', () => {
-  assert.match(t().onboarding.welcome.showPhrase.history, /no tu historial/);
-});
-
 test('signing a device out names it and says that it deletes the profile and its mail there, and «Este equipo» is named', () => {
   const s = t().settings.devices;
   assert.equal(s.signOut, 'Cerrar sesión');
@@ -207,13 +203,13 @@ test('the pairing dialog opens with the focus on the harmless button, not on «C
   assert.match(state, /useEffect\(\(\) => \{\s*if \(comparing && !inCard\) harmless\.current\?\.focus\(\);\s*\}, \[comparing, inCard\]\);/);
 });
 
-// The copy in a file opens with the 24 words alone, and the text says so.
-test('the copy says that it opens with the 24 words and must not be kept next to them, in both languages', () => {
+// The copy in a file opens with the profile's keys, which come from the 24 words or the passkey, and the text says so.
+test('the copy says what opens it and that it must not be kept next to the words, in both languages', () => {
   try {
     prefs.setLocale('es');
-    assert.match(t().settings.copies.text, /^Las 24 palabras no recuperan tu historial: .* Se abre con esas palabras, así que no la guardes junto a ellas\.$/);
+    assert.match(t().settings.copies.text, /^Ni las 24 palabras ni tu passkey recuperan tu historial: .* Se abre con cualquiera de las dos, así que no la guardes junto a las palabras\.$/);
     prefs.setLocale('en');
-    assert.match(t().settings.copies.text, /^The 24 words do not recover your history: .* It opens with those words, so do not keep it next to them\.$/);
+    assert.match(t().settings.copies.text, /^Neither the 24 words nor your passkey recover your history: .* It opens with either of them, so do not keep it next to the words\.$/);
   } finally {
     prefs.setLocale('es');
   }

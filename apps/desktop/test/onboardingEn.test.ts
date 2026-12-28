@@ -8,7 +8,7 @@ import { describeError } from '../src/errors.ts';
 import { DICTIONARIES } from '../src/i18n/index.ts';
 import { retryNowButton } from '../src/notices.ts';
 import { prefs, type Locale } from '../src/prefs.ts';
-import { changeErrorPlace, changeProblem, mismatchText, notChangedText } from '../src/screens/password.ts';
+import { changeErrorPlace, changeProblem, mismatchText, notChangedText, weakText } from '../src/screens/password.ts';
 
 const en = DICTIONARIES.en.onboarding;
 const es = DICTIONARIES.es.onboarding;
@@ -27,10 +27,6 @@ function inLocale(locale: Locale, fn: () => void) {
 test('en onboarding: the fixed glossary', () => {
   assert.equal(en.welcome.showPhrase.title, 'Your recovery phrase');
   assert.equal(en.welcome.restore.phrase, 'Recovery phrase');
-  assert.equal(en.welcome.menu.create, 'Create my recovery phrase');
-  // Short text at creation: it starts with where to keep it and ends with "we cannot recover it".
-  assert.equal(en.welcome.showPhrase.text, 'Keep it somewhere safe and offline. Whoever has these 24 words can access your profile. We cannot recover it for you.');
-  assert.equal(es.welcome.showPhrase.text, 'Guárdala en un lugar seguro, sin conexión. Quien tenga estas 24 palabras puede acceder a tu perfil. Nosotros no podremos recuperarla por ti.');
   // No note under the phrase about seeing it again in Settings.
   assert.equal('note' in en.welcome.showPhrase, false);
   assert.equal('note' in es.welcome.showPhrase, false);
@@ -39,7 +35,6 @@ test('en onboarding: the fixed glossary', () => {
   assert.equal(en.startup.retry, 'Retry');
   assert.equal(en.recovery.retry, 'Retry the restore');
   assert.equal(en.startup.badConfigTitle, 'Configuration incomplete');
-  assert.match(en.welcome.create.text, /^It protects your recovery phrase on this device\./);
   assert.match(en.welcome.restore.recoveringText, /^We're searching Midnight for /);
   assert.equal(en.password.text, 'After that, unlock NightMail with the new password.');
   assert.equal(en.recovery.doneTitle, 'Restore complete');
@@ -71,20 +66,15 @@ test('profiles: the same words in both languages, "perfil" and never "cuenta"', 
   assert.equal(en.startup.chooseOther, 'Choose another profile');
   assert.equal(es.startup.profileInUseText, 'Este perfil ya está abierto en otra ventana de NightMail. Usa esa ventana o elige otro perfil.');
   assert.match(en.startup.profileInUseText, /^This profile is already open in another NightMail window\./);
-  assert.equal(es.welcome.menu.title, 'Aquí no hay cuentas ni registros.');
-  assert.equal(en.welcome.menu.title, 'No accounts or sign-ups here.');
-  assert.match(es.welcome.showPhrase.text, /puede acceder a tu perfil\./);
-  assert.match(en.welcome.showPhrase.text, /can access your profile\./);
   assert.match(es.seedReveal.hint, /controla tu perfil\.$/);
   assert.match(en.seedReveal.hint, /controls your profile\.$/);
   assert.equal(DICTIONARIES.es.screensMail.sidebar.logOut, 'Cerrar sesión');
   assert.equal(DICTIONARIES.en.screensMail.sidebar.logOut, 'Log out');
-  // No visible onboarding text says "cuenta" or "account" any more (the "Sin cuenta" slogan lives in `slogans`). The one
-  // exception is the menu title, which says there are none, like that slogan.
+  // No visible onboarding text says "cuenta" or "account" any more (the "Sin cuenta" slogan lives in `slogans`).
   const strings = (o: unknown): string[] =>
     typeof o === 'string' ? [o] : typeof o === 'object' && o !== null ? Object.values(o).flatMap(strings) : [];
-  for (const text of strings(es)) if (text !== es.welcome.menu.title) assert.doesNotMatch(text, /cuenta/i, text);
-  for (const text of strings(en)) if (text !== en.welcome.menu.title) assert.doesNotMatch(text, /account/i, text);
+  for (const text of strings(es)) assert.doesNotMatch(text, /cuenta/i, text);
+  for (const text of strings(en)) assert.doesNotMatch(text, /account/i, text);
 });
 
 test('the pending notice button: "Retry now" and "Reintentar ahora"', () => {
@@ -113,20 +103,19 @@ test('en onboarding: what it says is still safe matches the Spanish', () => {
   // Phrase saved and encrypted on the device; no plan or addresses until it finishes. Nothing more.
   assert.match(en.recovery.safe, /already saved and encrypted on this device/);
   assert.match(en.recovery.safe, /can't use the plan or the addresses/);
-  assert.match(en.welcome.showPhrase.text, /We cannot recover it for you\.$/);
-  assert.match(es.welcome.showPhrase.text, /Nosotros no podremos recuperarla por ti\.$/);
 });
 
 test('the password rules in English', () => {
   inLocale('en', () => {
     assert.equal(mismatchText(), "The passwords don't match.");
+    assert.equal(weakText('other'), 'Password is not strong enough. Add another word or two. Uncommon words are better.');
     const ok = { current: 'old', next: 'a new long one', repeat: 'a new long one' };
-    assert.deepEqual(changeProblem({ ...ok, current: '' }), { field: 'current', message: 'Enter your current password.' });
-    assert.deepEqual(changeProblem({ ...ok, next: '', repeat: '' }), { field: 'next', message: 'Enter the new password.' });
-    assert.deepEqual(changeProblem({ ...ok, repeat: '' }), { field: 'repeat', message: 'Repeat the new password.' });
-    assert.deepEqual(changeProblem({ ...ok, repeat: 'ne' }), { field: 'repeat', message: "The passwords don't match." });
-    assert.deepEqual(changeProblem({ ...ok, next: 'short', repeat: 'short' }), { field: 'next', message: 'Use at least 10 characters.' });
-    assert.deepEqual(changeProblem({ current: 'xxxxxxxxxyz', next: 'xxxxxxxxxyz', repeat: 'xxxxxxxxxyz' }), {
+    assert.deepEqual(changeProblem({ ...ok, current: '' }, null), { field: 'current', message: 'Enter your current password.' });
+    assert.deepEqual(changeProblem({ ...ok, next: '', repeat: '' }, null), { field: 'next', message: 'Enter the new password.' });
+    assert.deepEqual(changeProblem({ ...ok, repeat: '' }, null), { field: 'repeat', message: 'Repeat the new password.' });
+    assert.deepEqual(changeProblem({ ...ok, repeat: 'ne' }, null), { field: 'repeat', message: "The passwords don't match." });
+    assert.deepEqual(changeProblem(ok, 'date'), { field: 'next', message: 'Dates are easy to guess. Add another word or two. Uncommon words are better.' });
+    assert.deepEqual(changeProblem({ current: 'xxxxxxxxxyz', next: 'xxxxxxxxxyz', repeat: 'xxxxxxxxxyz' }, null), {
       field: 'next',
       message: 'The new password is the same as the current one.',
     });
@@ -144,26 +133,112 @@ test('the front page language selector: each name in its own language, the same 
   assert.equal(DICTIONARIES.es.settings.language.legend, 'Idioma');
 });
 
-test('creating: the words first (only in the core memory), then name and password, with a way back from each step', () => {
+test('the welcome, creating and restoring: every text in both languages', () => {
+  assert.deepEqual(es.welcome.menu, {
+    title: 'Empieza tu viaje sin registros.',
+    text: 'Accede a la experiencia más privada de internet.',
+    create: 'Crear un nuevo perfil',
+    restore: 'Ya tengo un perfil',
+  });
+  assert.deepEqual(en.welcome.menu, {
+    title: 'Start your journey without signing up.',
+    text: 'Access the most private experience on the internet.',
+    create: 'Create a new profile',
+    restore: 'I already have a profile',
+  });
+  assert.deepEqual(es.welcome.method, {
+    createTitle: 'Protege tu perfil',
+    restoreTitle: 'Elige tu método de acceso',
+    methods: { phrase: { title: 'Mnemónica', text: 'Frase semilla (24 palabras)' }, passkey: { title: 'Passkey', text: 'Usa un gestor de contraseñas' } },
+    passkeyOff: {
+      bluetoothOff: 'Activa el Bluetooth de este equipo para usarla.',
+      noBluetooth: 'Este equipo no tiene un Bluetooth compatible.',
+    },
+  });
+  assert.deepEqual(en.welcome.method, {
+    createTitle: 'Secure your profile',
+    restoreTitle: 'Choose your access method',
+    methods: { phrase: { title: 'Mnemonic', text: 'Recovery phrase (24 words)' }, passkey: { title: 'Passkey', text: 'Use a password manager' } },
+    passkeyOff: {
+      bluetoothOff: 'Enable Bluetooth on this computer to use it.',
+      noBluetooth: 'This computer has no compatible Bluetooth.',
+    },
+  });
+  assert.deepEqual([es.welcome.device.createTitle, es.welcome.device.restoreTitle], ['¿Dónde la guardas?', '¿Dónde está tu passkey?']);
+  assert.deepEqual([en.welcome.device.createTitle, en.welcome.device.restoreTitle], ['Where will you keep it?', 'Where is your passkey?']);
+  assert.deepEqual(es.welcome.device.devices, {
+    phone: { title: 'iPhone, iPad o dispositivo Android', text: 'Escanea un código QR' },
+    key: { title: 'Llave de seguridad', text: 'Conéctala a este equipo' },
+  });
+  assert.deepEqual(en.welcome.device.devices, {
+    phone: { title: 'iPhone, iPad, or Android device', text: 'Scan a QR code' },
+    key: { title: 'Security key', text: 'Connect it to this computer' },
+  });
+  assert.deepEqual(es.welcome.create, {
+    title: 'Elige una contraseña',
+    text: 'Si la olvidas, solo podrás volver a entrar con la frase semilla del siguiente paso.',
+    password: 'Crea una contraseña',
+    submit: 'Continuar',
+  });
+  assert.deepEqual(en.welcome.create, {
+    title: 'Choose a password',
+    text: 'If you forget it, you can only get back in with the recovery phrase from the next step.',
+    password: 'Create password',
+    submit: 'Continue',
+  });
+  assert.equal(es.welcome.confirmPassword, 'Confirma la contraseña');
+  assert.equal(en.welcome.confirmPassword, 'Confirm password');
+  assert.deepEqual(es.welcome.showPhrase, {
+    title: 'Tu frase semilla',
+    text: 'No enseñes nunca tu frase semilla. Cualquiera que la tenga puede hacerse con tu perfil.',
+    copy: 'Copiar',
+    saved: 'He guardado mi frase semilla',
+    submit: 'Crear perfil',
+    busy: 'Creando tu perfil…',
+    lost: 'Esa frase semilla ya no sirve. Vuelve a elegir la contraseña para crear otra.',
+  });
+  assert.deepEqual(en.welcome.showPhrase, {
+    title: 'Your recovery phrase',
+    text: 'Never disclose your secret phrase. Anyone can take over your profile with it.',
+    copy: 'Copy',
+    saved: "I've saved my recovery phrase",
+    submit: 'Create profile',
+    busy: 'Creating your profile…',
+    lost: "That recovery phrase can't be used any more. Choose the password again to create another one.",
+  });
+  assert.equal(es.welcome.restore.title, 'Restaura tu perfil');
+  assert.equal(en.welcome.restore.title, 'Restore your profile');
+  assert.equal(es.welcome.restore.text, 'Pega o escribe tus 24 palabras en orden, separadas por espacios.');
+  assert.equal(en.welcome.restore.text, 'Paste or type your 24 words in order, separated by spaces.');
+});
+
+test('creating: the name and the checked password first, then the words, saved only by "Crear perfil"', () => {
   const welcome = readFileSync(new URL('../src/screens/Welcome.tsx', import.meta.url), 'utf8');
   const create = welcome.slice(welcome.indexOf('function Create('), welcome.indexOf('function Restore('));
-  // The words come from the core as a draft; nothing is saved until the password, which goes with the draft id only.
+  // The core accepts the password before there are any words, and the words are made without saving anything.
+  const pair = welcome.slice(welcome.indexOf('function PasswordPair('), welcome.indexOf('function ProfileNameField('));
+  assert.match(pair, /if \(!\(await accepts\(p, name\)\)\) \{[^}]*return;\s*\}\s*setOne\(''\);\s*setTwo\(''\);\s*await onSubmit\(p\);/);
+  assert.match(create, /onSubmit=\{goOn\}/);
   assert.match(create, /run\(\(\) => api\.draftSeed\(\)\)/);
-  assert.match(create, /await api\.createSeed\(id, password\);/);
-  assert.doesNotMatch(create, /createSeed\([^)]*phrase/);
-  // Step order: the words (ShowPhrase) before the name and the passwords.
-  assert.ok(create.indexOf('<ShowPhrase') > 0 && create.indexOf('<ShowPhrase') < create.indexOf('<PasswordPair'));
-  // Back from the words drops the draft and goes to the menu; back from the password goes to the same words.
-  assert.match(create, /function leave\(\) \{\s*if \(draft !== null\) void api\.discardSeedDraft\(draft\.id\)/);
-  assert.match(create, /<ShowPhrase phrase=\{draft\.phrase\} onBack=\{leave\} onWritten=\{\(\) => setWritten\(true\)\} \/>/);
-  assert.match(create, /setWritten\(false\);/);
+  // Only the button of the words saves, with the draft id and never with the words themselves.
+  assert.equal(create.match(/api\.createSeed\(/g)?.length, 1);
+  assert.match(create, /await api\.createSeed\(id, password, name\);/);
+  assert.match(create, /onCreate=\{\(\) => void create\(draft\.id\)\}/);
+  // Back from the words, or saving that can no longer work: draft and password go together. Leaving also drops the draft.
+  assert.match(create, /function backToPassword\(\) \{\s*dropDraft\(\);\s*setPassword\(''\);\s*setDraft\(null\);/);
+  assert.match(create, /if \(!canSaveAgain\(errorCode\(e\)\)\) backToPassword\(\);/);
+  assert.match(create, /mounted\.current = false;\s*dropDraft\(\);/);
+  // Once saved, the password goes before anything else.
+  assert.match(create, /draftId\.current = null;\s*setPassword\(''\);\s*await saveProfileName\(name\);/);
+  // "Crear perfil" stays off until the box is checked.
   const show = welcome.slice(welcome.indexOf('function ShowPhrase('), welcome.indexOf('interface PairProps'));
-  assert.match(show, /<Back onBack=\{onBack\} disabled=\{false\} \/>\s*<h1/);
+  assert.match(show, /const \[saved, setSaved\] = useState\(false\);/);
+  assert.match(show, /const ready = saved && !busy;/);
+  assert.match(show, /onSubmitWith\(\(\) => ready && onCreate\(\)\)/);
+  assert.match(show, /disabled=\{!ready\}/);
   // The copy button just says "Copiar", here and in Settings.
-  assert.equal(es.welcome.showPhrase.copy, 'Copiar');
-  assert.equal(en.welcome.showPhrase.copy, 'Copy');
-  assert.equal(es.seedReveal.copy, 'Copiar');
-  assert.equal(en.seedReveal.copy, 'Copy');
+  assert.equal(es.seedReveal.copy, es.welcome.showPhrase.copy);
+  assert.equal(en.seedReveal.copy, en.welcome.showPhrase.copy);
 });
 
 test('every screen before entering has the language selector, the same as the front page', () => {
@@ -180,7 +255,7 @@ test('every screen before entering has the language selector, the same as the fr
   }
   // Front screen (unlock, menu, create, view the phrase, restore and its steps): all inside `Portada`, which paints it.
   assert.match(fn(welcome, 'Portada'), /<Languages \/>/);
-  for (const step of ['Unlock', 'ShowPhrase', 'Create', 'Restore', 'Menu', 'AccountsScreen']) {
+  for (const step of ['Unlock', 'ShowPhrase', 'Create', 'Restore', 'Recovering', 'WithPasskey', 'PasskeyIntro', 'Menu', 'MethodStep', 'DeviceStep', 'AccountsScreen']) {
     const returns = fn(welcome, step).match(/return \(\s*<\w+/g) ?? [];
     assert.ok(returns.length > 0, step);
     for (const r of returns) assert.match(r, /<(Portada|ShowPhrase)$/, step);

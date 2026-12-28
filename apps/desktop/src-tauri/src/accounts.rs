@@ -216,6 +216,11 @@ impl Accounts {
         self.dir(&self.current)
     }
 
+    /// The saved name of the open account, if it has one.
+    pub fn current_name(&self) -> Option<String> {
+        read_name(&self.current_dir())
+    }
+
     pub fn has_seed(&self, id: &AccountId) -> bool {
         has_seed(&self.dir(id))
     }
@@ -1034,7 +1039,9 @@ mod tests {
         let accounts = Accounts::at_startup(dir.path().to_path_buf());
         let id = accounts.create(Network::Undeployed).unwrap();
         seed(&accounts.dir(&id));
+        assert_eq!(accounts.current_name(), None);
         accounts.set_name(&AccountId::Main, "  Trabajo  ").unwrap();
+        assert_eq!(accounts.current_name().as_deref(), Some("Trabajo"));
         accounts.set_name(&id, "Personal ñ 😀").unwrap();
         assert_eq!(names(&accounts), [Some("Trabajo".to_owned()), Some("Personal ñ 😀".to_owned())]);
         // Account 1's file is in the profile folder, the other's in its own; nothing else (no temp files).

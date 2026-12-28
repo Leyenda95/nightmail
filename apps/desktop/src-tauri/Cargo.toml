@@ -57,6 +57,12 @@ x-wing = { version = "=0.1.1", default-features = false, features = ["zeroize"] 
 ml-kem = { version = "=0.3.8", default-features = false, features = ["zeroize"] }
 # Constant-time comparison of the envelope's key commitment. Already in the tree under the dalek crates.
 subtle = { version = "2.6.1", default-features = false }
+# The passkey on a phone (`passkey`): the keys and the HMAC of its encrypted channel, both already in the tree through
+# arti, and what is new, the drawing of the QR code and the frames of the WebSocket (`Transport::websocket` opens it).
+p256 = { version = "0.13.2", default-features = false, features = ["ecdh", "std"] }
+hmac = "0.12.1"
+qrcode = { version = "0.14.1", default-features = false }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 url = "2.5.9"
 getrandom = "0.3.4"
 hex = "0.4.3"
@@ -64,6 +70,8 @@ hex = "0.4.3"
 base64 = "0.23.1"
 # Password NFC normalisation before Argon2id.
 unicode-normalization = "0.1.26"
+# Judges new passwords (`keys::check_new_password`). Without its default `builder` feature, not used here.
+zxcvbn = { version = "3.1.2", default-features = false }
 # HTTP/1.1 only over rustls (`ring` provider: builds without cmake/NASM on all three platforms); no cookies,
 # environment proxies or decompression. Own ClientConfig (no resumption). `socks`: through Tor by the local bridge
 # (`socks5h`, names resolved by Tor). Through Tor the certificates are checked against the roots bundled by
@@ -122,6 +130,18 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# Hears the phone over Bluetooth (`passkey/bluetooth/windows.rs`), and the types of `webauthn.dll` for security keys
+# (`passkey/security_key.rs`), whose functions are looked up at run time. Already in the tree through Tauri.
+windows = { version = "0.62.2", features = [
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_Advertisement",
+  "Devices_Radios",
+  "Foundation",
+  "Foundation_Collections",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Networking_WindowsWebServices",
+] }
 
 # The system's own dialog for the questions the core asks outside the webview (`native_confirm`): GTK on Linux, the
 # same version Tauri already links (nothing new is pulled in).
@@ -164,6 +184,9 @@ opt-level = 3
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
+opt-level = 3
+# A long password full of symbols: 6 s unoptimised, 0.5 s like this.
+[profile.dev.package.zxcvbn]
 opt-level = 3
 # Only for `cargo test`, not `tauri dev`. Sealing and opening the 32 MiB envelopes: 41 s at opt 0, 33 s at opt 1,
 # 2.3 s at opt 2.

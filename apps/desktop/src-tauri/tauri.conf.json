@@ -35,7 +35,9 @@
     "targets": "all",
     "resources": {
       "../../../design/brand/fonts/OFL-Figtree.txt": "licenses/OFL-Figtree.txt",
-      "../../../design/brand/fonts/OFL-AtkinsonHyperlegibleMono.txt": "licenses/OFL-AtkinsonHyperlegibleMono.txt"
+      "../../../design/brand/fonts/OFL-AtkinsonHyperlegibleMono.txt": "licenses/OFL-AtkinsonHyperlegibleMono.txt",
+      "src/passkey/cable/LICENSE-MPL-2.0.md": "licenses/MPL-2.0.md",
+      "src/passkey/cable/CHANGES.md": "licenses/MPL-2.0-changes.md"
     },
     "icon": [
       "icons/32x32.png",

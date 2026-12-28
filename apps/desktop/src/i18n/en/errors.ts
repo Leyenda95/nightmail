@@ -44,7 +44,7 @@ export default {
     noSeed: parts(
       "There's no recovery phrase on this device yet.",
       null,
-      'Create one or restore yours with its 24 words.',
+      'Create a profile or restore yours.',
     ),
     seedExists: parts("There's already a recovery phrase on this device.", null, 'Unlock with your password.'),
     wrongPassword: parts('Wrong password.', null, RETRY),
@@ -54,11 +54,6 @@ export default {
       'Check that all 24 words are there, in order and without typos.',
     ),
     emptyPassword: parts("The password can't be empty.", null, 'Enter a password.'),
-    weakPassword: parts(
-      'That password is too easy to guess.',
-      null,
-      'Use at least 10 characters that are not a known word or sequence. Better, a phrase of four or more words.',
-    ),
     declined: parts('Nothing was done.', null, null),
     // Another device of the profile signed this one out: the profile is being removed from here.
     signedOut: parts('Your session was closed from another device.', null, null),
@@ -300,6 +295,47 @@ export default {
   tooManyAttempts: {
     what: 'Too many attempts.',
     action: (wait: string) => `Wait ${wait} and try again.`,
+  },
+
+  weakPassword: {
+    problem: {
+      word: 'A word by itself is easy to guess.',
+      name: 'A name by itself is easy to guess.',
+      repeats: 'Repeats are easy to guess.',
+      sequence: 'Sequences like “abc” or “123” are easy to guess.',
+      keys: 'Rows of keys are easy to guess.',
+      date: 'Dates are easy to guess.',
+      common: 'This is a very common password.',
+      similar: 'This is similar to a very common password.',
+      other: 'Password is not strong enough.',
+    },
+    action: 'Add another word or two. Uncommon words are better.',
+  },
+
+  passkey: {
+    bluetoothOff: parts('Bluetooth is disabled on this computer.', null, 'Enable it and try again.'),
+    noBluetooth: parts('This computer has no compatible Bluetooth.', null, 'Choose another access method.'),
+    expired: parts('Time ran out.', null, null),
+    noSignal: parts('This computer is not picking up any Bluetooth signal.', null, 'Disable Bluetooth, enable it and try again.'),
+    refused: parts('It was not confirmed on your iPhone, iPad, or Android.', null, null),
+    noNetwork: parts("Couldn't connect to your device.", null, 'Check your internet connection.'),
+    noTor: parts("Tor isn't ready yet.", null, 'Wait a moment and try again.'),
+    disconnected: parts('The connection to your device was lost.', null, null),
+    noPrf: parts("This passkey doesn't work with NightMail.", null, 'Use another iPhone, iPad, or Android, or the recovery phrase.'),
+    noPasskey: parts('There is no NightMail passkey on your iPhone, iPad, or Android.', null, null),
+    otherKind: parts("That passkey isn't from a NightMail profile.", null, 'Choose another one.'),
+    cancelled: parts('Cancelled.', null, null),
+    busy: parts('Another request is open.', null, 'Close the Windows window too.'),
+    notAKey: parts("That wasn't a security key.", null, null),
+    unsuitableKey: parts("This key doesn't work with NightMail.", null, null),
+    keyFull: parts('The key has no room left.', null, null),
+    failed: parts('Something went wrong with your iPhone, iPad, or Android.', null, null),
+  },
+  securityKey: {
+    refused: parts('It was not confirmed with the key.', null, null),
+    expired: parts('Time ran out.', null, 'Close the Windows window too.'),
+    noPasskey: parts('The key has no NightMail passkey.', null, null),
+    failed: parts('Something went wrong with the key.', null, null),
   },
 
   nameRejected: {

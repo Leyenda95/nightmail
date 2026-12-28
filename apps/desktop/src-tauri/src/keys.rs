@@ -8,7 +8,8 @@
 //! - `attempts.v1`: the failed password counter and the wait it imposes (see "Failed attempts" below).
 //!
 //! Known limit (README §3.6): the crates make internal copies that are not wiped (bip39's PBKDF2, hkdf's HMAC, NFKD
-//! normalisation) and memory is not locked (`mlock`). Everything owned by this module is wiped.
+//! normalisation, zxcvbn's analysis of a new password) and memory is not locked (`mlock`). Everything owned by this
+//! module is wiped.
 //! Argon2id is slow (64 MiB, t = 3): async callers must use `spawn_blocking`.
 #![allow(dead_code)]
 
@@ -24,10 +25,15 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use bip39::{Language, Mnemonic};
 use ed25519_dalek::SigningKey;
 use hkdf::Hkdf;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 use zeroize::{Zeroize, Zeroizing};
+use zxcvbn::feedback::Warning;
+use zxcvbn::matching::patterns::MatchPattern;
+use zxcvbn::{Entropy, Score, zxcvbn};
 
 use crate::crypto::{fill_random, random_bytes};
 use crate::envelope::{KEM_PUBLIC_KEY_LENGTH, kem_key_hash, kem_public_key};
@@ -37,6 +43,8 @@ use crate::protocol::AddressKind;
 pub const SEED_FILE_NAME: &str = "seed.v1";
 const LABEL_PREFIX: &str = "nightmail/v1/";
 const SEED_FILE_DOMAIN: &str = "nightmail:seed-file:v1";
+/// HKDF `info` that turns the secret of a passkey into the entropy of the phrase (README §3.7). Never to change.
+const PASSKEY_ENTROPY_INFO: &str = "nightmail/v1/passkey/entropy";
 const WORD_COUNT: usize = 24;
 /// English words have at most 8 letters, so with spaces the phrase fits without reallocating.
 const PHRASE_CAPACITY: usize = WORD_COUNT * 9;
@@ -56,8 +64,8 @@ pub enum KeyError {
     Exists,
     InvalidPhrase,
     EmptyPassword,
-    /// A new password too short or too easy to guess ([`check_new_password`]).
-    WeakPassword,
+    /// A new password too easy to guess, and why ([`check_new_password`]).
+    WeakPassword { reason: PasswordWeakness },
     /// The file is a symlink or more open than 0600.
     Permissions,
     /// Not enough memory for Argon2id.
@@ -75,7 +83,7 @@ impl fmt::Display for KeyError {
             Self::Exists => "a seed file already exists",
             Self::InvalidPhrase => "the recovery phrase is not valid",
             Self::EmptyPassword => "the password is empty",
-            Self::WeakPassword => "the new password is too short or too easy to guess",
+            Self::WeakPassword { .. } => "the new password is too easy to guess",
             Self::Permissions => "the seed file or folder is not private",
             Self::Memory => "not enough memory to open the seed",
             Self::Io => "could not read or write the seed file",
@@ -758,18 +766,48 @@ fn reset_attempts(dir: &Path) {
 
 // ---------- New passwords ----------
 //
-// Argon2id only buys time per guess, so a password found in the first thousand guesses falls anyway. A
-// new password (create, restore, change) must have at least [`MIN_PASSWORD_CHARS`] characters and must not be one of
-// the obvious ones: a single repeated pattern of up to 3 different characters, a run of consecutive characters
-// (`abcdefghij`, `9876543210`), or one of the most used passwords. Checked by the commands that take a new password,
-// not here in `store`, so a seed sealed by an older version (or by the tests) still opens. The UI says the same rule
-// before sending it (`screens/password.ts`).
+// Argon2id only buys time per guess, so a password found in the first thousand guesses falls anyway. A new password
+// (create, restore, change) must have at least [`MIN_PASSWORD_CHARS`] characters and a zxcvbn score of 3 or more (over
+// 10^8 estimated guesses). Its lists hardly have accents («fernandez» but not «fernández»), so the text is judged as
+// typed and without them, and the worse result counts. Checked by the commands that take a new password, not here in
+// `store`, so a seed sealed under another rule still opens. The UI asks this same function while the password is typed.
+//
+// zxcvbn reads only the first 100 characters. It copies what it reads (the text, lower case, reversed, with symbols
+// turned into letters, and each piece it recognises) and frees those copies without wiping them. Its result holds
+// pieces of the password, so it never leaves `check_new_password`: only the closed reason does.
 
 /// Fewest characters (Unicode scalar values) of a new password.
 pub const MIN_PASSWORD_CHARS: usize = 10;
 
-/// The most used passwords that reach [`MIN_PASSWORD_CHARS`] (lists of leaked passwords, Spanish and English),
-/// compared without case and without spaces.
+/// Lowest accepted score. zxcvbn gives reasons only below it.
+const MIN_SCORE: Score = Score::Three;
+
+/// Why a new password is weak. It says the kind of pattern, never which one nor where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../desktop/src/bindings/")]
+pub enum PasswordWeakness {
+    /// A single word.
+    Word,
+    /// People's names, or the profile's.
+    Name,
+    Repeats,
+    /// `abc`, `123`.
+    Sequence,
+    /// Neighbouring keys.
+    Keys,
+    /// A date or a recent year.
+    Date,
+    /// Among the most used passwords.
+    Common,
+    /// One of the most used passwords with small changes.
+    Similar,
+    /// Weak for no single reason.
+    Other,
+}
+
+/// Much used passwords zxcvbn does not rank as such (lists of leaked passwords, Spanish and English), compared without
+/// case and without spaces.
 const COMMON_PASSWORDS: &[&str] = &[
     "1234567890", "12345678910", "123456789a", "1234567890a", "0123456789", "0987654321", "1q2w3e4r5t", "1qaz2wsx3edc",
     "qwertyuiop", "qwerty1234", "qwerty123456", "asdfghjkl1", "zxcvbnm123", "password12", "password123", "password1234",
@@ -778,31 +816,105 @@ const COMMON_PASSWORDS: &[&str] = &[
     "abc1234567", "abcd123456", "a123456789", "q1w2e3r4t5", "princesa12", "superman12", "football12", "baseball12",
 ];
 
-/// Why a new password is not good enough, or `Ok`.
-pub fn check_new_password(password: &str) -> Result<(), KeyError> {
+/// Shorter names are not looked for in the password: they turn up by chance.
+const MIN_NAME_CHARS: usize = 3;
+
+/// Whether a new password is good enough, or why not. `profile_name`, if known, counts as an easy guess, whole and
+/// word by word. Up to a few tenths of a second with 100 symbols: async callers must use `spawn_blocking`.
+pub fn check_new_password(password: &str, profile_name: Option<&str>) -> Result<(), KeyError> {
     if password.is_empty() {
         return Err(KeyError::EmptyPassword);
     }
-    let chars: Vec<char> = password.chars().collect();
-    if chars.len() < MIN_PASSWORD_CHARS {
-        return Err(KeyError::WeakPassword);
+    // As it will be sealed: an accent typed as a separate mark must not hide a word.
+    let password = normalized_password(password);
+    let plain = without_accents(&password);
+    let name: String = profile_name.unwrap_or_default().nfc().collect();
+    let plain_name = without_accents(&name);
+    let mut known: Vec<&str> = [name.as_str(), plain_name.as_str()]
+        .into_iter()
+        .flat_map(|name| std::iter::once(name.trim()).chain(name.split_whitespace()))
+        .filter(|word| word.chars().count() >= MIN_NAME_CHARS)
+        .collect();
+    known.extend(COMMON_PASSWORDS);
+    let judged = if *plain == *password {
+        judge(&password, &known)
+    } else {
+        // At the same time, so the second one adds no wait.
+        let (typed, plain) = std::thread::scope(|scope| {
+            let plain = scope.spawn(|| judge(&plain, &known));
+            (judge(&password, &known), plain.join())
+        });
+        let plain = plain.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if plain.guesses_log10 < typed.guesses_log10 { plain } else { typed }
+    };
+    let short = password.chars().count() < MIN_PASSWORD_CHARS;
+    match judged.weakness.or(short.then_some(PasswordWeakness::Other)) {
+        Some(reason) => Err(KeyError::WeakPassword { reason }),
+        None => Ok(()),
     }
-    let mut distinct = chars.clone();
-    distinct.sort_unstable();
-    distinct.dedup();
-    if distinct.len() <= 3 {
-        return Err(KeyError::WeakPassword);
-    }
-    let codes: Vec<i64> = chars.iter().map(|&c| i64::from(u32::from(c.to_ascii_lowercase()))).collect();
-    let steps: Vec<i64> = codes.windows(2).map(|w| w[1] - w[0]).collect();
-    if steps.iter().all(|&d| d == 1) || steps.iter().all(|&d| d == -1) {
-        return Err(KeyError::WeakPassword);
-    }
-    let folded: String = password.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+}
+
+/// `text` (NFC) without accents or diaeresis: «ñ» becomes «n». NFD grows at most ×3 in UTF-8, so the buffer is never
+/// reallocated.
+fn without_accents(text: &str) -> Zeroizing<String> {
+    let mut plain = Zeroizing::new(String::with_capacity(text.len() * 3));
+    plain.extend(text.nfd().filter(|&c| !is_combining_mark(c)));
+    plain
+}
+
+struct Judged {
+    guesses_log10: f64,
+    /// `None`: strong enough.
+    weakness: Option<PasswordWeakness>,
+}
+
+fn judge(password: &str, known: &[&str]) -> Judged {
+    let mut folded = Zeroizing::new(String::with_capacity(password.len() * 3));
+    folded.extend(password.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase));
     if COMMON_PASSWORDS.contains(&folded.as_str()) {
-        return Err(KeyError::WeakPassword);
+        return Judged { guesses_log10: 0.0, weakness: Some(PasswordWeakness::Common) };
     }
-    Ok(())
+    let entropy = zxcvbn(password, known);
+    let weakness = (entropy.score() < MIN_SCORE).then(|| weakness(&entropy, known));
+    Judged { guesses_log10: entropy.guesses_log10(), weakness }
+}
+
+fn weakness(entropy: &Entropy, known: &[&str]) -> PasswordWeakness {
+    match entropy.feedback().and_then(|feedback| feedback.warning()) {
+        Some(Warning::AWordByItselfIsEasyToGuess) => PasswordWeakness::Word,
+        Some(Warning::NamesAndSurnamesByThemselvesAreEasyToGuess | Warning::CommonNamesAndSurnamesAreEasyToGuess) => {
+            PasswordWeakness::Name
+        }
+        Some(Warning::RepeatsLikeAaaAreEasyToGuess | Warning::RepeatsLikeAbcAbcAreOnlySlightlyHarderToGuess) => {
+            PasswordWeakness::Repeats
+        }
+        Some(Warning::SequencesLikeAbcAreEasyToGuess) => PasswordWeakness::Sequence,
+        Some(Warning::StraightRowsOfKeysAreEasyToGuess | Warning::ShortKeyboardPatternsAreEasyToGuess) => {
+            PasswordWeakness::Keys
+        }
+        Some(Warning::RecentYearsAreEasyToGuess | Warning::DatesAreOftenEasyToGuess) => PasswordWeakness::Date,
+        Some(Warning::ThisIsATop10Password | Warning::ThisIsATop100Password | Warning::ThisIsACommonPassword) => {
+            PasswordWeakness::Common
+        }
+        Some(Warning::ThisIsSimilarToACommonlyUsedPassword) => PasswordWeakness::Similar,
+        None => own_weakness(entropy, known),
+    }
+}
+
+/// zxcvbn has no warning for the words it is given: the longest of `known` it found says it.
+fn own_weakness(entropy: &Entropy, known: &[&str]) -> PasswordWeakness {
+    let is = |list: &[&str], word: &str| list.iter().any(|own| own.to_lowercase() == word);
+    entropy
+        .sequence()
+        .iter()
+        .filter_map(|found| match &found.pattern {
+            MatchPattern::Dictionary(word) if is(known, &word.matched_word) => Some(word.matched_word.as_str()),
+            _ => None,
+        })
+        .max_by_key(|word| word.len())
+        .map_or(PasswordWeakness::Other, |word| {
+            if is(COMMON_PASSWORDS, word) { PasswordWeakness::Similar } else { PasswordWeakness::Name }
+        })
 }
 
 // ---------- Operations ----------
@@ -818,6 +930,16 @@ impl Draft {
     pub fn new() -> Self {
         let mut entropy = Zeroizing::new([0u8; 32]);
         fill_random(entropy.as_mut());
+        Self { entropy }
+    }
+
+    /// The words that come from the secret of a passkey: always the same ones for the same passkey, so it
+    /// restores the profile as the words do. HKDF-SHA256(empty salt, `secret`, [`PASSKEY_ENTROPY_INFO`], 32).
+    pub fn from_passkey(secret: &[u8; 32]) -> Self {
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, secret)
+            .expand(PASSKEY_ENTROPY_INFO.as_bytes(), entropy.as_mut())
+            .expect("32 bytes are a valid HKDF-SHA256 length");
         Self { entropy }
     }
 
@@ -1063,6 +1185,24 @@ mod tests {
             assert_eq!(phrase_of(&mnemonic).as_str(), text(&v["phrase"]));
             assert_eq!(entropy_of(&parse_phrase(text(&v["phrase"])).unwrap()).to_vec(), bytes(&v["entropy"]));
             assert_eq!(manager_for(text(&v["phrase"])).master.to_vec(), bytes(&v["seed"]));
+        }
+    }
+
+    #[test]
+    fn a_passkey_always_gives_the_same_words() {
+        let v = &vectors("keys.json")["passkey"];
+        assert_eq!(text(&v["info"]), PASSKEY_ENTROPY_INFO);
+        let vectors = items(&v["vectors"]);
+        assert!(!vectors.is_empty());
+        for v in vectors {
+            let draft = Draft::from_passkey(&array(&v["secret"]));
+            assert_eq!(draft.entropy.to_vec(), bytes(&v["entropy"]));
+            assert_eq!(draft.phrase().as_str(), text(&v["phrase"]));
+            // From there on nothing changes: typing those words opens the same account.
+            let dir = tempfile::tempdir().unwrap();
+            let saved = create_from_draft_with(dir.path(), &draft, PASSWORD, &FAST).unwrap();
+            assert_eq!(*saved.master, *manager_for(text(&v["phrase"])).master);
+            assert_eq!(reveal_phrase_with(dir.path(), PASSWORD, &FAST).unwrap().as_str(), text(&v["phrase"]));
         }
     }
 
@@ -1955,28 +2095,75 @@ mod tests {
     }
 
     #[test]
-    fn a_new_password_needs_ten_characters_and_not_an_obvious_one() {
-        for weak in [
-            "corta",
-            "123456789",
-            "ñandú-áé9", // 9 characters, more bytes
-            "aaaaaaaaaaaa",
-            "abababababab",
-            "abcabcabcabc",
-            "abcdefghijk",
-            "9876543210",
-            "1234567890",
-            "Contraseña",
-            "contra seña",
-            "QWERTYUIOP",
-            "Password123",
+    fn a_new_password_says_why_it_is_weak() {
+        use PasswordWeakness::{Common, Date, Keys, Name, Other, Repeats, Sequence, Similar, Word};
+        for (weak, reason) in [
+            ("montserrat", Word),
+            ("fernandez", Name),
+            ("maria1990", Name),
+            ("aaaaaaaaaaaa", Repeats),
+            ("abcabcabc", Repeats),
+            ("abcdefghijk", Sequence),
+            ("dfghjkl", Keys),
+            ("12/05/1990", Date),
+            ("password", Common),
+            ("hola", Common),
+            ("qwertyuiop", Common),
+            ("contraseña1", Common),
+            ("contrasen\u{303}a1", Common), // the tilde typed apart
+            ("contra seña", Common),
+            ("Password123", Common),
+            ("casa123456", Similar),
+            ("Contraseña2024!", Similar),
+            ("9876543210", Similar),
+            ("ventana", Other),
+            // Only in the lists without its accents.
+            ("fernández", Name),
+            ("rodríguez", Name),
+            ("ferna\u{301}ndez", Name),
+            ("murciélago", Common),
+            // Hard to guess, but short.
+            ("x7#Kq9!mP", Other),
+            ("ñandú-áé9", Other), // 9 characters, more bytes
         ] {
-            assert_eq!(check_new_password(weak), Err(KeyError::WeakPassword), "{weak:?}");
+            assert_eq!(check_new_password(weak, None), Err(KeyError::WeakPassword { reason }), "{weak:?}");
         }
-        assert_eq!(check_new_password(""), Err(KeyError::EmptyPassword));
-        for fine in ["caballo-grapa-pila", "Mi gato come 3 veces", "ñandú-áé9x", "otoño en Lisboa", "x7#Kq9!mPz"] {
-            assert_eq!(check_new_password(fine), Ok(()), "{fine:?}");
+        assert_eq!(check_new_password("", None), Err(KeyError::EmptyPassword));
+        for fine in [
+            "zanahoria tejado murciélago brújula",
+            "caballo-grapa-pila",
+            "Mi gato come 3 veces",
+            "k7Rw2mXq9ZtB",
+            "x7#Kq9!mPz",
+            "ñandú-áé9x",
+        ] {
+            assert_eq!(check_new_password(fine, None), Ok(()), "{fine:?}");
         }
+    }
+
+    #[test]
+    fn the_profile_name_is_an_easy_guess() {
+        let named = Err(KeyError::WeakPassword { reason: PasswordWeakness::Name });
+        for weak in ["zurriaga77", "Zurriaga Quintanar"] {
+            assert_eq!(check_new_password(weak, None), Ok(()), "{weak:?}");
+            assert_eq!(check_new_password(weak, Some("Zurriaga Quintanar")), named, "{weak:?}");
+        }
+        // Accents do not tell the name and the password apart, in either direction.
+        assert_eq!(check_new_password("zurriága77", Some("Zurriaga")), named);
+        assert_eq!(check_new_password("zurriaga77", Some("Zurriága")), named);
+        // Too short to be looked for, or empty.
+        for name in ["K7", " ", ""] {
+            assert_eq!(check_new_password("k7Rw2mXq9ZtB", Some(name)), Ok(()), "{name:?}");
+        }
+    }
+
+    /// zxcvbn reads 100 characters: a weak start of that length is refused whatever follows, and nothing fails.
+    #[test]
+    fn a_very_long_new_password_is_judged_by_its_start() {
+        let long = "a".repeat(100) + "k7Rw2mXq9ZtB";
+        let reason = PasswordWeakness::Repeats;
+        assert_eq!(check_new_password(&long, None), Err(KeyError::WeakPassword { reason }));
+        assert_eq!(check_new_password(&"caballo verde lento mar ".repeat(500), None), Ok(()));
     }
 
     /// Unlock, reveal and password change share the counter; while a wait is pending even the right password fails.

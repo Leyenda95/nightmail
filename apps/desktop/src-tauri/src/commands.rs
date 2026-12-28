@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::accounts::{AccountId, AccountView, Accounts, DeleteError, Deletion, NewAccount};
+use crate::accounts::{self, AccountId, AccountView, Accounts, DeleteError, Deletion, NewAccount};
 use crate::app::{
     App, AppError, AppStatus, CoreError, FlagsInput, LostAddressView, MessageDetail, MessageQuery, MessageView,
     PlanView, Secret, SeedDraft, SeedPhrase, SentDetail, SentQuery, SentView, ServerHealth, WalletClose, WalletView,
@@ -20,6 +20,7 @@ use crate::app::{
 use crate::instance::ProfileLock;
 use crate::keys;
 use crate::native_confirm::Lang;
+use crate::passkey::{Device, Devices};
 use crate::link::LinkInfo;
 use crate::orchestrator::{AddressView, BonoInfo, BusyKind, NameCheck, PendingSlot, SlotId};
 use crate::protocol::{Network, PingResult};
@@ -403,11 +404,12 @@ pub async fn draft_seed(state: State<'_>) -> Reply<SeedDraft> {
     state.profile().await.app()?.draft_seed().await
 }
 
-/// Creating a profile, step 2: saves the words of `draft` sealed with the password and opens the session.
+/// Creating a profile, step 2: saves the words of `draft` sealed with the password and opens the session. `name`: the
+/// one the profile will have, only to check the password (`new_password`).
 #[tauri::command]
-pub async fn create_seed(state: State<'_>, draft: u32, password: Secret) -> Reply<()> {
-    new_password(&password)?;
+pub async fn create_seed(state: State<'_>, draft: u32, password: Secret, name: Option<String>) -> Reply<()> {
     let profile = state.profile().await;
+    new_password(&profile, &password, name).await?;
     profile.app()?.create_seed(draft, password).await?;
     mark_entered(&profile).await;
     Ok(())
@@ -443,12 +445,87 @@ pub async fn lock_on_jump(state: &AppState) -> bool {
     app.lock().await.is_ok()
 }
 
+/// `name`: as in `create_seed`.
 #[tauri::command]
-pub async fn restore_seed(state: State<'_>, phrase: Secret, password: Secret) -> Reply<()> {
-    new_password(&password)?;
+pub async fn restore_seed(state: State<'_>, phrase: Secret, password: Secret, name: Option<String>) -> Reply<()> {
     let profile = state.profile().await;
+    new_password(&profile, &password, name).await?;
     profile.app()?.restore_seed(phrase, password).await?;
     mark_entered(&profile).await;
+    Ok(())
+}
+
+/// As `restore_seed`, from a draft the core already holds instead of typed words.
+#[tauri::command]
+pub async fn restore_draft(state: State<'_>, draft: u32, password: Secret, name: Option<String>) -> Reply<()> {
+    let profile = state.profile().await;
+    new_password(&profile, &password, name).await?;
+    profile.app()?.restore_draft(draft, password).await?;
+    mark_entered(&profile).await;
+    Ok(())
+}
+
+/// Whether a new password is good enough, asked while it is typed. Saving checks it again. `name`: as in `create_seed`.
+#[tauri::command]
+pub async fn check_new_password(state: State<'_>, password: Secret, name: Option<String>) -> Reply<()> {
+    new_password(&*state.profile().await, &password, name).await
+}
+
+/// What this computer can ask for a passkey, so the options can be offered.
+#[tauri::command]
+pub async fn passkey_available() -> Reply<Devices> {
+    Ok(crate::passkey::devices().await)
+}
+
+/// Creates a passkey on the user's phone or security key for a new profile called `name`, and gives the draft to save
+/// with `create_seed`. The steps to show arrive as `AppEvent::Passkey`; it ends when the device does, or
+/// `passkey_cancel`. A security key shows a label (`Stage::Key`) instead of the name.
+#[tauri::command]
+pub async fn passkey_create(
+    window: tauri::WebviewWindow,
+    state: State<'_>,
+    name: String,
+    device: Device,
+) -> Reply<u32> {
+    let name = required_name(&name)?;
+    let app = core(&state).await?;
+    if device == Device::Key {
+        return app.passkey_create_on_key(handle_of(&window)).await;
+    }
+    app.passkey_create(&name).await
+}
+
+/// The window the dialog for a security key goes over (`HWND`); 0 if there is none.
+fn handle_of(window: &tauri::WebviewWindow) -> isize {
+    #[cfg(windows)]
+    return window.hwnd().map_or(0, |hwnd| hwnd.0 as isize);
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        0
+    }
+}
+
+/// The name of a profile, which the phone shows next to its passkey: `InvalidInput` if there is none or it is too long.
+fn required_name(name: &str) -> Reply<String> {
+    accounts::clean_name(name).ok().flatten().ok_or(AppError::Core(CoreError::InvalidInput))
+}
+
+/// Reads the passkey of an existing profile from the user's phone or security key, and gives the draft to save with `restore_draft`.
+/// The rest, as `passkey_create`.
+#[tauri::command]
+pub async fn passkey_read(window: tauri::WebviewWindow, state: State<'_>, device: Device) -> Reply<u32> {
+    let app = core(&state).await?;
+    if device == Device::Key {
+        return app.passkey_read_on_key(handle_of(&window)).await;
+    }
+    app.passkey_read().await
+}
+
+/// Stops what `passkey_create` or `passkey_read` is doing, which ends as cancelled. Nothing going on: does nothing.
+#[tauri::command]
+pub async fn passkey_cancel(state: State<'_>) -> Reply<()> {
+    core(&state).await?.passkey_cancel();
     Ok(())
 }
 
@@ -476,14 +553,28 @@ pub async fn reveal_seed(state: State<'_>, password: Secret) -> Reply<SeedPhrase
 
 #[tauri::command]
 pub async fn change_password(state: State<'_>, current: Secret, new: Secret) -> Reply<()> {
-    new_password(&new)?;
+    new_password(&*state.profile().await, &new, None).await?;
     core(&state).await?.change_password(current, new).await
 }
 
 /// A new password (create, restore, change) must pass the minimum rule (`keys::check_new_password`):
-/// checked first, before any password is tried, so a weak one never costs an attempt.
-fn new_password(password: &Secret) -> Reply<()> {
-    keys::check_new_password(&password.0).map_err(|e| AppError::Core(e.into()))
+/// checked first, before any password is tried, so a weak one never costs an attempt. `name`: the profile's while it
+/// is not saved yet; without it, the saved one.
+async fn new_password(profile: &Profile, password: &Secret, name: Option<String>) -> Reply<()> {
+    let name = match name {
+        Some(name) => accounts::clean_name(&name).ok().flatten(),
+        None => profile.accounts.as_ref().and_then(Accounts::current_name),
+    };
+    judge_password(password, name).await
+}
+
+/// On a blocking thread: a long password full of symbols takes a while.
+async fn judge_password(password: &Secret, name: Option<String>) -> Reply<()> {
+    let password = Secret(password.0.clone());
+    tokio::task::spawn_blocking(move || keys::check_new_password(&password.0, name.as_deref()))
+        .await
+        .map_err(|_| AppError::Core(CoreError::Internal))?
+        .map_err(AppError::from)
 }
 
 // ---------- Plan ----------
@@ -1587,6 +1678,12 @@ pub const COMMANDS: &[&str] = &[
     "unlock",
     "lock",
     "restore_seed",
+    "restore_draft",
+    "check_new_password",
+    "passkey_available",
+    "passkey_create",
+    "passkey_read",
+    "passkey_cancel",
     "recover",
     "reveal_seed",
     "change_password",
@@ -1706,6 +1803,52 @@ mod tests {
         for command in COMMANDS {
             assert!(lib.contains(&format!("commands::{command},")), "generate_handler! lacks {command}");
         }
+    }
+
+    /// A weak password is refused with its reason, and the error carries nothing of the password or the name.
+    #[tokio::test]
+    async fn a_new_password_is_judged_with_its_reason() {
+        let check = |text: &str, name: Option<&str>| {
+            let (password, name) = (crate::app::tests::secret(text), name.map(String::from));
+            async move { judge_password(&password, name).await }
+        };
+        assert_eq!(check("", None).await.unwrap_err(), AppError::Core(CoreError::EmptyPassword));
+        for (weak, name, reason) in
+            [("aaaaaaaaaaaa", None, "repeats"), ("barcelona2024", None, "similar"), ("Zurriaga77", Some("Zurriaga"), "name")]
+        {
+            let error = check(weak, name).await.unwrap_err();
+            assert_eq!(
+                serde_json::to_value(error).unwrap(),
+                serde_json::json!({ "code": "weakPassword", "reason": reason }),
+                "{weak}"
+            );
+        }
+        check("cuatro palabras sin orden", None).await.unwrap();
+    }
+
+    #[test]
+    fn a_passkey_needs_a_name() {
+        assert_eq!(required_name("  Ana \n").unwrap(), "Ana");
+        for none in ["", "   ", "\t\n", "\u{200b}", &"a".repeat(500)] {
+            assert_eq!(required_name(none).unwrap_err(), AppError::Core(CoreError::InvalidInput), "{none:?}");
+        }
+    }
+
+    /// Every command that takes a new password judges it before using it; unlocking does not.
+    #[test]
+    fn every_new_password_is_judged() {
+        let source = include_str!("commands.rs");
+        let body = |command: &str| {
+            let start = source.find(&format!("pub async fn {command}(")).unwrap();
+            &source[start..start + source[start..].find("\n}\n").unwrap()]
+        };
+        for command in ["create_seed", "restore_seed", "restore_draft", "change_password"] {
+            let body = body(command);
+            let judged = body.find("new_password(&").unwrap_or_else(|| panic!("{command}"));
+            let used = body.find(&format!("?.{command}(")).unwrap_or_else(|| panic!("{command}"));
+            assert!(judged < used, "{command}");
+        }
+        assert!(!body("unlock").contains("new_password("));
     }
 
     #[test]

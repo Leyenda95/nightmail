@@ -588,16 +588,16 @@ async fn the_clearnet_name_is_used_only_without_tor_and_the_onion_only_through_i
     let (tor, _) = testing::tor(address_of(&server), true).await;
     let transport = Transport::tor(Arc::clone(&tor), "profile-1", QUICK_TOR).unwrap();
     assert!(!transport.connect_without_tor_this_time(), "Tor is ready: nothing to choose");
-    let (_, origin) = transport.target(&base, Isolation::Fresh, Duration::ZERO).await.unwrap();
+    let (_, origin, _) = transport.target(&base, Isolation::Fresh, Duration::ZERO).await.unwrap();
     assert_eq!(origin.host, ONION_HOST);
     tor.shutdown();
     // Tor not ready: nothing, until the user chooses; then the clearnet name.
     let (tor, _) = testing::tor(address_of(&server), false).await;
     let transport = Transport::tor(Arc::clone(&tor), "profile-1", QUICK_TOR).unwrap();
     let nothing = transport.target(&base, Isolation::Fresh, Duration::from_millis(30)).await;
-    assert_eq!(nothing.map(|(_, origin)| origin.host.clone()), Err(TransportError::NoTor));
+    assert_eq!(nothing.map(|(_, origin, _)| origin.host.clone()), Err(TransportError::NoTor));
     assert!(transport.connect_without_tor_this_time());
-    let (_, origin) = transport.target(&base, Isolation::Fresh, Duration::ZERO).await.unwrap();
+    let (_, origin, _) = transport.target(&base, Isolation::Fresh, Duration::ZERO).await.unwrap();
     assert_eq!((origin.host.as_str(), origin.place), ("correo.nightmail.invalid", Place::Public));
     tor.shutdown();
 }
@@ -717,4 +717,91 @@ async fn real_tor_transport_reaches_https_through_tor() {
     assert_eq!(response.status, 200);
     assert!(body.contains(r#""IsTor":true"#), "{body}");
     tor.shutdown();
+}
+
+/// A server on this machine that answers `reply` to one request, with `{accept}` as the key that goes with it, and
+/// then sends back whatever it gets. Gives the request it got.
+async fn websocket_server(reply: String) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        let key = request.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("sec-websocket-key").then_some(value)
+        });
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.unwrap().as_bytes());
+        socket.write_all(reply.replace("{accept}", &accept).as_bytes()).await.unwrap();
+        let (mut reader, mut writer) = socket.split();
+        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+        request
+    });
+    (address, task)
+}
+
+const WEBSOCKET_OPEN: &str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\n\
+    Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: some.kind\r\n\r\n";
+
+async fn echoes(stream: &mut reqwest::Upgraded) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream.write_all(b"hello").await.unwrap();
+    let mut back = [0; 5];
+    stream.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"hello");
+}
+
+/// The deadline is for opening it: once open it lasts as long as its user wants.
+#[tokio::test]
+async fn a_websocket_opens_and_outlives_the_deadline_of_its_request() {
+    let (address, server) = websocket_server(WEBSOCKET_OPEN.into()).await;
+    let base = BaseUrl::parse(&format!("http://{address}")).unwrap();
+    let mut stream = quick_transport().websocket(&base, "/a/b", "some.kind", Isolation::Fresh).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    echoes(&mut stream).await;
+    drop(stream);
+    let request = server.await.unwrap();
+    assert!(request.starts_with("GET /a/b HTTP/1.1\r\n"), "{request}");
+    assert!(request.to_ascii_lowercase().contains("sec-websocket-protocol: some.kind\r\n"), "{request}");
+}
+
+/// It goes through Tor as every other request, and not at all while Tor is not ready.
+#[tokio::test]
+async fn a_websocket_goes_through_tor() {
+    let (address, _server) = websocket_server(WEBSOCKET_OPEN.into()).await;
+    let base = BaseUrl::parse(&format!("http://{ONION_HOST}")).unwrap();
+    let (tor, network) = testing::tor(address, false).await;
+    let transport = Transport::tor(Arc::clone(&tor), "profile-1", QUICK_TOR).unwrap();
+    let refused = transport.websocket(&base, "/", "some.kind", Isolation::Fresh).await.err();
+    assert_eq!(refused, Some(TransportError::NoTor));
+    assert!(network.connections.lock().unwrap().is_empty());
+    tor.shutdown();
+
+    let (tor, network) = testing::tor(address, true).await;
+    let transport = Transport::tor(Arc::clone(&tor), "profile-1", QUICK_TOR).unwrap();
+    echoes(&mut transport.websocket(&base, "/", "some.kind", Isolation::Fresh).await.unwrap()).await;
+    assert_eq!(network.connections.lock().unwrap().len(), 1);
+    tor.shutdown();
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_accept_the_websocket_is_refused() {
+    for reply in [
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        "HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        WEBSOCKET_OPEN.replace("{accept}", "AAAA"),
+        WEBSOCKET_OPEN.replace("some.kind", "other"),
+        WEBSOCKET_OPEN.replace("Upgrade: WebSocket\r\n", ""),
+    ] {
+        let (address, _server) = websocket_server(reply.clone()).await;
+        let base = BaseUrl::parse(&format!("http://{address}")).unwrap();
+        let refused = transport().websocket(&base, "/", "some.kind", Isolation::Fresh).await.err();
+        assert_eq!(refused, Some(TransportError::Network), "{reply}");
+    }
 }

@@ -1,9 +1,9 @@
 // "Nombre del perfil" card in Settings: renames the open profile (`set_account_name`, session open). The field starts
-// with the name shown now: the one the user wrote or the automatic one ("Perfil 2") in the current language. Left
-// empty, the automatic name comes back with its same number. The name is read from `list_accounts` on opening the
+// with the name shown now: the one the user wrote or the automatic one ("Perfil 2") in the current language. It cannot
+// be left empty. The name is read from `list_accounts` on opening the
 // page, and the profile list (`Accounts.tsx`) reads it again each time it opens, so it shows the new one too.
 import { useEffect, useState } from 'react';
-import { accountNameTooLong, MAX_ACCOUNT_NAME, profileNameDraft } from '../accounts.ts';
+import { accountNameEmpty, accountNameTooLong, MAX_ACCOUNT_NAME, profileNameDraft } from '../accounts.ts';
 import { api } from '../api.ts';
 import type { AccountView } from '../bindings/AccountView.ts';
 import { Aviso } from '../components/Aviso.tsx';
@@ -39,7 +39,7 @@ export function ProfileNameCard() {
 
   const s = t().settings.profileName;
   const draft = own === null ? '' : profileNameDraft(own, typed);
-  const tooLong = accountNameTooLong(draft);
+  const problem = accountNameEmpty(draft) ? s.empty : accountNameTooLong(draft) ? s.tooLong(MAX_ACCOUNT_NAME) : null;
 
   async function save() {
     setBusy(true);
@@ -58,7 +58,7 @@ export function ProfileNameCard() {
 
   // Busy does not disable the button (focus would be lost): the guard is in the handler.
   const send = () => {
-    if (!busy && !tooLong && own !== null) void save();
+    if (!busy && problem === null && own !== null) void save();
   };
   return (
     <section className="nm-tarjeta">
@@ -74,10 +74,10 @@ export function ProfileNameCard() {
               setTyped(value);
               setSaved(false);
             }}
-            error={tooLong ? s.tooLong(MAX_ACCOUNT_NAME) : null}
+            error={problem}
           />
           <div className="nm-fila">
-            <button type="submit" className="button button-medium button-outline-weak nm-btn" disabled={tooLong} aria-busy={busy || undefined}>
+            <button type="submit" className="button button-medium button-outline-weak nm-btn" disabled={problem !== null} aria-busy={busy || undefined}>
               {busy ? s.saving : s.save}
             </button>
           </div>

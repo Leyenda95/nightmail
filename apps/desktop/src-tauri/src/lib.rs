@@ -38,6 +38,7 @@ mod network;
 mod orchestrator;
 mod pack;
 mod parcel;
+mod passkey;
 mod pow;
 mod prover_guard;
 mod protocol;
@@ -485,6 +486,12 @@ pub fn run() {
             commands::unlock,
             commands::lock,
             commands::restore_seed,
+            commands::restore_draft,
+            commands::check_new_password,
+            commands::passkey_available,
+            commands::passkey_create,
+            commands::passkey_read,
+            commands::passkey_cancel,
             commands::recover,
             commands::reveal_seed,
             commands::change_password,
@@ -650,6 +657,8 @@ mod tests {
             assert_eq!(network_or_error(profile_network(Some(&accounts))), Err(CoreError::ProfileUnreadable));
             std::fs::remove_file(&file).unwrap();
         }
+        #[cfg(not(unix))]
+        std::fs::remove_dir(&file).unwrap();
         // Damaged and without a seed: still its own error.
         std::fs::remove_file(dir.path().join(keys::SEED_FILE_NAME)).unwrap();
         std::fs::write(&file, b"mainnet").unwrap();

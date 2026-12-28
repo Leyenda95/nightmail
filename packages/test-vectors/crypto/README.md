@@ -14,7 +14,7 @@ It also comes with known-answer vectors. They check that the two implementations
 | File | Contents |
 |---|---|
 | `request-auth.json` | Canonical encoding, valid signatures, signatures that must be rejected, non-canonical requests, time window |
-| `keys.json` | BIP39 phrase → `master`, outputs of each derivation label (with the address public keys), seed files (§3) |
+| `keys.json` | BIP39 phrase → `master`, outputs of each derivation label (with the address public keys), phrase from a passkey (§3.7), seed files (§3) |
 | `name-cipher.json` | `nameCipher` values sealed with a known nonce, and those that must fail (§3.4) |
 | `e2e-mail.json` | End-to-end mail: payload and signature of each vector, mails that open with the sender not verified, mails that do not open and mails that cannot be built (§4) |
 | `sent-copy.json` | Sent copies: copies that open at their own address, forged copies and invalid copies (§4.7) |
@@ -280,6 +280,7 @@ Contents:
 - `keys.json`:
   - `phrases[]`: `entropy` → `phrase` → `seed` (= `master`).
   - `derivation`: with the phrase `legal winner … title`: `bono[]` (`n`), `mailboxSalt[]` (`n`, `j`), `fixed` (`names`, `wallet`, `walletState`, `db`) and `addresses[]` (`n`, `kind`, `j`, and in `auth` the output and its `publicKey`; the X-Wing key of the same addresses is in `kem-key.json`). Each output carries `label`, `info` and `okm`.
+  - `passkey`: `prfInput`, `info` and `vectors[]` (`secret` → `entropy` → `phrase`) (§3.7).
   - `seedFiles[]`: `password`, `equivalentPasswords` (other Unicode forms that open the same way: NFD), `nonEquivalentPasswords` (the NFKC form, which does NOT open: `ª` → `a`; this tells NFC from NFKC), `entropy`, `phrase`, the Argon2id key (`key`), the `aad` and the whole file (`file`). They use the minimums (m = 19456, t = 2), so they open under the real policy.
   - `constants`: label prefix, file domain, Argon2id minimums and maximums, and maximum file size.
 - `name-cipher.json`: `key`, `slotNul`, `names[]` (`name`, `nonce` → `nameCipher`), `openFailures[]` and `sealFailures`.
@@ -290,6 +291,7 @@ The Rust core must:
 
 - reproduce `phrases` in both directions;
 - reproduce every output of `derivation` **with its typed API** (and check that the label is the one in the vector);
+- turn each `passkey.vectors[].secret` into its `entropy` and `phrase`;
 - open `seedFiles` and reproduce `file` byte for byte with its `salt` and `nonce`;
 - seal `names` with the given nonce and open them;
 - reject `openFailures` and `sealFailures`.
@@ -311,6 +313,22 @@ The following are outside its reach, and are accepted in the MVP:
 - Internal cipher state that is not wiped on drop: the GHASH hash key `H` (AES-GCM; `polyval` keeps it in a `ManuallyDrop`) and the per-message Poly1305 key (`nameCipher`). They only authenticate, they do not decrypt.
 - Memory is not locked (`mlock`/`VirtualLock`). A secret can end up in the swap file or in a dump.
 - Whatever the interface and the Tauri bridge do with the password and the phrase before they reach the core.
+
+### 3.7 Phrase from a passkey
+
+A profile can also be created and restored with a passkey kept on a phone, which the core asks directly (CTAP 2.2 hybrid transport: a QR code, Bluetooth and a tunnel service). The passkey gives a secret, and the entropy of the 24 words comes from it:
+
+```
+secret  = PRF(passkey, "nightmail/passkey/v1")                               32 bytes
+entropy = HKDF-SHA256(ikm = secret, salt = empty,
+                      info = "nightmail/v1/passkey/entropy"   (ASCII),
+                      L = 32)
+```
+
+- `PRF` is the WebAuthn `prf` extension: the authenticator receives `SHA-256("WebAuthn PRF" ‖ 0x00 ‖ input)`. User verification is always required: a phone answers another secret without it.
+- From the entropy on nothing changes: the same phrase, `master`, labels and `seed.v1`.
+- Neither text can ever change, nor the domain the passkeys are created for (`RP_ID` in `apps/desktop/src-tauri/src/passkey.rs`): the same passkey would give another account.
+- The passkey's user identifier is `0x01` ‖ 16 random bytes. A passkey with any other identifier is refused.
 
 ---
 

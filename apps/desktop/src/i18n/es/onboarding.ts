@@ -6,7 +6,6 @@
 
 const PASSWORD = 'Contraseña';
 const CANCEL = 'Cancelar';
-const CREATE_PHRASE = 'Crear mi frase semilla';
 const RETRYING = 'Reintentando…';
 const COPY_PHRASE = 'Copiar';
 
@@ -30,12 +29,38 @@ export default {
   welcome: {
     back: 'Volver',
     menu: {
-      title: 'Aquí no hay cuentas ni registros.',
-      text:
-        'Tu identidad son 24 palabras que solo viven en este dispositivo. Con ellas creas direcciones que nadie puede ' +
-        'relacionar entre sí. Tampoco nosotros.',
-      create: CREATE_PHRASE,
-      restore: 'Ya tengo una frase',
+      title: 'Empieza tu viaje sin registros.',
+      text: 'Accede a la experiencia más privada de internet.',
+      create: 'Crear un nuevo perfil',
+      restore: 'Ya tengo un perfil',
+    },
+    // How the profile is opened on any device (accessMethod.ts).
+    method: {
+      createTitle: 'Protege tu perfil',
+      restoreTitle: 'Elige tu método de acceso',
+      methods: {
+        phrase: { title: 'Mnemónica', text: 'Frase semilla (24 palabras)' },
+        passkey: { title: 'Passkey', text: 'Usa un gestor de contraseñas' },
+      },
+      // Under «Passkey» when neither the phone nor a security key can be used (`passkeyOff`).
+      passkeyOff: {
+        bluetoothOff: 'Activa el Bluetooth de este equipo para usarla.',
+        noBluetooth: 'Este equipo no tiene un Bluetooth compatible.',
+      },
+    },
+    // Where the passkey is kept.
+    device: {
+      createTitle: '¿Dónde la guardas?',
+      restoreTitle: '¿Dónde está tu passkey?',
+      devices: {
+        phone: { title: 'iPhone, iPad o dispositivo Android', text: 'Escanea un código QR' },
+        key: { title: 'Llave de seguridad', text: 'Conéctala a este equipo' },
+      },
+      // Under `phone` when it cannot be chosen.
+      phoneOff: {
+        bluetoothOff: 'Activa el Bluetooth de este equipo para usarlo.',
+        noBluetooth: 'Este equipo no tiene un Bluetooth compatible.',
+      },
     },
     unlock: {
       title: 'Desbloquea NightMail',
@@ -46,30 +71,61 @@ export default {
     },
     create: {
       title: 'Elige una contraseña',
-      text:
-        'Protege tu frase semilla en este dispositivo. Nadie más la conoce: si la olvidas, solo podrás volver a entrar ' +
-        'con las 24 palabras.',
-      password: PASSWORD,
-      submit: CREATE_PHRASE,
-      busy: 'Creando tu frase semilla…',
+      text: 'Si la olvidas, solo podrás volver a entrar con la frase semilla del siguiente paso.',
+      password: 'Crea una contraseña',
+      submit: 'Continuar',
+    },
+    // Creating or restoring with a passkey: the notice before restoring, the password, and the request (PasskeyCode.tsx).
+    passkey: {
+      introTitle: 'Autenticación requerida',
+      introText: {
+        phone: 'Escanea el código con tu dispositivo y confirma con tu huella, tu cara o tu PIN.',
+        key: 'Ten a mano tu llave y su PIN.',
+      },
+      continue: 'Continuar',
+      passwordText: 'Si la olvidas, solo podrás volver a entrar con tu passkey.',
+      restoreSubmit: 'Crear perfil',
+      title: 'Sigue en tu iPhone, iPad o Android',
+      failedTitle: 'No se ha podido continuar',
+      text: 'Activa el Bluetooth del dispositivo y escanea el código con la cámara.',
+      qrAlt: 'Código QR para escanear con tu dispositivo',
+      status: {
+        opening: 'Preparando el código…',
+        scan: 'Esperando a tu dispositivo…',
+        again: 'Falta un paso. Escanea también este código.',
+        connecting: 'Dispositivo detectado. Conectando…',
+        confirm: 'Confirma en tu iPhone, iPad o Android.',
+      },
+      notices: {
+        nothingHeard: 'Este equipo no recibe ninguna señal de Bluetooth. Comprueba que lo tiene activado.',
+        phoneNotHeard: 'No se detecta tu dispositivo. Acércalo y activa su Bluetooth.',
+        otherCode: 'Tu dispositivo ha escaneado otro código. Escanea este.',
+      },
+      // With a security key, Windows asks for everything in its own window.
+      key: {
+        title: 'Sigue en la ventana de Windows',
+        opening: 'Abriendo la ventana de Windows…',
+        waiting: 'Esperando a tu llave…',
+        step: (step: number, steps: number) => `Paso ${step} de ${steps}`,
+        // Windows may leave its window open after cancelling here.
+        closeWindow: 'Cierra también la ventana de Windows.',
+      },
+      cancel: CANCEL,
+      retry: 'Reintentar',
     },
     showPhrase: {
       title: 'Tu frase semilla',
-      text:
-        'Guárdala en un lugar seguro, sin conexión. Quien tenga estas 24 palabras puede acceder a tu perfil. Nosotros no ' +
-        'podremos recuperarla por ti.',
-      history:
-        'Estas palabras recuperan tus direcciones y el correo que siga en el servidor, no tu historial. Para conservarlo, haz una copia de vez ' +
-        'en cuando desde Ajustes.',
+      text: 'No enseñes nunca tu frase semilla. Cualquiera que la tenga puede hacerse con tu perfil.',
       copy: COPY_PHRASE,
-      written: 'La he apuntado',
+      saved: 'He guardado mi frase semilla',
+      submit: 'Crear perfil',
+      busy: 'Creando tu perfil…',
+      // The core no longer holds these words (`notFound`).
+      lost: 'Esa frase semilla ya no sirve. Vuelve a elegir la contraseña para crear otra.',
     },
     restore: {
-      title: 'Restaurar desde tu frase',
-      text:
-        'Escribe tus 24 palabras en orden, separadas por espacios. No salen de este dispositivo. Recuperas tus direcciones y el ' +
-        'correo que siga en el servidor, no el historial. El correo se borra del servidor cuando lo tienen todos tus equipos, o a la ' +
-        'semana: ese y el historial vienen de otro equipo, de una copia reciente o de un archivo.',
+      title: 'Restaura tu perfil',
+      text: 'Pega o escribe tus 24 palabras en orden, separadas por espacios.',
       phrase: 'Frase semilla',
       password: 'Contraseña para este dispositivo',
       submit: 'Restaurar',
@@ -80,7 +136,7 @@ export default {
         'Buscamos en Midnight los bonos y las direcciones que salen de tu frase semilla. Puede tardar, así que no ' +
         'cierres la app.',
     },
-    repeatPassword: 'Repite la contraseña',
+    confirmPassword: 'Confirma la contraseña',
   },
   // screens/Accounts.tsx and accounts.ts: several accounts on one device ("Elige un perfil").
   accounts: {
@@ -171,16 +227,11 @@ export default {
     repeatNext: 'Repite la contraseña nueva.',
     same: 'La contraseña nueva es igual a la actual.',
     notChanged: 'No se ha cambiado la contraseña.',
-    // screens/password.ts: the minimum length, under the new password while it is short.
-    tooShort: (min: number): string => `Usa al menos ${min} caracteres.`,
-    // Under the new password when creating, restoring or changing it.
-    hint: (min: number): string =>
-      `Al menos ${min} caracteres. Mejor una frase de cuatro o más palabras que solo tú sepas: si alguien copia los ` +
-      'archivos de este equipo, esta contraseña es lo único que protege tus 24 palabras.',
   },
-  // screens/Welcome.tsx: the optional profile name when creating or restoring (accounts.ts, `set_account_name`).
+  // screens/Welcome.tsx: the profile name when creating or restoring (accounts.ts, `set_account_name`).
   profileName: {
-    label: 'Nombre del perfil (opcional)',
+    label: 'Nombre del perfil',
+    empty: 'Escribe un nombre.',
     tooLong: (max: number): string => `Usa como máximo ${max} caracteres.`,
   },
   // screens/DeleteProfile.tsx: deleting a profile from this computer (the trash can of each box in the profile list
@@ -191,7 +242,7 @@ export default {
     title: 'Eliminar perfil de este ordenador',
     // `name`: as in `trashLabel`.
     which: (name: string): string => `Perfil: ${name}`,
-    words: 'Si no tienes apuntadas las 24 palabras, perderás este perfil para siempre y toda su información.',
+    words: 'Si no tienes las 24 palabras ni tu passkey, perderás este perfil para siempre y toda su información.',
     password: 'Contraseña de este perfil',
     empty: 'Escribe la contraseña de este perfil.',
     cancel: CANCEL,
@@ -204,7 +255,7 @@ export default {
     deleted: (name: string): string => `Perfil eliminado: ${name}.`,
     // Settings card for the open profile.
     cardTitle: 'Eliminar perfil',
-    cardText: 'Borra este perfil de este ordenador. Antes de hacerlo, comprueba que tienes apuntadas sus 24 palabras.',
+    cardText: 'Borra este perfil de este ordenador. Antes de hacerlo, comprueba que tienes sus 24 palabras o tu passkey.',
     cardButton: 'Eliminar perfil de este ordenador',
   },
 };

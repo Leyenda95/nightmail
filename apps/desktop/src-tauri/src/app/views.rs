@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::keys::KeyError;
+use crate::keys::{KeyError, PasswordWeakness};
 use crate::mail::e2e::SenderProblem;
 use crate::mail::parser::ParsedMessage;
 use crate::mail::parser::inline::InlineImage;
@@ -63,8 +63,10 @@ pub enum CoreError {
     RecoveryPending,
     /// This network has no test token, so there is no faucet.
     NoTestToken,
-    /// A new password too short or too easy to guess (`keys::check_new_password`): nothing was saved.
-    WeakPassword,
+    /// A new password too easy to guess, and why (`keys::check_new_password`): nothing was saved.
+    WeakPassword { reason: PasswordWeakness },
+    /// The phone or the security key gave no passkey secret, and why (`crate::passkey`): nothing was saved.
+    Passkey { reason: crate::passkey::PasskeyError },
     /// The user answered «no» to the system's own confirmation (`crate::native_confirm`): nothing was done.
     Declined,
     /// The open profile is in maximum privacy: it never connects without Tor.
@@ -116,6 +118,12 @@ impl From<CoreError> for AppError {
     }
 }
 
+impl From<crate::passkey::PasskeyError> for AppError {
+    fn from(reason: crate::passkey::PasskeyError) -> Self {
+        AppError::Core(CoreError::Passkey { reason })
+    }
+}
+
 impl From<OrchError> for AppError {
     fn from(e: OrchError) -> Self {
         AppError::Orch(e)
@@ -136,7 +144,7 @@ impl From<KeyError> for CoreError {
             KeyError::Exists => CoreError::SeedExists,
             KeyError::InvalidPhrase => CoreError::InvalidPhrase,
             KeyError::EmptyPassword => CoreError::EmptyPassword,
-            KeyError::WeakPassword => CoreError::WeakPassword,
+            KeyError::WeakPassword { reason } => CoreError::WeakPassword { reason },
             KeyError::Permissions => CoreError::InsecureFiles,
             KeyError::Memory => CoreError::OutOfMemory,
             KeyError::Io => CoreError::Storage,
@@ -807,6 +815,8 @@ pub enum AppEvent {
     /// Another installation of the profile signed this one out: the UI asks for the profile to be removed from this
     /// computer (`leave_signed_out`) and starts again from the profile list, or the welcome screen.
     SignedOut,
+    /// What to show while a passkey is asked to the phone or the security key (`passkey_create`, `passkey_read`).
+    Passkey { stage: crate::passkey::Stage },
 }
 
 #[cfg(test)]

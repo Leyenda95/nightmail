@@ -182,6 +182,11 @@ export function deleteFieldError(empty: boolean, code: string | null, error: str
   return code === 'wrongPassword' ? error : null;
 }
 
+/** Nothing left of the name once cleaned (empty, or only spaces): a profile needs one. */
+export function accountNameEmpty(text: string): boolean {
+  return cleanAccountName(text) === '';
+}
+
 /** Whether the name is too long to be accepted (counted in characters, as the core does, not UTF-16 units). */
 export function accountNameTooLong(text: string): boolean {
   return [...cleanAccountName(text)].length > MAX_ACCOUNT_NAME;

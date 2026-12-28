@@ -15,6 +15,8 @@ import type { LinkError } from './bindings/LinkError.ts';
 import type { OrchError } from './bindings/OrchError.ts';
 import type { SendError } from './bindings/SendError.ts';
 import { DICTIONARIES, t } from './i18n/index.ts';
+import type { PasskeyDevice } from './bindings/PasskeyDevice.ts';
+import type { PasskeyError } from './bindings/PasskeyError.ts';
 import { errorCode } from './pending.ts';
 
 type AnyError = CopyError | CoreError | OrchError | CommandError | LinkError | SendError;
@@ -23,6 +25,8 @@ type ByCode<C extends Code> = Extract<AnyError, { code: C }>;
 type Parametric =
   | 'tooManyAttempts'
   | 'copyTooLarge'
+  | 'weakPassword'
+  | 'passkey'
   | 'nameRejected'
   | 'callRejected'
   | 'rateLimited'
@@ -86,6 +90,16 @@ const PARAMETRIC: { [C in Parametric]: (e: ByCode<C>) => ErrorParts } = {
     return parts(text.what, null, text.action(waitText(e.waitSecs)));
   },
   copyTooLarge: () => full(t().errors.copyTooLarge),
+  weakPassword: (e) => {
+    const text = t().errors.weakPassword;
+    const problems: Record<ByCode<'weakPassword'>['reason'], string> = text.problem;
+    return parts(pick(problems, e.reason, problems.other), null, text.action);
+  },
+  passkey: (e) => {
+    const table: Record<PasskeyError, ErrorText> = t().errors.passkey;
+    const reason: unknown = e.reason;
+    return full(typeof reason === 'string' && Object.hasOwn(table, reason) ? table[reason as keyof typeof table] : table.failed);
+  },
   nameRejected: (e) => {
     const { errors } = t();
     const problems: Record<ByCode<'nameRejected'>['reason'], string> = errors.nameRejected.problem;
@@ -141,6 +155,15 @@ export function joinParts({ what, safe, action }: ErrorParts): string {
 /** Message in the current language for any core error, with its three parts in a single text. */
 export function describeError(e: unknown): string {
   return joinParts(errorParts(e));
+}
+
+/** The same when a passkey was asked for: what a security key answered is not said as if it were the phone. */
+export function describePasskeyError(e: unknown, device: PasskeyDevice): string {
+  if (device === 'phone' || errorCode(e) !== 'passkey') return describeError(e);
+  const { passkey, securityKey } = t().errors;
+  const { reason } = e as { reason?: unknown };
+  if (typeof reason === 'string' && Object.hasOwn(securityKey, reason)) return joinParts(full(securityKey[reason as keyof typeof securityKey]));
+  return typeof reason === 'string' && Object.hasOwn(passkey, reason) ? describeError(e) : joinParts(full(securityKey.failed));
 }
 
 /** Own text for `relayerRefused` after a payment-wallet operation (an `Explain` of `useAction`): the code's own

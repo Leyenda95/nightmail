@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-passkey-available"
+description = "Enables the passkey_available command without any pre-configured scope."
+commands.allow = ["passkey_available"]
+
+[[permission]]
+identifier = "deny-passkey-available"
+description = "Denies the passkey_available command without any pre-configured scope."
+commands.deny = ["passkey_available"]
