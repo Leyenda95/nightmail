@@ -9,7 +9,7 @@ import { ResolutionIndex } from '@nightmail/midnight';
 import { createApiServer } from '../src/api/mailbox-api.ts';
 import { Boxes, parseBoxRoute } from '../src/api/boxes.ts';
 import { BOX_RECORD_BYTES, collectTagFor, ROUND_ENTRY_BYTES, ROUND_HEADER_BYTES } from '../src/boxes/format.ts';
-import { BoxNews, type BoxNewsOptions, boxNewsGroup, boxNewsTag, NEWS_ENTRY_BYTES, NEWS_HEADER_BYTES, ROUNDS_KEPT } from '../src/boxes/news.ts';
+import { BoxNews, type BoxNewsOptions, boxNewsGroup, boxNewsTag, DEFAULT_BOX_NEWS, NEWS_ENTRY_BYTES, NEWS_HEADER_BYTES, ROUNDS_KEPT } from '../src/boxes/news.ts';
 import { BoxStore } from '../src/boxes/store.ts';
 import { MailboxStore } from '../src/mailbox/store.ts';
 import { AddressDirectory } from '../src/registry/directory.ts';
@@ -241,16 +241,17 @@ afterEach(async () => {
   for (const close of closing.splice(0)) await close();
 });
 
-async function apiWith(rounds: boolean, limit?: number) {
+async function apiWith(rounds: boolean, limit?: number, small?: { news: BoxNewsOptions; writes: number }) {
   const db = openDatabase(MEMORY);
   const now = () => (T0 + 42) * 1000;
   const store = new BoxStore(db, { held: rounds });
-  const news = rounds ? new BoxNews(db, store, T0, { roundS: ROUND_S, padTo: 2 }) : undefined;
-  const pow = cheapPow('mail', { minLevel: 0, maxLevel: 4 }, silentLogger);
+  const news = rounds ? new BoxNews(db, store, T0, { roundS: ROUND_S, padTo: 2, ...small?.news }) : undefined;
+  const pow = cheapPow('mail', { minLevel: 0, maxLevel: small ? 0 : 4 }, silentLogger);
   const server = createApiServer({
     hosts: () => [HOST], directory: new AddressDirectory(new ResolutionIndex()), store: new MailboxStore(db), nonceStore: new MemoryNonceStore(T0 - 10_000),
     log: silentLogger, now, pow,
-    boxes: new Boxes({ store, log: silentLogger, now, pow, ...(limit && { limits: { rounds: { limit, windowMs: 60_000 } } }), ...(news && { news }) }),
+    boxes: new Boxes({ store, log: silentLogger, now, pow, ...(limit && { limits: { rounds: { limit, windowMs: 60_000 } } }),
+      ...(small && { limits: { writes: { limit: small.writes, windowMs: 3_600_000 } } }), ...(news && { news }) }),
     ...(rounds && { roundS: ROUND_S }),
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -258,7 +259,7 @@ async function apiWith(rounds: boolean, limit?: number) {
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const get = async (target: string, init?: RequestInit) => {
     const res = await fetch(`${base}${target}`, init);
-    return { status: res.status, type: res.headers.get('content-type'), body: Buffer.from(await res.arrayBuffer()) };
+    return { status: res.status, type: res.headers.get('content-type'), retryAfter: res.headers.get('retry-after'), body: Buffer.from(await res.arrayBuffer()) };
   };
   return { store, news, get };
 }
@@ -281,4 +282,49 @@ test('route: the same bytes for whoever asks, 404 for a round without a file, an
   assert.equal((await get(target)).status, 428, 'past the cap, the proof of work');
   assert.equal((await get('/v1/boxes/news')).status, 200, 'which the list does not share');
   assert.equal((await (await apiWith(false)).get(target)).status, 404, 'a server without rounds');
+});
+
+test('writes: a round takes no more boxes, of whatever kind, than its file has room for, and the next one takes more', async () => {
+  // Room for five entries, two of them for the padding.
+  const maxRoundBytes = ROUND_HEADER_BYTES + 5 * ROUND_ENTRY_BYTES;
+  const { store, news, get } = await apiWith(true, undefined, { news: { maxRoundBytes }, writes: 5 });
+  const post = async (suffix = '') => {
+    const box = newBox();
+    const headers = { 'content-type': 'application/octet-stream' };
+    const { status, retryAfter, body } = await get(`/v1/boxes/${box.id.toString('hex')}${suffix}`, { method: 'POST', headers, body: new Uint8Array(box.record) });
+    return { box, answer: [status, retryAfter, JSON.parse(body.toString('utf8'))] };
+  };
+  const [stored, full] = [[200, null, { status: 'stored' }], [429, String(ROUND_S), { error: 'rate_limited' }]];
+  // One published in no file yet (the publication at the start), and two that wait for the round.
+  const boxes = [await post()];
+  news!.publish(T0 + 1);
+  assert.equal(store.waiting(), 0);
+  // Its padding is in the next file too.
+  const padded = tranche(news!, T0 + 1).tags.length;
+  assert.equal(padded, 2);
+  boxes.push(await post('/now'));
+  assert.deepEqual(boxes.map(({ answer }) => answer), [stored, stored]);
+  assert.equal(store.tombstone(boxes[1]!.box.id, tombstoneOf(boxes[1]!.box)), 'gone');
+  for (const suffix of ['', '/now', '']) assert.deepEqual((await post(suffix)).answer, full, 'one taken back keeps its place');
+  news!.publish(T0 + 30);
+  const file = parse(news!.serveRound(N0 + 1));
+  for (const { box } of boxes) assert.ok(open(file, box));
+  // Empty again; what was refused did not count in the hour's cap.
+  for (const suffix of ['', '/now', '']) assert.deepEqual((await post(suffix)).answer, stored);
+  assert.deepEqual((await post()).answer, full);
+  news!.publish(T0 + 60);
+  assert.equal(parse(news!.serveRound(N0 + 2)).tags.length, 4);
+  assert.deepEqual((await post()).answer, [429, '3600', { error: 'rate_limited' }]);
+});
+
+test('writes: with the padding of any round, as many boxes as a round takes fit in its file, and no more would be safe', () => {
+  const db = openDatabase(MEMORY);
+  for (const padTo of [2, 8]) {
+    const { news } = openNews(db, T0, { padTo });
+    const { limit, windowMs } = news.roundCap;
+    const bytes = (entries: number) => ROUND_HEADER_BYTES + entries * ROUND_ENTRY_BYTES;
+    assert.equal(windowMs, ROUND_S * 1000);
+    assert.ok(bytes(limit + padTo) <= DEFAULT_BOX_NEWS.maxRoundBytes && bytes(limit + padTo + 1) > DEFAULT_BOX_NEWS.maxRoundBytes, String(limit));
+  }
+  db.close();
 });

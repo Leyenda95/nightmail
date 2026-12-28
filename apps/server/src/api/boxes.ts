@@ -45,7 +45,9 @@
 //                                  what every app downloads after each round, with mail or without. 404 for a round
 //                                  not over yet, older than those kept, from before a restart, or too large.
 //
-// Limits: a cap from everyone on writes (watched by the proof of work, which writes without a stamp always pay), one on reads, one on removals, one on the
+// Limits: a cap from everyone on writes (watched by the proof of work, which writes without a stamp always pay), and
+// with rounds another on those of one round, of every kind alike: what fits in its file (boxes/news.ts `roundCap`; past
+// it, 429 rate_limited with the length of a round); one on reads, one on removals, one on the
 // downloads of the news, one on those of the rounds and one on the reads of groups, these five free while they have room and then with the proof of work (admission.ts
 // `FreeFirstAdmission`: 428 with a challenge); nothing per client (the server reads no IP) and nothing per box or
 // channel (it knows none). A group is 20 times a box: its cap is a twentieth of the boxes' (the same bytes a minute),
@@ -162,7 +164,7 @@ export function parseBoxRoute(url: string | undefined): BoxRoute | undefined {
 export type BoxDeps = {
   store: BoxStore;
   /** The news of the boxes (with rounds; default: none, and its paths answer 404 like any unknown one). */
-  news?: Pick<BoxNews, 'serve' | 'serveRound' | 'listNow'>;
+  news?: Pick<BoxNews, 'serve' | 'serveRound' | 'listNow' | 'hasRoom' | 'roundCap'>;
   log: Logger;
   now: () => number;
   /** The mail service's proof of work (the same service deliveries use, a gate of its own). */
@@ -243,6 +245,7 @@ export class Boxes {
   private readonly admissions: readonly Admission[];
   private readonly powAdmission: PowAdmission;
   private readonly filling: Alarm;
+  private readonly roundFull: Alarm;
   private prunedAt = Number.NEGATIVE_INFINITY;
 
   constructor(deps: BoxDeps) {
@@ -263,6 +266,7 @@ export class Boxes {
       this.powAdmission,
     ];
     this.filling = new Alarm(deps.log, 'boxes-filling', `${Math.round(BOXES_FILLING * 100)} % of the boxes the store holds`);
+    this.roundFull = new Alarm(deps.log, 'box-round-writes', `${deps.news?.roundCap.limit ?? 0} per round`);
   }
 
   /**
@@ -373,6 +377,13 @@ export class Boxes {
       const proof = stampFor(req.headers[STAMP_FOR_HEADER]);
       if (!eph.equals(bindOf(record)) || proof === null || !isStampFor(eph, id, proof)) return ticket.mismatched(now);
     }
+    // First, so that what the round has no room for does not use up the hour's.
+    const { news } = this.deps;
+    if (news && !news.hasRoom()) {
+      this.roundFull.raise(now, now + news.roundCap.windowMs);
+      ticket.capRefused(now);
+      return rateLimited(news.roundCap);
+    }
     if (!this.writes.hit(now)) {
       ticket.capRefused(now);
       return rateLimited(this.limits.writes);
@@ -402,7 +413,7 @@ export class Boxes {
       throw error;
     }
     // One to be read before its round is listed in the news at once as well (boxes/news.ts).
-    if (readableNow) this.deps.news?.listNow(id);
+    if (readableNow) news?.listNow(id);
     tellIfFilling();
     this.deps.times?.note('box', req.headers[STAMP_HEADER] !== undefined, performance.now() - received);
     // Debug only (off in production), and never the id.

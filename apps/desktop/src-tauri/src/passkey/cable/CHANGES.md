@@ -2,7 +2,8 @@
 
 From `webauthn-authenticator-rs` 0.6.3 (<https://github.com/kanidm/webauthn-rs>, commit
 `cbceffac3226bef1099fb9b1b0862677c99c30b2`), under the MPL-2.0 (`LICENSE-MPL-2.0.md`). The three files below stay under
-the MPL-2.0.
+the MPL-2.0, and their source, with these changes, is in `apps/desktop/src-tauri/src/passkey/cable/` of
+<https://github.com/Leyenda95/nightmail>.
 
 | File | Original | Changes |
 |---|---|---|

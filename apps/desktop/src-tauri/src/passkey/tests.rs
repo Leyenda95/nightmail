@@ -454,6 +454,7 @@ async fn a_new_request_takes_the_place_of_the_last() {
 fn a_secret_is_exactly_32_bytes_and_is_never_printed() {
     assert!(PasskeySecret::copy_from(&[0xab; 31]).is_none());
     assert!(PasskeySecret::copy_from(&[0xab; 64]).is_none());
+    assert!(PasskeySecret::copy_from(&[0; 32]).is_none(), "an account anybody could open");
     let secret = PasskeySecret::copy_from(&[0xab; 32]).unwrap();
     assert_eq!(secret.bytes(), &[0xab; 32]);
     assert_eq!(format!("{secret:?}"), "PasskeySecret(..)");

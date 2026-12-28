@@ -1,6 +1,7 @@
 //! Hearing over Bluetooth that the phone scanned the code: the proof that it is next to this computer.
 //!
-//! Only listens: nothing is sent, and the phone is never paired. Each system has its own implementation in
+//! Nothing about the profile or the code is sent, and the phone is never paired. Looking for it does send scan
+//! requests, so a device nearby can tell that this computer is searching. Each system has its own implementation in
 //! `bluetooth/`; one without it says so ([`Availability::Unsupported`]) and the option is not offered.
 
 use std::sync::Arc;

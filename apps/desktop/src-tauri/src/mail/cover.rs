@@ -73,6 +73,12 @@
 //!   says it has none ([`Cover::expect_news`]), no box is read that round, announced or not ([`Cover::news_down`]: a
 //!   read is refused, not sent), and the round keeps the shape of one with nothing to read. Asking box by box instead
 //!   would show the server every conversation's next box, and whoever runs it can make a download fail.
+//! - **Nor does a round whose file could not be downloaded** (a timeout, a `5xx`, a circuit cut): with the list in its
+//!   place, only who received something would ask for a group. The next round asks for that file again, with its own,
+//!   and what came is read from them. Only after [`FILE_TRIES`] rounds in a row, so that one file cannot stop the
+//!   mail, or when the files do not continue what is held (a round the server says it has no file of, one of another
+//!   run, too many missed), does the list say what came, and it is read by its groups. Whoever runs the server can
+//!   still cause that.
 //! - **With the news, the rounds begin when the server's close**: 1 to 5 seconds later ([`CoverConfig::after_close`],
 //!   drawn each time), by the server's clock ([`super::round_clock`]). The phase of the downloads is the same for every
 //!   installation, so it tells none from another; the price is that all of them ask in the same few seconds, and that
@@ -426,6 +432,12 @@ pub fn round_length(round: Duration) -> Duration {
 /// How many times more the file of the round just closed is asked for when it is not there yet.
 const LATE_TRIES: usize = 2;
 
+/// Turns in a row whose file could not be downloaded before the list is taken instead: the mail waits two rounds more
+/// at most. Each one leaves another file to catch up on, and the turn after two of them needs three: of the
+/// [`super::box_news::MAX_FILES`] (5) one turn asks for, that leaves two for turns longer than a round (the server
+/// keeps 20).
+const FILE_TRIES: u32 = 3;
+
 /// What a read is answered while the news of the boxes cannot be had ([`Cover::news_down`]): nothing was asked, and
 /// it is for the next round.
 fn news_down_answer(round: Duration) -> MailError {
@@ -592,8 +604,9 @@ impl Cover {
         self.had_news.load(Ordering::SeqCst)
     }
 
-    /// Whether the news of the boxes cannot be had now, while this runs: the last download failed, a day needed to
-    /// go back failed, or a server that had them answers that it has none. No box is read meanwhile
+    /// Whether the news of the boxes cannot be had now, while this runs: the last download failed (the list's, or a
+    /// round's file), a day needed to go back failed, or a server that had them answers that it has none. No box is
+    /// read meanwhile
     /// ([`Self::read`] refuses), neither the announced ones nor box by box: whoever runs the server could otherwise
     /// make an installation ask for the next box of every conversation by failing one download.
     pub fn news_down(&self) -> bool {
@@ -980,31 +993,41 @@ impl Cover {
     }
 
     /// Downloads the files of the rounds closed since the last one had ([`News::follow`]). `wait`: the one that has
-    /// just closed is asked for again if it is not there yet. `false`: the recent tranche has to say what came.
-    async fn follow(&self, wait: bool) -> bool {
+    /// just closed is asked for again if it is not there yet, and one that never comes ends the chain.
+    async fn follow(&self, wait: bool) -> Followed {
         for tried in 0..=LATE_TRIES {
             match self.news.follow(&self.raw).await {
-                Followed::Here => return true,
-                Followed::Cut | Followed::Failed => return false,
-                Followed::Late if !wait => return false,
-                Followed::Late if tried < LATE_TRIES => {
+                Followed::Late if wait && tried < LATE_TRIES => {
                     let (min, max) = self.config.late_file;
                     tokio::time::sleep(random_between(min, max)).await;
                 }
-                Followed::Late => {}
+                Followed::Late if wait => {}
+                came => return came,
             }
         }
         self.news.unfollow();
-        false
+        Followed::Cut
     }
 
     /// A turn of the news: the files of the rounds, and the recent tranche too when they do not say it all, when it is
     /// a refresh (`hurry`) or when none was downloaded for nearly [`CoverConfig::recheck`] (`listed`: the last one).
     /// The tranche repeats whole hours, so it brings whatever the files may have left out.
-    async fn turn_of_news(&self, hurry: bool, listed: &mut Option<Instant>) -> bool {
-        let followed = self.follow(!hurry).await;
-        // Two rounds early: by the next turn it would be too late.
-        let due = listed.is_none_or(|at| at.elapsed() + 2 * self.round() >= self.config.recheck);
+    ///
+    /// A file that could not be downloaded leaves the turn without news, a refresh too, and the next one asks for it
+    /// again: read by the list, what it held would be asked for by whoever received something and by nobody else.
+    /// After [`FILE_TRIES`] in a row (`failed`: how many so far) the list is taken, and the files go on from it.
+    async fn turn_of_news(&self, hurry: bool, listed: &mut Option<Instant>, failed: &mut u32) -> bool {
+        let came = self.follow(!hurry).await;
+        *failed = if came == Followed::Failed { *failed + 1 } else { 0 };
+        if *failed >= FILE_TRIES {
+            self.news.unfollow();
+            *failed = 0;
+        } else if came == Followed::Failed {
+            return self.took_news(Refreshed::Failed);
+        }
+        let followed = came == Followed::Here;
+        // As many rounds early as turns may go by without it: the next one, and those whose file fails.
+        let due = listed.is_none_or(|at| at.elapsed() + (FILE_TRIES + 1) * self.round() >= self.config.recheck);
         if followed && !hurry && !due {
             return self.took_news(Refreshed::Here);
         }
@@ -1067,6 +1090,8 @@ impl Cover {
         let mut missing = false;
         // When the recent tranche was last downloaded.
         let mut listed: Option<Instant> = None;
+        // Turns in a row whose file could not be downloaded.
+        let mut failed = 0;
         // The first round of a run is a refresh, as the opening is for the mailboxes
         // (`schedule::Schedule::refreshing_at_opening`).
         let mut hurry = true;
@@ -1079,7 +1104,7 @@ impl Cover {
                 asked = Some(Instant::now());
             }
             if again || !missing {
-                missing = self.turn_of_news(hurry, &mut listed).await;
+                missing = self.turn_of_news(hurry, &mut listed, &mut failed).await;
             }
             // A list that does not say its round, or not one of these: their length may be another now.
             if self.news.clock.length().is_some() && self.with_news() && !self.news_down() && !self.news.follows() {

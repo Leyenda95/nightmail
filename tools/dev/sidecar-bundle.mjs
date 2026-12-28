@@ -4,9 +4,10 @@
 //
 //   node tools/dev/sidecar-bundle.mjs <folder> [--launcher]
 //
-// Writes <folder>/index.mjs and <folder>/THIRD-PARTY-LICENSES.txt, and prints the packages index.mjs still needs from
-// a node_modules above it, one per line. With --launcher it also writes <folder>/src/index.ts, which only imports
-// index.mjs: that makes <folder> a NIGHTMAIL_SIDECAR_DIR (the app runs `node src/index.ts` there).
+// Writes <folder>/index.mjs and <folder>/THIRD-PARTY-LICENSES.txt (the licenses of the libraries in it and of those it
+// needs outside), and prints the packages index.mjs still needs from a node_modules above it, one per line. With
+// --launcher it also writes <folder>/src/index.ts, which only imports index.mjs: that makes <folder> a
+// NIGHTMAIL_SIDECAR_DIR (the app runs `node src/index.ts` there).
 //
 // Outside the bundle:
 // - the packages with WebAssembly, which load their .wasm from next to their own files (and two pairs of them use the
@@ -16,10 +17,11 @@
 // - @nightmail/contracts: the sidecar finds the compiled contracts and their keys with import.meta.resolve.
 // These run before the first line of the bundle, so before stdio.ts and egress.ts: only packages that neither write nor
 // open connections while they load may be here.
-import { existsSync, globSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, globSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rolldown } from 'rolldown';
+import { licenseDocument, licenseFiles } from './licenses.mjs';
 
 const REPO = fileURLToPath(new URL('../../', import.meta.url));
 const SIDECAR = path.join(REPO, 'apps', 'midnight-sidecar');
@@ -34,6 +36,12 @@ const OUTSIDE = [
 const USES_ITS_OWN_PATH = [
   'undici/index.js', '@midnightntwrk/wallet-sdk-prover-client/dist/effect/WasmProver.js', 'web-worker/src/node/index.js',
 ];
+
+// Packages that do not name their license: the one of the repository they are made from (midnightntwrk/midnight-ledger).
+const UNDECLARED_LICENSES = {
+  '@midnight-ntwrk/onchain-runtime-v3': 'Apache-2.0', '@midnightntwrk/ledger-v8': 'Apache-2.0',
+  '@midnightntwrk/ledger-v9': 'Apache-2.0', '@midnightntwrk/onchain-runtime-v4': 'Apache-2.0',
+};
 
 const packageName = (specifier) => specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
 const manifest = (dir) => JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
@@ -83,15 +91,12 @@ function checkSelfContained(modules, folders) {
   }
 }
 
-/** The licenses of the packages in the bundle, which travel with it. */
+/** The license of every package the sidecar uses, in the bundle or outside it, which travels with them. */
 function licenses(folders) {
-  const line = '-'.repeat(100);
-  return [...folders].map((dir) => {
-    const { name, version, license } = manifest(dir);
-    const texts = readdirSync(dir).filter((f) => /^(licen[cs]e|copying|notice)/i.test(f)).sort()
-      .map((f) => readFileSync(path.join(dir, f), 'utf8').trim());
-    return `${line}\n${name} ${version} (${license ?? 'see below'})\n${line}\n\n${texts.join('\n\n') || '(The package has no license file.)'}\n`;
-  }).sort().join('\n');
+  return licenseDocument('Licenses of the libraries the sidecar uses, in index.mjs and in node_modules.', [...folders].map((dir) => {
+    const { name, version, license, repository } = manifest(dir);
+    return { name, version, license: license ?? UNDECLARED_LICENSES[name], source: repository?.url ?? repository, texts: licenseFiles(dir) };
+  }));
 }
 
 /** Whole or not at all: a sidecar may be starting from the file that is being replaced. */
@@ -129,7 +134,7 @@ export async function bundleSidecar(folder, { launcher = false } = {}) {
   const bundled = new Set(modules.map(([file]) => packageFolder(file)).filter((dir) => dir !== null));
   checkSelfContained(modules, bundled);
   mkdirSync(folder, { recursive: true });
-  write(path.join(folder, 'THIRD-PARTY-LICENSES.txt'), licenses(bundled));
+  write(path.join(folder, 'THIRD-PARTY-LICENSES.txt'), licenses(new Set([...bundled, ...outside])));
   write(path.join(folder, 'index.mjs'), chunk.code);
   if (launcher) {
     mkdirSync(path.join(folder, 'src'), { recursive: true });

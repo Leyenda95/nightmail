@@ -69,11 +69,13 @@
 // - `run`: 8 random bytes, drawn at each start and whenever the clock goes back past the files kept. Numbers follow
 //   each other only inside a run, so a file never seems to continue what another run had published.
 // - Kept in memory only, the last `ROUNDS_KEPT` and at most `ROUNDS_KEPT_BYTES`. A file past `maxRoundBytes` is not
-//   served. One served never changes: a box deleted later stays in it, sealed, for whoever knows its id.
+//   served; the writes a round takes are capped at what fits in it (`roundCap`, `hasRoom`), or a burst of them would
+//   leave every app without the file. One served never changes: a box deleted later stays in it, sealed, for whoever knows its id.
 //
 // How a reader uses it (app):
 // - After each round it downloads its file, and those it lacks since the last one it took in. If one is missing or is of
-//   another run, and once an hour in any case, the recent tranche.
+//   another run, and once an hour in any case, the recent tranche. If a download fails it reads nothing and asks again
+//   the next round, and takes the recent tranche after a few in a row.
 // - It keeps the `until` of the last tranche it took in. The next recent tranche continues it if its `from` is not
 //   later than that `until` (a tranche always holds the whole hour its `from` is in, so the hour of that `until` comes
 //   again). If it is later (the app was away, or the list was cut), there is a hole: it downloads the days from that
@@ -95,6 +97,7 @@
 import { createHmac, hash, randomBytes } from 'node:crypto';
 import type { Database } from '../storage/db.ts';
 import { DEFAULT_ROUND_S } from '../mailbox/rounds.ts';
+import type { RateLimit } from '../limits.ts';
 import { ROUND_ENTRY_BYTES, ROUND_HEADER_BYTES, type RoundEntry, roundFile } from './format.ts';
 import { type BoxStore, DEFAULT_BOX_RETENTION_S, DEFAULT_MAX_BOXES, MAX_GROUP } from './store.ts';
 
@@ -178,7 +181,7 @@ type Built = { at: number; body: Buffer };
 type BuiltDay = { fromHour: number; body: Buffer };
 
 /** What the news use of the store. */
-type NewsStore = Pick<BoxStore, 'publish' | 'keptFromHour' | 'row'>;
+type NewsStore = Pick<BoxStore, 'publish' | 'keptFromHour' | 'row' | 'waiting'>;
 
 export class BoxNews {
   private readonly db: Database;
@@ -236,6 +239,21 @@ export class BoxNews {
   listNow(id: Uint8Array): void {
     this.listEarly(id);
     this.built.clear();
+  }
+
+  /**
+   * The boxes a round takes: what fits in its largest file, less the most padding a publication adds (`padTo`). With
+   * the defaults, 2001 in 30 s (`padForRound`).
+   */
+  get roundCap(): RateLimit {
+    const { maxRoundBytes, padTo, roundS } = this.options;
+    return { limit: Math.floor((maxRoundBytes - ROUND_HEADER_BYTES) / ROUND_ENTRY_BYTES) - padTo, windowMs: roundS * 1000 };
+  }
+
+  /** Whether the next file has room for one more box, with those that wait for the round and what is listed in no file yet. */
+  hasRoom(): boolean {
+    const { ids, pads } = this.pending;
+    return ids.length + pads.length + this.store.waiting() < this.roundCap.limit;
   }
 
   private listEarly(id: Uint8Array): void {

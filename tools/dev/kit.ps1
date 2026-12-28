@@ -9,16 +9,18 @@
 #
 # Kit layout (the app finds the sidecar next to its executable, SidecarConfig::packaged in supervisor.rs):
 #   NightMail.exe                 the app, built by build.ps1 -ForRelease (release build with the app's Blockfrost key)
+#   THIRD-PARTY-LICENSES.txt      the licenses of what is built into the app (app-licenses.mjs)
 #   node\node.exe                 official Node.js, pinned by SHA-256
-#   sidecar\index.mjs             the sidecar and the libraries it uses, in one file (sidecar-bundle.mjs), with their
-#                                 licenses in THIRD-PARTY-LICENSES.txt
+#   sidecar\index.mjs             the sidecar and the libraries it uses, in one file (sidecar-bundle.mjs)
+#   sidecar\THIRD-PARTY-LICENSES.txt   the licenses of those libraries and of the ones in node_modules
 #   sidecar\node_modules\         the packages that cannot be in that file (WebAssembly and what it needs), as installed
 #                                 from the lockfile, plus @nightmail\contracts\managed (registry, token and stamp)
 #                                 without the operator-only keys
 #   iniciar.ps1, Iniciar NightMail.cmd   the start script (Docker + WebView2 checks, local proof server, the app)
 #   SHA256SUMS.txt                every file of the kit (sha256sum -c format)
 #
-# Requires what build.ps1 requires when -Exe is not given, and npm ci in this checkout with contracts\managed compiled
+# Requires what build.ps1 requires when -Exe is not given, Cargo and vendor\base-styles in any case (for the licenses:
+# -Exe must come from this same commit), and npm ci in this checkout with contracts\managed compiled
 # (copied from WSL: the Compact compiler does not run on Windows). Downloads Node.js from nodejs.org only (cached in
 # .data\kit\cache). The key file is only passed to build.ps1, never read here.
 param(
@@ -125,6 +127,8 @@ if (Test-Path -LiteralPath $Kit) { Remove-Item -Recurse -Force -LiteralPath $Kit
 $Sidecar = Join-Path $Kit 'sidecar'
 New-Item -ItemType Directory -Force (Join-Path $Kit 'node'), $Sidecar | Out-Null
 Copy-Item -LiteralPath $Exe -Destination (Join-Path $Kit 'NightMail.exe')
+& node.exe (Join-Path $PSScriptRoot 'app-licenses.mjs') (Join-Path $Kit 'THIRD-PARTY-LICENSES.txt')
+if ($LASTEXITCODE -ne 0) { Fail "the licenses of the app could not be written ($LASTEXITCODE)." }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead($nodeZip)

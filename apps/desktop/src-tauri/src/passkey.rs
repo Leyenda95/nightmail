@@ -156,9 +156,10 @@ pub struct PasskeySecret(Box<Zeroizing<[u8; SECRET_LENGTH]>>);
 const SECRET_LENGTH: usize = 32;
 
 impl PasskeySecret {
-    /// A copy of `bytes`, or `None` if they are not exactly 32.
+    /// A copy of `bytes`, or `None` if they are not exactly 32 or are all zero: what a faulty device could give, and
+    /// anybody could work out that account.
     fn copy_from(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != SECRET_LENGTH {
+        if bytes.len() != SECRET_LENGTH || bytes.iter().all(|byte| *byte == 0) {
             return None;
         }
         let mut secret = Box::new(Zeroizing::new([0u8; SECRET_LENGTH]));

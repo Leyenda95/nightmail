@@ -18,6 +18,8 @@ pub struct Request {
     /// Lowercase names.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The number of the connection it came by.
+    pub connection: usize,
 }
 
 impl Request {
@@ -143,26 +145,13 @@ impl TestServer {
         self.connections.load(Ordering::SeqCst)
     }
 
-    /// The number of connections and the requests, once every connection has sent its own: one is counted when accepted
-    /// and its request only when read, and a live session keeps opening them. Fails at once if a connection was reused.
-    pub async fn one_request_each(&self) -> (usize, Vec<Request>) {
-        let started = std::time::Instant::now();
-        loop {
-            // In this order: a request read here had its connection counted before.
-            let requests = self.requests();
-            let connections = self.connection_count();
-            if connections == requests.len() {
-                return (connections, requests);
-            }
-            let late = started.elapsed() > std::time::Duration::from_secs(5);
-            assert!(
-                connections > requests.len() && !late,
-                "{connections} connections, {} requests: {:?}",
-                requests.len(),
-                requests.iter().map(|r| &r.target).collect::<Vec<_>>()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    /// Fails if two requests came by the same connection. One that closed before sending anything does not count: a
+    /// client that stops halfway leaves it so.
+    pub fn one_request_each(&self) {
+        let requests = self.requests();
+        let used: std::collections::HashSet<usize> = requests.iter().map(|r| r.connection).collect();
+        let targets: Vec<_> = requests.iter().map(|r| (r.connection, &r.target)).collect();
+        assert_eq!(used.len(), requests.len(), "a connection was used again: {targets:?}");
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -180,15 +169,16 @@ type Shared = (Handler, Arc<AtomicUsize>, Arc<Mutex<Vec<Request>>>);
 
 async fn accept_loop(listener: TcpListener, shared: Shared) {
     while let Ok((stream, _)) = listener.accept().await {
-        shared.1.fetch_add(1, Ordering::SeqCst);
-        tokio::spawn(serve(stream, shared.clone()));
+        let number = shared.1.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(serve(stream, number, shared.clone()));
     }
 }
 
 /// Serves requests on the same connection while the response allows it.
-async fn serve(stream: TcpStream, (handler, _, requests): Shared) {
+async fn serve(stream: TcpStream, number: usize, (handler, _, requests): Shared) {
     let mut reader = BufReader::new(stream);
-    while let Some(request) = read_request(&mut reader).await {
+    while let Some(mut request) = read_request(&mut reader).await {
+        request.connection = number;
         requests.lock().unwrap().push(request.clone());
         let reply = handler(&request);
         if reply.hang {
@@ -237,5 +227,5 @@ fn parse_head(lines: &[String]) -> Option<Request> {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    Some(Request { method, target, headers, body: Vec::new() })
+    Some(Request { method, target, headers, body: Vec::new(), connection: 0 })
 }

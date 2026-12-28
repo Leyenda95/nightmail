@@ -30,6 +30,16 @@ init.endpoints.indexerWs = 'ws://127.0.0.1:9/graphql/ws';
 /** The address of the wallet of the seed 07…07. */
 const SHIELDED_ADDRESS = 'mn_shield-addr_undeployed1x7qlgsc3pz0t2ha45ds6y4z5wng67s8vrz09p9jskfld443dzqrqgzhcxv4eandfepnl5acltw9jevuan9essw75fz3jyjq60hgvyvc3cr9uk';
 
+test('bundle: the license of every library travels with it, with its full text', () => {
+  const licenses = readFileSync(path.join(bundle, 'THIRD-PARTY-LICENSES.txt'), 'utf8');
+  for (const name of outside) {
+    const { name: own, version } = JSON.parse(readFileSync(path.join(root, '..', '..', 'node_modules', name, 'package.json'), 'utf8'));
+    assert.ok(licenses.includes(`\n${own} ${version} (`), name);
+  }
+  assert.match(licenses, /^@midnightntwrk\/wallet-sdk \S+ \(Apache-2\.0\) /m, 'one inside the file');
+  for (const text of ['Apache License\n', 'GNU GENERAL PUBLIC LICENSE\n']) assert.ok(licenses.includes(text), text);
+});
+
 for (const [form, cwd] of FORMS) {
   test(`${form}: initialize + ping and clean exit on EOF`, async () => {
     const child = spawn(process.execPath, ['src/index.ts'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });

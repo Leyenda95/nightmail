@@ -416,6 +416,7 @@ async fn a_file_that_does_not_come_leaves_the_stretch_where_it_was_and_says_why(
         ("the file of another round", file_of(two, &[]), Followed::Cut),
         ("cut on the way", (200, file_of(one, &[]).1[..40].to_vec()), Followed::Cut),
         ("busy", (429, Vec::new()), Followed::Failed),
+        ("the server failed", (500, Vec::new()), Followed::Failed),
     ];
     for (what, answer, came) in cases {
         let news = news_at(&client, &answers, 2).await;
@@ -461,7 +462,7 @@ async fn too_many_rounds_behind_or_ahead_of_the_servers_clock_no_file_is_asked_f
     // Nor after the computer slept, until the time is heard again: the one held would say that nothing has closed.
     let news = news_at(&client, &answers, 0).await;
     news.clock.sleep(std::time::Duration::from_secs(3600));
-    assert_eq!(news.follow(&client).await, Followed::Failed);
+    assert_eq!(news.follow(&client).await, Followed::Cut);
     assert_eq!(server.requests().len(), from + 2);
 }
 

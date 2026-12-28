@@ -446,9 +446,9 @@ impl News {
         let (Some(held), Some(closed), Some(length)) = (self.held(), self.clock.closed(), self.clock.length()) else {
             return Followed::Cut;
         };
-        // The time held stopped with the computer: no round is known to have closed.
+        // The time held stopped with the computer: no round is known to have closed, and the list tells the time too.
         if self.clock.slept() {
-            return Followed::Failed;
+            return Followed::Cut;
         }
         let Some(chain) = held.chain.filter(|_| held.tags.len() <= KEEP_TAGS) else { return Followed::Cut };
         // Too far behind; or ahead of the server's clock, which was set back (one ahead is a list taken as it closed).

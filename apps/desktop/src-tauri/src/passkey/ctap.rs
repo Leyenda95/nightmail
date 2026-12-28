@@ -136,7 +136,7 @@ impl Request {
         let secret = match output.and_then(|prf| prf.field("results")) {
             Some(results) => {
                 let first = results.field("first").and_then(Value::bytes);
-                Some(first.and_then(PasskeySecret::copy_from).ok_or(Broken("the secret is not 32 bytes"))?)
+                Some(first.and_then(PasskeySecret::copy_from).ok_or(Broken("the secret is not 32 bytes, or is all zero"))?)
             }
             None => None,
         };

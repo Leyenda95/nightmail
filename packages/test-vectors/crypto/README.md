@@ -316,7 +316,7 @@ The following are outside its reach, and are accepted in the MVP:
 
 ### 3.7 Phrase from a passkey
 
-A profile can also be created and restored with a passkey kept on a phone, which the core asks directly (CTAP 2.2 hybrid transport: a QR code, Bluetooth and a tunnel service). The passkey gives a secret, and the entropy of the 24 words comes from it:
+A profile can also be created and restored with a passkey: on a phone or tablet, which the core asks directly (CTAP 2.2 hybrid transport: a QR code, Bluetooth and a tunnel service), or on a security key, asked through Windows. The passkey gives a secret, and the entropy of the 24 words comes from it:
 
 ```
 secret  = PRF(passkey, "nightmail/passkey/v1")                               32 bytes
@@ -327,7 +327,8 @@ entropy = HKDF-SHA256(ikm = secret, salt = empty,
 
 - `PRF` is the WebAuthn `prf` extension: the authenticator receives `SHA-256("WebAuthn PRF" ‖ 0x00 ‖ input)`. User verification is always required: a phone answers another secret without it.
 - From the entropy on nothing changes: the same phrase, `master`, labels and `seed.v1`.
-- Neither text can ever change, nor the domain the passkeys are created for (`RP_ID` in `apps/desktop/src-tauri/src/passkey.rs`): the same passkey would give another account.
+- Neither text can ever change, nor the domains the passkeys are created for: `RP_ID` for phones and tablets (`apps/desktop/src-tauri/src/passkey.rs`) and `KEY_RP_ID` for security keys (`passkey/security_key.rs`). With another text the same passkey would give another account, and with another domain it would not be found.
+- A secret that is not 32 bytes, or is all zero, is refused.
 - The passkey's user identifier is `0x01` ‖ 16 random bytes. A passkey with any other identifier is refused.
 
 ---

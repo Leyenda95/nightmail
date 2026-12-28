@@ -53,7 +53,8 @@ impl App {
     }
 
     /// [`App::passkey_create`] on a security key, asked by Windows in a dialog over the window `parent` (its `HWND`).
-    /// Needs neither the network nor Bluetooth.
+    /// Needs neither the network nor Bluetooth. If the user picks a phone in that dialog, Windows connects to it by
+    /// itself, outside Tor, and the answer is refused.
     pub async fn passkey_create_on_key(&self, parent: isize) -> Result<u32> {
         let request = security_key::create(parent, |stage| self.show(stage));
         self.ask(Origin::NewPasskey, async { Ok(()) }, request).await

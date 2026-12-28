@@ -870,6 +870,8 @@ struct Rounds {
     /// How many times each file is said not to be there before it is given.
     late: usize,
     asked: HashMap<u64, usize>,
+    /// How many more times the download of each file fails.
+    failing: HashMap<u64, u32>,
     /// Every download of the news fails.
     down: bool,
     seen: Vec<String>,
@@ -896,6 +898,10 @@ impl Rounds {
             let round: u64 = round.parse().unwrap();
             let asked = self.asked.entry(round).or_default();
             *asked += 1;
+            if let Some(left) = self.failing.get_mut(&round).filter(|left| **left > 0) {
+                *left -= 1;
+                return Reply::new(500);
+            }
             if round > now || *asked <= self.late || self.without.contains(&round) {
                 return Reply::new(404);
             }
@@ -1017,6 +1023,69 @@ async fn what_a_missing_file_held_is_read_by_the_list_and_its_group() {
     stop.send(true).unwrap();
 }
 
+/// A file that could not be downloaded: nothing is read that round, by the list neither, which would have this
+/// installation alone ask for a group; the next round downloads it, and the box is read from it.
+#[tokio::test]
+async fn a_file_that_fails_once_leaves_its_round_unread_and_the_next_one_reads_it() {
+    let (server, rounds) = rounds_server().await;
+    let (cover, shaped, stop) = running(&server.base, QUIET);
+    next_round(&cover).await;
+    let (cap, record, round) = publish(&rounds, 1);
+    rounds.lock().unwrap().failing.insert(round, 1);
+    while !cover.news_down() {
+        next_round(&cover).await;
+    }
+    assert_eq!(rounds.lock().unwrap().asked.get(&round), Some(&1));
+    assert!(cover.coverage(0).await.is_none() && cover.listed().is_none() && cover.kept(&cap).is_none());
+    assert!(matches!(shaped.box_read(&cap.box_id()).await, Err(MailError::Busy { .. })));
+
+    next_round(&cover).await;
+    assert!(!cover.news_down());
+    let news = cover.coverage(0).await.expect("the news are back");
+    assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+    assert_eq!((cover.counts().kept_reads, cover.counts().real_reads), (1, 0));
+    {
+        let rounds = rounds.lock().unwrap();
+        assert_eq!(rounds.asked.get(&round), Some(&2));
+        assert!(rounds.asked.contains_key(&(round + 1)), "with the one that closed meanwhile");
+        assert_eq!((rounds.counts().1, rounds.counts().2), (1, 0), "the list at the opening, and no box nor group");
+    }
+    stop.send(true).unwrap();
+}
+
+/// A file that never comes does not stop the mail: after [`FILE_TRIES`] rounds the list says what came, it is read by
+/// its group, and the files go on from there.
+#[tokio::test]
+async fn a_file_that_keeps_failing_is_left_for_the_list_after_a_few_rounds() {
+    let (server, rounds) = rounds_server().await;
+    let (cover, shaped, stop) = running(&server.base, QUIET);
+    next_round(&cover).await;
+    let (cap, record, round) = publish(&rounds, 1);
+    rounds.lock().unwrap().failing.insert(round, u32::MAX);
+    let mut unread = 0;
+    let news = loop {
+        next_round(&cover).await;
+        unread += u32::from(cover.news_down());
+        if let Some(news) = cover.coverage(0).await.filter(|news| news.has(&cap.box_id())) {
+            break news;
+        }
+        assert!(unread < FILE_TRIES, "the list was never taken");
+    };
+    assert_eq!(unread, FILE_TRIES - 1);
+    assert_eq!(rounds.lock().unwrap().asked.get(&round), Some(&(FILE_TRIES as usize)));
+    assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+    assert_eq!((cover.counts().kept_reads, cover.counts().group_reads), (0, 1));
+
+    let (cap, record, _) = publish(&rounds, 2);
+    let news = listed(&cover, &cap).await;
+    assert_eq!(shaped.box_read_listed(&news, &cap, false).await.unwrap(), record);
+    assert_eq!((cover.counts().kept_reads, cover.counts().group_reads), (1, 1), "from its file again");
+    let rounds = rounds.lock().unwrap();
+    assert_eq!(rounds.asked.get(&round), Some(&(FILE_TRIES as usize)), "the one that fails is not asked for any more");
+    assert_eq!(rounds.counts().1, 2, "one list at the opening and one instead of that file");
+    stop.send(true).unwrap();
+}
+
 /// The server may be a moment late with a file: it is asked for again before the list is.
 #[tokio::test]
 async fn a_file_that_is_late_is_asked_for_again() {
@@ -1050,7 +1119,7 @@ async fn a_box_whose_file_is_no_longer_kept_is_read_by_its_group() {
 #[tokio::test]
 async fn the_list_is_downloaded_once_an_hour_and_after_the_computer_slept() {
     let (server, rounds) = rounds_server().await;
-    let (cover, _, stop) = running(&server.base, CoverConfig { recheck: Duration::from_secs(4), ..QUIET });
+    let (cover, _, stop) = running(&server.base, CoverConfig { recheck: Duration::from_secs(6), ..QUIET });
     next_round(&cover).await;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(5) {

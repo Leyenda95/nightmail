@@ -838,6 +838,8 @@ impl MailboxClient {
 
     /// `GET /v1/boxes/round/<n>`, unsigned, on a circuit of its own: every box of round `round`, of `length` seconds,
     /// the same bytes for whoever asks, and the time the server answered at. `None`: it has no file of that round.
+    /// [`MailError::Protocol`]: what came is not that file; an answer that is no file at all (a `5xx`) says nothing of
+    /// it, and is [`MailError::Busy`].
     pub(crate) async fn box_round(&self, round: u64, length: u64) -> Result<Option<(RoundFile, Option<u64>)>, MailError> {
         let own = self.transport.own_path();
         let path = format!("{BOX_ROUND_PATH}/{round}");
@@ -846,6 +848,7 @@ impl MailboxClient {
         match into_body(response) {
             Ok(body) => RoundFile::parse(&body, round, length).map(|file| Some((file, date))).ok_or(MailError::Protocol),
             Err(MailError::NotFound) => Ok(None),
+            Err(MailError::Protocol) => Err(MailError::Busy { retry_after: length }),
             Err(error) => Err(error),
         }
     }
