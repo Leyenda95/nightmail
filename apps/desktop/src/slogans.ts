@@ -2,11 +2,11 @@
 // `SLOGAN_EVERY_MS` with a soft fade (the fade is in app.css). It always starts with the first and continues in order.
 // An exception to "no motion for now": they pass by while the person stays on the screen. As with the front screen's
 // night (app.css), "reduce motion" is not consulted: Windows/WSLg may enable it by default and then they would never rotate.
-// With the window still (`data-quieto`, from `stillness.ts`: hidden or unfocused) the clock stops and nothing is
+// With the window hidden (`data-oculta`, from `stillness.ts`) the clock stops and nothing is
 // painted; on return, it continues with a new one after a whole interval.
 // Only numbers live here (which slogan is due): the text is taken when painting from `t().slogans.list`, in the
 // language of that moment.
-import { STILL_ATTR } from './stillness.ts';
+import { HIDDEN_ATTR } from './stillness.ts';
 
 /** How often the slogan changes (about 5-6 s). */
 export const SLOGAN_EVERY_MS = 5500;
@@ -20,7 +20,7 @@ export function nextSlogan(index: number, count: number): number {
 export interface SloganClock {
   /** Calls `fn` after `ms`; returns how to cancel it. */
   after(fn: () => void, ms: number): () => void;
-  /** Whether the window is still (hidden or unfocused). */
+  /** Whether the window is still (hidden). */
   still(): boolean;
   /** Calls `fn` when the window stops being still; returns how to stop waiting. */
   onWake(fn: () => void): () => void;
@@ -80,11 +80,10 @@ export function createSloganMemory(): SloganMemory {
 /** This start's memory. */
 export const sloganMemory = createSloganMemory();
 
-/** The real clock: `setTimeout` and the stillness of `<html data-quieto>` (the same as for the lights and the
- *  status checks). */
+/** The real clock: `setTimeout` and the stillness of `<html data-oculta>` (the same as for the lights). */
 export function domSloganClock(): SloganClock {
   const root = document.documentElement;
-  const still = () => root.hasAttribute(STILL_ATTR);
+  const still = () => root.hasAttribute(HIDDEN_ATTR);
   return {
     after(fn, ms) {
       const timer = setTimeout(fn, ms);
@@ -95,7 +94,7 @@ export function domSloganClock(): SloganClock {
       const observer = new MutationObserver(() => {
         if (!still()) fn();
       });
-      observer.observe(root, { attributes: true, attributeFilter: [STILL_ATTR] });
+      observer.observe(root, { attributes: true, attributeFilter: [HIDDEN_ATTR] });
       return () => observer.disconnect();
     },
   };

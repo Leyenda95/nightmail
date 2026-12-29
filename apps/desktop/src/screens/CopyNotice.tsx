@@ -8,7 +8,7 @@ import { Aviso } from '../components/Aviso.tsx';
 import { t } from '../i18n/index.ts';
 import { copyReminder } from './devices.ts';
 
-/** `reloadKey`: rises when there may be new mail: it asks again. `hidden`: in Settings, whose card says it itself. */
+/** `reloadKey`: rises when there may be new mail: it asks again. `hidden`: in the section of Settings whose card says it itself. */
 export function CopyNotice({ reloadKey, hidden, onOpen }: { reloadKey: number; hidden: boolean; onOpen: () => void }) {
   const [reminder, setReminder] = useState<string | null>(null);
   /** When it was shown (Unix seconds): a copy made after it takes it away. */

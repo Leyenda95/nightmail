@@ -1,0 +1,54 @@
+/*
+ * What is behind the sidebar (`.nm-side`, the rail and the menu; their pieces are in app.css), by `data-nm-fondo` on
+ * <html> (prefs.ts) and by whether the window lets what is behind it through (`data-nm-ventana="propia"`, windowBar.ts):
+ *
+ *   con ("Con fondo")  a blurred landscape under a veil: the range at dusk in the dark theme, the dawn in the light one.
+ *                      Over the glass a little of what is behind the window still shows; elsewhere, the theme's colour.
+ *   sin ("Sin fondo")  over the glass, a denser veil alone; elsewhere, a plain colour.
+ *
+ * The rail's veil is a touch denser than the menu's: two panes, not two pieces. The colours are the brand's
+ * (`--nm-velo-*`, `--nm-cristal-*`), and test/glass.test.ts checks that the text reads over all of it.
+ *
+ * Two fixed layers under the content, without `backdrop-filter` or a live blur: the address lights beat right on top,
+ * and either of those would be computed again on every frame. The landscapes are pictures already blurred
+ * (design/landscapes).
+ */
+.nm-side {
+  --nm-velo-carril: var(--nm-velo-carril-con);
+  --nm-velo-menu: var(--nm-velo-menu-con);
+  --nm-paisaje: url('../assets/paisaje-alba.webp');
+  --nm-lado: calc(3.75rem + clamp(10rem, 22.5vw, 13.5rem));
+  position: relative;
+  /* Over the mail: the service status panel opens beside the rail and may reach it. */
+  z-index: 1;
+  background: var(--nm-suelo);
+}
+.nm-side::before,
+.nm-side::after { content: ""; position: absolute; inset: 0; pointer-events: none; }
+/* The landscape is always as wide as the rail and the menu together (`.nm-app`): with only the rail, its first strip shows. */
+.nm-side::before { background: var(--nm-paisaje) 0 0 / var(--nm-lado) 100% no-repeat; opacity: 0.8; }
+.nm-side::after { background: linear-gradient(to right, var(--nm-velo-carril) 3.75rem, var(--nm-velo-menu) 3.75rem); }
+
+:root[data-theme="dark"] .nm-side { --nm-paisaje: url('../assets/paisaje-sierra.webp'); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .nm-side { --nm-paisaje: url('../assets/paisaje-sierra.webp'); }
+}
+
+/* Over the window's glass nothing below the sidebar is painted. The rest of the mailbox brings its own background. */
+:root[data-nm-ventana="propia"] .nm-raiz--cristal,
+:root[data-nm-ventana="propia"] .nm-side { background: transparent; }
+
+:root[data-nm-fondo="sin"] .nm-side::before,
+:root[data-nm-fondo="sin"]:not([data-nm-ventana="propia"]) .nm-side::after { content: none; }
+:root[data-nm-fondo="sin"]:not([data-nm-ventana="propia"]) .nm-side { background: var(--background-weak); }
+/* The light on a pane of glass: a sheen from its corner and a bright edge. */
+:root[data-nm-fondo="sin"][data-nm-ventana="propia"] .nm-side {
+  --nm-velo-carril: var(--nm-velo-carril-sin);
+  --nm-velo-menu: var(--nm-velo-menu-sin);
+}
+:root[data-nm-fondo="sin"][data-nm-ventana="propia"] .nm-side::after {
+  background:
+    linear-gradient(155deg, var(--nm-brillo), transparent 42%) 0 0 / var(--nm-lado) 100% no-repeat,
+    linear-gradient(to right, var(--nm-velo-carril) 3.75rem, var(--nm-velo-menu) 3.75rem);
+  box-shadow: inset 1px 1px 0 var(--nm-brillo-borde);
+}

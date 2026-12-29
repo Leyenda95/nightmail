@@ -64,7 +64,7 @@ test('arrivals: only mail with an id above the mark taken when the inbox was fir
   assert.equal(arrivalEnds(ARRIVAL_ANIMATION, true), false);
   assert.equal(arrivalEnds(ARRIVAL_ANIMATION, false), true);
   assert.match(css, new RegExp(`\\.nm-msgs__fila--llega \\{ animation: ${ARRIVAL_ANIMATION} `));
-  assert.match(css, new RegExp(`\\.nm-msgs__fila--llega > \\.nm-msg--nuevo::before \\{ animation: ${ARRIVAL_DOT_ANIMATION} `));
+  assert.match(css, new RegExp(`\\.nm-msgs__fila--llega \\.nm-msg__punto \\{ animation: ${ARRIVAL_DOT_ANIMATION} `));
   // The mark is taken in the inbox view (Main), never for the archive.
   const main = read('screens/Main.tsx');
   assert.match(main, /const next = nextArrivals\(state, inbox, archived, arrived, !hidden\);\s*if \(next !== state\) setState\(next\);/);

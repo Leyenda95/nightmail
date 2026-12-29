@@ -279,11 +279,11 @@ test('what scans the code can be a tablet too: no text of either language calls 
 test('no text takes for granted that the 24 words are written down', () => {
   for (const locale of ['es', 'en'] as const) {
     const { onboarding, settings } = DICTIONARIES[locale];
-    for (const text of [onboarding.deleteProfile.words, onboarding.deleteProfile.cardText, settings.password.text, settings.copies.text]) {
+    for (const text of [onboarding.deleteProfile.words, onboarding.deleteProfile.cardText, settings.password.more, settings.copies.text]) {
       assert.match(text, /passkey/, text);
       assert.doesNotMatch(text, /apuntad|written down/, text);
     }
-    assert.doesNotMatch(settings.devices.text, /24/);
+    assert.doesNotMatch(settings.devices.text + settings.devices.more, /24/);
   }
 });
 

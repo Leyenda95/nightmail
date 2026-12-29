@@ -215,4 +215,11 @@ export const api = {
   /** «Enviar ahora y cerrar»: sends now what has not gone out yet (`exitDeferred` with `sending`) and the app closes
    *  once it has gone. */
   sendNowAndExit: () => invoke<void>('send_now_and_exit'),
+  // Windows: the window's own bar (`WindowBar.tsx`). `closeWindow` asks to close, as the system's button would: the
+  // exit may still be postponed or asked about (`exitDeferred`).
+  minimizeWindow: () => invoke<void>('minimize_window'),
+  toggleMaximizeWindow: () => invoke<void>('toggle_maximize_window'),
+  closeWindow: () => invoke<void>('close_window'),
+  dragWindow: () => invoke<void>('drag_window'),
+  windowMaximized: () => invoke<boolean>('window_maximized'),
 };

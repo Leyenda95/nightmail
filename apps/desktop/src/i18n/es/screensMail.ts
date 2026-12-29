@@ -10,7 +10,6 @@ export default {
     settings: 'Ajustes',
     addressesIntro: 'Cada dirección es un casillero independiente en el servidor. Solo tú sabes que son tuyas.',
     planIntro: 'Un bono es tu derecho a tener direcciones. Queda registrado en Midnight sin decir de quién es.',
-    settingsIntro: 'Cambian cómo se ve NightMail en este dispositivo.',
     pickMessage: 'Elige un mensaje para leerlo.',
   },
   // screens/common.tsx
@@ -127,13 +126,12 @@ export default {
     noSubject: '(sin asunto)',
     from: 'De',
     to: 'Para',
-    /** The date the sender signed, on end-to-end mail. */
-    written: 'Escrito',
+    /** Of the date, only for the screen reader: the date is shown alone. */
+    date: 'Fecha',
     /** Signed date and arrival more than 48 h apart. */
     writtenLongBefore: (written: string, received: string): string =>
       `Este correo se escribió el ${written} y ha llegado el ${received}. Puede ser un correo antiguo que alguien ha ` +
       'retenido o vuelto a enviar: tenlo en cuenta antes de actuar por lo que dice.',
-    received: 'Recibido',
     backToInbox: 'Volver a la bandeja',
     backToArchive: 'Volver al archivo',
     backPrefix: (archived: boolean): string => (archived ? 'Volver al ' : 'Volver a la '),
@@ -323,7 +321,11 @@ export default {
   },
   // components/Sidebar.tsx
   sidebar: {
-    navLabel: 'Principal',
+    // The rail of icons and the name of its first section, which is also that of the menu beside it.
+    sectionsLabel: 'Secciones',
+    mail: 'Correo',
+    /** Read before the open profile's name. */
+    profile: 'Perfil: ',
     newMessage: 'Nuevo mensaje',
     unreadAfter: ' sin leer',
     unreadSr: (n: number): string => `, ${n} sin leer`,
@@ -337,8 +339,7 @@ export default {
     sent: 'Enviados',
     lock: 'Bloquear',
     locking: 'Bloqueando…',
-    // The Settings button opens two options: all the settings, or lock and go to the account list.
-    logOut: 'Cerrar sesión',
+    // Under the profile's name: lock and go to the account list.
   },
   // screens/NewMailNotice.tsx: the new-mail notice outside the inbox. Only how many, never from whom nor the subject.
   // screens/DetourNotice.tsx: the operator sends the mail to the recipients' mailboxes for now.

@@ -27,9 +27,10 @@ export function Logo({ height = 28, dark = false }: { height?: number; dark?: bo
   return <img src={src} alt="NightMail" height={h} width={Math.round(h * RATIO)} className="block" />;
 }
 
-/** The bare symbol, decorative (`alt=""`): it accompanies a text that already says what it is. `dark`, as in `Logo`. */
-export function LogoSymbol({ size = 48, dark = false }: { size?: number; dark?: boolean }) {
+/** The bare symbol, decorative by default (`alt=""`): it accompanies a text that already says what it is. `dark`, as in
+ *  `Logo`; `light`, the opposite, for a tile that is light in both themes. */
+export function LogoSymbol({ size = 48, dark = false, light = false, alt = '' }: { size?: number; dark?: boolean; light?: boolean; alt?: string }) {
   const s = Math.max(size, MIN_SYMBOL);
-  const src = useDarkVersion(dark) ? symbolDark : symbolLight;
-  return <img src={src} alt="" width={s} height={s} className="block" />;
+  const src = useDarkVersion(dark) && !light ? symbolDark : symbolLight;
+  return <img src={src} alt={alt} width={s} height={s} className="block" />;
 }

@@ -11,7 +11,6 @@ export default {
     settings: 'Settings',
     addressesIntro: "Each address is a separate box on the server. Only you know they're yours.",
     planIntro: "A voucher gives you the right to have addresses. It's registered on Midnight without saying whose it is.",
-    settingsIntro: 'These change how NightMail looks on this device.',
     pickMessage: 'Choose a message to read it.',
   },
   // screens/common.tsx
@@ -126,13 +125,12 @@ export default {
     noSubject: '(no subject)',
     from: 'From',
     to: 'To',
-    /** The date the sender signed, on end-to-end mail. */
-    written: 'Written',
+    /** Of the date, only for the screen reader: the date is shown alone. */
+    date: 'Date',
     /** Signed date and arrival more than 48 h apart. */
     writtenLongBefore: (written: string, received: string): string =>
       `This mail was written on ${written} and arrived on ${received}. It may be an old mail someone held back or ` +
       'sent again: keep that in mind before acting on what it says.',
-    received: 'Received',
     backToInbox: 'Back to Inbox',
     backToArchive: 'Back to Archive',
     backPrefix: (_archived: boolean): string => 'Back to ',
@@ -301,7 +299,9 @@ export default {
   },
   // components/Sidebar.tsx
   sidebar: {
-    navLabel: 'Main',
+    sectionsLabel: 'Sections',
+    mail: 'Mail',
+    profile: 'Profile: ',
     newMessage: 'New message',
     unreadAfter: ' unread',
     unreadSr: (n: number): string => `, ${n} unread`,
@@ -315,7 +315,6 @@ export default {
     sent: 'Sent',
     lock: 'Lock',
     locking: 'Locking…',
-    logOut: 'Log out',
   },
   // screens/NewMailNotice.tsx
   detour: "Because of an outage, your mail now goes through the address's mailbox.",

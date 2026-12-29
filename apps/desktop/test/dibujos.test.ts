@@ -15,8 +15,7 @@ import {
   showSentDrawing,
 } from '../src/dibujos.ts';
 import { DICTIONARIES } from '../src/i18n/index.ts';
-import { createPrefs, defaultDrawings, DEFAULT_PREFS, DRAWING_MODES, parseDrawings, prefs, STORAGE_KEYS, type Locale, type PrefsStorage } from '../src/prefs.ts';
-import { drawingChoices } from '../src/screens/settings.ts';
+import { createPrefs, defaultDrawings, DEFAULT_PREFS, DRAWING_MODES, parseDrawings, STORAGE_KEYS, type PrefsStorage } from '../src/prefs.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 Edg/130.0';
@@ -133,36 +132,13 @@ test('store: with nothing stored, the system decides; a choice is stored and win
   assert.equal(told, 1);
 });
 
-/** Runs `fn` with the given language and returns to the tests' Spanish. */
-function inLocale<T>(locale: Locale, fn: () => T): T {
-  try {
-    prefs.setLocale(locale);
-    return fn();
-  } finally {
-    prefs.setLocale('es');
-  }
-}
-
-test('Settings: the drawings card, always offered, with its two options and its note, in both languages', () => {
-  assert.deepEqual(drawingChoices().map((c) => c.value), [...DRAWING_MODES]);
-  const es = DICTIONARIES.es.settings.drawings;
-  assert.equal(es.legend, 'Dibujos animados dentro del correo');
-  assert.deepEqual(drawingChoices().map((c) => c.title), ['Activados', 'Desactivados']);
-  assert.equal(DICTIONARIES.en.settings.drawings.legend, 'Animated drawings inside the mailbox');
-  assert.deepEqual(inLocale('en', drawingChoices).map((c) => c.title), ['On', 'Off']);
-  for (const locale of ['es', 'en'] as const) {
-    assert.ok(DICTIONARIES[locale].settings.drawings.note.trim(), locale);
-    inLocale(locale, () => {
-      for (const c of drawingChoices()) {
-        assert.ok(c.title.trim() && c.text?.trim(), `${locale} ${c.value}`);
-        assert.equal(c.art, undefined);
-        assert.equal(c.boxes, 0);
-      }
-    });
-  }
+test('Settings: the drawings switch, always offered, with its line of help, in both languages', () => {
+  assert.equal(DICTIONARIES.es.settings.drawings.legend, 'Dibujos animados');
+  assert.equal(DICTIONARIES.en.settings.drawings.legend, 'Animated drawings');
+  for (const locale of ['es', 'en'] as const) assert.ok(DICTIONARIES[locale].settings.drawings.text.trim(), locale);
   const settings = read('../src/screens/Settings.tsx');
   // Not behind the Windows check of the taskbar number: in Linux it can be turned on.
-  assert.match(settings, /\)\}\s*<Group\s+legend=\{s\.drawings\.legend\}\s+name="dibujos"\s+choices=\{drawingChoices\(\)\}\s+value=\{drawings\}\s+onChange=\{prefs\.setDrawings\}\s+note=\{s\.drawings\.note\}/);
+  assert.match(settings, /\n {6}<SwitchRow name=\{s\.drawings\.legend\}[^\n]*on=\{drawings === 'on'\} onChange=\{\(on\) => prefs\.setDrawings\(on \? 'on' : 'off'\)\}/);
 });
 
 // --- The "sent" drawing
@@ -184,7 +160,7 @@ test('the "sent" drawing lasts its 5 s of the window in front: its time stops wh
   assert.equal(c.left(1000), 5000);
   assert.equal(c.left(3500), 2500);
   c.pause(3500);
-  assert.equal(c.left(20000), 2500, 'unfocused or hidden: nothing is spent');
+  assert.equal(c.left(20000), 2500, 'hidden: nothing is spent');
   c.pause(21000);
   assert.equal(c.left(21000), 2500, 'pausing twice spends nothing more');
   c.resume(30000);
@@ -196,14 +172,14 @@ test('the "sent" drawing lasts its 5 s of the window in front: its time stops wh
   // React's double effect in development: the cleanup pauses and the second mount resumes the same countdown.
   const card = read('../src/screens/SentDrawing.tsx');
   assert.match(card, /const \[countdown\] = useState\(\(\) => sentCountdown\(at\)\);/);
-  assert.match(card, /if \(root\.hasAttribute\(STILL_ATTR\)\) \{\s*countdown\.pause\(now\);\s*return;\s*\}\s*countdown\.resume\(now\);\s*timer = setTimeout\(onDone, countdown\.left\(now\)\);/);
-  assert.match(card, /attributeFilter: \[STILL_ATTR\]/);
-  // The card fades out in its last 180 ms (app.css, shorter than its 200 ms rise), and its rise and fade stop with the window still too. The curve
+  assert.match(card, /if \(root\.hasAttribute\(HIDDEN_ATTR\)\) \{\s*countdown\.pause\(now\);\s*return;\s*\}\s*countdown\.resume\(now\);\s*timer = setTimeout\(onDone, countdown\.left\(now\)\);/);
+  assert.match(card, /attributeFilter: \[HIDDEN_ATTR\]/);
+  // The card fades out in its last 180 ms (app.css, shorter than its 200 ms rise), and its rise and fade stop with the window hidden too. The curve
   // must be a brand token that exists (`--nm-curva-entra` did not: the whole animation was dropped and the card
   // neither rose nor faded; stillness.test.ts checks every motion token used is defined).
   const css = read('../src/styles/app.css');
   assert.ok(css.includes(`nm-enviado-sale 180ms var(--nm-curva-va) ${SENT_DRAWING_MS - 180}ms forwards`));
-  assert.ok(css.includes(':root[data-quieto] .nm-enviado { animation-play-state: paused; }'));
+  assert.ok(css.includes(':root[data-oculta] .nm-enviado { animation-play-state: paused; }'));
   // Decorative and out of the way: hidden from the screen reader, no focus (a click does not move it), no dialog.
   assert.match(card, /<div className="nm-enviado" aria-hidden="true" onMouseDown=\{\(e\) => e\.preventDefault\(\)\} onClick=\{onDone\}>/);
   assert.doesNotMatch(card, /tabIndex|role=|autoFocus|\.focus\(/);
@@ -269,8 +245,8 @@ test('dibujos.css: only transform and opacity move, nothing is filtered or blurr
   assert.doesNotMatch(cssNoComments, /var\(--[plsoi]\d+\)/);
 });
 
-test('dibujos.css: they pause with the window in the background, a still version, and no entrance after a switch', () => {
-  assert.match(css, /:root\[data-quieto\] \.dn \* \{ animation-play-state: paused; \}/);
+test('dibujos.css: they pause with the window hidden, a still version, and no entrance after a switch', () => {
+  assert.match(css, /:root\[data-oculta\] \.dn \* \{ animation-play-state: paused; \}/);
   assert.match(css, /\.dn--fijo, \.dn--fijo \* \{ animation: none !important; \}/);
   // After a switch the entrance really goes: the rule that removes it wins over every other rule that animates
   // `.dn-entra` (more specific, or as specific and later).

@@ -9,7 +9,11 @@
 //
 // It is sized by its content (the dialog block in styles/app.css). With long content, title and footer stay fixed and
 // the body scrolls; only then does the body enter the keyboard order, so it can be scrolled without a mouse.
+//
+// On Windows the window's own bar stays in use with a dialog open, as a system title bar would (`watchBackdropBar`).
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { api } from '../api.ts';
+import { readBar, runBar, watchBackdropBar } from '../windowBar.ts';
 import { Icon } from './Icon.tsx';
 
 interface Props {
@@ -113,6 +117,12 @@ export function Dialogo({ title, size, footer, onClose, closeLabel, locked = fal
     const close = openDialog(dialog);
     focusInitial(dialog);
     return close;
+  }, []);
+
+  // The bar is outside the dialog, so showModal() makes it inert: what is pressed over it arrives here.
+  useEffect(() => {
+    const dialog = ref.current;
+    return dialog ? watchBackdropBar(dialog, readBar, (action) => runBar(action, api)) : undefined;
   }, []);
 
   // Only without showModal(): with it, the browser already handles Esc. Handled here, nobody else uses it (`Main`'s Esc would

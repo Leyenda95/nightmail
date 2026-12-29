@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { archiveHeading, cappedNote, listHeading } from '../src/inbox.ts';
 import { prefs } from '../src/prefs.ts';
 import { bulkFlags, deleteBody, deleteButton, deleteTitle, doneText, selectedText } from '../src/selection.ts';
-import { addressesNote, mailDownText, midnightLine, partLine, planName, serverLine, serviceLine, sideAddress } from '../src/sidebar.ts';
+import { mailDownText, midnightLine, partLine, planName, serverLine, serviceLine, sideAddress } from '../src/sidebar.ts';
 import { t } from '../src/i18n/index.ts';
 import { copyStatus } from '../src/pieces.ts';
 
@@ -43,9 +43,7 @@ test('en inbox: headings, archive count and note', () => {
 test('en sidebar: addresses, plan, status words', () => {
   assert.equal(sideAddress({ display: '', slot: { kind: 'alias', index: 0 } } as never).text, 'Unnamed alias');
   assert.equal(sideAddress({ display: '', slot: { kind: 'mailbox', index: 0 } } as never).text, 'Unnamed mailbox');
-  assert.equal(addressesNote(0), "You don't have any yet.");
-  assert.equal(addressesNote(1), 'Only you know this address is yours.');
-  assert.equal(addressesNote(3), 'Only you know these addresses are yours.');
+  assert.equal(t().mail.noAddresses, "You don't have any yet.");
   assert.equal(planName({ bonos: [] } as never), null);
   assert.equal(partLine(true).text, 'responding');
   assert.equal(partLine(false).text, 'not responding');

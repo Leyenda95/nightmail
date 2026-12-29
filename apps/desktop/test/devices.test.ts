@@ -207,9 +207,11 @@ test('the pairing dialog opens with the focus on the harmless button, not on «C
 test('the copy says what opens it and that it must not be kept next to the words, in both languages', () => {
   try {
     prefs.setLocale('es');
-    assert.match(t().settings.copies.text, /^Ni las 24 palabras ni tu passkey recuperan tu historial: .* Se abre con cualquiera de las dos, así que no la guardes junto a las palabras\.$/);
+    assert.match(t().settings.copies.text, /^Ni las 24 palabras ni tu passkey recuperan tu historial: /);
+    assert.match(t().settings.copies.more, / Se abre con cualquiera de las dos, así que no la guardes junto a las palabras\.$/);
     prefs.setLocale('en');
-    assert.match(t().settings.copies.text, /^Neither the 24 words nor your passkey recover your history: .* It opens with either of them, so do not keep it next to the words\.$/);
+    assert.match(t().settings.copies.text, /^Neither the 24 words nor your passkey recover your history: /);
+    assert.match(t().settings.copies.more, / It opens with either of them, so do not keep it next to the words\.$/);
   } finally {
     prefs.setLocale('es');
   }

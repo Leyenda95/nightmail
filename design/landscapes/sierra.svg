@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -60 420 920" preserveAspectRatio="none">
+  <!-- Dark theme: a mountain range after sunset, with the lights of a valley at its foot. Drawn sharp: tools/render.mjs blurs it. -->
+  <defs>
+    <linearGradient id="cielo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7f8a94"/>
+      <stop offset=".17" stop-color="#9a8f8c"/>
+      <stop offset=".27" stop-color="#6f7f8a"/>
+      <stop offset="1" stop-color="#3a3c24"/>
+    </linearGradient>
+  </defs>
+  <rect x="-60" y="-60" width="460" height="960" fill="url(#cielo)"/>
+  <path fill="#3f6379" d="M-60 260 60 170l70 60 90-90 90 110 90-40V520H-60z"/>
+  <path fill="#27434f" d="M-60 350 80 290l120 70 110-60 90 60V560H-60z"/>
+  <path fill="#17242a" d="M-60 430C60 390 200 450 400 400V700H-60z"/>
+  <path fill="#5b4a1e" d="M-60 660C80 620 220 690 400 630V900H-60z"/>
+  <circle cx="90" cy="700" r="34" fill="#ffb84a" fill-opacity=".55"/>
+  <circle cx="250" cy="650" r="30" fill="#ffb84a" fill-opacity=".5"/>
+  <circle cx="205" cy="470" r="22" fill="#e58a55" fill-opacity=".5"/>
+</svg>

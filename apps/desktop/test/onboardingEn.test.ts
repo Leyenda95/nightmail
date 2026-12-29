@@ -68,8 +68,6 @@ test('profiles: the same words in both languages, "perfil" and never "cuenta"', 
   assert.match(en.startup.profileInUseText, /^This profile is already open in another NightMail window\./);
   assert.match(es.seedReveal.hint, /controla tu perfil\.$/);
   assert.match(en.seedReveal.hint, /controls your profile\.$/);
-  assert.equal(DICTIONARIES.es.screensMail.sidebar.logOut, 'Cerrar sesión');
-  assert.equal(DICTIONARIES.en.screensMail.sidebar.logOut, 'Log out');
   // No visible onboarding text says "cuenta" or "account" any more (the "Sin cuenta" slogan lives in `slogans`).
   const strings = (o: unknown): string[] =>
     typeof o === 'string' ? [o] : typeof o === 'object' && o !== null ? Object.values(o).flatMap(strings) : [];

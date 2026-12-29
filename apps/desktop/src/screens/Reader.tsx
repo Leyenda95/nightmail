@@ -8,11 +8,12 @@ import type { AppEvent } from '../bindings/AppEvent.ts';
 import type { InlineImageView } from '../bindings/InlineImageView.ts';
 import type { MessageDetail } from '../bindings/MessageDetail.ts';
 import type { ThreadView } from '../bindings/ThreadView.ts';
+import { Avatar } from '../components/Avatar.tsx';
 import { Aviso } from '../components/Aviso.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { InfoTip } from '../components/InfoTip.tsx';
 import { replyAllTargets, replyBlockedText, replySubject, replyTarget, type ReplySeed, type ReplyTarget } from '../compose.ts';
-import { formatReceived, senderAddress, signedFarFromArrival } from '../format.ts';
+import { formatReceived, mailDate, senderAddress, signedFarFromArrival } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { useLocale } from '../i18n/locale.ts';
 import { citedImages, decodableImages, decodeInBrowser, remoteImagesNote } from '../images.ts';
@@ -260,6 +261,8 @@ function useReaderFocus(kind: BodyKind | null) {
 }
 
 const BUTTON = 'button button-small button-outline-weak nm-btn';
+/** "Archivar" and "Borrar": only their icon, with the name for the screen reader and as the tooltip. */
+const ROUND = `${BUTTON} button-for-icon`;
 const QUIET = 'button button-small button-ghost-weak nm-btn';
 
 /** "Responder" (or, with `all`, "Responder a todos": the sender and the rest of the list). Only a NightMail sender can
@@ -272,6 +275,7 @@ function ReplyButton({ detail, live, domain, all = false, onReply }: { detail: M
   const target: ReplyTarget = live ? replyTarget(live, domain) : { ok: false, reason: 'unknown' };
   const words = t().screensMail.reader;
   const blocked = target.ok === false ? replyBlockedText(target.reason) : null;
+  const label = all ? words.replyAll : words.reply;
   return (
     <>
       <button
@@ -281,7 +285,7 @@ function ReplyButton({ detail, live, domain, all = false, onReply }: { detail: M
         data-nm-responder=""
         aria-disabled={blocked ? true : undefined}
         aria-describedby={blocked ? noteId : undefined}
-        title={blocked ?? undefined}
+        title={blocked ?? label}
         onClick={() => {
           if (!target.ok) return;
           const { addrKey, id, subject } = detail.summary;
@@ -289,7 +293,8 @@ function ReplyButton({ detail, live, domain, all = false, onReply }: { detail: M
           onReply({ addrKey, to, subject: replySubject(subject), replyTo: id });
         }}
       >
-        {all ? words.replyAll : words.reply}
+        <Icon name={all ? 'reply-all' : 'reply'} className="nm-ic" />
+        <span className="nm-lector__rotulo">{label}</span>
       </button>
       {blocked && (
         <span id={noteId} className="sr-only">
@@ -309,6 +314,8 @@ interface BarProps {
   archived: boolean;
   /** "Archivar" and "Borrar" reach more than the open message: "Borrar" says so. */
   several: boolean;
+  /** "Responder a todos" is there too. */
+  replyAll: boolean;
   toggle: boolean;
   asText: boolean;
   onMark: (flags: Marks) => void;
@@ -319,57 +326,63 @@ interface BarProps {
   onClose: () => void;
 }
 
-/** "<- Bandeja de entrada" or "<- Archivo" (two panels): returns to the list, like "Cerrar". It is seen first in the bar
- *  (CSS `order`), but comes last in the document: so it remains the last Tab stop before the paper and, from
- *  inside the iframe, Shift+Tab and Enter return to the list (Esc does not leave the paper: `nav.ts`, `escapeCloses`). */
-function BackToList({ loaded, archived, onClose }: { loaded: boolean; archived: boolean; onClose: () => void }) {
+/** Leaves the message: "Cerrar" or, with two panels, "<- Bandeja de entrada" or "<- Archivo". It is seen first in the bar
+ *  (CSS `order`), away from the button that closes the window, but comes last in the document: so it remains the last Tab
+ *  stop before the paper and, from inside the iframe, Shift+Tab and Enter return to the list (Esc does not leave the
+ *  paper: `nav.ts`, `escapeCloses`). */
+function Leave({ loaded, archived, backToList, onClose }: { loaded: boolean; archived: boolean; backToList: boolean; onClose: () => void }) {
   const words = t().screensMail.reader;
   return (
     <>
       {loaded && <span className="nm-lector__sep" aria-hidden="true" />}
-      <button type="button" className={`${QUIET} nm-lector__volver`} title={archived ? words.backToArchive : words.backToInbox} onClick={onClose}>
-        <Icon name="arrow-left" className="nm-ic" />
-        <span className="sr-only">{words.backPrefix(archived)}</span>
-        {archived ? t().mail.inbox.archiveTitle : t().mail.inbox.title}
-      </button>
+      {backToList ? (
+        <button type="button" className={`${QUIET} nm-lector__volver`} title={archived ? words.backToArchive : words.backToInbox} onClick={onClose}>
+          <Icon name="arrow-left" className="nm-ic" />
+          <span className="nm-lector__rotulo">
+            <span className="sr-only">{words.backPrefix(archived)}</span>
+            {archived ? t().mail.inbox.archiveTitle : t().mail.inbox.title}
+          </span>
+        </button>
+      ) : (
+        <button type="button" className={`${QUIET} button-for-icon nm-lector__volver`} title={words.close} onClick={onClose}>
+          <Icon name="cross" className="nm-ic" />
+          <span className="sr-only">{words.close}</span>
+        </button>
+      )}
     </>
   );
 }
 
 /** Reader bar. "Cerrar" (or "<- Bandeja de entrada") is always there and in the same place, and is the last Tab stop before
- *  the mail; the rest appears when loading finishes. "Borrar" asks first (no trash). */
-function Bar({ reply, loaded, archived, several, toggle, asText, onMark, onDelete, onToggle, backToList, onClose }: BarProps) {
+ *  the mail; the rest appears when loading finishes. "Borrar" asks first (no trash). In a narrow reader the buttons with
+ *  words keep only their icon too (app.css, `nm-lector__rotulo`). */
+function Bar({ reply, loaded, archived, several, replyAll, toggle, asText, onMark, onDelete, onToggle, backToList, onClose }: BarProps) {
   const words = t().screensMail.reader;
+  const archive = archived ? words.unarchive : words.archive;
+  const remove = several ? words.deleteConversation : words.delete;
+  const view = asText ? words.viewAsHtml : words.viewAsText;
   return (
-    <div className={backToList ? 'nm-lector__barra nm-lector__barra--volver' : 'nm-lector__barra'}>
+    <div className={classes('nm-lector__barra', replyAll && 'nm-lector__barra--larga')}>
       {reply}
       {loaded && (
         <>
-          <button type="button" className={BUTTON} onClick={() => onMark({ archived: !archived })}>
+          <button type="button" className={ROUND} title={archive} onClick={() => onMark({ archived: !archived })}>
             <Icon name={archived ? 'inbox' : 'archive-box'} className="nm-ic" />
-            {archived ? words.unarchive : words.archive}
+            <span className="sr-only">{archive}</span>
           </button>
-          <button type="button" className={BUTTON} onClick={onDelete}>
+          <button type="button" className={ROUND} title={remove} onClick={onDelete}>
             <Icon name="trash" className="nm-ic" />
-            {several ? words.deleteConversation : words.delete}
+            <span className="sr-only">{remove}</span>
           </button>
         </>
       )}
-      <div className="nm-fila">
-        {toggle && (
-          <button type="button" className={QUIET} onClick={onToggle}>
-            <Icon name={asText ? 'code' : 'text-align-left'} className="nm-ic" />
-            {asText ? words.viewAsHtml : words.viewAsText}
-          </button>
-        )}
-        {!backToList && (
-          <button type="button" className={`${QUIET} button-for-icon`} title={words.close} onClick={onClose}>
-            <Icon name="cross" className="nm-ic" />
-            <span className="sr-only">{words.close}</span>
-          </button>
-        )}
-      </div>
-      {backToList && <BackToList loaded={loaded} archived={archived} onClose={onClose} />}
+      {toggle && (
+        <button type="button" className={`${QUIET} nm-lector__formato`} title={view} onClick={onToggle}>
+          <Icon name={asText ? 'code' : 'text-align-left'} className="nm-ic" />
+          <span className="nm-lector__rotulo">{view}</span>
+        </button>
+      )}
+      <Leave loaded={loaded} archived={archived} backToList={backToList} onClose={onClose} />
     </div>
   );
 }
@@ -435,8 +448,7 @@ function SealNote({ live, domain }: { live: MessageDetail['summary'] | null; dom
       </div>
     );
   }
-  // The quiet lines (verified, checking, arrived unencrypted) go next to the sender's address (`SenderMark`), never next
-  // to the body.
+  // The quiet lines (verified, checking, arrived unencrypted) have their own line under the addresses (`SenderMark`).
   if (seal === 'verified' || seal === 'checking' || seal === 'none' || seal === 'unchecked') return null;
   if (seal === 'notAuthentic') {
     return (
@@ -465,9 +477,9 @@ function SealNote({ live, domain }: { live: MessageDetail['summary'] | null; dom
   return null;
 }
 
-/** The mark glued to the sender's address, in the app's own header and never inside the sender's paper, so
- *  a mail cannot draw one that looks like it next to its body: end to end with the sender checked, still checking, or
- *  from outside NightMail (SMTP mail, not end to end: a mark that always says it arrived unencrypted, and an «i» that explains it). Nothing
+/** The mark of who sent it, a line under the addresses in the app's own header. Never inside the sender's paper, which
+ *  has the app's strip above it: a mail that draws a line like this one draws it plainly inside its own part. End to end
+ *  with the sender checked, still checking, or from outside NightMail (SMTP mail, not end to end: a mark that always says it arrived unencrypted, and an «i» that explains it). Nothing
  *  for the serious cases, which have their notice under the header (`SealNote`). */
 function SenderMark({ live, domain }: { live: MessageDetail['summary'] | null; domain: string | null }) {
   const words = t().screensMail.reader;
@@ -491,7 +503,7 @@ function SenderMark({ live, domain }: { live: MessageDetail['summary'] | null; d
           : null;
   if (mark === null) return null;
   return (
-    <span className={seal === 'unchecked' ? 'nm-lector__sello nm-lector__sello--claro' : 'nm-lector__sello'}>
+    <span className={classes('nm-lector__sello', seal === 'verified' && 'nm-lector__sello--bien', seal === 'unchecked' && 'nm-lector__sello--claro')}>
       <Icon name={mark.icon} className="nm-ic" />
       <span>{mark.text}</span>
     </span>
@@ -508,31 +520,30 @@ function Header({ detail, live, domain }: { detail: MessageDetail; live: Message
   return (
     <header className="nm-lector__cab">
       <h1 className="nm-lector__asunto">{subject ?? words.noSubject}</h1>
-      <dl className="nm-meta">
-        <dt>{words.from}</dt>
-        <dd>
-          <span className="nm-lector__remite">
-            <span className="text-monospace">{senderAddress(from)}</span>
-            <SenderMark live={live} domain={domain} />
-          </span>
-        </dd>
-        {detail.to.length > 0 && (
-          <>
-            <dt>{words.to}</dt>
+      <div className="nm-lector__gente">
+        <Avatar address={senderAddress(from)} large />
+        <dl className="nm-meta">
+          <div className="nm-meta__uno">
+            <dt>{words.from}</dt>
             <dd>
-              <span className="text-monospace">{detail.to.join(', ')}</span>
+              <span className="text-monospace">{senderAddress(from)}</span>
             </dd>
-          </>
-        )}
-        {signedAt !== null && (
-          <>
-            <dt>{words.written}</dt>
-            <dd>{formatReceived(signedAt)}</dd>
-          </>
-        )}
-        <dt>{words.received}</dt>
-        <dd>{formatReceived(receivedAt)}</dd>
-      </dl>
+          </div>
+          {detail.to.length > 0 && (
+            <div className="nm-meta__dos">
+              <dt>{words.to}</dt>
+              <dd>
+                <span className="text-monospace">{detail.to.join(', ')}</span>
+              </dd>
+            </div>
+          )}
+          <div className="nm-meta__uno nm-meta__fecha">
+            <dt className="sr-only">{words.date}</dt>
+            <dd>{formatReceived(mailDate(detail.summary))}</dd>
+          </div>
+        </dl>
+      </div>
+      <SenderMark live={live} domain={domain} />
       {far && signedAt !== null && (
         <div className="nm-lector__aviso">
           <Aviso tone="atencion">
@@ -683,6 +694,7 @@ export function Reader({ id, onChanged, backToList, onClose, onGone, onReplaced,
         loaded={loaded}
         archived={archived}
         several={targets.length > 1}
+        replyAll={(detail?.to.length ?? 0) > 1}
         toggle={view.toggle}
         asText={asText}
         onMark={mark}

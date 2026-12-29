@@ -15,6 +15,16 @@ export type View = (typeof VIEWS)[number];
 export type List = Extract<View, 'bandeja' | 'archivo'>;
 export const isList = (view: View): view is List => view === 'bandeja' || view === 'archivo';
 
+/** The views of the mail section: the three folders and the message being written. The others are pages of their own. */
+export const isMail = (view: View): boolean => isList(view) || view === 'enviados' || view === 'redactar';
+
+/** The sections of Settings, in the order of their menu. */
+export const SECTIONS = ['general', 'aspecto', 'perfil', 'privacidad', 'equipos'] as const;
+export type Section = (typeof SECTIONS)[number];
+
+/** The views with a menu next to the rail: the mail's folders and the sections of Settings. */
+export const hasMenu = (view: View): boolean => isMail(view) || view === 'ajustes';
+
 /** Where focus goes after a gesture: to the reader, to a message row or to a list title. `null`: it does not move. */
 export type Focus = { to: 'lector' } | { to: 'fila'; id: number } | { to: 'lista'; list: List } | { to: 'nombre' } | null;
 
@@ -27,14 +37,18 @@ export interface Nav {
   /** The list the open message belongs to: only that one shows it (both stay mounted, hidden). There is a single
    *  open message: entering the other list closes it. */
   openIn: List;
+  /** Section of Settings in view, or the last one seen: it stays while the app is open. */
+  section: Section;
   focus: Focus;
 }
 
-export const START: Nav = { view: 'bandeja', addrKey: null, openId: null, openIn: 'bandeja', focus: null };
+export const START: Nav = { view: 'bandeja', addrKey: null, openId: null, openIn: 'bandeja', section: 'general', focus: null };
 
 export type NavAction =
-  /** A menu item. "Bandeja" is the unified inbox (it removes the filter). */
-  | { type: 'go'; view: View }
+  /** A menu item. "Bandeja" is the unified inbox (it removes the filter). `section`: the one Settings opens at; without
+   *  it, the last one seen. */
+  | { type: 'go'; view: Exclude<View, 'ajustes'> }
+  | { type: 'go'; view: 'ajustes'; section?: Section }
   /** An address in the sidebar: the inbox of that address only. */
   | { type: 'filter'; addrKey: string }
   /** The "+" of "Tus direcciones" in the sidebar: the addresses page with focus on the mailbox name. */
@@ -134,6 +148,7 @@ export function navigate(nav: Nav, action: NavAction, layout: Layout): Nav {
       // "Bandeja" in the menu is the unified inbox.
       if (action.view === 'bandeja') return withFilter(nav, null, layout);
       if (action.view === 'archivo') return toArchive(nav, layout);
+      if (action.view === 'ajustes') return { ...nav, view: 'ajustes', section: action.section ?? nav.section, focus: null };
       return { ...nav, view: action.view, focus: null };
     case 'filter':
       return withFilter(nav, action.addrKey, layout);
@@ -217,6 +232,12 @@ export const LIST_TITLE_ID = 'nm-lista-titulo';
 /** The archive's: both lists stay mounted and an `id` must not repeat. */
 export const ARCHIVE_TITLE_ID = 'nm-archivo-titulo';
 export const listTitleId = (list: List): string => (list === 'archivo' ? ARCHIVE_TITLE_ID : LIST_TITLE_ID);
+/** Where the rail's mail leads: the inbox or, coming from a page (without the menu, and so without "Nuevo mensaje"),
+ *  the message being written if it has anything. */
+export const mailView = (from: View, written: boolean): View => (written && !isMail(from) ? 'redactar' : 'bandeja');
+
+/** The title of a page without the mail menu: focus goes there when what was pressed in the menu leaves with it. */
+export const pageTitleId = (view: View): string => `nm-pagina-${view}`;
 /** The title of "Enviados" (focus goes there when no row remains). */
 export const SENT_TITLE_ID = 'nm-enviados-titulo';
 

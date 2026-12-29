@@ -68,6 +68,12 @@ export function formatReceived(secs: number): string {
   return dateFormatter(receivedFormatters, options).format(new Date(secs * 1000));
 }
 
+/** The date a received mail is shown with: when it was sent, as its sender signed it. Without a signed date (mail from
+ *  outside, or a sender that did not check out) that date is only a claim, so it is the arrival. */
+export function mailDate(m: { signedAt: number | null; receivedAt: number }): number {
+  return m.signedAt ?? m.receivedAt;
+}
+
 /** How far apart, in seconds, the date the sender signed and the arrival may be before the reader says so:
  *  a mail held back by the server, or a signed mail sealed again for us after a restore, shows its real age. */
 export const SIGNED_DATE_GAP_SECS = 48 * 3600;

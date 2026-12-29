@@ -60,10 +60,9 @@ test('the inbox refresh buttons turn while the sync works, all from one shared s
   assert.doesNotMatch(main, /onSync=\{inbox\.syncNow\}/);
 });
 
-test('"Bloquear" and "Cerrar sesión" both lock and then show the profile list', () => {
+test('"Bloquear" locks and then shows the profile list', () => {
   const main = readFileSync(new URL('../src/screens/Main.tsx', import.meta.url), 'utf8');
   assert.match(main, /onLock=\{\(\) => void lock\(\)\}/);
-  assert.match(main, /onLogOut=\{\(\) => void lock\(\)\}/);
   assert.match(main, /await api\.lock\(\);/);
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.match(app, /badgeLocked\(\);\s*\/\/[^\n]*\n\s*void showChooser\(true\)\.then\(refresh\);/);

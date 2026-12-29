@@ -5,52 +5,54 @@ import type { Messages } from '../index.ts';
 export default {
   // As in Spanish: each language with its own name.
   languageNames: { en: 'English', es: 'Español' },
+  sections: { general: 'General', aspecto: 'Appearance', perfil: 'Profile', privacidad: 'Privacy', equipos: 'Devices & backups' },
+  more: (name: string): string => `More information: ${name}`,
   language: {
     legend: 'Language',
   },
   layout: {
     legend: 'Layout',
-    three: { title: 'Three panels', text: 'The list and the message, side by side.' },
-    two: { title: 'Two panels', text: 'The message opens in place of the list. Works better in narrow windows.' },
-    forced: "Three panels don't fit in this window at this size, so two are shown. Make the window bigger or choose a smaller size.",
+    three: 'Three panels',
+    two: 'Two panels',
+    text: 'The message next to the list, or in its place.',
+    forced: "Three don't fit: make the window bigger or the size smaller.",
   },
   theme: {
     legend: 'Theme',
-    system: { title: 'System', text: 'Follows your computer.' },
-    light: { title: 'Light', text: 'Warm paper.' },
-    dark: { title: 'Dark', text: 'For the night.' },
-    note: 'HTML mail always shows on pale paper, with any theme.',
+    system: 'System',
+    light: 'Light',
+    dark: 'Dark',
+    text: 'HTML mail always shows on pale paper.',
+  },
+  background: {
+    legend: 'Sidebar',
+    with: 'Background',
+    without: 'No background',
+    glass: "Without it, you see what's behind the window.",
+    plain: 'A soft landscape or a plain color.',
   },
   size: {
     legend: 'Interface size',
     automatic: (percent: string): string => `Automatic (${percent})`,
-    automaticText: 'Matches your screen.',
-    standard: 'Normal size.',
-    larger: (percent: string): string => `${percent} larger.`,
-    note: 'Makes the whole app bigger. For now HTML mail stays at its own size, but plain-text mail does grow.',
+    text: 'HTML mail stays at its own size.',
   },
   sound: {
     legend: 'Sound for new mail',
-    on: { title: 'On', text: 'A short sound when mail arrives.' },
-    off: { title: 'Off', text: 'Only the on-screen notice.' },
+    text: 'Without it, only the on-screen notice.',
   },
   badgeCount: {
-    legend: 'Show the number of unread emails on the taskbar icon',
-    on: { title: 'On', text: 'The NightMail icon shows how many unread emails are in the inbox.' },
-    off: { title: 'Off', text: 'The icon shows no number. The padlock still appears when NightMail is locked.' },
+    legend: 'Number on the taskbar',
+    text: 'Your unread mail, on the icon. The padlock when locked always shows.',
   },
   drawings: {
-    legend: 'Animated drawings inside the mailbox',
-    on: { title: 'On', text: 'They move in the empty inbox, and a short one appears when you send a message.' },
-    off: { title: 'Off', text: 'They stay still, and none appears when you send.' },
-    note: 'Only affects the large drawings inside the mailbox, not the unlock screen or the wait indicators.',
+    legend: 'Animated drawings',
+    text: 'In the empty inbox and when you send a message.',
   },
   profileName: {
     title: 'Profile name',
-    text: (max: number): string =>
-      `Shown in the profile list before unlocking and stored unencrypted on this device. Up to ${max} characters.`,
+    text: 'Shown before the profile is unlocked, and stored unencrypted.',
     label: 'Name',
-    save: 'Save name',
+    save: 'Save',
     saving: 'Saving…',
     saved: 'Profile name saved.',
     empty: 'Enter a name.',
@@ -62,36 +64,22 @@ export default {
   // `what_the_cover_costs_in_data` measures (mail::cover).
   coverWrites: {
     legend: 'Cover writes (experimental)',
-    text:
-      'What you write to a box does not go out at once: it waits for its turn, about one every 20 seconds. With cover writes, the turns in which you have nothing to write send a fake box, ' +
-      'which the server drops.',
-    off: {
-      title: 'Off',
-      text:
-        'A box goes out only when there is something to write. Whoever watches your connection can see when that ' +
-        'happens, some 20 seconds late, and how many boxes it takes. They do not see who you write to, or what.',
-    },
-    on: {
-      title: 'On',
-      text:
-        'A box goes out about every 20 seconds, whether you write or not: whoever watches your connection cannot tell the real ones. ' +
-        'Long mail can be told, by its size, whether it goes to a mailbox or apart in pieces. ' +
-        'It uses about 37 MB of upload a day per device (measured, and about 41 MB over Tor), while the app is open.',
-    },
-    note:
-      'A feature under test. It only changes this profile on this computer. ' +
-      'The server does tell cover writes apart: against it, what protects is the turn and that boxes carry no sender. ' +
-      'If the server takes no cover writes, they stop until you open the app again.',
+    text: 'Disguises when you write. Uses about 37 MB of upload a day per device.',
+    more:
+      'Without them, whoever watches your connection can see when something goes out and how many boxes it takes, not who ' +
+      'you write to, or what. With them one goes out about every 20 seconds, whether you write or not, while the app is ' +
+      'open (measured use, and about 41 MB over Tor). Long mail can still be told by its size, and the server does tell cover ' +
+      'writes apart. If it takes none, they stop until you open the app again. Only changes this profile on this computer.',
     failed: "Couldn't change this setting. Try again.",
     loadFailed: "Couldn't read this setting. Open Settings again.",
   },
   // "Your devices" and "Copy of your history".
   devices: {
     title: 'Your devices',
-    text:
-      'The devices where you have opened this profile. They tell each other what you read, delete, ' +
-      'star, archive and send, and which mail each one has stored. They do not pass each other the history they already ' +
-      'had: for that, use Pass your history to a new device or a copy.',
+    text: 'They tell each other what you read, delete, star, archive and send.',
+    more:
+      'Also which mail each one has stored. They do not pass each other the history they already had: for that, use ' +
+      'Pass your history to a new device or a copy.',
     none: 'No other device has been seen yet.',
     unnamed: 'Unnamed device',
     seen: (when: string): string => `Last seen: ${when}`,
@@ -109,9 +97,8 @@ export default {
     loadFailed: "Couldn't read the state of your devices. Open Settings again.",
     pair: {
       title: 'Pass your history to a new device',
-      text:
-        'Press the button on the new device, with the profile already restored. The code will show up on the other one, ' +
-        'which must have the profile open. It replaces the copy you have on the server.',
+      text: 'Press it on the new device. It replaces the copy on the server.',
+      more: 'The new device must have the profile already restored. The code will show up on the other one, which must have the profile open.',
       isNew: 'This is the new device',
       waitingNew: 'Waiting for the other device. The code will show up there by itself, at once if Settings is open there.',
       compare: 'Check that both devices show the same code.',
@@ -139,9 +126,8 @@ export default {
   },
   copies: {
     title: 'Copy of your history',
-    text:
-      'Neither the 24 words nor your passkey recover your history: keep a copy in case you lose this device. It opens with ' +
-      'either of them, so do not keep it next to the words.',
+    text: 'Neither the 24 words nor your passkey recover your history: keep a copy.',
+    more: 'In case you lose this device. It opens with either of them, so do not keep it next to the words.',
     never: "You haven't made a copy yet.",
     today: 'Last copy: today.',
     daysAgo: (days: number): string => `Last copy: ${days === 1 ? '1 day' : `${days} days`} ago.`,
@@ -150,13 +136,12 @@ export default {
     remindOpen: 'Make a copy',
     remindDismiss: 'Close this notice',
     fileTitle: 'In a file',
-    fileText: 'Keep it outside this device, for example on a USB stick. It does not expire.',
+    fileText: 'Keep it outside this device. It does not expire.',
     export: 'Create a backup',
     import: 'Restore a backup',
     serverTitle: 'On the server',
-    serverText:
-      'It is deleted by itself after 7 days. It is for moving to another device, not for keeping. The server cannot ' +
-      'read it, but it sees that you upload or download it and its approximate size.',
+    serverText: 'Deleted by itself after 7 days: it is for moving to another device, not for keeping.',
+    serverMore: 'The server cannot read it, but it sees that you upload or download it and its approximate size.',
     upload: 'Upload a copy',
     asking: 'Asking the server…',
     serverNone: 'There is no copy on the server.',
@@ -207,28 +192,27 @@ export default {
     loadFailed: "Couldn't read the state of the copies. Open Settings again.",
   },
   privacy: {
-    legend: 'Privacy',
-    text:
-      'NightMail uploads an encrypted copy of your sent messages to the server, for your other devices, and tells it ' +
-      'which emails you have deleted. What all your devices already have is deleted from the server. Here you choose ' +
-      'how long it waits before uploading.',
+    legend: 'Privacy mode',
+    text: 'How long what you send and delete waits before going up to the server.',
+    more:
+      'NightMail uploads an encrypted copy of your sent messages, for your other devices, and says which emails you have ' +
+      'deleted. What all your devices already have is deleted from the server. The change applies at once, also to what ' +
+      'was waiting, and only to this profile.',
     private: {
       title: 'Private (recommended)',
-      text: 'Uploads your changes within a few minutes, grouped together and never at the moment you act.',
+      text: 'A few minutes, grouped together and never at the moment you act.',
     },
     maximum: {
       title: 'Maximum privacy',
-      text:
-        'Waits up to 6 hours, so it is harder to link your addresses and what you send. The latest changes take ' +
-        'longer to reach the server.',
+      text: 'Up to 6 hours: it is harder to link your addresses and what you send.',
     },
-    note: 'Only affects this profile. The change applies at once, also to what was still waiting.',
     failed: "Couldn't change the privacy mode. Try again.",
     loadFailed: "Couldn't read the privacy mode. Open Settings again.",
     upload: {
-      text:
-        'You can upload everything still waiting now, without the usual waits, so that it reaches your other devices ' +
-        'sooner. It takes about a minute. It is not for moving to another computer: for that, use a copy or Pass your history.',
+      legend: 'Pending changes',
+      more:
+        'Uploads what is waiting without the usual waits, so that it reaches your other devices sooner. It takes about a ' +
+        'minute. It is not for moving to another computer: for that, use a copy or Pass your history.',
       button: 'Upload everything now',
       nothing: 'Everything is on the server.',
       waiting: (sent: number, changes: number, addresses: number): string => {
@@ -252,26 +236,30 @@ export default {
   },
   password: {
     title: 'Password',
-    text:
-      'Protects your recovery phrase on this device. If you forget it, you can only get back in with the 24 words or your passkey. ' +
-      'If you change the password, an old backup of this device still opens with the old password.',
+    text: 'Protects your recovery phrase on this device.',
+    more:
+      'If you forget it, you can only get back in with the 24 words or your passkey. If you change it, an old backup of ' +
+      'this device still opens with the old password.',
     changed: 'Password changed.',
     changedNext: 'Next time, unlock NightMail with the new one.',
-    change: 'Change password',
+    change: 'Change',
+    changeLabel: 'Change password',
   },
   seed: {
     title: 'Recovery phrase',
-    text: 'Shows your 24 words after asking for your password.',
-    show: 'See recovery phrase',
+    text: 'Your 24 words, after asking for your password.',
+    show: 'See',
+    showLabel: 'See recovery phrase',
   },
   bridges: {
     title: 'Tor bridges',
-    text:
-      "If Tor doesn't connect on this network (a Wi-Fi, a country or a company that blocks it), paste bridges from " +
-      'bridges.torproject.org or Tor Browser here, one per line. With bridges, NightMail connects to Tor only through ' +
-      'them. They apply to every profile on this computer.',
-    label: 'Bridge lines',
-    save: 'Save bridges',
+    text: 'For networks that block Tor. They apply to every profile on this computer.',
+    more:
+      "Paste them from bridges.torproject.org or Tor Browser if Tor doesn't connect on this network (a Wi-Fi, a country " +
+      'or a company that blocks it). With bridges, NightMail connects to Tor only through them.',
+    label: 'Bridges, one per line',
+    save: 'Save',
+    saveLabel: 'Save bridges',
     saving: 'Saving…',
     rejected: (lines: string): string =>
       `These lines are not valid bridges: ${lines}. Fix or remove them and save again.`,
@@ -284,23 +272,13 @@ export default {
     cleared: 'Bridges removed. Tor will connect straight to the Tor network.',
   },
   capture: {
-    legend: 'Screenshots',
-    text:
-      'NightMail can keep its window out of screenshots, screen recordings and Windows Recall, so that your mail and ' +
-      'your 24 words do not end up saved outside the app.',
-    off: {
-      title: 'Off',
-      text:
-        'Other programs can save images of your mail and your 24 words. Use it only when you need to, for example ' +
-        'for remote help.',
-    },
-    on: {
-      title: 'On',
-      text: 'The window does not show up in screenshots or recordings. This is the recommended choice.',
-    },
-    note: 'It applies to this whole computer, in all its profiles.',
+    legend: 'Hide NightMail in screenshots',
+    text: 'Also in recordings and Windows Recall. Applies to this whole computer.',
+    more:
+      'Recommended. Without it, other programs can save images of your mail and your 24 words. Go without it only when ' +
+      'you need to, for example for remote help.',
     failed: "Couldn't change this setting. Try again.",
     loadFailed: "Couldn't read this setting. Open Settings again.",
   },
-  version: 'NightMail version',
+  version: (number: string): string => `Version ${number}`,
 } satisfies Messages['settings'];

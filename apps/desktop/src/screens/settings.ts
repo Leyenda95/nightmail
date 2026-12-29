@@ -1,4 +1,4 @@
-// The options of the Settings page: text and drawing of each. Kept apart from `Settings.tsx` so it can be tested with
+// The options of the Settings page: the text of each. Kept apart from `Settings.tsx` so it can be tested with
 // `node --test` that no option of `prefs.ts` is missing (oxlint: `only-export-components`).
 // They are functions and not constants: texts come from the language of that moment (no `t()` at load).
 import type { PrivacyMode } from '../bindings/PrivacyMode.ts';
@@ -6,148 +6,71 @@ import type { UploadStatus } from '../bindings/UploadStatus.ts';
 import { isWindows } from '../dibujos.ts';
 import { formatPercent } from '../format.ts';
 import { t } from '../i18n/index.ts';
-import {
-  FIXED_SIZES,
-  LOCALES,
-  SIZES,
-  type BadgeCount,
-  type Drawings,
-  type FixedSize,
-  type Layout,
-  type Locale,
-  type Size,
-  type Sound,
-  type Theme,
-} from '../prefs.ts';
+import { LOCALES, SIZES, type Background, type FixedSize, type Layout, type Locale, type Size, type Theme } from '../prefs.ts';
 
 export interface Choice<T extends string> {
   value: T;
   title: string;
-  /** Without text, the option carries only the title (the languages). */
+  /** Only where the title is not enough to decide (the privacy modes). */
   text?: string;
   /** Language of the title if it is not the interface's (each language is written in its own), for the screen reader. */
   lang?: Locale;
-  /** Class of the drawing that accompanies the option (`nm-esquema ...`, `nm-muestra ...` or `nm-letra`). Without a drawing, only
-   *  the text (the sound). */
-  art?: string;
-  /** Boxes of the drawing: one per panel (the theme sample always has 2; the size and language ones, none). */
-  boxes: 3 | 2 | 0;
-  /** Letters of the `nm-letra` drawing: "Aa" for sizes, "En"/"Es" for languages. */
-  glyph?: string;
-  /** Sizes only: the "Aa" sample, at this scale of the default. */
-  scale?: number;
 }
-
-/** The letters of each language's drawing (not translatable text: it is the language code). */
-const LANGUAGE_GLYPHS: Record<Locale, string> = { en: 'En', es: 'Es' };
 
 /** One language for each of `LOCALES`, with its name written in that language (whatever the interface's). */
 export function languageChoices(): readonly Choice<Locale>[] {
   const names = t().settings.languageNames;
-  return LOCALES.map((locale) => ({
-    value: locale,
-    title: names[locale],
-    lang: locale,
-    art: 'nm-letra',
-    boxes: 0,
-    glyph: LANGUAGE_GLYPHS[locale],
-  }));
+  return LOCALES.map((locale) => ({ value: locale, title: names[locale], lang: locale }));
 }
 
 export function layoutChoices(): readonly Choice<Layout>[] {
   const s = t().settings.layout;
   return [
-    { value: 'tres', ...s.three, art: 'nm-esquema nm-esquema--tres', boxes: 3 },
-    { value: 'dos', ...s.two, art: 'nm-esquema nm-esquema--dos', boxes: 2 },
+    { value: 'tres', title: s.three },
+    { value: 'dos', title: s.two },
   ];
 }
 
 export function themeChoices(): readonly Choice<Theme>[] {
   const s = t().settings.theme;
   return [
-    { value: 'sistema', ...s.system, art: 'nm-muestra nm-muestra--sistema', boxes: 2 },
-    { value: 'claro', ...s.light, art: 'nm-muestra nm-muestra--claro', boxes: 2 },
-    { value: 'oscuro', ...s.dark, art: 'nm-muestra nm-muestra--oscuro', boxes: 2 },
+    { value: 'sistema', title: s.system },
+    { value: 'claro', title: s.light },
+    { value: 'oscuro', title: s.dark },
   ];
 }
 
-/** One option per size of `SIZES`: changing the list there is enough. "Automático" says how much it is now (`applied`)
- *  and its "Aa" goes at that scale. */
+/** What is behind the sidebar: the landscape, or nothing. */
+export function backgroundChoices(): readonly Choice<Background>[] {
+  const s = t().settings.background;
+  return [
+    { value: 'con', title: s.with },
+    { value: 'sin', title: s.without },
+  ];
+}
+
+/** `glass`: this window lets what is behind it show through (`data-nm-ventana="propia"` on `<html>`); without it, "Sin
+ *  fondo" is a plain colour, and the text says so. */
+export const backgroundHelp = (glass: boolean): string => (glass ? t().settings.background.glass : t().settings.background.plain);
+
+/** One option per size of `SIZES`: changing the list there is enough. "Automático" says how much it is now (`applied`). */
 export function sizeChoices(applied: FixedSize): readonly Choice<Size>[] {
-  const s = t().settings.size;
-  const normal = Number(FIXED_SIZES[0]);
-  return SIZES.map((size) => {
-    const percent = Number(size === 'auto' ? applied : size);
-    let text = s.larger(formatPercent(percent - normal));
-    if (size === 'auto') text = s.automaticText;
-    else if (percent === normal) text = s.standard;
-    return {
-      value: size,
-      title: size === 'auto' ? s.automatic(formatPercent(percent)) : formatPercent(percent),
-      text,
-      art: 'nm-letra',
-      boxes: 0,
-      glyph: 'Aa',
-      scale: percent / normal,
-    };
-  });
+  return SIZES.map((size) => ({
+    value: size,
+    title: size === 'auto' ? t().settings.size.automatic(formatPercent(Number(applied))) : formatPercent(Number(size)),
+  }));
 }
 
-/** Sound on new mail: on or off, no drawing. */
-export function soundChoices(): readonly Choice<Sound>[] {
-  const s = t().settings.sound;
-  return [
-    { value: 'on', ...s.on, boxes: 0 },
-    { value: 'off', ...s.off, boxes: 0 },
-  ];
-}
-
-/** The unread count on the taskbar icon: on or off, no drawing (like the sound). */
-export function badgeCountChoices(): readonly Choice<BadgeCount>[] {
-  const s = t().settings.badgeCount;
-  return [
-    { value: 'on', ...s.on, boxes: 0 },
-    { value: 'off', ...s.off, boxes: 0 },
-  ];
-}
-
-/** The big drawings inside the mailbox: on or off, no drawing of their own (like the sound). */
-export function drawingChoices(): readonly Choice<Drawings>[] {
-  const s = t().settings.drawings;
-  return [
-    { value: 'on', ...s.on, boxes: 0 },
-    { value: 'off', ...s.off, boxes: 0 },
-  ];
-}
-
-/** The open profile's privacy mode (`get_privacy_mode`): «Privado» first (the default and the recommended one), no
- *  drawing (like the sound). */
+/** The open profile's privacy mode (`get_privacy_mode`): «Privado» first (the default and the recommended one). */
 export function privacyChoices(): readonly Choice<PrivacyMode>[] {
   const s = t().settings.privacy;
   return [
-    { value: 'private', ...s.private, boxes: 0 },
-    { value: 'maximum', ...s.maximum, boxes: 0 },
+    { value: 'private', ...s.private },
+    { value: 'maximum', ...s.maximum },
   ];
 }
 
-/** The two choices of a setting that is on or off (the experimental ones): off first (the
- *  default), no drawing (like the sound). */
-export function switchChoices(s: {
-  off: { title: string; text: string };
-  on: { title: string; text: string };
-}): readonly Choice<'on' | 'off'>[] {
-  return [
-    { value: 'off', ...s.off, boxes: 0 },
-    { value: 'on', ...s.on, boxes: 0 },
-  ];
-}
-
-/** The radio value of a setting that is on or off. */
-export function switchValue(on: boolean): 'on' | 'off' {
-  return on ? 'on' : 'off';
-}
-
-/** How the last «Subir todo ahora» seen by the card ended: `null` while none ended under its eyes. */
+/** How the last «Subir todo ahora» seen on the page ended: `null` while none ended under its eyes. */
 export type UploadEnd = 'done' | 'partial' | 'wait' | null;
 
 /** How a run ended, from its own turns (not from what waits now): the server asked to wait, some address's turn left
@@ -160,8 +83,8 @@ export const uploadEnd = (status: UploadStatus): UploadEnd =>
 export const canUploadAll = (status: UploadStatus | null): boolean =>
   status !== null && !status.running && status.sent + status.changes > 0;
 
-/** The «Subir todo ahora» line of the «Privacidad» card (`upload_status`): the address being uploaded while it runs,
- *  how the run seen by the card ended, or else what is still waiting. */
+/** The «Subir todo ahora» line of the section «Privacidad» (`upload_status`): the address being uploaded while it runs,
+ *  how the run seen on the page ended, or else what is still waiting. */
 export function uploadLine(status: UploadStatus, ended: UploadEnd): string {
   const s = t().settings.privacy.upload;
   const waiting = status.sent + status.changes > 0;

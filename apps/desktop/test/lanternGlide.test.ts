@@ -157,8 +157,8 @@ test('the drawings enter fast: nothing waits long, and every entrance is over in
   assert.match(css, /@keyframes dn-restaurar-farol\{0%\{opacity:0\}25%\{opacity:0;/);
   const arranque = read('../src/components/dibujos/Arranque.tsx');
   for (const [, delay] of arranque.matchAll(/<Entra delay=\{([\d.]+)\}>/g)) assert.ok(Number(delay) + 0.3 <= 0.7 + 1e-9, delay);
-  // Before the page paints (WebView2 starting, about 0.4 s) the window is the opening card's night, not white. Once the
-  // page paints, its own background covers it in both themes.
+  // Before the page paints, the window is the opening card's night, not white. Once the page paints, its own background
+  // covers it in both themes. On Windows the window has no colour of its own (tauri.windows.conf.json): it is glass.
   const conf = JSON.parse(read('../src-tauri/tauri.conf.json'));
   const night = /--nm-noche-950: (#[0-9a-f]{6});/.exec(read('../../../design/brand/tokens.css'))?.[1];
   assert.equal(conf.app.windows[0].backgroundColor, night);

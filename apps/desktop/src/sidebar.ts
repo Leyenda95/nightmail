@@ -15,11 +15,6 @@ export function sideAddress(a: Pick<AddressView, 'display' | 'slot'>): { text: s
   return { text: at === -1 ? a.display : a.display.slice(0, at + 1), title: a.display, named: true };
 }
 
-/** Note under "Tus direcciones": that only the person knows they are theirs. */
-export function addressesNote(count: number): string {
-  return t().mail.addressesNote(count);
-}
-
 /** Quota at the foot of the sidebar, from the confirmed bonos (`planKind`, like the plan page): with none, "Sin plan
  *  todavía" (null); with any paid one, "Night Plus" (`PAID_PLAN`); otherwise "Plan gratis". */
 export function planName(plan: Pick<PlanView, 'bonos'>): string | null {

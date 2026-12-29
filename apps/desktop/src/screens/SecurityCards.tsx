@@ -1,4 +1,4 @@
-// A Settings card that talks to the core and belongs to the whole app, not to a profile:
+// The last group of the section «Privacidad» of Settings. It talks to the core and belongs to the whole app, not to a profile:
 //
 // - «Puentes de Tor»: bridge lines pasted from bridges.torproject.org or Tor Browser, so that a
 //   network that blocks Tor does not leave "connect without Tor" as the only way out. The core checks every line and
@@ -11,6 +11,7 @@ import { Aviso } from '../components/Aviso.tsx';
 import { t } from '../i18n/index.ts';
 import { ErrorAviso } from './common.tsx';
 import { describeError } from '../errors.ts';
+import { Group, GroupHead } from './SettingsRows.tsx';
 
 /** «Puentes de Tor». */
 export function BridgesCard() {
@@ -58,51 +59,50 @@ export function BridgesCard() {
   const rejected = view?.rejected ?? [];
   const missing = view?.missingTransports ?? [];
   return (
-    <section className="nm-tarjeta">
-      <h2 className="nm-tarjeta__titulo">{s.title}</h2>
-      <p className="nm-suave" id={helpId}>
-        {s.text}
-      </p>
-      <div className="nm-campo">
-      <label className="nm-campo__label" htmlFor={fieldId}>
-        {s.label}
-      </label>
-      <textarea
-        id={fieldId}
-        className="field w-full text-monospace"
-        rows={4}
-        spellCheck={false}
-        autoComplete="off"
-        autoCapitalize="off"
-        aria-describedby={helpId}
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          setSaved(false);
-        }}
-      />
+    <Group>
+      <GroupHead title={s.title} helpId={helpId} text={s.text} more={s.more} />
+      <div className="nm-ajustes__trozo">
+        <div className="nm-campo">
+          <label className="nm-campo__label" htmlFor={fieldId}>
+            {s.label}
+          </label>
+          <textarea
+            id={fieldId}
+            className="field w-full text-monospace"
+            rows={3}
+            spellCheck={false}
+            autoComplete="off"
+            autoCapitalize="off"
+            aria-describedby={helpId}
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              setSaved(false);
+            }}
+          />
+        </div>
+        {rejected.length > 0 && (
+          <Aviso tone="error">
+            <p>{s.rejected(rejected.join(', '))}</p>
+          </Aviso>
+        )}
+        {missing.length > 0 && rejected.length === 0 && (
+          <Aviso tone="atencion">
+            <p>{s.missing(missing.join(', '))}</p>
+          </Aviso>
+        )}
+        {saved && view !== null && (
+          <Aviso tone="exito" autoHide={() => setSaved(false)}>
+            <p>{view.lines.length === 0 ? s.cleared : view.nextStart ? s.savedNextStart : view.active ? s.savedNow : s.savedUnused}</p>
+          </Aviso>
+        )}
+        <ErrorAviso message={failure} />
+        <div>
+          <button type="button" className="button button-medium button-outline-weak nm-btn" aria-label={busy ? undefined : s.saveLabel} aria-busy={busy || undefined} disabled={busy} onClick={() => void save()}>
+            {busy ? s.saving : s.save}
+          </button>
+        </div>
       </div>
-      {rejected.length > 0 && (
-        <Aviso tone="error">
-          <p>{s.rejected(rejected.join(', '))}</p>
-        </Aviso>
-      )}
-      {missing.length > 0 && rejected.length === 0 && (
-        <Aviso tone="atencion">
-          <p>{s.missing(missing.join(', '))}</p>
-        </Aviso>
-      )}
-      {saved && view !== null && (
-        <Aviso tone="exito" autoHide={() => setSaved(false)}>
-          <p>{view.lines.length === 0 ? s.cleared : view.nextStart ? s.savedNextStart : view.active ? s.savedNow : s.savedUnused}</p>
-        </Aviso>
-      )}
-      <ErrorAviso message={failure} />
-      <div>
-        <button type="button" className="button button-medium button-outline-weak nm-btn" disabled={busy} onClick={() => void save()}>
-          {busy ? s.saving : s.save}
-        </button>
-      </div>
-    </section>
+    </Group>
   );
 }

@@ -9,14 +9,7 @@ export default {
   // sidebar.ts
   slotKind: (kind: 'mailbox' | 'alias'): string => (kind === 'mailbox' ? 'buzón' : 'alias'),
   unnamedAddress: (kind: 'mailbox' | 'alias'): string => `${kind === 'mailbox' ? 'buzón' : 'alias'} sin nombre`,
-  addressesNote: (count: number): string => {
-    if (count <= 0) return 'Aún no tienes ninguna.';
-    return plural(
-      count,
-      { one: 'Solo tú sabes que esta dirección es tuya.', other: 'Solo tú sabes que estas direcciones son tuyas.' },
-      'es',
-    );
-  },
+  noAddresses: 'Aún no tienes ninguna.',
   planFree: 'Plan gratis',
   planPaid: PAID_PLAN,
   status: {

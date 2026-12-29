@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The UI may only invoke the core's commands and listen to its events: no file system, shell, network or window APIs.",
+  "description": "The UI may only invoke the core's commands and listen to its events: no file system, shell, network or window APIs. Its own window bar (Windows) moves, minimizes, maximizes and closes the window through five commands of the core.",
   "windows": [
     "main"
   ],
@@ -111,6 +111,11 @@
     "allow-tor-retry",
     "allow-get-tor-bridges",
     "allow-set-tor-bridges",
+    "allow-minimize-window",
+    "allow-toggle-maximize-window",
+    "allow-close-window",
+    "allow-drag-window",
+    "allow-window-maximized",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

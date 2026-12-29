@@ -228,8 +228,7 @@ export default {
       "The profile can't be deleted right now because an operation is in progress. Wait for it to finish and try again.",
     notFound: 'This profile is no longer on this computer.',
     deleted: (name: string): string => `Profile deleted: ${name}.`,
-    cardTitle: 'Delete profile',
-    cardText: 'Erases this profile from this computer. Before doing so, check that you have its 24 words or your passkey.',
-    cardButton: 'Delete profile from this computer',
+    cardTitle: 'Delete profile from this computer',
+    cardText: 'Without your 24 words or your passkey, you lose it forever.',
   },
 } satisfies Messages['onboarding'];

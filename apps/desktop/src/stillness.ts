@@ -1,18 +1,13 @@
-// Stillness: with the window hidden or unfocused, endless animations (the lights that beat in the sidebar and the
-// front screen's night) stop. Without a GPU (WebKitGTK on WSLg) every frame is painted on the CPU: five 8 px lights
-// beating cost almost a whole core with the window open and forgotten behind another.
-// Here only two marks on <html> are set or removed; what stops with each is stated in app.css:
-// - `data-quieto`: hidden OR unfocused. For decorative things and the slogans' clock (and other clocks in the app).
-// - `data-oculta`: ONLY hidden (minimised, on another desktop). For the three wait indicators
-//   (`.nm-luz--trabaja`, `.nm-fila__gira` of "Actualizar" and `.nm-espera__gira` of the wait icon). With the window
-//   visible but unfocused they keep spinning, so it is visible that work is going on.
-// The address lights, the front screen's night and the animated drawings (styles/dibujos.css) move endlessly:
-// `data-quieto` is what keeps them from painting while nobody is looking.
+// Stillness: two marks on <html> say whether the window is being looked at.
+// - `data-oculta`: hidden (minimised, on another desktop). Every endless animation stops (app.css, styles/dibujos.css)
+//   and so does the slogans' clock: nobody can see them. Visible behind another window, they go on.
+// - `data-quieto`: hidden OR unfocused. It stops no animation; it is for what depends on the user being
+//   here: the periodic checks, the new mail notice, and the notices that go away by themselves.
 //
 // It starts in motion and only stops on an event (`blur` or `visibilitychange`): if one never arrived, the window
 // stays as it was before (moving), never stopped without reason.
 
-/** Should it stop? Hidden (minimised, on another desktop) or unfocused (another window in front). */
+/** Is nobody at the window? Hidden (minimised, on another desktop) or unfocused (another window in front). */
 export function shouldBeStill(visibility: DocumentVisibilityState, focused: boolean): boolean {
   return visibility === 'hidden' || !focused;
 }
@@ -34,7 +29,7 @@ export interface StillnessDocument {
 }
 
 export const STILL_ATTR = 'data-quieto';
-/** Only hidden (focus does not count): what pauses the wait indicators. */
+/** Only hidden (focus does not count): what pauses the endless animations. */
 export const HIDDEN_ATTR = 'data-oculta';
 
 /** Watches focus and visibility and sets `<html data-quieto>` and `<html data-oculta>`. Returns how to stop watching. */

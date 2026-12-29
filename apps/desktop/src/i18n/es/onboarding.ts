@@ -253,9 +253,8 @@ export default {
       'Ahora no se puede eliminar el perfil porque hay una operación en marcha. Espera a que termine y vuelve a intentarlo.',
     notFound: 'Este perfil ya no está en este ordenador.',
     deleted: (name: string): string => `Perfil eliminado: ${name}.`,
-    // Settings card for the open profile.
-    cardTitle: 'Eliminar perfil',
-    cardText: 'Borra este perfil de este ordenador. Antes de hacerlo, comprueba que tienes sus 24 palabras o tu passkey.',
-    cardButton: 'Eliminar perfil de este ordenador',
+    // Row of Settings for the open profile.
+    cardTitle: 'Eliminar perfil de este ordenador',
+    cardText: 'Sin tus 24 palabras ni tu passkey, lo pierdes para siempre.',
   },
 };

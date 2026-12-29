@@ -61,6 +61,14 @@ export const ICONS = {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.65L6.7 1.89A6.25 6.25 0 0 1 9.3 1.89L9.5 3.65A4.6 4.6 0 0 1 11.02 4.53L12.64 3.82A6.25 6.25 0 0 1 13.94 6.07L12.52 7.12A4.6 4.6 0 0 1 12.52 8.88L13.94 9.93A6.25 6.25 0 0 1 12.64 12.18L11.02 11.47A4.6 4.6 0 0 1 9.5 12.35L9.3 14.11A6.25 6.25 0 0 1 6.7 14.11L6.5 12.35A4.6 4.6 0 0 1 4.98 11.47L3.36 12.18A6.25 6.25 0 0 1 2.06 9.93L3.48 8.88A4.6 4.6 0 0 1 3.48 7.12L2.06 6.07A6.25 6.25 0 0 1 3.36 3.82L4.98 4.53A4.6 4.6 0 0 1 6.5 3.65z"/><circle cx="8" cy="8" r="2"/></g>',
   },
+  'computer': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="2.75" width="12.5" height="8.5" rx="2"/><path d="M5.5 14.25h5M8 11.25v3"/></g>',
+  },
+  'contrast': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor" stroke="none"/></g>',
+  },
   'credit-card': {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="3.25" width="12.5" height="9.5" rx="2"/><path d="M1.75 6.75h12.5"/><path d="M4.75 9.75h2.5"/></g>',
@@ -137,6 +145,10 @@ export const ICONS = {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.75 3.25v9.5M10.25 3.25v9.5"/></g>',
   },
+  'person': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5" r="2.75"/><path d="M2.75 14.25c.4-3 2.4-4.5 5.25-4.5s4.85 1.5 5.25 4.5"/></g>',
+  },
   'plus': {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.75 3v9.5M3 7.75h9.5"/></g>',
@@ -145,9 +157,25 @@ export const ICONS = {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="1.75" width="4.5" height="4.5" rx="1"/><rect x="9.75" y="1.75" width="4.5" height="4.5" rx="1"/><rect x="1.75" y="9.75" width="4.5" height="4.5" rx="1"/><circle cx="10" cy="10" r="1" fill="currentColor" stroke="none"/><circle cx="14" cy="10" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="10" cy="14" r="1" fill="currentColor" stroke="none"/><circle cx="14" cy="14" r="1" fill="currentColor" stroke="none"/></g>',
   },
+  'reply-all': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.25 1.75 7 5 10.75"/><path d="M9 3.25 5.75 7 9 10.75"/><path d="M5.75 7H10.75a3.5 3.5 0 0 1 3.5 3.5v2.25"/></g>',
+  },
+  'reply': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.25 2.25 7 6 10.75"/><path d="M2.25 7H10.25a3.5 3.5 0 0 1 3.5 3.5v2.25"/></g>',
+  },
   'security-key': {
     viewBox: '0 0 16 16',
     body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8.25 11.75H5.5a3.75 3.75 0 0 1 0-7.5h2.75a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2z"/><path d="M10.25 6.25h3a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1h-3"/><circle cx="6" cy="8" r="1" fill="currentColor" stroke="none"/></g>',
+  },
+  'shield': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.75l5.25 2v3.9c0 3.1-2.1 5.4-5.25 6.6-3.15-1.2-5.25-3.5-5.25-6.6v-3.9z"/></g>',
+  },
+  'sliders': {
+    viewBox: '0 0 16 16',
+    body: '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.75 5h6.5M12.25 5h2M1.75 11h2M7.75 11h6.5"/><circle cx="10.25" cy="5" r="2"/><circle cx="5.75" cy="11" r="2"/></g>',
   },
   'squares': {
     viewBox: '0 0 16 16',

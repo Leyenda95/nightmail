@@ -10,6 +10,7 @@ import screensPlan from './screensPlan.ts';
 import onboarding from './onboarding.ts';
 import settings from './settings.ts';
 import slogans from './slogans.ts';
+import window from './window.ts';
 
 /** All the Spanish texts, by namespace. It is the source of the shape (`Messages`). */
-export const es = { errors, format, status, mail, screensMail, screensPlan, onboarding, settings, slogans };
+export const es = { errors, format, status, mail, screensMail, screensPlan, onboarding, settings, slogans, window };

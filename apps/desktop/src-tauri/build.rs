@@ -168,6 +168,11 @@ fn main() {
         "tor_retry",
         "get_tor_bridges",
         "set_tor_bridges",
+        "minimize_window",
+        "toggle_maximize_window",
+        "close_window",
+        "drag_window",
+        "window_maximized",
     ];
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("failed to run tauri-build");

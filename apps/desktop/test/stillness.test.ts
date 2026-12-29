@@ -1,5 +1,5 @@
-// Stillness: unfocused or hidden, `<html data-quieto>` and app.css for the endless animations.
-// Only hidden, `<html data-oculta>`: the only thing that stops the three wait indicators.
+// Stillness: unfocused or hidden, `<html data-quieto>`.
+// Only hidden, `<html data-oculta>`: the only thing that stops the endless animations (app.css).
 import './idioma-es.ts';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -109,7 +109,7 @@ test('watchStillness: with focus in the iframe, it stops when the window loses i
   stop();
 });
 
-test('app.css: endless pulsing is smooth (no steps) and stops with data-quieto', () => {
+test('app.css: endless pulsing is smooth (no steps) and stops only with data-oculta', () => {
   const css = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   // Every animation fluid: no stepped timing anywhere, neither in app.css nor in the drawings.
   const dibujos = readFileSync(new URL('../src/styles/dibujos.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -120,38 +120,27 @@ test('app.css: endless pulsing is smooth (no steps) and stops with data-quieto',
     const rule = new RegExp(`^\\.${cls} \\{ animation: [^;]* ease-in-out infinite; \\}`, 'm');
     assert.match(css, rule, `${cls} beats with a continuous curve`);
   }
-  // What repeats endlessly: the three decorative beats (paused by data-quieto) and the three wait indicators.
+  // What repeats endlessly: the three decorative beats, the ring of the status dot and the three wait indicators.
   const loops = [...css.matchAll(/^([^{}\n]+)\{[^}]*\binfinite\b/gm)].map((m) => m[1].trim());
-  assert.deepEqual(loops.sort(), ['.nm-espera__gira', '.nm-fila__gira', '.nm-luz--late', '.nm-luz--trabaja', '.nm-noche__luz', '.nm-noche__tuya']);
-  const still = /:root\[data-quieto\] \.nm-luz:not\(\.nm-luz--trabaja\),\s*:root\[data-quieto\] \.nm-noche__luz,\s*:root\[data-quieto\] \.nm-noche__tuya \{ animation-play-state: paused; \}/;
-  assert.match(css, still);
+  assert.deepEqual(loops.sort(), ['.nm-carril__boton > .nm-punto::after', '.nm-espera__gira', '.nm-fila__gira', '.nm-luz--late', '.nm-luz--trabaja', '.nm-noche__luz', '.nm-noche__tuya']);
   // The working light (pending dot): continuous curve, not steps; always moves.
   assert.match(css, /^\.nm-luz--trabaja \{ animation: nm-latido-fluido 1\.4s ease-in-out infinite; will-change: opacity; \}/m);
   // The wait icon's smooth spin: continuous (no steps).
   assert.match(css, /^\.nm-espera__gira \{ animation: nm-gira 1s linear infinite; \}/m);
-  // The three wait indicators only stop with the window hidden (data-oculta).
-  const hidden = /:root\[data-oculta\] \.nm-luz--trabaja,\s*:root\[data-oculta\] \.nm-fila__gira,\s*:root\[data-oculta\] \.nm-espera__gira \{ animation-play-state: paused; \}/;
-  assert.match(css, hidden);
 });
 
-test('app.css: data-quieto (unfocused) does not pause the wait indicators and data-oculta pauses nothing else', () => {
+test('app.css: animations pause with the window hidden, none for being unfocused', () => {
   const css = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-  const selectors = [...css.matchAll(/([^{}]+)\{[^{}]*\}/g)].flatMap((m) => m[1].split(',').map((s) => s.trim()));
-  const withAttr = (attr: string) => selectors.filter((s) => s.startsWith(`:root[${attr}]`));
-  const quieto = withAttr('data-quieto');
-  assert.ok(quieto.length > 0);
-  for (const cls of ['nm-espera__gira', 'nm-fila__gira']) {
-    assert.ok(!quieto.some((s) => s.includes(`.${cls}`)), `${cls} is not paused by data-quieto`);
-  }
-  // A bare `.nm-luz` would also catch the working light: each light rule with data-quieto must exclude it.
-  for (const s of quieto.filter((x) => /\.nm-luz(?![-\w])/.test(x))) {
-    assert.ok(s.includes(':not(.nm-luz--trabaja)'), `${s} excludes the working light`);
-  }
-  assert.ok(!quieto.some((s) => s.replace(':not(.nm-luz--trabaja)', '').includes('.nm-luz--trabaja')));
-  assert.deepEqual(withAttr('data-oculta').sort(), [
+  const paused = [...css.matchAll(/([^{}]+)\{ animation-play-state: paused; \}/g)].flatMap((m) => m[1].split(',').map((s) => s.trim()));
+  assert.deepEqual(paused.sort(), [
+    // Not endless: the card of a sent mail, with its 5 s (`sentCountdown`).
+    ':root[data-oculta] .nm-enviado',
     ':root[data-oculta] .nm-espera__gira',
     ':root[data-oculta] .nm-fila__gira',
-    ':root[data-oculta] .nm-luz--trabaja',
+    ':root[data-oculta] .nm-luz',
+    ':root[data-oculta] .nm-noche__luz',
+    ':root[data-oculta] .nm-noche__tuya',
+    ':root[data-oculta] .nm-punto::after',
   ]);
 });
 
@@ -214,7 +203,7 @@ test('app.css motion: entries move only transform and opacity, once (no loop), w
   assert.match(css, /^\.nm-dialogo\[open\] \{ animation: nm-dialogo-entra var\(--nm-mov-medio\) var\(--nm-curva-sale\); \}/m);
   assert.match(css, /^\.nm-dialogo\[open\]::backdrop \{ animation: nm-fundido-entra var\(--nm-mov-medio\) var\(--nm-curva-suave\); \}/m);
   assert.equal(frames.get('nm-dialogo-entra'), ' from { opacity: 0; transform: scale(0.92); } to { opacity: 1; transform: none; } ');
-  assert.match(css, /\.nm-menu-panel,\s*\.nm-estado-panel \{ animation: nm-menu-entra var\(--nm-mov-rapido\) var\(--nm-curva-sale\); \}/);
+  assert.match(css, /\.nm-estado-panel \{ animation: nm-menu-entra var\(--nm-mov-rapido\) var\(--nm-curva-sale\); \}/);
   // ★3 the press: buttons only (no list row), not when disabled; back with the spring.
   const press = /^:is\(([^)]*)\):active:not\(:disabled, \[aria-disabled="true"\]\) \{\s*--nm-pulsa: var\(--nm-mov-pulsar\) var\(--nm-curva-suave\);\s*transform: scale\(var\(--nm-hunde, 0\.95\)\);\s*\}/m.exec(css);
   assert.ok(press, 'press rule');
@@ -258,7 +247,7 @@ test('app.css motion: the polish batch (copy, reader, notices, fresh address, sh
   // #11 arrivals drop 6 px and the dot flashes like the light.
   assert.equal(frames.get('nm-fila-baja'), ' from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } ');
   assert.match(css, /^\.nm-msgs__fila--llega \{ animation: nm-fila-baja 260ms var\(--nm-curva-sale\); \}/m);
-  assert.match(css, /^\.nm-msgs__fila--llega > \.nm-msg--nuevo::before \{ animation: nm-destello /m);
+  assert.match(css, /^\.nm-msgs__fila--llega \.nm-msg__punto \{ animation: nm-destello /m);
   // #13 the first rows, one step (`--nm-escalon`) after another.
   assert.match(css, /^\.nm-escalona > li \{ animation: nm-menu-entra var\(--nm-mov-medio\) var\(--nm-curva-sale\) calc\(var\(--nm-i, 0\) \* var\(--nm-escalon\)\) backwards; \}/m);
 });

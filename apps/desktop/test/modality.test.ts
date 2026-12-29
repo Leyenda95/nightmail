@@ -249,7 +249,7 @@ test('app.css: with the mouse no focus ring is shown, except on text fields', ()
     ),
   );
   // What is drawn outside the focused element (the checkbox and the option, with :has) is turned off too.
-  assert.match(css, new RegExp(`${gate} \\.nm-eleccion:has\\(input:focus-visible\\),\\s*${gate} \\.nm-casilla:has\\(input:focus-visible\\) \\.nm-casilla__caja \\{ outline: none; box-shadow: none; \\}`));
+  assert.match(css, new RegExp(`${gate} \\.nm-eleccion:has\\(input:focus-visible\\),\\s*${gate} \\.nm-segmento:has\\(input:focus-visible\\),\\s*${gate} \\.nm-casilla:has\\(input:focus-visible\\) \\.nm-casilla__caja \\{ outline: none; box-shadow: none; \\}`));
 });
 
 test('Inbox.tsx: the message list, walked with the arrows, carries the control mark', () => {

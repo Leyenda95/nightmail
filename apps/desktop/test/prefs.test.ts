@@ -9,6 +9,7 @@ import {
   applySize,
   applyTheme,
   autoSize,
+  BACKGROUNDS,
   BADGE_COUNTS,
   FIXED_SIZES,
   resolveSize,
@@ -20,17 +21,20 @@ import {
   effectiveTheme,
   LAYOUTS,
   LOCALES,
+  MENU_MIN_REM,
+  MENU_REM,
+  parseBackground,
   parseBadgeCount,
   parseLayout,
   parseLocale,
   parseSize,
   parseSound,
   parseTheme,
+  RAIL_REM,
   sizeFontSize,
   SOUNDS,
   SIZES,
   LEGACY_SIZES,
-  SIDEBAR_REM,
   sidebarRem,
   STORAGE_KEYS,
   themeAttr,
@@ -57,6 +61,7 @@ function fakeRoot(initial?: string, initialFont?: string) {
   return {
     theme: () => attrs.get('data-theme') ?? null,
     lang: () => attrs.get('lang') ?? null,
+    background: () => attrs.get('data-nm-fondo') ?? null,
     font: () => props.get('--setting-font-size') ?? null,
     setAttribute: (name: string, value: string) => void attrs.set(name, value),
     removeAttribute: (name: string) => void attrs.delete(name),
@@ -98,6 +103,7 @@ function fakeEnv(initial: Record<string, string> = {}, broken = false) {
 test('the keys and defaults are the designed ones', () => {
   assert.deepEqual(STORAGE_KEYS, {
     theme: 'nm.tema',
+    background: 'nm.fondo',
     layout: 'nm.disposicion',
     listWidth: 'nm.ancho-lista',
     size: 'nm.tamano',
@@ -106,7 +112,7 @@ test('the keys and defaults are the designed ones', () => {
     badgeCount: 'nm.insignia-numero',
     drawings: 'nm.dibujos',
   });
-  assert.deepEqual(DEFAULT_PREFS, { theme: 'oscuro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(DEFAULT_PREFS, { theme: 'oscuro', background: 'con', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(SIZES[0], DEFAULT_PREFS.size, 'the first size is the default');
   assert.deepEqual([...THEMES], ['sistema', 'claro', 'oscuro']);
   assert.deepEqual([...LAYOUTS], ['tres', 'dos']);
@@ -158,10 +164,10 @@ test('store: reads what is saved only once and validates each preference separat
   const { env, storage } = fakeEnv({ 'nm.tema': 'oscuro', 'nm.disposicion': 'cuatro', 'nm.ancho-lista': '26', 'nm.tamano': '130' });
   const prefs = createPrefs(env);
   assert.equal(storage.reads, 0, 'does not touch storage until asked');
-  assert.deepEqual(prefs.get(), { theme: 'oscuro', layout: 'tres', listWidth: 26, size: '125', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'oscuro', background: 'con', layout: 'tres', listWidth: 26, size: '125', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   // The same snapshot as long as nothing changes (required by `useSyncExternalStore`).
   assert.equal(prefs.get(), prefs.get());
-  assert.equal(storage.reads, 8);
+  assert.equal(storage.reads, 9);
 });
 
 test('store: with nothing saved, without storage or if it throws, the default', () => {
@@ -187,7 +193,7 @@ test('store: changing the theme saves it, applies it to the document and notifie
   const off = prefs.subscribe(() => (calls += 1));
 
   prefs.setTheme('claro');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', background: 'con', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.tema'), 'claro');
   assert.equal(root.theme(), 'light');
   assert.equal(calls, 1);
@@ -215,12 +221,12 @@ test('store: changing the layout saves it and notifies, without touching the the
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setLayout('dos');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', background: 'con', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.disposicion'), 'dos');
   assert.equal(storage.items.get('nm.tema'), 'claro');
   assert.equal(calls, 1);
   // Another store over the same thing (the app on reopening) reads what was stored.
-  assert.deepEqual(createPrefs({ storage: () => storage, root: () => root }).get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(createPrefs({ storage: () => storage, root: () => root }).get(), { theme: 'claro', background: 'con', layout: 'dos', listWidth: 20.5, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
 });
 
 test('store: if it cannot be saved, the change still holds until the app closes', () => {
@@ -231,7 +237,7 @@ test('store: if it cannot be saved, the change still holds until the app closes'
   prefs.setTheme('claro');
   prefs.setLayout('dos');
   prefs.setSize('150');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'dos', listWidth: 20.5, size: '150', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', background: 'con', layout: 'dos', listWidth: 20.5, size: '150', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(root.theme(), 'light');
   assert.equal(root.font(), '21');
   assert.equal(calls, 3);
@@ -247,7 +253,7 @@ test('store: the list width is read clamped, saved as text and holds for next ti
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setListWidth(28);
-  assert.deepEqual(prefs.get(), { theme: 'oscuro', layout: 'tres', listWidth: 28, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'oscuro', background: 'con', layout: 'tres', listWidth: 28, size: 'auto', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.ancho-lista'), '28');
   assert.equal(root.theme(), 'dark', 'does not touch the theme');
   assert.equal(calls, 1);
@@ -370,7 +376,7 @@ test('store: changing the size saves it, applies it to the document at once and 
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setSize('125');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: '125', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', background: 'con', layout: 'tres', listWidth: 20.5, size: '125', locale: 'en', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.tamano'), '125');
   assert.equal(root.font(), '18');
   assert.equal(root.theme(), 'light', 'also leaves the theme set');
@@ -407,11 +413,11 @@ test('effectiveLayout: three panels only if they fit (60 rem), two is always res
   assert.deepEqual([3840, 1920, 1200].map((px) => effectiveLayout('tres', viewportRem(px, autoRoot))), ['tres', 'tres', 'dos']);
 });
 
-test('sidebarRem: 15.5 rem, but never more than a third of the window', () => {
-  assert.equal(sidebarRem(75), SIDEBAR_REM);
-  assert.equal(sidebarRem(46.5), SIDEBAR_REM);
-  assert.equal(sidebarRem(30), 10, 'the minimum window (960 px) at 200 %');
-  assert.equal(sidebarRem(Infinity), SIDEBAR_REM);
+test('sidebarRem: the rail and a menu that narrows with the window, between 13.5 and 10 rem', () => {
+  assert.equal(sidebarRem(75), RAIL_REM + MENU_REM, 'the window as it opens (1200 px)');
+  assert.equal(sidebarRem(60), RAIL_REM + MENU_REM, 'the minimum window (960 px) at 100 %');
+  assert.equal(sidebarRem(40), RAIL_REM + MENU_MIN_REM, 'the minimum window (960 px) at 150 %');
+  assert.equal(sidebarRem(Infinity), RAIL_REM + MENU_REM);
 });
 
 test('minimum window (960 px) at any size: the sidebar leaves room for the list or the message', () => {
@@ -431,7 +437,15 @@ test('when there is room again, the three panels come back (window enlarged or s
 test('app.css: the sidebar measures what sidebarRem says', () => {
   const css = read('../src/styles/app.css').replace(/\/\*[\s\S]*?\*\//g, '');
   const rule = css.match(/\.nm-app \{[^}]*grid-template-columns: ([^;]+);/);
-  assert.equal(rule?.[1], `min(${SIDEBAR_REM}rem, 33.333%) minmax(0, 1fr)`);
+  assert.equal(rule?.[1], `calc(${RAIL_REM}rem + clamp(${MENU_MIN_REM}rem, 22.5%, ${MENU_REM}rem)) minmax(0, 1fr)`);
+  // The rail's column, and the edge between the two veils under it.
+  assert.match(css, new RegExp(`\\.nm-side \\{[^}]*grid-template-columns: ${RAIL_REM}rem minmax\\(0, 1fr\\);`));
+  const glass = read('../src/styles/glass.css').replace(/\/\*[\s\S]*?\*\//g, '');
+  const edges = [...glass.matchAll(/var\(--nm-velo-(?:carril|menu)\) ([\d.]+)rem/g)].map((m) => Number(m[1]));
+  assert.deepEqual(edges, [RAIL_REM, RAIL_REM, RAIL_REM, RAIL_REM]);
+  // On the pages without the menu only the rail is left, and the landscape keeps the width of both.
+  assert.match(css, new RegExp(`\\.nm-app--sin-menu \\{ grid-template-columns: ${RAIL_REM}rem minmax\\(0, 1fr\\); \\}`));
+  assert.ok(glass.includes(`--nm-lado: calc(${RAIL_REM}rem + clamp(${MENU_MIN_REM}rem, 22.5vw, ${MENU_REM}rem));`));
 });
 
 test('viewportRem: without useful data, infinite (nothing is forced)', () => {
@@ -505,7 +519,7 @@ test('store: changing the language saves it, sets lang at once and notifies, odd
   let calls = 0;
   prefs.subscribe(() => (calls += 1));
   prefs.setLocale('es');
-  assert.deepEqual(prefs.get(), { theme: 'claro', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'es', sound: 'on', badgeCount: 'on', drawings: 'on' });
+  assert.deepEqual(prefs.get(), { theme: 'claro', background: 'con', layout: 'tres', listWidth: 20.5, size: 'auto', locale: 'es', sound: 'on', badgeCount: 'on', drawings: 'on' });
   assert.equal(storage.items.get('nm.idioma'), 'es');
   assert.equal(root.lang(), 'es');
   assert.equal(root.theme(), 'light', 'also leaves the theme set');
@@ -713,6 +727,35 @@ test('tema.js sets the same size as prefs.ts with any saved value and any screen
   // Size does not look at the theme, nor the theme at the size.
   assert.equal(fontViaTemaJs({ 'nm.tema': '150' }), null);
   assert.equal(runTemaJs({ localStorage: fakeStorage({ 'nm.tamano': 'oscuro' }) }), 'dark');
+});
+
+test('the background of the sidebar: only "sin" takes the landscape away, and tema.js sets the same as prefs.ts', () => {
+  for (const raw of [...BACKGROUNDS, ...STORED]) {
+    assert.equal(parseBackground(raw), raw === 'sin' ? 'sin' : 'con', String(raw));
+    const stored: Record<string, string> = raw === null ? {} : { 'nm.fondo': raw };
+    const [fromPrefs, fromTema] = [fakeRoot(), fakeRoot()];
+    createPrefs({ storage: () => fakeStorage(stored), root: () => fromPrefs }).apply();
+    runInNewContext(TEMA_JS, { document: { documentElement: fromTema }, localStorage: fakeStorage(stored) });
+    assert.equal(fromPrefs.background(), parseBackground(raw), `prefs.ts with ${String(raw)}`);
+    assert.equal(fromTema.background(), fromPrefs.background(), `tema.js with ${String(raw)}`);
+  }
+  // Without storage, or if it throws, the landscape.
+  for (const globals of [{}, { localStorage: fakeStorage({ 'nm.fondo': 'sin' }, true) }]) {
+    const root = fakeRoot();
+    runInNewContext(TEMA_JS, { document: { documentElement: root }, ...globals });
+    assert.equal(root.background(), 'con');
+  }
+});
+
+test('choosing a background stores it and applies it at once', () => {
+  const storage = fakeStorage({});
+  const root = fakeRoot();
+  const prefs = createPrefs({ storage: () => storage, root: () => root });
+  prefs.setBackground('sin');
+  assert.equal(root.background(), 'sin');
+  assert.equal(createPrefs({ storage: () => storage, root: () => fakeRoot() }).get().background, 'sin');
+  prefs.setBackground('con');
+  assert.equal(root.background(), 'con');
 });
 
 /** Like `runTemaJs`, but returns the `lang` it leaves. */

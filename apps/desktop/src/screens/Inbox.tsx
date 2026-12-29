@@ -3,12 +3,13 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type AnimationEvent, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { api } from '../api.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
+import { Avatar } from '../components/Avatar.tsx';
 import { Casilla } from '../components/Casilla.tsx';
 import { Copiable } from '../components/Copiable.tsx';
 import { Escena } from '../components/dibujos/Escena.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { emptyDrawing } from '../dibujos.ts';
-import { formatReceived, formatShortDate, senderAddress } from '../format.ts';
+import { formatReceived, formatShortDate, mailDate, senderAddress } from '../format.ts';
 import { t } from '../i18n/index.ts';
 import { cappedNote, firstUseSteps, focusOrphaned, membersOf, recipientText, stepRow, type ConversationRow, type EmptyState, type ListHeading } from '../inbox.ts';
 import { ARRIVAL_FALLBACK_MS, arrivalEnds, onceOrAfter, STAGGER_ANIMATION, staggerEnds, staggerStyle, useStagger, type Once, type StaggerList } from '../motion.ts';
@@ -124,32 +125,41 @@ function Row({ m, current, recipient, selected, arrives, onArrived, style, onOpe
           else onPick(m.id, intent);
         }}
       >
-        <span className="nm-msg__de">
-          <span>
-            {selected && <span className="sr-only">{words.selectedSr}</span>}
-            {fresh && <span className="sr-only">{words.unreadSr}</span>}
-            <SealMark message={m} domain={domain} />
-            {senderAddress(m.from)}
-            {/* Gmail-like: how many messages of the conversation are in this list. */}
-            {m.count > 1 && (
-              <span className="nm-msg__hilo" title={words.threadCount(m.count)}>
-                <span aria-hidden="true">{m.count}</span>
-                <span className="sr-only">{` (${words.threadCount(m.count)})`}</span>
-              </span>
-            )}
+        <Avatar address={senderAddress(m.from)} />
+        <span className="nm-msg__cuerpo">
+          <span className="nm-msg__de">
+            <span>
+              {selected && <span className="sr-only">{words.selectedSr}</span>}
+              {fresh && <span className="sr-only">{words.unreadSr}</span>}
+              <SealMark message={m} domain={domain} />
+              <span className="nm-msg__dir">{senderAddress(m.from)}</span>
+              {/* Gmail-like: how many messages of the conversation are in this list. */}
+              {m.count > 1 && (
+                <span className="nm-msg__hilo" title={words.threadCount(m.count)}>
+                  <span aria-hidden="true">{m.count}</span>
+                  <span className="sr-only">{` (${words.threadCount(m.count)})`}</span>
+                </span>
+              )}
+            </span>
+            <time className="nm-msg__hora" dateTime={new Date(mailDate(m) * 1000).toISOString()} title={formatReceived(mailDate(m))}>
+              {formatShortDate(mailDate(m))}
+            </time>
           </span>
-          <time className="nm-msg__hora" dateTime={new Date(m.receivedAt * 1000).toISOString()} title={formatReceived(m.receivedAt)}>
-            {formatShortDate(m.receivedAt)}
-          </time>
+          <span className="nm-msg__asunto">{subject}</span>
+          {/* The unread dot ends this line, with or without a preview. Its words are said before the sender. */}
+          {(m.preview || fresh) && (
+            <span className="nm-msg__resumen">
+              <span className="nm-msg__resumen-txt">{m.preview}</span>
+              {fresh && <span className="nm-msg__punto" aria-hidden="true" />}
+            </span>
+          )}
+          {recipient && (
+            <span className="nm-msg__para">
+              <Icon name="arrow-right" className="nm-ic" />
+              {recipient}
+            </span>
+          )}
         </span>
-        <span className="nm-msg__asunto">{subject}</span>
-        {m.preview && <span className="nm-msg__resumen">{m.preview}</span>}
-        {recipient && (
-          <span className="nm-msg__para">
-            <Icon name="arrow-right" className="nm-ic" />
-            {recipient}
-          </span>
-        )}
       </button>
     </li>
   );
@@ -398,6 +408,7 @@ function SelectBar({ picked, total, allId, archived, onAll, onNone, onArchive, o
   const words = t().screensMail.inbox;
   const count = picked.length;
   const state = allState(count, total);
+  const archive = archived ? words.unarchive : words.archive;
   return (
     <div className="nm-lista__acciones">
       <Casilla id={allId} state={state} label={words.selectAll} onChange={() => (state === 'all' ? onNone() : onAll())}>
@@ -405,23 +416,25 @@ function SelectBar({ picked, total, allId, archived, onAll, onNone, onArchive, o
       </Casilla>
       {count > 0 && (
         <div className="nm-fila nm-lista__botones">
-          <button type="button" className={BAR_BUTTON} onClick={onArchive}>
+          <button type="button" className={BAR_BUTTON} title={archive} onClick={onArchive}>
             <Icon name={archived ? 'inbox' : 'archive-box'} className="nm-ic" />
-            {archived ? words.unarchive : words.archive}
+            <span className="nm-lista__rotulo">{archive}</span>
           </button>
-          <button type="button" className={BAR_BUTTON} onClick={onDelete}>
+          <button type="button" className={BAR_BUTTON} title={words.delete} onClick={onDelete}>
             <Icon name="trash" className="nm-ic" />
-            {words.delete}
+            <span className="nm-lista__rotulo">{words.delete}</span>
           </button>
           <button
             type="button"
             className="button button-small button-ghost-weak nm-btn"
+            title={words.cancelSelection}
             onClick={() => {
               onNone();
               document.getElementById(allId)?.focus();
             }}
           >
-            {words.cancelSelection}
+            <Icon name="cross" className="nm-ic nm-lista__ic-solo" />
+            <span className="nm-lista__rotulo">{words.cancelSelection}</span>
           </button>
         </div>
       )}

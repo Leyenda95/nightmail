@@ -22,10 +22,10 @@ import { useDebouncedFlag } from '../debouncedFlag.ts';
 import { errorParts } from '../errors.ts';
 import { mailDomain } from '../format.ts';
 import { t } from '../i18n/index.ts';
-import { conversations, emptyState, headingFor, inAddress, isCapped, unreadCounts, type Unread } from '../inbox.ts';
+import { conversations, emptyState, focusOrphaned, headingFor, inAddress, isCapped, unreadCounts, type Unread } from '../inbox.ts';
 import { isArrival, nextArrivals, NO_ARRIVALS } from '../motion.ts';
 import { useMailNotice } from '../newMail.ts';
-import { droppedKeys, escapeCloses, focusSelector, isList, navigate, noticeFocusSelectors, openHere, panes, quietSwap, SENT_TITLE_ID, START, type List, type SwapState, type Nav, type NavAction, type View } from '../nav.ts';
+import { droppedKeys, escapeCloses, focusSelector, hasMenu, isList, isMail, mailView, navigate, noticeFocusSelectors, openHere, pageTitleId, panes, quietSwap, SENT_TITLE_ID, START, type List, type SwapState, type Nav, type NavAction, type View } from '../nav.ts';
 import { classes } from '../pieces.ts';
 import { prefs, useEffectiveLayout, usePrefs, type Layout } from '../prefs.ts';
 import { listWidthStyle } from '../resize.ts';
@@ -59,21 +59,24 @@ import type { TorNoticeState } from '../useTorNotice.ts';
 import { SentFolder } from './Sent.tsx';
 import { SentDrawing } from './SentDrawing.tsx';
 import { Settings } from './Settings.tsx';
+import { useNoticesHeight } from '../useNoticesHeight.ts';
 import { useAction } from './useAction.ts';
 import { useMessageList, useMessages, type Messages } from './useMessages.ts';
 import { useRestore } from './useRestore.ts';
 import { useSpin } from './useSpin.ts';
 import { WalletSection } from './WalletSection.tsx';
 
-/** Management page: title, intro and content, with its own scroll. */
-function Page({ title, intro, hidden, children }: { title: string; intro: string; hidden: boolean; children?: ReactNode }) {
+/** Management page: title, in the window's top row, intro if it has one, and content, with its own scroll. */
+function Page({ of, view, title, intro, children }: { of: View; view: View; title: string; intro?: string; children?: ReactNode }) {
   return (
-    <section className="nm-pagina" hidden={hidden}>
+    <section className="nm-pagina" hidden={view !== of}>
       <header className="nm-pagina__cab">
-        <h1 className="nm-pagina__titulo">{title}</h1>
-        <p>{intro}</p>
+        <h1 id={pageTitleId(of)} tabIndex={-1} className="nm-pagina__titulo">
+          {title}
+        </h1>
       </header>
-      <div className="nm-pila nm-pila--l">{children}</div>
+      {intro && <p className="nm-pagina__intro">{intro}</p>}
+      <div className="nm-pila nm-pila--l nm-pagina__cuerpo">{children}</div>
     </section>
   );
 }
@@ -227,6 +230,14 @@ function useNav(layout: Layout) {
     const selector = focusSelector(nav.focus);
     if (selector) document.querySelector<HTMLElement>(selector)?.focus();
   }, [nav.focus]);
+  // The pages come without the mail menu: what was pressed in it ("+", the quota) leaves holding the focus, and so does
+  // the button of a notice that opens a section of Settings. Unless the gesture already sent it somewhere, it goes to
+  // the title of the page. In the menu of Settings it stays on the section pressed, as in the mail's.
+  const { view, section } = nav;
+  useEffect(() => {
+    const active = document.activeElement;
+    if (!isMail(view) && (focusOrphaned(active, document.body) || active?.closest('[hidden]'))) document.getElementById(pageTitleId(view))?.focus();
+  }, [view, section]);
   useEscapeToClose(nav, onNav);
   return [nav, onNav] as const;
 }
@@ -312,6 +323,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
     if (written) onNav({ type: 'go', view: 'redactar' });
     else show(fresh({ ...EMPTY_DRAFT, fromKey: pickFrom(addresses ?? [], nav.addrKey) }, false));
   };
+  const onMail = () => onNav({ type: 'go', view: mailView(nav.view, written) });
   const onReply = (seed: ReplySeed) => {
     // "Para" puts the domain after each name: the reply opens with only the names of its addresses in it.
     const ours = (addresses ?? []).map((a) => a.display).filter((d) => d !== '');
@@ -369,7 +381,7 @@ function useCompose(nav: Nav, onNav: (action: NavAction) => void, addresses: Add
       onNo={() => setWaiting(null)}
     />
   );
-  return { compose, onNew, onReply, onChange, onDiscard, onSent, dialog, sentOpen, setSentOpen, onSentDeleted, sentTick, notice, dismissNotice: () => setNotice(null), sentDrawing, closeSentDrawing };
+  return { compose, onNew, onMail, onReply, onChange, onDiscard, onSent, dialog, sentOpen, setSentOpen, onSentDeleted, sentTick, notice, dismissNotice: () => setNotice(null), sentDrawing, closeSentDrawing };
 }
 
 export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNoticeState; onLocked: () => void }) {
@@ -378,6 +390,8 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
   const [nav, onNav] = useNav(layout);
   const [flagsTick, setFlagsTick] = useState(0);
   const [planTick, setPlanTick] = useState(0);
+  // Rises when the profile is renamed in Settings: the sidebar shows its name.
+  const [renamedTick, setRenamedTick] = useState(0);
   // Only rises when the plan is paid: the wallet is re-read after a payment, not on creating or naming an address (each
   // read syncs the wallet with the bono lock taken).
   const [walletTick, setWalletTick] = useState(0);
@@ -419,6 +433,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
 
   const closeLate = useCallback(() => setLateDone(true), []);
   const onFlags = useCallback(() => setFlagsTick((t) => t + 1), []);
+  const onRenamed = useCallback(() => setRenamedTick((t) => t + 1), []);
   const onPlanChanged = useCallback(() => setPlanTick((t) => t + 1), []);
   // With the same count, the same state: each list reload does not repaint the whole screen.
   const onPendingList = useCallback(
@@ -466,7 +481,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
 
   // "Bloquear" has no `disabled` (the button would lose focus): the guard is here, in a ref and not in `locking`,
   // which in a stale closure (two presses before repainting) would still be false.
-  // "Bloquear" and "Cerrar sesión" are the same lock and then show the account list. The core never refuses it: what is
+  // "Bloquear" locks and then shows the account list. The core never refuses it: what is
   // still running (a payment, a send) finishes behind the lock screen, without notices.
   const lockingNow = useRef(false);
   async function lock() {
@@ -508,19 +523,21 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
   const { notice: torNotice, slow: torSlow } = tor;
   const domain = mailDomain(addresses ?? []);
   const words = t().screensMail.compose;
+  const { main, notices } = useNoticesHeight();
   return (
-    <div className="nm-raiz">
-      <div className="nm-app">
+    <div className="nm-raiz nm-raiz--cristal">
+      <div className={classes('nm-app', !hasMenu(view) && 'nm-app--sin-menu')}>
         <Sidebar
           nav={nav}
           addresses={addresses ?? []}
           unread={unread}
           // Sum of counters that only grow: it changes if any of them changes.
           planKey={planTick + events.syncTick + addressesTick}
+          profileKey={renamedTick}
           onNav={onNav}
+          onMail={composer.onMail}
           onCompose={composer.onNew}
           onLock={() => void lock()}
-          onLogOut={() => void lock()}
           locking={locking}
           syncing={inbox.syncing}
           spinning={syncSpin.spinning}
@@ -531,13 +548,13 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
           tor={events.tor}
           torSlow={torSlow}
         />
-        <main className="nm-main">
+        <main className="nm-main" ref={main}>
           {/* What the mail notice announces: outside the strip (which, empty, is not visible) and always mounted. */}
           <MailDownStatus shown={mailDown} />
           <NewMailStatus count={newMail.count} />
           <TorStatus notice={torNotice} />
-          {/* Strip of global notices, edge to edge over the panels. Empty, it is not visible. */}
-          <div className="nm-main__avisos">
+          {/* Strip of global notices, edge to edge under the top row of the view in front. Empty, it is not visible. */}
+          <div className="nm-main__avisos" ref={notices}>
             {/* Tor first: while it is not connected, nothing reaches or leaves this profile. */}
             <TorNotice view={events.tor} notice={torNotice} />
             {powShown && (
@@ -584,8 +601,8 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
             <KeyAlarmNotice reloadKey={events.syncTick} />
             <PlanExpiredNotice reloadKey={planTick + events.syncTick} hidden={view === 'plan'} onPlan={() => onNav({ type: 'go', view: 'plan' })} />
             <LostAddressNotice reloadKey={events.syncTick} />
-            <CopyNotice reloadKey={events.syncTick} hidden={view === 'ajustes'} onOpen={() => onNav({ type: 'go', view: 'ajustes' })} />
-            <ServerCopyOffer restore={restore} onOpen={() => onNav({ type: 'go', view: 'ajustes' })} />
+            <CopyNotice reloadKey={events.syncTick} hidden={view === 'ajustes' && nav.section === 'equipos'} onOpen={() => onNav({ type: 'go', view: 'ajustes', section: 'equipos' })} />
+            <ServerCopyOffer restore={restore} onOpen={() => onNav({ type: 'go', view: 'ajustes', section: 'equipos' })} />
             {events.recoverFailed && !late && <RecoveryRetry strip message={errorParts(events.recoverFailed).what} onReport={setLate} />}
           </div>
           <InboxView
@@ -647,7 +664,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
               onAddresses={() => onNav({ type: 'go', view: 'direcciones' })}
             />
           )}
-          <Page title={t().screensMail.screens.addresses} intro={t().screensMail.screens.addressesIntro} hidden={view !== 'direcciones'}>
+          <Page of="direcciones" view={view} title={t().screensMail.screens.addresses} intro={t().screensMail.screens.addressesIntro}>
             <AddressesSection
               events={events}
               onLoaded={onAddresses}
@@ -664,7 +681,7 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
               }
             />
           </Page>
-          <Page title={t().screensMail.screens.plan} intro={t().screensMail.screens.planIntro} hidden={view !== 'plan'}>
+          <Page of="plan" view={view} title={t().screensMail.screens.plan} intro={t().screensMail.screens.planIntro}>
             <div className="nm-cols">
               <div className="nm-col">
                 <PlanSection events={events} onChanged={onPaid} reloadKey={planTick + events.syncTick} otherBusy={walletBusy} onBusy={setPlanBusy} />
@@ -674,8 +691,8 @@ export function Main({ events, tor, onLocked }: { events: CoreEvents; tor: TorNo
               </div>
             </div>
           </Page>
-          <Page title={t().screensMail.screens.settings} intro={t().screensMail.screens.settingsIntro} hidden={view !== 'ajustes'}>
-            <Settings />
+          <Page of="ajustes" view={view} title={t().settings.sections[nav.section]}>
+            <Settings section={nav.section} onRenamed={onRenamed} />
           </Page>
           {/* After sending, over whatever is in view, without taking focus or blocking anything. */}
           {composer.sentDrawing && (

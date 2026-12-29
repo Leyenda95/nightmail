@@ -5,8 +5,11 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { AVISO_TONES, avisoClass, avisoIcon, avisoRole, classes, describedBy, INFO_TIP_IDLE, infoTip, LUZ_MODES, luzClass, TAG_TONES, tagClass } from '../src/pieces.ts';
 
-// `app.css` without comments: a class "exists" if some selector names it whole.
-const css = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+// The app's own styles without comments: a class "exists" if some selector names it whole.
+const css = ['app.css', 'glass.css', 'window.css']
+  .map((file) => readFileSync(new URL(`../src/styles/${file}`, import.meta.url), 'utf8'))
+  .join('\n')
+  .replace(/\/\*[\s\S]*?\*\//g, '');
 const missing = (names: Iterable<string>) => [...new Set(names)].filter((name) => !new RegExp(`\\.${name}(?![\\w-])`).test(css));
 
 test('the classes the rules build (tones, light, tags) all exist in app.css', () => {

@@ -113,7 +113,7 @@
       "signal-success": ["#0e2a22", "#153e32", "#45d0a8", "#58d5b1", "#6ad9b9", "#7ddec2"],
       "signal-info": ["#12262f", "#1c3a46", "#5cc0ea", "#6cc6ec", "#7dcdee", "#8dd3f0"],
       "interaction-norm": ["#332112", "#4c321c", "#ffcf5c", "#ffd46c", "#ffd97d", "#ffdd8d"],
-      "interaction-weak": ["#080e14", "#0d151e", "#2a4563", "#3f5873", "#556a82", "#6a7d92"]
+      "interaction-weak": ["#0a0a0c", "#0e1013", "#30343e", "#454851", "#595d65", "#6e7178"]
     }
   },
   "contrast": {

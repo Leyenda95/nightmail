@@ -13,6 +13,7 @@ import { Icon } from './components/Icon.tsx';
 import { Languages } from './components/Languages.tsx';
 import { LogoSymbol } from './components/Logo.tsx';
 import { Luz } from './components/Luz.tsx';
+import { WindowBar } from './components/WindowBar.tsx';
 import { describeError, isBadConfig, isBootFailure, isProfileInUse, isProfileUnreadable } from './errors.ts';
 import { t } from './i18n/index.ts';
 import { useLocale } from './i18n/locale.ts';
@@ -24,6 +25,7 @@ import { Main } from './screens/Main.tsx';
 import { AccountsScreen, Welcome } from './screens/Welcome.tsx';
 import { useCoreEvents } from './useCoreEvents.ts';
 import { useTorNotice } from './useTorNotice.ts';
+import { hasOwnBar } from './windowBar.ts';
 
 // The error is stored as is and translated when painting: if the language changes, its text changes.
 type Load =
@@ -126,6 +128,7 @@ export default function App() {
   return (
     <QuietEntry.Provider value={opened.quiet}>
       <ProfileApp key={opened.times} failedDelete={opened.failedDelete} first={opened.first} signedOut={opened.signedOut} />
+      {hasOwnBar() && <WindowBar />}
     </QuietEntry.Provider>
   );
 }
@@ -156,7 +159,7 @@ function ProfileApp({ failedDelete, first, signedOut = false }: { failedDelete: 
   }, []);
 
   // The account list in front of the front screen (or of "ya está abierto"): "Cambiar de perfil", "Elegir otro perfil" or
-  // the sidebar's "Cerrar sesión". Also right after starting, whenever there is a profile to choose (the core decides,
+  // the sidebar's "Bloquear". Also right after starting, whenever there is a profile to choose (the core decides,
   // `take_show_accounts`), and after the open profile was deleted.
   const [chooser, setChooserState] = useState(failedDelete !== null || (first?.showAccounts ?? false));
   const [notice, setNotice] = useState<unknown>(failedDelete);
@@ -166,7 +169,7 @@ function ProfileApp({ failedDelete, first, signedOut = false }: { failedDelete: 
   }, []);
   // The list the profile list screen paints with at once (no frame without its rows): read before showing it.
   const [chooserList, setChooserList] = useState<AccountView[] | undefined>(first?.accounts ?? undefined);
-  /** Opening the list from a screen ("Cerrar sesión", the arrows, "Elegir otro perfil"): that screen stays in view until
+  /** Opening the list from a screen ("Bloquear", the arrows, "Elegir otro perfil"): that screen stays in view until
    *  the list is read, then the list shows with its rows. Closing it is immediate. */
   const showChooser = useCallback(
     async (open: boolean) => {
@@ -204,7 +207,7 @@ function ProfileApp({ failedDelete, first, signedOut = false }: { failedDelete: 
   }, [refresh]);
 
   // On locking, the `resume` notice and the background wallet sync belonged to that session. In the taskbar, the
-  // padlock instead of the number (`badge.ts`). "Bloquear" and "Cerrar sesión" both go next to the account list.
+  // padlock instead of the number (`badge.ts`). "Bloquear" goes next to the account list.
   const { clearSession } = events;
   const locked = useCallback(() => {
     clearSession();

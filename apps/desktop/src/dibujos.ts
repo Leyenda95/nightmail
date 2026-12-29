@@ -63,8 +63,8 @@ export function showSentDrawing(drawings: Drawings, outcome: AfterSend): boolean
   return drawings === 'on' && (outcome === 'list' || outcome === 'turn');
 }
 
-/** The "sent" drawing's countdown: it runs from `start` (ms) while the window is in front and stops while it is still
- *  (`data-quieto`, like the drawing itself and its fade), so nothing of it is spent unseen. */
+/** The "sent" drawing's countdown: it runs from `start` (ms) while the window is in view and stops while it is hidden
+ *  (`data-oculta`, like the drawing itself and its fade), so nothing of it is spent unseen. */
 export interface Countdown {
   /** What is left at `now`: never negative, never more than `ms` (a clock that goes back gives nothing). */
   left(now: number): number;

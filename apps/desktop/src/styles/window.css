@@ -1,0 +1,82 @@
+/*
+ * The window's own bar (components/WindowBar.tsx) and the room it takes. Windows only: `data-nm-ventana="propia"` is set
+ * on <html> before the first paint (windowBar.ts), where the window has no title bar of the system's and glass behind it.
+ *
+ * `--nm-barra` is the bar's height, which every screen leaves free at its top: the mailbox in app.css, the screens
+ * outside it, here. Below it, the header row of the mailbox's columns is `--nm-cabecera` high. Its content sits at the
+ * top of the row, `--nm-bajo` above its line, since the bar is already air over it; without the bar it is centred.
+ * `--nm-linea` is where that line falls. Imported after app.css.
+ */
+:root { --nm-barra: 0px; --nm-cabecera: 3.25rem; --nm-bajo: 0px; --nm-linea: calc(var(--nm-barra) + var(--nm-cabecera)); }
+:root[data-nm-ventana="propia"] { --nm-barra: 2rem; --nm-cabecera: 2.875rem; --nm-bajo: 0.5625rem; }
+
+/* Nothing opaque under the app: the glass shows where a screen lets it. The screens are opaque by themselves
+   (`.nm-raiz`), except the mailbox where it wants the glass. */
+:root[data-nm-ventana="propia"],
+:root[data-nm-ventana="propia"] body,
+:root[data-nm-ventana="propia"] #root { background: transparent; }
+
+/* Over everything in the page, letting presses through to what is under it except on its buttons; an open dialog is over
+   it (the browser's top layer) and hands its presses on. */
+.nm-ventana {
+  position: fixed;
+  inset-block-start: 0;
+  inset-inline: 0;
+  z-index: 10;
+  display: flex;
+  justify-content: flex-end;
+  block-size: var(--nm-barra);
+  color: var(--text-norm);
+  pointer-events: none;
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.nm-ventana__boton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 2.875rem;
+  block-size: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  cursor: default;
+  pointer-events: auto;
+  transition: background-color var(--nm-mov-rapido) var(--nm-curva-suave), color var(--nm-mov-rapido) var(--nm-curva-suave);
+}
+.nm-ventana__boton > svg { flex: none; inline-size: 0.875rem; block-size: 0.875rem; }
+.nm-ventana__boton:hover { background: var(--interaction-default-hover); }
+.nm-ventana__boton:active { background: var(--interaction-default-active); }
+.nm-ventana__boton--close:hover { background: var(--nm-peligro-solido); color: var(--nm-peligro-solido-texto); }
+.nm-ventana__boton--close:active { background: var(--nm-peligro-solido-activo); color: var(--nm-peligro-solido-texto); }
+/* The window in the background: muted, as the system does. */
+:root[data-quieto] .nm-ventana__boton:not(:hover) { color: var(--text-weak); }
+
+/* Startup screens: the content and the language selector go below the bar. */
+:root[data-nm-ventana="propia"] .nm-centro { padding-block-start: calc(var(--nm-barra) + 1rem); }
+:root[data-nm-ventana="propia"] .nm-centro > .nm-portada__idiomas { inset-block-start: calc(var(--nm-barra) + 0.75rem); }
+
+/* Front screen: the panel that scrolls starts below the bar, so nothing of it passes under the buttons. Above it is the
+   same background, the root's. The night panel beside it holds nothing to press and reaches the top. The padding below
+   gives back part of the height, so what used to fit still does. */
+:root[data-nm-ventana="propia"] .nm-portada__panel { margin-block-start: var(--nm-barra); padding-block-end: 1rem; }
+/* Narrow, the night is a strip across the whole width: it starts below the bar too, whose buttons follow the theme and
+   would be lost on it in the light one. */
+@container nm-portada (max-width: 46rem) {
+  :root[data-nm-ventana="propia"] .nm-portada { box-sizing: border-box; padding-block-start: var(--nm-barra); }
+  :root[data-nm-ventana="propia"] .nm-portada__panel { margin-block-start: 0; padding-block-start: 2.25rem; }
+}
+
+/* With the postponed-exit notice on top, the notice is what leaves the room and the front screen under it leaves none.
+   The notice has no background of its own: without this one the glass would show behind it. */
+:root[data-nm-ventana="propia"] .nm-cierre { background: var(--nm-suelo); }
+:root[data-nm-ventana="propia"] .nm-cierre > .nm-cierre__aviso { margin-block-start: var(--nm-barra); }
+:root[data-nm-ventana="propia"] .nm-cierre > .nm-cierre__aviso ~ .nm-raiz > .nm-portada { padding-block-start: 0; }
+:root[data-nm-ventana="propia"] .nm-cierre > .nm-cierre__aviso ~ .nm-raiz > .nm-portada > .nm-portada__panel { margin-block-start: 0; }
+
+/* A tall dialog stops short of the bar, which stays in sight and in use (Dialogo.tsx). It is centred: the same below. */
+:root[data-nm-ventana="propia"] .nm-dialogo { max-block-size: calc(100% - 2 * var(--nm-barra) - 1rem); }

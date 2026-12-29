@@ -237,14 +237,14 @@ test('Settings: a name over the limit marks the field with the error, in both la
 test('the Settings profile name texts, in both languages, always say perfil or profile', () => {
   const es = t().settings.profileName;
   assert.equal(es.title, 'Nombre del perfil');
-  assert.equal(es.save, 'Guardar el nombre');
-  assert.match(es.text(40), /Hasta 40 caracteres\.$/);
+  assert.equal(es.save, 'Guardar');
+  assert.match(es.text, /sin cifrar\.$/);
   const en = inEnglish(() => t().settings.profileName);
   assert.equal(en.title, 'Profile name');
-  assert.equal(en.save, 'Save name');
-  assert.match(en.text(40), /Up to 40 characters\.$/);
-  for (const text of [es.text(40), es.saved, es.failed, es.loadFailed]) assert.match(text, /perfil/i);
-  for (const text of [en.text(40), en.saved, en.failed, en.loadFailed]) assert.match(text, /profile/i);
+  assert.equal(en.save, 'Save');
+  assert.match(en.text, /stored unencrypted\.$/);
+  for (const text of [es.text, es.saved, es.failed, es.loadFailed]) assert.match(text, /perfil/i);
+  for (const text of [en.text, en.saved, en.failed, en.loadFailed]) assert.match(text, /profile/i);
 });
 
 test('the profile name texts, in both languages', () => {
@@ -312,7 +312,7 @@ test('deleting: a wrong or empty password goes to the field, the rest has its ow
 test('the delete texts, in both languages: this computer only, and the 24 words or the passkey', () => {
   const es = t().onboarding.deleteProfile;
   assert.equal(es.title, 'Eliminar perfil de este ordenador');
-  assert.equal(es.cardButton, 'Eliminar perfil de este ordenador');
+  assert.equal(es.cardTitle, 'Eliminar perfil de este ordenador');
   assert.equal(es.submit, 'Eliminar perfil');
   assert.equal(es.words, 'Si no tienes las 24 palabras ni tu passkey, perderás este perfil para siempre y toda su información.');
   assert.equal(es.which('Perfil 2'), 'Perfil: Perfil 2');
@@ -321,7 +321,7 @@ test('the delete texts, in both languages: this computer only, and the 24 words 
   try {
     const en = t().onboarding.deleteProfile;
     assert.equal(en.title, 'Delete profile from this computer');
-    assert.equal(en.cardButton, 'Delete profile from this computer');
+    assert.equal(en.cardTitle, 'Delete profile from this computer');
     assert.equal(en.submit, 'Delete profile');
     assert.equal(en.words, 'If you have neither the 24 words nor your passkey, you will lose this profile and all its information for good.');
     assert.equal(en.deleted('Profile 2'), 'Profile deleted: Profile 2.');

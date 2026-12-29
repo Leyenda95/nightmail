@@ -1,10 +1,10 @@
-// Interface preferences: theme, layout, list width, interface size, language, sound on new mail and the unread count
+// Interface preferences: theme, what is behind the sidebar, layout, list width, interface size, language, sound on new mail and the unread count
 // on the taskbar badge, and the animated drawings inside the mailbox.
 // They are stored in `localStorage` on this device; they do not go through the core nor touch the mail. The pure
 // rules come first; then the store (with storage and document injected, so it can be tested with `node --test`)
 // and, at the end, the only part that depends on React.
 //
-// `public/tema.js` repeats the theme, size and language rules by hand to apply them before painting. If you change
+// `public/tema.js` repeats the theme, background, size and language rules by hand to apply them before painting. If you change
 // a key here, the values or what is set on `<html>`, change it there too: `test/prefs.test.ts` runs it and compares.
 import { useSyncExternalStore } from 'react';
 import { isWindows } from './dibujos.ts';
@@ -13,6 +13,11 @@ import { clampListWidth, LIST_WIDTH_DEFAULT, LIST_WIDTH_MIN, parseListWidth, REA
 /** Themes that can be chosen in Settings. */
 export const THEMES = ['sistema', 'claro', 'oscuro'] as const;
 export type Theme = (typeof THEMES)[number];
+
+/** What is behind the sidebar: a blurred landscape ("con") or nothing, so what is behind the window shows through the
+ *  glass where the system allows it and a plain colour elsewhere ("sin"). */
+export const BACKGROUNDS = ['con', 'sin'] as const;
+export type Background = (typeof BACKGROUNDS)[number];
 
 /** Layouts: three panels (list and message together) or two (the message takes the list's place). */
 export const LAYOUTS = ['tres', 'dos'] as const;
@@ -48,6 +53,7 @@ export type Drawings = (typeof DRAWING_MODES)[number];
 
 export interface Prefs {
   theme: Theme;
+  background: Background;
   layout: Layout;
   /** List width with three panels, in `rem` (17 to 40; see `resize.ts`). One value for Inbox and Archive. */
   listWidth: number;
@@ -61,6 +67,7 @@ export interface Prefs {
 /** `drawings` here is the default when the system is not known (tests); the app's comes from `defaultDrawings`. */
 export const DEFAULT_PREFS: Prefs = {
   theme: 'oscuro',
+  background: 'con',
   layout: 'tres',
   listWidth: LIST_WIDTH_DEFAULT,
   size: 'auto',
@@ -73,6 +80,7 @@ export const DEFAULT_PREFS: Prefs = {
 /** `localStorage` key of each preference. */
 export const STORAGE_KEYS = {
   theme: 'nm.tema',
+  background: 'nm.fondo',
   layout: 'nm.disposicion',
   listWidth: 'nm.ancho-lista',
   size: 'nm.tamano',
@@ -92,6 +100,11 @@ function oneOf<T extends string>(values: readonly T[], raw: unknown, fallback: T
 /** What is stored can be anything (or nothing): whatever is not a theme means the default (dark). */
 export function parseTheme(raw: unknown): Theme {
   return oneOf(THEMES, raw, DEFAULT_PREFS.theme);
+}
+
+/** Anything other than "sin" is "con": the landscape is only taken away on purpose. */
+export function parseBackground(raw: unknown): Background {
+  return oneOf(BACKGROUNDS, raw, DEFAULT_PREFS.background);
 }
 
 export function parseLayout(raw: unknown): Layout {
@@ -175,17 +188,22 @@ export function resolveSize(size: Size, screen: ScreenInfo | null | undefined): 
   return size === 'auto' ? autoSize(screen) : size;
 }
 
-/** Sidebar width, in `rem`, when it fits. `styles/app.css` (`.nm-app`) repeats it with the cap of a third of the
- *  window (`test/prefs.test.ts` checks they match). */
-export const SIDEBAR_REM = 15.5;
+/** The icon rail, in `rem`: the same at any window width. */
+export const RAIL_REM = 3.75;
+/** The menu beside it, in `rem`, when it fits, and the least it can be read in. */
+export const MENU_REM = 13.5;
+export const MENU_MIN_REM = 10;
+/** What the menu takes of the window's width between those two. */
+const MENU_SHARE = 0.225;
 
-/** The real sidebar: 15.5 rem, but never more than a third of the window (at 150 %, in 720 px, 10 rem). */
+/** The real sidebar, rail and menu: 17.25 rem, with a menu that narrows in a window under 60 rem down to
+ *  10 rem. `styles/app.css` (`.nm-app`) repeats it (`test/prefs.test.ts` checks they match). */
 export function sidebarRem(viewportRem: number): number {
-  return Math.min(SIDEBAR_REM, viewportRem / 3);
+  return RAIL_REM + Math.min(MENU_REM, Math.max(MENU_MIN_REM, viewportRem * MENU_SHARE));
 }
 
 /** What the list and reader ask for together: their minimums plus some air. */
-const LIST_AND_READER_REM = LIST_WIDTH_MIN + READER_MIN_REM + 3.5;
+const LIST_AND_READER_REM = LIST_WIDTH_MIN + READER_MIN_REM + 1.75;
 
 /** The layout actually used: the chosen one, except three panels in a window where, without the sidebar, the list and
  *  the reader do not fit (at 150 %, a 1200 px window is 50 rem); then two, and the three return as soon as there is
@@ -231,6 +249,11 @@ export interface SizeRoot {
   };
 }
 
+/** Sets what is behind the sidebar on the document: `data-nm-fondo` on the root (read by `styles/glass.css`). */
+export function applyBackground(background: Background, root: Pick<ThemeRoot, 'setAttribute'>): void {
+  root.setAttribute('data-nm-fondo', background);
+}
+
 /** Sets the size on the document: `--setting-font-size` on the root, or removes it for the normal one. */
 export function applySize(size: FixedSize, root: SizeRoot): void {
   const px = sizeFontSize(size);
@@ -243,7 +266,7 @@ export function applyLocale(locale: Locale, root: Pick<ThemeRoot, 'setAttribute'
   root.setAttribute('lang', locale);
 }
 
-/** `<html>`: what the theme, size and language touch. */
+/** `<html>`: what the theme, background, size and language touch. */
 export type PrefsRoot = ThemeRoot & SizeRoot;
 
 /** What is used from `localStorage`. */
@@ -268,6 +291,7 @@ export interface PrefsStore {
   get(): Prefs;
   /** As when reading, anything not in the list counts as the default: an odd value is neither stored nor distributed. */
   setTheme(theme: Theme): void;
+  setBackground(background: Background): void;
   setLayout(layout: Layout): void;
   /** Clamped to [17, 40]; anything that is not a number becomes the default. */
   setListWidth(rem: number): void;
@@ -280,7 +304,7 @@ export interface PrefsStore {
   subscribe(listener: () => void): () => void;
   /** The size applied now (`resolveSize` with the screen at this moment). */
   appliedSize(): FixedSize;
-  /** Sets the stored theme, size and language on the document (startup). With "Automático" it looks at the screen
+  /** Sets the stored theme, background, size and language on the document (startup). With "Automático" it looks at the screen
    *  again, so it also works when that changes. */
   apply(): void;
   /** With "Automático", looks at the screen again: only if the resulting size differs from the last applied does it put
@@ -307,6 +331,7 @@ function writeItem(env: PrefsEnv, key: string, value: string): void {
 function readPrefs(env: PrefsEnv): Prefs {
   return {
     theme: parseTheme(readItem(env, STORAGE_KEYS.theme)),
+    background: parseBackground(readItem(env, STORAGE_KEYS.background)),
     layout: parseLayout(readItem(env, STORAGE_KEYS.layout)),
     listWidth: parseListWidth(readItem(env, STORAGE_KEYS.listWidth)),
     size: parseSize(readItem(env, STORAGE_KEYS.size)),
@@ -318,7 +343,7 @@ function readPrefs(env: PrefsEnv): Prefs {
 }
 
 /** The preferences store: reads what is stored the first time it is asked and, on each change, stores, applies the
- *  theme, size and language to the document and notifies subscribers. */
+ *  theme, background, size and language to the document and notifies subscribers. */
 export function createPrefs(env: PrefsEnv): PrefsStore {
   let current: Prefs | undefined;
   const listeners = new Set<() => void>();
@@ -329,6 +354,7 @@ export function createPrefs(env: PrefsEnv): PrefsStore {
     const root = env.root();
     if (!root) return;
     applyTheme(get().theme, root);
+    applyBackground(get().background, root);
     lastSize = appliedSize();
     applySize(lastSize, root);
     applyLocale(get().locale, root);
@@ -354,6 +380,7 @@ export function createPrefs(env: PrefsEnv): PrefsStore {
       listeners.forEach((listener) => listener());
     },
     setTheme: (theme) => set('theme', parseTheme(theme)),
+    setBackground: (background) => set('background', parseBackground(background)),
     setLayout: (layout) => set('layout', parseLayout(layout)),
     setListWidth: (rem) => set('listWidth', clampListWidth(rem)),
     setSize: (size) => set('size', parseSize(size)),

@@ -1,42 +1,51 @@
-// Sidebar of the main view: "Nuevo mensaje", the menu (with "Enviados"), your addresses as an inbox filter and, at the foot, the quota,
-// the Midnight line, "Ajustes" (with "Cerrar sesión") and "Bloquear".
-import { useEffect, useState } from 'react';
+// Sidebar of the main view, in two panes over the same background (styles/glass.css). The rail, a narrow column of
+// icons: the sections of the app (mail, "Direcciones", "Plan y cartera") and, at its foot, "Estado del servicio",
+// "Ajustes" and "Bloquear". And the menu of the mail: "Nuevo mensaje", the open profile's name, the
+// inbox, the archive, "Enviados", your addresses as an inbox filter and, at the foot, the quota. It is only there
+// in the mail (`isMail`); it stays mounted, so what it has read is there on returning. In Settings its place is taken by
+// the menu of its sections; the other pages have none.
+import { useEffect, useId, useState } from 'react';
+// The app version is that of its Tauri package: a single place.
+import { version } from '../../src-tauri/tauri.conf.json';
+import { profileName } from '../accounts.ts';
 import { copyAddressLabel, pendingTag, type PendingCount } from '../addresses.ts';
 import { api } from '../api.ts';
+import type { AccountView } from '../bindings/AccountView.ts';
 import type { AddressView } from '../bindings/AddressView.ts';
 import { NEW_MESSAGE_ID } from '../compose.ts';
 import type { PlanView } from '../bindings/PlanView.ts';
 import type { TorView } from '../bindings/TorView.ts';
 import { t } from '../i18n/index.ts';
 import type { Unread } from '../inbox.ts';
-import type { Nav, NavAction, View } from '../nav.ts';
+import { isMail, SECTIONS, type Nav, type NavAction, type Section, type View } from '../nav.ts';
 import { BADGE_JUMP, badgeJumps } from '../newMail.ts';
 import { classes } from '../pieces.ts';
 import { ServiceStatus } from '../screens/ServiceStatus.tsx';
-import { addressesNote, planName, quotaPercent, sideAddress, unreadBadge, type StatusLineView } from '../sidebar.ts';
-import { usePopup } from '../usePopup.ts';
+import { planName, quotaPercent, sideAddress, unreadBadge, type StatusLineView } from '../sidebar.ts';
 import { CopyIconButton } from './Copiable.tsx';
 import { Icon, type IconName } from './Icon.tsx';
-import { Logo } from './Logo.tsx';
+import { LogoSymbol } from './Logo.tsx';
 import { Luz } from './Luz.tsx';
 import { Tag } from './Tag.tsx';
 
 interface Props {
-  nav: Pick<Nav, 'view' | 'addrKey'>;
+  nav: Pick<Nav, 'view' | 'addrKey' | 'section'>;
   addresses: AddressView[];
   /** Unread in the inbox: the number on "Bandeja de entrada" and, on each address, its light and number. */
   unread: Unread;
   /** Changes when the quota must be re-read (plan bought, address created, sync). */
   planKey: number;
+  /** Changes when the open profile's name must be re-read (renamed in Settings). */
+  profileKey: number;
   onNav: (action: NavAction) => void;
+  /** The rail's mail: the inbox or the message being written (`Main`). */
+  onMail: () => void;
   /** "Nuevo mensaje": opens the form (or the one already being written). */
   onCompose: () => void;
   /** "Bloquear": lock and show the account list. */
   onLock: () => void;
-  /** "Cerrar sesión" (in the Settings options): the same as "Bloquear". */
-  onLogOut: () => void;
   locking: boolean;
-  /** Half-done addresses: the "N en proceso" or "N detenidas" label of "Direcciones". */
+  /** Half-done addresses: the "N en proceso" or "N detenidas" label under the addresses, and the dot of "Direcciones". */
   pending: PendingCount;
   /** The same sync as the list's "Sincronizar ahora" (`useMessages`). */
   syncing: boolean;
@@ -111,30 +120,18 @@ function InboxRow({ unread, on, syncing, spinning, bump, onGo, onSync }: { unrea
   );
 }
 
-interface MenuItemProps {
-  icon: IconName;
-  label: string;
-  on?: boolean;
-  count?: number;
-  /** Attention label at the end ("2 en proceso"), or nothing. */
-  tag?: string | null;
-  onClick: () => void;
-}
-
-function MenuItem({ icon, label, on, count = 0, tag, onClick }: MenuItemProps) {
+function MenuItem({ icon, label, on, onClick }: { icon: IconName; label: string; on: boolean; onClick: () => void }) {
   return (
     <li>
-      <button type="button" className="nm-nav__item" aria-current={current(on ?? false)} onClick={onClick}>
+      <button type="button" className="nm-nav__item" aria-current={current(on)} onClick={onClick}>
         <Icon name={icon} className="nm-ic" />
         <span className="nm-nav__txt">{label}</span>
-        <UnreadNum n={count} />
-        {tag && <Tag tone="atencion">{tag}</Tag>}
       </button>
     </li>
   );
 }
 
-function Menu({ nav, unread, pending, go, syncing, spinning, bump, onSync }: { nav: Props['nav']; unread: number; pending: PendingCount; go: (view: View) => void; syncing: boolean; spinning: boolean; bump: number | null; onSync: () => void }) {
+function Folders({ nav, unread, go, syncing, spinning, bump, onSync }: { nav: Props['nav']; unread: number; go: (view: View) => void; syncing: boolean; spinning: boolean; bump: number | null; onSync: () => void }) {
   return (
     <ul className="nm-nav">
       <InboxRow unread={unread} on={nav.view === 'bandeja' && nav.addrKey === null} syncing={syncing} spinning={spinning} bump={bump} onGo={() => go('bandeja')} onSync={onSync} />
@@ -142,14 +139,12 @@ function Menu({ nav, unread, pending, go, syncing, spinning, bump, onSync }: { n
       <MenuItem icon="archive-box" label={t().mail.inbox.archiveTitle} on={nav.view === 'archivo'} onClick={() => go('archivo')} />
       {/* What was sent from this device: no counter, not filtered by address. */}
       <MenuItem icon="arrow-right" label={t().screensMail.sidebar.sent} on={nav.view === 'enviados'} onClick={() => go('enviados')} />
-      {/* "N en proceso" or "N detenidas": "En proceso" only shows inside the page. */}
-      <MenuItem icon="at" label={t().screensMail.screens.addresses} tag={pendingTag(pending)} on={nav.view === 'direcciones'} onClick={() => go('direcciones')} />
-      <MenuItem icon="wallet" label={t().screensMail.screens.plan} on={nav.view === 'plan'} onClick={() => go('plan')} />
     </ul>
   );
 }
 
-function Addresses({ nav, addresses, unread, onNav }: Pick<Props, 'nav' | 'addresses' | 'unread' | 'onNav'>) {
+function Addresses({ nav, addresses, unread, pending, onNav }: Pick<Props, 'nav' | 'addresses' | 'unread' | 'pending' | 'onNav'>) {
+  const tag = pendingTag(pending);
   return (
     <>
       <div className="nm-side__cabecera">
@@ -191,7 +186,13 @@ function Addresses({ nav, addresses, unread, onNav }: Pick<Props, 'nav' | 'addre
           })}
         </ul>
       )}
-      <p className="nm-side__nota">{addressesNote(addresses.length)}</p>
+      {/* "N en proceso" or "N detenidas": the half-done ones are on the "Direcciones" page. */}
+      {tag && (
+        <button type="button" className="nm-side__pendientes" onClick={() => onNav({ type: 'go', view: 'direcciones' })}>
+          <Tag tone="atencion">{tag}</Tag>
+        </button>
+      )}
+      {addresses.length === 0 && <p className="nm-side__nota">{t().mail.noAddresses}</p>}
     </>
   );
 }
@@ -245,83 +246,170 @@ function Quota({ planKey, onClick }: { planKey: number; onClick: () => void }) {
   );
 }
 
-const SETTINGS_PANEL_ID = 'ajustes-opciones';
+/** The open profile's account, as the core lists it (`null` until it is read or if it cannot be). */
+function useOwnAccount(profileKey: number): AccountView | null {
+  const [own, setOwn] = useState<AccountView | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.listAccounts().then(
+      (list) => !cancelled && setOwn(list.find((a) => a.current) ?? null),
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [profileKey]);
+  return own;
+}
 
-/** "Ajustes" opens, upwards like "Estado del servicio", two options: all the settings, or "Cerrar sesión" (lock and
- *  go to the account list, like "Bloquear"). Choosing one closes it. */
-function SettingsMenu({ on, onSettings, onLogOut }: { on: boolean; onSettings: () => void; onLogOut: () => void }) {
-  const { open, setOpen, box, toggle } = usePopup(SETTINGS_PANEL_ID);
-  const choose = (action: () => void) => {
-    setOpen(false);
-    action();
-  };
-  const settings = t().screensMail.screens.settings;
+/** The open profile's name. Without one to show (the list could not be read), the app's own. */
+function Profile({ profileKey }: { profileKey: number }) {
+  const own = useOwnAccount(profileKey);
+  const name = own === null ? 'NightMail' : profileName(own);
+  return (
+    <p className="nm-perfil" title={name}>
+      <span className="nm-nav__txt">
+        <span className="sr-only">{t().screensMail.sidebar.profile}</span>
+        {name}
+      </span>
+    </p>
+  );
+}
+
+interface RailButtonProps {
+  icon: IconName;
+  /** Its name: what the screen reader says and what is shown on hover, with any state it carries. */
+  label: string;
+  /** The section in view. */
+  on?: boolean;
+  /** Its page is marked in the menu beside it (the mail): it is the section, not the page. */
+  hasMenu?: boolean;
+  /** A dot on the corner of the icon: unread mail. */
+  unread?: boolean;
+  /** The same, in the warning colour: something waits for the user. */
+  attention?: boolean;
+  busy?: boolean;
+  onClick: () => void;
+}
+
+/** A button of the rail: only its icon is seen. What its dot says is always in its name too. */
+function RailButton({ icon, label, on, hasMenu, unread, attention, busy, onClick }: RailButtonProps) {
   return (
     <li>
-      <div className="nm-menu-caja" ref={box}>
-        {open && (
-          <div className="nm-menu-panel" id={SETTINGS_PANEL_ID}>
-            <button type="button" className="nm-nav__item" onClick={() => choose(onSettings)}>
-              <Icon name="cog-wheel" className="nm-ic" />
-              <span className="nm-nav__txt">{settings}</span>
-            </button>
-            <button type="button" className="nm-nav__item" onClick={() => choose(onLogOut)}>
-              <Icon name="arrow-out-square" className="nm-ic" />
-              <span className="nm-nav__txt">{t().screensMail.sidebar.logOut}</span>
-            </button>
-          </div>
-        )}
-        <button
-          ref={toggle}
-          type="button"
-          className="nm-nav__item"
-          aria-current={current(on)}
-          aria-expanded={open}
-          aria-controls={open ? SETTINGS_PANEL_ID : undefined}
-          onClick={() => setOpen(!open)}
-        >
-          <Icon name="cog-wheel" className="nm-ic" />
-          <span className="nm-nav__txt">{settings}</span>
-        </button>
-      </div>
+      <button
+        type="button"
+        className="nm-carril__boton"
+        title={label}
+        aria-label={label}
+        aria-current={on ? (hasMenu ? 'true' : 'page') : undefined}
+        aria-busy={busy || undefined}
+        onClick={onClick}
+      >
+        <Icon name={icon} size={20} className="nm-ic nm-ic--lg" />
+        {(unread || attention) && <span className={classes('nm-carril__punto', attention && 'nm-carril__punto--atencion')} aria-hidden="true" />}
+      </button>
     </li>
   );
 }
 
-export function Sidebar({ nav, addresses, unread, planKey, onNav, onCompose, onLock, onLogOut, locking, pending, syncing, spinning, onSync, bump, serverNow, tor, torSlow }: Props) {
-  const go = (view: View) => onNav({ type: 'go', view });
+type RailProps = Pick<Props, 'nav' | 'unread' | 'pending' | 'onLock' | 'locking' | 'serverNow' | 'tor' | 'torSlow'> & { go: (view: View) => void; onMail: () => void };
+
+function Rail({ nav, unread, pending, go, onMail, onLock, locking, serverNow, tor, torSlow }: RailProps) {
+  const words = t().screensMail.sidebar;
+  const screens = t().screensMail.screens;
+  const tag = pendingTag(pending);
   return (
-    <nav className="nm-side" aria-label={t().screensMail.sidebar.navLabel}>
-      <div className="nm-side__marca">
-        <Logo height={26} />
+    <nav className="nm-carril" aria-label={words.sectionsLabel}>
+      <div className="nm-carril__marca">
+        <span className="nm-carril__ficha">
+          <LogoSymbol size={25} light />
+        </span>
       </div>
-      {/* Text only, no icon. */}
-      <button
-        id={NEW_MESSAGE_ID}
-        type="button"
-        className="button button-medium button-solid-norm nm-btn w-full"
-        aria-current={nav.view === 'redactar' ? 'page' : undefined}
-        onClick={onCompose}
-      >
-        {t().screensMail.sidebar.newMessage}
-      </button>
-      <div className="nm-side__centro">
-        <Menu nav={nav} unread={unread.total} pending={pending} go={go} syncing={syncing} spinning={spinning} bump={bump} onSync={onSync} />
-        <Addresses nav={nav} addresses={addresses} unread={unread} onNav={onNav} />
+      <ul className="nm-carril__grupo nm-carril__grupo--arriba">
+        <RailButton
+          icon="inbox"
+          label={unread.total > 0 ? words.mail + words.unreadSr(unread.total) : words.mail}
+          on={isMail(nav.view)}
+          hasMenu
+          unread={unread.total > 0}
+          onClick={onMail}
+        />
+        <RailButton icon="at" label={tag ? `${screens.addresses}, ${tag}` : screens.addresses} on={nav.view === 'direcciones'} attention={tag !== null} onClick={() => go('direcciones')} />
+        <RailButton icon="wallet" label={screens.plan} on={nav.view === 'plan'} onClick={() => go('plan')} />
+      </ul>
+      <ul className="nm-carril__grupo">
+        <li>
+          <ServiceStatus serverNow={serverNow} tor={tor} torSlow={torSlow} />
+        </li>
+        <RailButton icon="cog-wheel" label={screens.settings} on={nav.view === 'ajustes'} hasMenu onClick={() => go('ajustes')} />
+        <RailButton icon={locking ? 'espera' : 'lock'} label={locking ? words.locking : words.lock} busy={locking} onClick={onLock} />
+      </ul>
+    </nav>
+  );
+}
+
+const SECTION_ICONS: Record<Section, IconName> = { general: 'sliders', aspecto: 'contrast', perfil: 'person', privacidad: 'shield', equipos: 'computer' };
+
+/** The menu of Settings, in the place of the mail's: its sections and, at the foot, the version of the app. */
+function SettingsMenu({ nav, onNav }: Pick<Props, 'nav' | 'onNav'>) {
+  const titleId = useId();
+  const s = t().settings;
+  return (
+    <nav className="nm-menu" aria-labelledby={titleId} hidden={nav.view !== 'ajustes'}>
+      <div className="nm-menu__cab">
+        <p id={titleId} className="nm-menu__titulo">
+          {t().screensMail.screens.settings}
+        </p>
       </div>
-      <div className="nm-side__pie">
-        <Quota planKey={planKey} onClick={() => go('plan')} />
-        <ServiceStatus serverNow={serverNow} tor={tor} torSlow={torSlow} />
-        <ul className="nm-nav">
-          <SettingsMenu on={nav.view === 'ajustes'} onSettings={() => go('ajustes')} onLogOut={onLogOut} />
-          <li>
-            <button type="button" className="nm-nav__item" aria-busy={locking || undefined} onClick={onLock}>
-              <Icon name="lock" className="nm-ic" />
-              <span className="nm-nav__txt">{locking ? t().screensMail.sidebar.locking : t().screensMail.sidebar.lock}</span>
-            </button>
-          </li>
-        </ul>
+      <div className="nm-menu__resto">
+        <div className="nm-side__centro">
+          <ul className="nm-nav">
+            {SECTIONS.map((section) => (
+              <MenuItem
+                key={section}
+                icon={SECTION_ICONS[section]}
+                label={s.sections[section]}
+                on={nav.section === section}
+                onClick={() => onNav({ type: 'go', view: 'ajustes', section })}
+              />
+            ))}
+          </ul>
+        </div>
+        <p className="nm-menu__version">{s.version(version)}</p>
       </div>
     </nav>
+  );
+}
+
+export function Sidebar({ nav, addresses, unread, planKey, profileKey, onNav, onMail, onCompose, onLock, locking, pending, syncing, spinning, onSync, bump, serverNow, tor, torSlow }: Props) {
+  const go = (view: View) => onNav({ type: 'go', view });
+  const inMail = isMail(nav.view);
+  return (
+    <div className="nm-side">
+      <Rail nav={nav} unread={unread} pending={pending} go={go} onMail={onMail} onLock={onLock} locking={locking} serverNow={serverNow} tor={tor} torSlow={torSlow} />
+      <nav className="nm-menu" aria-label={t().screensMail.sidebar.mail} hidden={!inMail}>
+        <div className="nm-menu__cab">
+          <button
+            id={NEW_MESSAGE_ID}
+            type="button"
+            className="button button-medium button-solid-norm nm-btn w-full nm-menu__nuevo"
+            aria-current={nav.view === 'redactar' ? 'page' : undefined}
+            onClick={onCompose}
+          >
+            <Icon name="plus" className="nm-ic" />
+            <span className="nm-nav__txt">{t().screensMail.sidebar.newMessage}</span>
+          </button>
+        </div>
+        <div className="nm-menu__resto">
+          <Profile profileKey={profileKey} />
+          <div className="nm-side__centro">
+            <Folders nav={nav} unread={unread.total} go={go} syncing={syncing} spinning={spinning} bump={bump} onSync={onSync} />
+            <Addresses nav={nav} addresses={addresses} unread={unread} pending={pending} onNav={onNav} />
+          </div>
+          <Quota planKey={planKey} onClick={() => go('plan')} />
+        </div>
+      </nav>
+      <SettingsMenu nav={nav} onNav={onNav} />
+    </div>
   );
 }

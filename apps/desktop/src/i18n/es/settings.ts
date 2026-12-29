@@ -5,60 +5,64 @@ export default {
   // Name of each language, ALWAYS in its own language (the same in both dictionaries): so whoever does not
   // read the current language can find it. The front screen's selector also uses them, only to read them.
   languageNames: { en: 'English', es: 'Español' },
-  // screens/Settings.tsx and screens/settings.ts: the option cards.
+  // The sections of Settings: their menu (Sidebar.tsx) and the title of the page (Main.tsx).
+  sections: { general: 'General', aspecto: 'Aspecto', perfil: 'Perfil', privacidad: 'Privacidad', equipos: 'Equipos y copias' },
+  // The "i" next to a line of help (screens/SettingsRows.tsx): what it explains.
+  more: (name: string): string => `Más información: ${name}`,
+  // screens/Settings.tsx and screens/settings.ts: one short line of help each.
   language: {
     legend: 'Idioma',
   },
   layout: {
     legend: 'Disposición',
-    three: { title: 'Tres paneles', text: 'La lista y el mensaje, a la vez.' },
-    two: { title: 'Dos paneles', text: 'El mensaje se abre en el sitio de la lista. Va mejor en ventanas estrechas.' },
-    forced: 'En esta ventana, con este tamaño, no caben tres paneles: se ven dos. Agranda la ventana o baja el tamaño.',
+    three: 'Tres paneles',
+    two: 'Dos paneles',
+    text: 'El mensaje, al lado de la lista o en su lugar.',
+    forced: 'No caben tres: agranda la ventana o baja el tamaño.',
   },
   theme: {
     legend: 'Tema',
-    system: { title: 'El del sistema', text: 'Sigue a tu equipo.' },
-    light: { title: 'Claro', text: 'Papel cálido.' },
-    dark: { title: 'Oscuro', text: 'De noche.' },
-    note: 'El correo HTML se ve siempre sobre papel claro, con cualquier tema.',
+    system: 'Sistema',
+    light: 'Claro',
+    dark: 'Oscuro',
+    text: 'El correo HTML va siempre sobre papel claro.',
+  },
+  background: {
+    legend: 'Barra lateral',
+    with: 'Con fondo',
+    without: 'Sin fondo',
+    /** `glass` where the window lets what is behind it show through; `plain` everywhere else. */
+    glass: 'Sin fondo se ve lo que hay detrás de la ventana.',
+    plain: 'Un paisaje suave o un color liso.',
   },
   size: {
     legend: 'Tamaño de la interfaz',
     /** `percent` is the size "Automático" sets now, already written (`formatPercent`): "Automático (150 %)". */
     automatic: (percent: string): string => `Automático (${percent})`,
-    automaticText: 'Se ajusta a la pantalla.',
-    standard: 'Tamaño normal.',
-    /** `percent` is already written (`formatPercent`): "Un 15 % más grande.". */
-    larger: (percent: string): string => `Un ${percent} más grande.`,
-    note: 'Agranda toda la app. Por ahora el correo HTML se queda a su tamaño, pero el de solo texto sí crece.',
+    text: 'El correo HTML se queda a su tamaño.',
   },
   // Sound on new mail outside the inbox (the on-screen notice always shows).
   sound: {
     legend: 'Sonido al recibir correo',
-    on: { title: 'Activado', text: 'Un sonido breve cuando llega correo.' },
-    off: { title: 'Desactivado', text: 'Solo el aviso en pantalla.' },
+    text: 'Sin él, solo el aviso en pantalla.',
   },
   // Unread count on the taskbar icon (Windows). Off: no number, but the padlock still shows on locking.
   badgeCount: {
-    legend: 'Mostrar el número de correos sin leer en el icono de la barra de tareas',
-    on: { title: 'Activado', text: 'El icono de NightMail muestra cuántos correos sin leer hay en la bandeja de entrada.' },
-    off: { title: 'Desactivado', text: 'El icono no muestra ningún número. Al bloquear NightMail sigue apareciendo el candado.' },
+    legend: 'Número en la barra de tareas',
+    text: 'Los correos sin leer, sobre el icono. El candado al bloquear sale siempre.',
   },
   // The big animated drawings inside the mailbox (dibujos.ts): the empty inbox, the first address and sending.
   // Activated by default on Windows, deactivated on Linux.
   drawings: {
-    legend: 'Dibujos animados dentro del correo',
-    on: { title: 'Activados', text: 'Se mueven en la bandeja vacía y aparece uno breve al enviar un mensaje.' },
-    off: { title: 'Desactivados', text: 'Se ven quietos y no aparece ninguno al enviar.' },
-    note: 'Solo afecta a los dibujos grandes de dentro del correo, no a la pantalla de desbloqueo ni a los indicadores de espera.',
+    legend: 'Dibujos animados',
+    text: 'En la bandeja vacía y al enviar un mensaje.',
   },
   // screens/ProfileNameCard.tsx: renaming the open profile (accounts.ts, `set_account_name`).
   profileName: {
     title: 'Nombre del perfil',
-    text: (max: number): string =>
-      `Se ve en la lista de perfiles antes de desbloquear y se guarda sin cifrar en este dispositivo. Hasta ${max} caracteres.`,
+    text: 'Se ve antes de desbloquear el perfil y se guarda sin cifrar.',
     label: 'Nombre',
-    save: 'Guardar el nombre',
+    save: 'Guardar',
     saving: 'Guardando…',
     saved: 'Nombre del perfil guardado.',
     empty: 'Escribe un nombre.',
@@ -70,26 +74,12 @@ export default {
   // experimental, off by default. The figures are the ones `what_the_cover_costs_in_data` measures (mail::cover).
   coverWrites: {
     legend: 'Relleno de escrituras (experimental)',
-    text:
-      'Lo que escribes en un casillero no sale al momento: espera su turno, más o menos uno cada 20 segundos. Con el relleno, los turnos en los que no tienes nada que escribir envían ' +
-      'un casillero falso, que el servidor tira.',
-    off: {
-      title: 'Desactivado',
-      text:
-        'Solo sale un casillero cuando hay algo que escribir. Quien vigile tu conexión puede ver cuándo ocurre, con ' +
-        'unos 20 segundos de retraso, y cuántos casilleros son. No ve a quién escribes ni qué.',
-    },
-    on: {
-      title: 'Activado',
-      text:
-        'Sale un casillero cada 20 segundos más o menos, escribas o no: quien vigile tu conexión no distingue los de verdad. ' +
-        'Los correos largos sí se distinguen, por su tamaño, vayan a un buzón o aparte en trozos. ' +
-        'Gasta unos 37 MB de subida al día por equipo (medido, y unos 41 MB por Tor), con la app abierta.',
-    },
-    note:
-      'Función en pruebas. Solo cambia este perfil en este equipo. ' +
-      'El servidor sí distingue el relleno: frente a él protegen el turno y que los casilleros no llevan remitente. ' +
-      'Si el servidor no admite relleno, se deja de enviar hasta que vuelvas a abrir la app.',
+    text: 'Disimula cuándo escribes. Gasta unos 37 MB de subida al día por equipo.',
+    more:
+      'Sin relleno, quien vigile tu conexión puede ver cuándo sale un envío y cuántos son, no a quién escribes ni qué. ' +
+      'Con él sale uno cada 20 segundos más o menos, escribas o no, con la app abierta (gasto medido, y unos 41 MB por Tor). ' +
+      'Los correos largos se siguen distinguiendo por su tamaño, y el servidor sí distingue el relleno. Si no lo ' +
+      'admite, se deja de enviar hasta que vuelvas a abrir la app. Solo cambia este perfil en este equipo.',
     failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
   },
@@ -97,10 +87,10 @@ export default {
   // a copy goes come from screens/devices.ts.
   devices: {
     title: 'Tus equipos',
-    text:
-      'Los equipos en los que has abierto este perfil. Se avisan entre sí de lo que lees, borras, ' +
-      'destacas, archivas y envías, y de qué correo ha guardado cada uno. No se pasan por sí solos el historial que ya ' +
-      'tenían: para eso sirve Pasar el historial a un equipo nuevo o una copia.',
+    text: 'Se avisan entre sí de lo que lees, borras, destacas, archivas y envías.',
+    more:
+      'También de qué correo ha guardado cada uno. El historial que ya tenían no se lo pasan solos: para eso sirve ' +
+      'Pasar el historial a un equipo nuevo o una copia.',
     none: 'Todavía no se ha visto ningún otro equipo.',
     unnamed: 'Equipo sin nombre',
     seen: (when: string): string => `Visto por última vez: ${when}`,
@@ -118,9 +108,8 @@ export default {
     loadFailed: 'No se ha podido leer el estado de tus equipos. Vuelve a abrir Ajustes.',
     pair: {
       title: 'Pasar el historial a un equipo nuevo',
-      text:
-        'Pulsa el botón en el equipo nuevo, con el perfil ya restaurado. El código aparecerá en el otro, que debe tener el ' +
-        'perfil abierto. Sustituye a la copia que tengas en el servidor.',
+      text: 'Púlsalo en el equipo nuevo. Sustituye a la copia del servidor.',
+      more: 'El equipo nuevo debe tener el perfil ya restaurado. El código aparecerá en el otro, que debe tener el perfil abierto.',
       isNew: 'Este es el equipo nuevo',
       waitingNew: 'Esperando al otro equipo. Allí aparecerá el código por sí solo, al momento si tiene Ajustes abierto.',
       compare: 'Comprueba que los dos equipos muestran el mismo código.',
@@ -150,9 +139,8 @@ export default {
   },
   copies: {
     title: 'Copia del historial',
-    text:
-      'Ni las 24 palabras ni tu passkey recuperan tu historial: guarda una copia por si pierdes este equipo. Se abre con ' +
-      'cualquiera de las dos, así que no la guardes junto a las palabras.',
+    text: 'Ni las 24 palabras ni tu passkey recuperan tu historial: guarda una copia.',
+    more: 'Por si pierdes este equipo. Se abre con cualquiera de las dos, así que no la guardes junto a las palabras.',
     never: 'Todavía no has hecho ninguna copia.',
     today: 'Última copia: hoy.',
     daysAgo: (days: number): string => `Última copia: hace ${days === 1 ? '1 día' : `${days} días`}.`,
@@ -161,13 +149,12 @@ export default {
     remindOpen: 'Hacer una copia',
     remindDismiss: 'Cerrar este aviso',
     fileTitle: 'En un archivo',
-    fileText: 'Guárdalo fuera de este equipo, por ejemplo en un USB. No caduca.',
+    fileText: 'Guárdalo fuera de este equipo. No caduca.',
     export: 'Crear una copia',
     import: 'Restaurar una copia',
     serverTitle: 'En el servidor',
-    serverText:
-      'Se borra sola a los 7 días. Sirve para cambiar de equipo, no para guardarla. El servidor no puede leerla, ' +
-      'pero ve que la subes o la bajas y su tamaño aproximado.',
+    serverText: 'Se borra sola a los 7 días: sirve para cambiar de equipo, no para guardarla.',
+    serverMore: 'El servidor no puede leerla, pero ve que la subes o la bajas y su tamaño aproximado.',
     upload: 'Subir una copia',
     asking: 'Preguntando al servidor…',
     serverNone: 'No hay copia en el servidor.',
@@ -222,29 +209,29 @@ export default {
   // The "Privacidad" card (Settings.tsx, `get_privacy_mode` and `set_privacy_mode`): the open profile's mode, kept in
   // its encrypted store. «Privado» waits a few minutes, «Máxima privacidad» up to 6 hours.
   privacy: {
-    legend: 'Privacidad',
-    text:
-      'NightMail sube al servidor una copia cifrada de tus mensajes enviados, para tus otros equipos, y le indica qué ' +
-      'correos has borrado. Lo que ya tienen todos tus equipos se borra del servidor. Aquí eliges cuánto espera antes de subirlo.',
+    legend: 'Modo de privacidad',
+    text: 'Cuánto esperan tus envíos y borrados antes de subir al servidor.',
+    more:
+      'NightMail sube una copia cifrada de tus mensajes enviados, para tus otros equipos, e indica qué correos has ' +
+      'borrado. Lo que ya tienen todos tus equipos se borra del servidor. El cambio se aplica al momento, también a lo ' +
+      'pendiente, y solo a este perfil.',
     private: {
       title: 'Privado (recomendado)',
-      text: 'Sube tus cambios en pocos minutos, agrupados y nunca en el momento en que actúas.',
+      text: 'Unos minutos, agrupados y nunca en el momento en que actúas.',
     },
     maximum: {
       title: 'Máxima privacidad',
-      text:
-        'Espera hasta 6 horas, para que sea más difícil relacionar tus direcciones y tus envíos. Lo más reciente ' +
-        'tarda más en llegar al servidor.',
+      text: 'Hasta 6 horas: es más difícil relacionar tus direcciones y tus envíos.',
     },
-    note: 'Solo afecta a este perfil. El cambio se aplica al momento, también a lo que estaba pendiente.',
     failed: 'No se ha podido cambiar el modo de privacidad. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer el modo de privacidad. Vuelve a abrir Ajustes.',
     // «Subir todo ahora» (`upload_all`, `upload_status`): each address uploads what it has waiting at its own moment
     // of the next minute. The state line comes from `uploadLine` (screens/settings.ts).
     upload: {
-      text:
-        'Puedes subir ya todo lo pendiente, sin las esperas de siempre, para que llegue antes a tus otros equipos. Tarda ' +
-        'alrededor de un minuto. No sirve para cambiar de equipo: para eso, usa una copia o Pasar el historial.',
+      legend: 'Cambios pendientes',
+      more:
+        'Sube lo pendiente sin las esperas de siempre, para que llegue antes a tus otros equipos. Tarda alrededor de un ' +
+        'minuto. No sirve para cambiar de equipo: para eso, usa una copia o Pasar el historial.',
       button: 'Subir todo ahora',
       nothing: 'Todo está en el servidor.',
       /** "Faltan por subir 20 mensajes enviados y 35 avisos de borrado, de 8 direcciones." Either count may be 0, never both. */
@@ -274,29 +261,32 @@ export default {
   // "Contraseña" card (the dialog belongs to onboarding).
   password: {
     title: 'Contraseña',
-    text:
-      'Protege tu frase semilla en este dispositivo. Si la olvidas, solo podrás volver a entrar con las 24 palabras o con tu passkey. ' +
-      'Si cambias la contraseña, una copia de seguridad antigua de este dispositivo se sigue abriendo con la ' +
-      'contraseña antigua.',
+    text: 'Protege tu frase semilla en este equipo.',
+    more:
+      'Si la olvidas, solo podrás volver a entrar con las 24 palabras o con tu passkey. Si la cambias, una copia de ' +
+      'seguridad antigua de este equipo se sigue abriendo con la contraseña antigua.',
     changed: 'Contraseña cambiada.',
     changedNext: 'La próxima vez, desbloquea NightMail con la nueva.',
-    change: 'Cambiar la contraseña',
+    change: 'Cambiar',
+    changeLabel: 'Cambiar la contraseña',
   },
   // The "Frase semilla" card: opens screens/SeedReveal.tsx.
   seed: {
     title: 'Frase semilla',
-    text: 'Muestra tus 24 palabras después de pedirte la contraseña.',
-    show: 'Ver la frase semilla',
+    text: 'Tus 24 palabras, después de pedirte la contraseña.',
+    show: 'Ver',
+    showLabel: 'Ver la frase semilla',
   },
   // screens/SecurityCards.tsx: Tor bridges, for the whole app.
   bridges: {
     title: 'Puentes de Tor',
-    text:
-      'Si Tor no conecta en esta red (un wifi, un país o una empresa que lo bloquean), pega aquí puentes de ' +
-      'bridges.torproject.org o de Tor Browser, uno por línea. Con puentes, NightMail se conecta a Tor solo a través ' +
-      'de ellos. Valen para todos los perfiles de este equipo.',
-    label: 'Líneas de puentes',
-    save: 'Guardar puentes',
+    text: 'Para redes que bloquean Tor. Valen para todos los perfiles de este equipo.',
+    more:
+      'Pégalos de bridges.torproject.org o de Tor Browser si Tor no conecta en esta red (un wifi, un país o una empresa ' +
+      'que lo bloquean). Con puentes, NightMail se conecta a Tor solo a través de ellos.',
+    label: 'Puentes, uno por línea',
+    save: 'Guardar',
+    saveLabel: 'Guardar puentes',
     saving: 'Guardando…',
     rejected: (lines: string): string =>
       `Estas líneas no son puentes válidos: ${lines}. Corrígelas o quítalas y vuelve a guardar.`,
@@ -310,23 +300,14 @@ export default {
   },
   // screens/SecurityCards.tsx: keeping the window out of screenshots.
   capture: {
-    legend: 'Capturas de pantalla',
-    text:
-      'NightMail puede impedir que su ventana salga en capturas, grabaciones de pantalla y en Recall de Windows, para ' +
-      'que tu correo y tus 24 palabras no acaben guardados fuera de la app.',
-    off: {
-      title: 'Desactivado',
-      text:
-        'Otros programas pueden guardar imágenes de tu correo y de tus 24 palabras. Úsalo solo si lo necesitas, por ' +
-        'ejemplo para una asistencia remota.',
-    },
-    on: {
-      title: 'Activado',
-      text: 'La ventana no sale en capturas ni en grabaciones. Es lo recomendado.',
-    },
-    note: 'Vale para todo este equipo, en todos sus perfiles.',
+    legend: 'Ocultar NightMail en las capturas de pantalla',
+    text: 'Ni en grabaciones ni en Recall de Windows. Vale para todo este equipo.',
+    more:
+      'Recomendado. Si lo desactivas, otros programas pueden guardar imágenes de tu correo y de tus 24 palabras. Hazlo solo ' +
+      'si lo necesitas, por ejemplo para una asistencia remota.',
     failed: 'No se ha podido cambiar este ajuste. Vuelve a intentarlo.',
     loadFailed: 'No se ha podido leer este ajuste. Vuelve a abrir Ajustes.',
   },
-  version: 'Versión de NightMail',
+  /** At the foot of the menu of Settings. */
+  version: (number: string): string => `Versión ${number}`,
 };

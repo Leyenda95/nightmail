@@ -32,8 +32,8 @@
    lands) and the loop goes on from there. The scene
    around it still enters. */
 .dn .dn-viaje { transform-box: view-box; transform-origin: 0 0; }
-/* Stillness (stillness.ts): unfocused or hidden, nothing in a drawing paints. It goes on from where it was. */
-:root[data-quieto] .dn * { animation-play-state: paused; }
+/* Stillness (stillness.ts): with the window hidden, nothing in a drawing paints. It goes on from where it was. */
+:root[data-oculta] .dn * { animation-play-state: paused; }
 .dn .dn-hierba{fill:none;stroke:var(--d-hierba);stroke-width:3;stroke-linecap:round}
 .dn .dn-hierba-2{fill:none;stroke:var(--d-hierba-2);stroke-width:2;stroke-linecap:round}
 .dn .dn-nucleo,.dn .dn-farol{fill:var(--d-luz)}

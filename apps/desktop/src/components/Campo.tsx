@@ -24,6 +24,8 @@ interface ControlProps {
 
 interface Props extends ControlProps {
   label: string;
+  /** The label is only for the screen reader: what is next to the field already names it in view. */
+  hideLabel?: boolean;
   /** Fixed `id` of the control, so navigation can send focus to it (`nav.ts`); otherwise a generated one. */
   id?: string;
   /** Permanent help under the field. */
@@ -75,7 +77,7 @@ function Control({ value, onChange, type = 'text', multiline = false, suffix, pl
   );
 }
 
-export function Campo({ label, id: fixedId, help, error, errorRoom, ok, shake, ...control }: Props) {
+export function Campo({ label, hideLabel = false, id: fixedId, help, error, errorRoom, ok, shake, ...control }: Props) {
   const generated = useId();
   const id = fixedId ?? generated;
   const ids = { help: `${id}-ayuda`, error: `${id}-error`, ok: `${id}-ok` };
@@ -93,7 +95,7 @@ export function Campo({ label, id: fixedId, help, error, errorRoom, ok, shake, .
   ) : null;
   return (
     <div className={classes('nm-campo', shaking && 'nm-campo--sacude')} onAnimationEnd={shaking ? onAnimationEnd : undefined}>
-      <label className="nm-campo__label" htmlFor={id}>
+      <label className={hideLabel ? 'sr-only' : 'nm-campo__label'} htmlFor={id}>
         {label}
       </label>
       <Control {...control} id={id} aria-invalid={error ? true : undefined} aria-describedby={describedBy(help && ids.help, error && ids.error, ok && ids.ok)} />

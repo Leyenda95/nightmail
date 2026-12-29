@@ -2,11 +2,13 @@
 // what is stored (options, failures, wait reasons) comes out in the language of each moment.
 import './idioma-es.ts';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { DICTIONARIES } from '../src/i18n/index.ts';
-import { BADGE_COUNTS, DEFAULT_PREFS, LAYOUTS, LOCALES, SIZES, THEMES, prefs, type Locale } from '../src/prefs.ts';
+import { BACKGROUNDS, LAYOUTS, LOCALES, SIZES, THEMES, prefs, type Locale } from '../src/prefs.ts';
 import {
-  badgeCountChoices,
+  backgroundChoices,
+  backgroundHelp,
   canUploadAll,
   languageChoices,
   layoutChoices,
@@ -36,23 +38,26 @@ test('every theme, layout and language in prefs.ts has its option, without repea
   assert.deepEqual(languageChoices().map((c) => c.value), [...LOCALES]);
 });
 
-test('the privacy modes: «Privado» first (the default), then «Máxima privacidad», with title and text and no drawing', () => {
+test('the background: both choices, and the help says what is really seen behind the sidebar', () => {
+  assert.deepEqual(backgroundChoices().map((c) => c.value), [...BACKGROUNDS]);
+  assert.deepEqual(backgroundChoices().map((c) => c.title), ['Con fondo', 'Sin fondo']);
+  assert.equal(backgroundHelp(true), 'Sin fondo se ve lo que hay detrás de la ventana.');
+  assert.equal(backgroundHelp(false), 'Un paisaje suave o un color liso.', 'a window that lets nothing through');
+});
+
+test('the privacy modes: «Privado» first (the default), then «Máxima privacidad», with title and text', () => {
   assert.deepEqual(privacyChoices().map((c) => c.value), ['private', 'maximum']);
   assert.equal(privacyChoices()[0].title, 'Privado (recomendado)');
   for (const locale of LOCALES) {
     inLocale(locale, () => {
       const s = DICTIONARIES[locale].settings.privacy;
-      for (const text of [s.legend, s.text, s.note, s.failed, s.loadFailed]) assert.ok(text.trim(), locale);
-      for (const c of privacyChoices()) {
-        assert.ok(c.title.trim() && c.text?.trim(), `${locale} ${c.value}`);
-        assert.equal(c.art, undefined, `${locale} ${c.value}`);
-        assert.equal(c.boxes, 0, `${locale} ${c.value}`);
-      }
+      for (const text of [s.legend, s.text, s.more, s.failed, s.loadFailed]) assert.ok(text.trim(), locale);
+      for (const c of privacyChoices()) assert.ok(c.title.trim() && c.text?.trim(), `${locale} ${c.value}`);
     });
   }
 });
 
-test('the «Subir todo ahora» line of the privacy card: what waits, the address going up, how the run ended', () => {
+test('the «Subir todo ahora» line of the privacy mode: what waits, the address going up, how the run ended', () => {
   const idle = {
     sent: 0,
     changes: 0,
@@ -111,25 +116,10 @@ test('the «Subir todo ahora» line of the privacy card: what waits, the address
   });
   for (const locale of LOCALES) {
     const s = DICTIONARIES[locale].settings.privacy.upload;
-    const texts = [s.text, s.button, s.nothing, s.preparing, s.done, s.wait, s.failed, s.loadFailed];
+    const texts = [s.legend, s.more, s.button, s.nothing, s.preparing, s.done, s.wait, s.failed, s.loadFailed];
     for (const text of texts) assert.ok(text.trim(), locale);
   }
   assert.equal(DICTIONARIES.es.settings.privacy.upload.button, 'Subir todo ahora');
-});
-
-test('the taskbar number: its two options (on first, the default), with title and text and no drawing', () => {
-  assert.deepEqual(badgeCountChoices().map((c) => c.value), [...BADGE_COUNTS]);
-  assert.equal(badgeCountChoices()[0].value, DEFAULT_PREFS.badgeCount);
-  assert.equal(DICTIONARIES.es.settings.badgeCount.legend, 'Mostrar el número de correos sin leer en el icono de la barra de tareas');
-  for (const locale of LOCALES) {
-    inLocale(locale, () => {
-      for (const c of badgeCountChoices()) {
-        assert.ok(c.title.trim() && c.text?.trim(), `${locale} ${c.value}`);
-        assert.equal(c.art, undefined, `${locale} ${c.value}`);
-        assert.equal(c.boxes, 0, `${locale} ${c.value}`);
-      }
-    });
-  }
 });
 
 test('the taskbar number setting is offered only on Windows', () => {
@@ -139,50 +129,44 @@ test('the taskbar number setting is offered only on Windows', () => {
   assert.equal(offersTaskbarBadge(''), false);
 });
 
-test('every option has a title, text and drawing (languages, only title and drawing)', () => {
+test('every option has a title, and only the privacy modes say more', () => {
   for (const locale of LOCALES) {
     inLocale(locale, () => {
-      for (const c of [...themeChoices(), ...layoutChoices(), ...sizeChoices('100')]) {
-        assert.ok(c.title.trim() && c.text?.trim() && c.art.trim(), `${locale} ${c.value}`);
+      for (const c of [...themeChoices(), ...layoutChoices(), ...backgroundChoices(), ...sizeChoices('100'), ...languageChoices()]) {
+        assert.ok(c.title.trim(), `${locale} ${c.value}`);
+        assert.equal(c.text, undefined, `${locale} ${c.value}`);
       }
-      for (const c of languageChoices()) assert.ok(c.title.trim() && c.art.trim() && c.glyph, `${locale} ${c.value}`);
     });
   }
 });
 
-test('the three-panel option draws 3 boxes and the others 2', () => {
-  for (const c of [...themeChoices(), ...layoutChoices()]) assert.equal(c.boxes, c.value === 'tres' ? 3 : 2, c.value);
+test('every size in prefs.ts has its option, in order, and "Automático" says the one in use', () => {
+  assert.deepEqual(sizeChoices('150').map((c) => c.value), [...SIZES]);
+  assert.deepEqual(sizeChoices('150').map((c) => c.title), ['Automático (150 %)', '100 %', '125 %', '150 %']);
+  assert.equal(sizeChoices('100')[0].title, 'Automático (100 %)');
+  // The English percent sign goes without a space.
+  assert.deepEqual(inLocale('en', () => sizeChoices('125')).map((c) => c.title), ['Automatic (125%)', '100%', '125%', '150%']);
 });
 
-test('every size in prefs.ts has its option, in order, with its "Aa" growing each time and no boxes', () => {
-  const sizes = sizeChoices('150');
-  assert.deepEqual(sizes.map((c) => c.value), [...SIZES]);
-  assert.deepEqual(sizes.map((c) => c.title), ['Automático (150 %)', '100 %', '125 %', '150 %']);
-  assert.deepEqual(sizes.map((c) => c.scale), [1.5, 1, 1.25, 1.5]);
-  assert.deepEqual(sizes.map((c) => c.text), [
-    'Se ajusta a la pantalla.',
-    'Tamaño normal.',
-    'Un 25 % más grande.',
-    'Un 50 % más grande.',
-  ]);
-  for (const c of sizes) {
-    assert.equal(c.boxes, 0, c.value);
-    assert.equal(c.glyph, 'Aa', c.value);
+test('the help of each row is one short line in both languages, and what does not fit goes behind the "i"', () => {
+  for (const locale of LOCALES) {
+    const s = DICTIONARIES[locale].settings;
+    const beside = [s.layout.text, s.layout.forced, s.theme.text, s.background.glass, s.background.plain, s.size.text];
+    for (const text of beside) assert.ok(text.length <= 62, `${locale}: ${text}`);
+    const alone = [s.sound.text, s.badgeCount.text, s.drawings.text, s.profileName.text, s.password.text, s.seed.text, s.capture.text, s.coverWrites.text, s.privacy.text, s.privacy.private.text, s.privacy.maximum.text, s.bridges.text, s.devices.text, s.devices.pair.text, s.copies.text, s.copies.fileText, s.copies.serverText];
+    for (const text of alone) assert.ok(text.length <= 90, `${locale}: ${text}`);
+    for (const { more } of [s.password, s.privacy, s.privacy.upload, s.capture, s.coverWrites, s.bridges, s.devices, s.devices.pair, s.copies]) assert.ok(more.trim(), locale);
+    assert.match(s.more('X'), /: X$/);
   }
 });
 
-test('"Automático" says the size in use, and its "Aa" is at that scale', () => {
-  const [auto] = sizeChoices('100');
-  assert.equal(auto.title, 'Automático (100 %)');
-  assert.equal(auto.scale, 1);
-  assert.equal(sizeChoices('150')[0].title, 'Automático (150 %)');
-  assert.equal(inLocale('en', () => sizeChoices('125'))[0].title, 'Automatic (125%)');
-});
-
-test('en: sizes with the English percent sign, without a space', () => {
-  const sizes = inLocale('en', () => sizeChoices('150'));
-  assert.deepEqual(sizes.map((c) => c.title), ['Automatic (150%)', '100%', '125%', '150%']);
-  assert.deepEqual(sizes.map((c) => c.text), ['Matches your screen.', 'Normal size.', '25% larger.', '50% larger.']);
+test('the rows: a switch is a native checkbox, a few options are native radios, and a busy one keeps the focus', () => {
+  const rows = readFileSync(new URL('../src/screens/SettingsRows.tsx', import.meta.url), 'utf8');
+  assert.match(rows, /type="checkbox"\s+role="switch"/);
+  assert.equal(rows.split('role="radiogroup"').length, 3);
+  assert.equal(rows.split('type="radio"').length, 3);
+  assert.doesNotMatch(rows, /disabled=/, 'disabled, it would lose the focus');
+  assert.equal(rows.match(/if \(!busy\) onChange/g)?.length, 2);
 });
 
 test('en: Settings texts', () => {
@@ -192,8 +176,8 @@ test('en: Settings texts', () => {
   assert.equal(s.theme.legend, 'Theme');
   assert.equal(s.size.legend, 'Interface size');
   assert.equal(s.password.title, 'Password');
-  assert.equal(s.password.change, 'Change password');
-  assert.equal(s.version, 'NightMail version');
+  assert.equal(s.password.changeLabel, 'Change password');
+  assert.equal(s.version('1.2.3'), 'Version 1.2.3');
   assert.match(s.password.text, /recovery phrase/);
   assert.deepEqual(inLocale('en', layoutChoices).map((c) => c.title), ['Three panels', 'Two panels']);
   assert.deepEqual(inLocale('en', themeChoices).map((c) => c.title), ['System', 'Light', 'Dark']);
@@ -205,7 +189,6 @@ test('language names are always written in their own language, whatever the inte
     const choices = inLocale(locale, languageChoices);
     assert.deepEqual(choices.map((c) => c.title), ['English', 'Español'], locale);
     assert.deepEqual(choices.map((c) => c.lang), ['en', 'es'], locale);
-    assert.deepEqual(choices.map((c) => c.glyph), ['En', 'Es'], locale);
   }
 });
 
@@ -255,10 +238,10 @@ test('"Relleno de escrituras": both languages say what it costs, measured, and w
   for (const locale of LOCALES) {
     const s = DICTIONARIES[locale].settings.coverWrites;
     // The figure `what_the_cover_costs_in_data` measures (mail::cover), in megabytes a day (a turn every 20 s).
-    assert.match(s.on.text, /37 MB/);
-    assert.match(s.on.text, locale === 'es' ? /medido/ : /measured/);
+    assert.match(s.text, /37 MB/);
+    assert.match(s.more, locale === 'es' ? /medido/ : /measured/);
     // Off is the default, and its text does not promise what only the cover gives.
-    assert.match(s.off.text, locale === 'es' ? /puede ver cuándo/ : /can see when/);
+    assert.match(s.more, locale === 'es' ? /puede ver cuándo/ : /can see when/);
     assert.match(s.legend, /experimental/);
   }
 });

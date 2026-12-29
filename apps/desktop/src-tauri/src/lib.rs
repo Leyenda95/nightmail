@@ -21,6 +21,8 @@ mod envelope;
 // Some helpers are only used by tests.
 #[allow(dead_code)]
 mod fsutil;
+#[cfg(windows)]
+mod glass;
 mod hardening;
 mod instance;
 mod keys;
@@ -470,6 +472,8 @@ pub fn run() {
                 }
                 #[cfg(windows)]
                 minimized::install(&window);
+                #[cfg(windows)]
+                glass::install(&window);
             }
             Ok(())
         })
@@ -593,6 +597,11 @@ pub fn run() {
             commands::tor_retry,
             commands::get_tor_bridges,
             commands::set_tor_bridges,
+            commands::minimize_window,
+            commands::toggle_maximize_window,
+            commands::close_window,
+            commands::drag_window,
+            commands::window_maximized,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NightMail");

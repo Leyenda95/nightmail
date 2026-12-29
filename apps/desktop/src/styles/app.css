@@ -12,10 +12,15 @@
  * `.sr-only`, `.text-monospace`, utilities (`w-full`...), the reset and the base typography.
  */
 
+@import './glass.css';
+
 /* ------------------------------------------------------------------ base */
+/* The floor: the one background of every view, the mail's and the other pages', so changing section does not change the
+   tone. What stands on it (cards, dialogs) is a step lighter. */
+:root { --nm-suelo: var(--optional-background-lowered, var(--background-norm)); }
 .nm-raiz {
   block-size: 100%;
-  background: var(--background-norm);
+  background: var(--nm-suelo);
   color: var(--text-norm);
   font-family: var(--nm-font-sans);
   -webkit-font-smoothing: antialiased;
@@ -58,7 +63,8 @@
 .nm-cuenta:focus-visible,
 .nm-side__mas:focus-visible,
 .nm-fila__act:focus-visible,
-.nm-estado:focus-visible,
+.nm-carril__boton:focus-visible,
+.nm-side__pendientes:focus-visible,
 .nm-pliegue > summary:focus-visible,
 .nm-texto:focus-visible,
 .nm-papel iframe:focus-visible,
@@ -86,6 +92,7 @@
 :root[data-nm-entrada="puntero"] .button:focus-visible:hover { --focus-outline: var(--button-hover-border-color, transparent); }
 /* What is drawn outside the focused element (with :has) does not inherit those variables: it is turned off separately. */
 :root[data-nm-entrada="puntero"] .nm-eleccion:has(input:focus-visible),
+:root[data-nm-entrada="puntero"] .nm-segmento:has(input:focus-visible),
 :root[data-nm-entrada="puntero"] .nm-casilla:has(input:focus-visible) .nm-casilla__caja { outline: none; box-shadow: none; }
 /* The handle receives focus when dragged: its hover stripe is not turned off with the ring. */
 :root[data-nm-entrada="puntero"] .nm-tirador:hover::after,
@@ -129,12 +136,12 @@
 }
 .nm-luz--apagada { background: var(--nm-marca-apagada); box-shadow: none; }
 /* THE BEATS ARE ON: the address lights with new mail and the
-   front screen's night beat endlessly, slowly and smoothly, and only while the window is in front: unfocused, hidden
-   or minimised they pause and paint nothing (`data-quieto`, the stillness block below). */
+   front screen's night beat endlessly, slowly and smoothly, also with another window in front. Hidden or
+   minimised they pause (`data-oculta`, the stillness block below). */
 /* Each address beats with a different period (coprime): they never synchronise. */
 /* Fluid, with a continuous curve. They were in steps
    (`steps(12)`) to save CPU where there is no GPU (WebKitGTK on WSLg paints every frame on the CPU), but the steps
-   showed. On Linux the drawings inside the mailbox are off by default, and with the window unfocused or hidden
+   showed. On Linux the drawings inside the mailbox are off by default, and with the window hidden
    everything here stops (the stillness block, `stillness.ts`). Only `opacity` moves. */
 .nm-luz--late { animation: nm-latido 5.3s ease-in-out infinite; }
 .nm-luz--late-2 { animation-duration: 7.1s; animation-delay: -2s; }
@@ -159,7 +166,7 @@
    looked hung and dead. The base stylesheet's kill-switch (`_media.scss`) is dropped at build time (vite.config.ts) and
    there is no reduced-motion @media here. What keeps it gentle is the rule of the motion block ("MOTION", below):
    short, ending, transform and opacity only. What repeats endlessly (the beats above) is slow, smooth, and pauses
-   with the window in the background. */
+   with the window hidden. */
 
 /* ------------------------------------------------------------------ pieces */
 .nm-tag {
@@ -319,7 +326,7 @@
   padding: 1.25rem;
   border: 1px solid var(--border-weak);
   border-radius: var(--border-radius-lg);
-  background: var(--background-norm);
+  background: var(--optional-background-elevated, var(--background-norm));
 }
 .nm-tarjeta__titulo { font-size: 1rem; font-weight: var(--nm-font-weight-bold); line-height: 1.3; }
 /* The code two devices show to be compared (DevicesCard.tsx): large, and read in two halves. */
@@ -537,11 +544,37 @@
 .nm-dialogo__pie-centro { flex: 1 1 100%; display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; }
 
 /* ------------------------------------------------------------------ frame */
-/* The sidebar is `SIDEBAR_REM` wide (prefs.ts) and never more than a third of the window: with a large font in a narrow
-   window (at 150 %, 720 px is 30 rem) the rest goes to the list or the message. What does not fit in the
-   bar is cut with "...". `.nm-main` is the container of the "Narrow windows" rules (at the end). */
-.nm-app { display: grid; grid-template-columns: min(15.5rem, 33.333%) minmax(0, 1fr); block-size: 100%; overflow: hidden; }
-.nm-main { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; container: nm-main / inline-size; }
+/* The sidebar is a rail of 3.75 rem and a menu that narrows with the window, from 13.5 rem down to 10 (`sidebarRem`,
+   prefs.ts): with a large font in a narrow window (at 150 %, 960 px is 40 rem) the rest goes to the list or the message.
+   What does not fit in the menu is cut with "...". `.nm-main` is the container of the "Narrow windows" rules (at the
+   end), and paints its own background: behind the sidebar there may be none (glass.css). The menu belongs to the mail:
+   on the other pages only the rail is left. */
+.nm-app { display: grid; grid-template-columns: calc(3.75rem + clamp(10rem, 22.5%, 13.5rem)) minmax(0, 1fr); block-size: 100%; overflow: hidden; }
+.nm-app--sin-menu { grid-template-columns: 3.75rem minmax(0, 1fr); }
+.nm-main { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; background: var(--nm-suelo); container: nm-main / inline-size; }
+/* The top: every column starts with a header that ends in one line across the window, `--nm-linea` from its edge. Its
+   padding leaves the window's own bar free, with the column's background up to the edge (styles/window.css sets the
+   measures). The strip of notices goes right under it, and each view starts its content `--nm-avisos` (the strip's
+   height, set by Main.tsx) lower. */
+.nm-carril__marca, .nm-menu__cab, .nm-lista__cab, .nm-lector__barra, .nm-redactar__cab, .nm-pagina__cab {
+  flex: none;
+  box-sizing: border-box;
+  min-block-size: var(--nm-linea);
+  padding-block: var(--nm-barra) var(--nm-bajo);
+  border-block-end: 1px solid var(--border-weak);
+}
+.nm-carril__marca, .nm-menu__cab { border-block-end-color: var(--nm-cristal-linea); }
+/* Over the list, the line is the one of `.nm-main::before`: drawn twice, it would come out darker. */
+.nm-lista__cab { border-block-end-color: transparent; }
+.nm-lista__cab, .nm-lector__barra, .nm-redactar__cab, .nm-pagina__cab { margin-block-end: var(--nm-avisos, 0px); }
+/* What scrolls as a whole keeps its header in place: it sticks, on its own background, and the scrollbar starts below it.
+   The line goes on over the scrollbar's column and an empty reader (`.nm-main::before`): a border like the headers' own,
+   so at any screen scale it falls on the same pixel. The empty inbox has no header, and no line. */
+.nm-main::before { content: ''; position: absolute; inset: 0 0 auto; z-index: 1; box-sizing: border-box; block-size: var(--nm-linea); border-block-end: 1px solid var(--border-weak); pointer-events: none; }
+.nm-main:has(> .nm-paneles--uno:not([hidden]))::before { content: none; }
+.nm-lector, .nm-redactar, .nm-pagina { background: var(--nm-suelo); scroll-padding-block-start: calc(var(--nm-linea) + var(--nm-avisos, 0px)); }
+.nm-lector__barra, .nm-redactar__cab, .nm-pagina__cab { position: sticky; inset-block-start: 0; z-index: 1; background: var(--nm-suelo); }
+:is(.nm-lector, .nm-redactar, .nm-pagina)::-webkit-scrollbar-track { margin-top: calc(var(--nm-linea) + var(--nm-avisos, 0px)); }
 /* List width: `--nm-lista-ancho` is set by Main.tsx / Archive.tsx through the `style` prop (CSSOM, which the CSP allows)
    from the `nm.ancho-lista` preference. Never below 17 rem, and the reader never drops below 24 rem
    (`resize.ts`). `--dos` and `--uno` override it. */
@@ -554,55 +587,116 @@
 .nm-arrastrando .nm-papel iframe { pointer-events: none; }
 .nm-paneles--uno { grid-template-columns: minmax(0, 1fr); }
 
-/* Sidebar. With a large font and little height (at 150 % in 800 px) the footer takes almost the whole bar: the centre
-   does not go below 14 rem (the menu, "Tus direcciones" and the first one) and, if that does not fit, the whole bar scrolls. */
-.nm-side {
+/* Sidebar: the rail of icons and the menu, over the landscape or the glass (glass.css). Its own text colours
+   (`--nm-cristal-*`) read over any of them. */
+.nm-side { display: grid; grid-template-columns: 3.75rem minmax(0, 1fr); min-block-size: 0; color: var(--nm-cristal-texto); }
+
+/* The rail. It does not scroll (its status panel opens outside it): in a low window with a large font it tightens
+   instead (`nm-carril`, at the end). Above the menu, for that panel. */
+.nm-carril {
+  position: relative;
+  z-index: 2;
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
   min-block-size: 0;
-  overflow-y: auto;
-  padding: 0.75rem;
-  background: var(--background-weak);
-  border-inline-end: 1px solid var(--border-weak);
+  padding-block-end: 0.875rem;
+  border-inline-end: 1px solid var(--nm-cristal-linea);
+  container: nm-carril / size;
+}
+.nm-carril__marca { display: grid; place-items: center; }
+.nm-carril__ficha { display: grid; place-items: center; inline-size: 2rem; block-size: 2rem; border-radius: 0.625rem; background: var(--nm-cristal-ficha); }
+.nm-carril__ficha > img { display: block; inline-size: 1.25rem; block-size: 1.25rem; }
+.nm-carril__grupo { display: grid; justify-items: center; gap: 0.375rem; }
+.nm-carril__grupo--arriba { flex: 1; align-content: start; gap: 0.5rem; padding-block-start: 1rem; }
+.nm-carril__boton {
+  position: relative;
+  display: grid;
+  place-items: center;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  border-radius: 0.75rem;
+  color: var(--nm-cristal-texto-suave);
+  cursor: pointer;
+}
+.nm-carril__boton:hover, .nm-carril__boton[aria-expanded="true"] { background: var(--nm-cristal-pasar); color: var(--nm-cristal-texto); }
+.nm-carril__boton[aria-current] { background: var(--nm-cristal-activo); color: var(--nm-cristal-texto); }
+.nm-carril__boton[aria-busy] { cursor: progress; }
+/* On the icon's corner: unread mail (the light) or something waiting for the user (the warning colour). */
+.nm-carril__punto { position: absolute; inset-block-start: 0.4375rem; inset-inline-end: 0.4375rem; inline-size: 0.5rem; block-size: 0.5rem; border-radius: 50%; background: var(--nm-marca); }
+.nm-carril__punto--atencion { background: var(--signal-warning); }
+
+/* The menu. With a large font and little height the centre does not go below 14 rem (the folders, "Tus direcciones"
+   and the first one) and, if that does not fit, everything under "Nuevo mensaje" scrolls. */
+.nm-menu {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
   container: nm-side / inline-size;
 }
-.nm-side__marca { padding: 0.375rem 0.5rem 0.125rem; }
-.nm-side__marca img { display: block; block-size: 1.625rem; inline-size: auto; }
-.nm-side__centro { flex: 1; min-block-size: 14rem; overflow: auto; display: flex; flex-direction: column; gap: 0.75rem; }
-.nm-nav { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.125rem; }
+.nm-menu__resto { flex: 1; display: flex; flex-direction: column; min-block-size: 0; overflow-y: auto; }
+.nm-menu__cab { display: flex; align-items: center; padding-inline: 0.875rem; }
+.nm-menu__nuevo { block-size: 2.25rem; border-radius: 0.625rem; font-size: 0.875rem; font-weight: var(--nm-font-weight-semibold); }
+/* The menu of Settings: the title where the mail has its button, and the version at the foot. */
+.nm-menu__titulo { padding-inline: 0.375rem; font-size: 1.125rem; font-weight: var(--nm-font-weight-semibold); }
+.nm-menu__version { flex: none; padding: 0.75rem 1.25rem 0.875rem; color: var(--nm-cristal-texto-suave); font-size: 0.75rem; }
+.nm-perfil {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  block-size: 3.625rem;
+  padding-inline: 1.25rem;
+  border-block-end: 1px solid var(--nm-cristal-linea);
+  color: var(--nm-cristal-texto);
+  font-size: 1.125rem;
+  font-weight: var(--nm-font-weight-semibold);
+  text-align: center;
+}
+.nm-side__centro { flex: 1; min-block-size: 14rem; overflow: auto; padding: 0.875rem 0.625rem; }
+.nm-nav { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
 .nm-nav__item,
 .nm-dir {
   display: flex;
   align-items: center;
-  gap: 0.625rem;
+  gap: 0.6875rem;
   inline-size: 100%;
-  block-size: 2.25rem;
-  padding-inline: 0.625rem;
-  border-radius: var(--border-radius-md);
-  color: var(--text-weak);
+  block-size: 2.625rem;
+  padding-inline: 0.75rem 0.625rem;
+  border-radius: 0.6875rem;
+  color: var(--nm-cristal-texto);
+  font-size: 0.9375rem;
   text-align: start;
   text-decoration: none;
   cursor: pointer;
 }
-.nm-nav__item:hover, .nm-dir:hover { background: var(--interaction-default-hover); color: var(--text-norm); }
+.nm-nav__item:hover, .nm-dir:hover { background: var(--nm-cristal-pasar); }
+/* What is open: a pill, light in both themes. What it carries takes its colours, the focus ring and the light too. */
 .nm-nav__item[aria-current], .nm-dir[aria-current] {
-  background: var(--interaction-default-active);
-  color: var(--text-norm);
-  font-weight: var(--nm-font-weight-semibold);
-  box-shadow: inset 3px 0 0 var(--primary);
+  --nm-marca: var(--nm-miel);
+  --nm-halo: none;
+  --focus-outline: var(--nm-pastilla-texto);
+  background: var(--nm-pastilla);
+  color: var(--nm-pastilla-texto);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.14);
 }
+.nm-nav__item[aria-current] { font-weight: var(--nm-font-weight-semibold); }
 .nm-nav__num { margin-inline-start: auto; font-size: 0.75rem; font-weight: var(--nm-font-weight-semibold); font-variant-numeric: tabular-nums; }
-.nm-nav__item .nm-tag { margin-inline-start: auto; }
-/* "Bandeja de entrada": "Actualizar" and the badge sit over the right end of the button (which reserves its room).
-   The room is in rem (it grows with the font like the interface size) and depends on whether there is a badge; the name
-   does not wrap to two lines: if it does not fit, it is cut with "..." (in the narrow bar it may go to two lines, see
-   below). */
+/* "Bandeja de entrada": "Actualizar" and the badge sit over the right end of the button, which reserves the room of the
+   badge. "Actualizar" shows while the mouse is over the row, focus is inside it or it turns, and then the button leaves
+   room for it too; hidden, it can still be reached with Tab. The room is in rem (it grows with the font like the
+   interface size); a name that does not fit is cut with "..." (in the narrow menu it may go to two lines, see below). */
 .nm-fila { position: relative; }
-.nm-fila__ir { padding-inline-end: 2rem; }
-.nm-fila--num .nm-fila__ir { padding-inline-end: 4rem; }
+.nm-fila--num .nm-fila__ir { padding-inline-end: 2.125rem; }
+.nm-fila:is(:hover, :focus-within, :has([aria-busy])) .nm-fila__ir { padding-inline-end: 2.25rem; }
+.nm-fila--num:is(:hover, :focus-within, :has([aria-busy])) .nm-fila__ir { padding-inline-end: 4rem; }
+.nm-fila .nm-fila__act:not([aria-busy]) { opacity: 0; }
+.nm-fila:is(:hover, :focus-within) .nm-fila__act { opacity: 1; }
+@media (hover: none) { .nm-fila .nm-fila__act { opacity: 1; } }
 .nm-fila__txt, .nm-nav__txt { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nm-fila__fin { position: absolute; inset-block: 0; inset-inline-end: 0.25rem; display: flex; align-items: center; gap: 0.125rem; pointer-events: none; }
+.nm-fila__fin { position: absolute; inset-block: 0; inset-inline-end: 0.625rem; display: flex; align-items: center; gap: 0.25rem; pointer-events: none; }
 .nm-fila__act {
   display: inline-flex;
   align-items: center;
@@ -610,11 +704,13 @@
   inline-size: 1.5rem;
   block-size: 1.5rem;
   border-radius: var(--border-radius-md);
-  color: var(--text-weak);
+  color: var(--nm-cristal-texto-suave);
   cursor: pointer;
   pointer-events: auto;
 }
-.nm-fila__act:hover { background: var(--interaction-default-active); color: var(--text-norm); }
+.nm-fila__act:hover { background: var(--nm-cristal-activo); color: var(--nm-cristal-texto); }
+:is(.nm-nav__item, .nm-dir)[aria-current] ~ .nm-fila__fin .nm-fila__act { --focus-outline: var(--nm-pastilla-texto); color: var(--nm-pastilla-suave); }
+:is(.nm-nav__item, .nm-dir)[aria-current] ~ .nm-fila__fin .nm-fila__act:hover { background: var(--nm-pastilla-numero); color: var(--nm-pastilla-texto); }
 .nm-fila__act[aria-busy] { cursor: progress; }
 /* It only spins while syncing, smoothly and continuously like the wait icon (in steps it went by jerks). Every
    refresh icon of the inbox carries it at once (`useSpin` in `Main.tsx`), so they turn together. */
@@ -639,7 +735,9 @@
   -webkit-user-select: none;
   user-select: none;
 }
-.nm-side__cabecera { display: flex; align-items: center; justify-content: space-between; margin: 0.375rem 0.25rem 0 0; }
+/* On the pill of the open section the badge is quiet: the pill already calls. */
+.nm-nav__item[aria-current] ~ .nm-fila__fin .nm-fila__num { background: var(--nm-pastilla-numero); color: var(--nm-pastilla-texto); }
+.nm-side__cabecera { display: flex; align-items: center; justify-content: space-between; margin: 0.75rem 0.625rem 0.25rem; padding-block-start: 0.625rem; border-block-start: 1px solid var(--nm-cristal-linea); }
 .nm-side__mas {
   display: inline-flex;
   align-items: center;
@@ -647,86 +745,95 @@
   inline-size: 1.5rem;
   block-size: 1.5rem;
   border-radius: var(--border-radius-md);
-  color: var(--text-weak);
+  color: var(--nm-cristal-texto);
 }
-.nm-side__mas:hover { background: var(--interaction-default-hover); color: var(--text-norm); }
-.nm-side__titulo {
-  min-inline-size: 0;
-  overflow-wrap: anywhere;
-  margin: 0 0.625rem;
-  color: var(--text-hint);
-  font-size: 0.6875rem;
-  font-weight: var(--nm-font-weight-semibold);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-.nm-dir { block-size: 2rem; gap: 0.5rem; color: var(--text-norm); }
+.nm-side__mas:hover { background: var(--nm-cristal-activo); }
+.nm-side__titulo { min-inline-size: 0; overflow-wrap: anywhere; margin: 0 0.25rem; color: var(--nm-cristal-texto-suave); font-size: 0.8125rem; font-weight: 500; }
+.nm-dir { block-size: 2.25rem; gap: 0.625rem; }
 .nm-dir__txt { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.75rem; }
-.nm-dir--sin-nombre .nm-dir__txt { font-family: var(--nm-font-sans); color: var(--text-weak); font-size: 0.8125rem; }
+.nm-dir--sin-nombre .nm-dir__txt { font-family: var(--nm-font-sans); font-size: 0.8125rem; }
 /* Each of your addresses carries its copy icon over the right end of the row (`nm-fila__fin`, as "Actualizar" in
    "Bandeja de entrada"), only while the mouse is over the row or focus is inside it: then the row makes room for it and
    the unread number moves just before it. Hidden, it can still be reached with Tab (focus inside shows it). */
 .nm-dir-fila { position: relative; }
 .nm-dir-fila .nm-fila__fin { opacity: 0; transition: opacity var(--nm-mov-rapido) var(--nm-curva-suave); }
 .nm-dir-fila:is(:hover, :focus-within) .nm-fila__fin { opacity: 1; }
-.nm-dir-fila:is(:hover, :focus-within) .nm-dir { padding-inline-end: 2rem; }
-.nm-side__nota { margin: 0.125rem 0.625rem 0; color: var(--text-hint); font-size: 0.75rem; line-height: 1.4; }
-.nm-side__pie { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.375rem; padding-block-start: 0.75rem; border-block-start: 1px solid var(--border-weak); }
+.nm-dir-fila:is(:hover, :focus-within) .nm-dir { padding-inline-end: 2.375rem; }
+.nm-side__nota { margin: 0.25rem 0.875rem 0; color: var(--nm-cristal-texto-suave); font-size: 0.75rem; line-height: 1.4; }
+/* Half-done addresses: the tag is the button that leads to them. On its own background, to read over anything. */
+.nm-side__pendientes { display: block; margin: 0.25rem 0.75rem; border-radius: 99px; background: var(--background-norm); cursor: pointer; }
+.nm-side__pendientes:hover { background: var(--background-weak); }
 .nm-cupo {
+  flex: none;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.25rem 0.5rem;
-  padding: 0.625rem 0.75rem;
-  border: 1px solid var(--border-weak);
-  border-radius: var(--border-radius-md);
-  background: var(--background-norm);
-  color: var(--text-norm);
+  gap: 0.375rem 1rem;
+  padding: 0.75rem 1.375rem 1.25rem;
+  border-block-start: 1px solid transparent;
+  color: var(--nm-cristal-texto);
   text-align: start;
   text-decoration: none;
   cursor: pointer;
 }
-.nm-cupo:hover { border-color: var(--border-norm); }
-.nm-cupo__plan { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; font-size: 0.8125rem; font-weight: var(--nm-font-weight-semibold); }
-.nm-cupo__plan .nm-ic { color: var(--text-hint); }
-.nm-cupo__dato { display: grid; gap: 0.25rem; font-size: 0.75rem; color: var(--text-weak); }
+.nm-cupo:hover { background: var(--nm-cristal-pasar); }
+.nm-cupo__plan { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; font-size: 0.75rem; font-weight: var(--nm-font-weight-semibold); }
+.nm-cupo__dato { display: grid; gap: 0.5rem; font-size: 0.75rem; color: var(--nm-cristal-texto-suave); }
 /* The name and its figure ("Buzones 10/10") on a single line, not wrapping. */
 .nm-cupo__etiqueta { white-space: nowrap; }
-.nm-cupo__dato b { color: var(--text-norm); font-family: var(--nm-font-mono); font-weight: var(--nm-font-weight-normal); }
-.nm-estado {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  inline-size: 100%;
-  padding: 0.375rem 0.625rem;
-  border-radius: var(--border-radius-md);
-  color: var(--text-weak);
-  font-size: 0.8125rem;
-  text-align: start;
-  cursor: pointer;
-}
-.nm-estado:hover { background: var(--interaction-default-hover); }
-.nm-estado > .nm-ic:last-child { margin-inline-start: auto; color: var(--text-hint); }
+.nm-cupo__dato b { color: var(--nm-cristal-texto); font-weight: var(--nm-font-weight-semibold); }
+.nm-cupo .meter-bar { --size: 0.1875rem; --meter-bar-thumb-color-success: var(--nm-cristal-texto); background: var(--nm-cristal-pista); }
 /* Status dot: green operational, yellow (the brand's warning amber) with incidents, red unavailable and grey while
    unknown. It is only seen: the word goes in `sr-only`, without `title`. The colours are each theme's warning ones,
    legible in light and dark. A badge-style design without halo: a tinted disc with a core of the state's colour, in
    proportion to the disc (39 % of the radius), so it grows with the interface size. The tints
    (`--signal-*-minor-1`) change by themselves with the theme. To change the design only this is touched: the colour goes in `--c` and the tint in `--t`. */
 .nm-punto { --c: var(--text-hint); --t: var(--background-strong); flex: none; display: inline-block; inline-size: 0.875rem; block-size: 0.875rem; border-radius: 50%; background: radial-gradient(circle closest-side, var(--c) 0 39%, var(--t) 46%); }
-.nm-punto--ok { --c: var(--signal-success); --t: var(--signal-success-minor-1); }
+/* The green of the service status, for the dots (`--nm-verde`) and for the word of each row (`--nm-verde-texto`). In the
+   light theme, a clean emerald that stays fresh over the blue glass, and a darker shade of it for the small text, so
+   that it reads on the white panel. In the dark theme, warmed with the brand's light: leaf green, not mint. */
+:root { --nm-verde: #17a673; --nm-verde-texto: #117e57; }
+:root[data-theme="dark"] {
+  --nm-verde: color-mix(in srgb, color-mix(in srgb, var(--signal-success) 58%, var(--nm-marca)) 88%, #4a5a3c);
+  --nm-verde-texto: color-mix(in srgb, var(--nm-verde) 86%, var(--text-norm));
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --nm-verde: color-mix(in srgb, color-mix(in srgb, var(--signal-success) 58%, var(--nm-marca)) 88%, #4a5a3c);
+    --nm-verde-texto: color-mix(in srgb, var(--nm-verde) 86%, var(--text-norm));
+  }
+}
+.nm-punto--ok { --c: var(--nm-verde); --t: color-mix(in srgb, var(--nm-verde) 24%, transparent); }
 .nm-punto--aviso { --c: var(--signal-warning); --t: var(--signal-warning-minor-1); }
 .nm-punto--caido { --c: var(--signal-danger); --t: var(--signal-danger-minor-1); }
-/* In the sidebar line, the dot takes the place of an icon: the text stays aligned with the rest of the menu. */
-.nm-estado > .nm-punto { margin-inline: 0.0625rem; }
-/* The service status detail opens upwards, over the rest of the bar (it does not push it). */
+/* On the rail only the core is seen, as small as the light, with a soft glow of its colour. The core stays still; the
+   glow wavers a little, slowly and unevenly, like a lamp. */
+.nm-carril__boton > .nm-punto { position: relative; inline-size: 0.5rem; block-size: 0.5rem; background: var(--c); }
+.nm-carril__boton > .nm-punto::after {
+  content: '';
+  position: absolute;
+  inset: -0.4375rem;
+  border-radius: 50%;
+  background: radial-gradient(circle closest-side, color-mix(in srgb, var(--c) 48%, transparent) 30%, color-mix(in srgb, var(--c) 14%, transparent) 60%, transparent);
+  animation: nm-fulgor 11s ease-in-out infinite;
+}
+@keyframes nm-fulgor { 0%, 100% { opacity: 0.8; } 17% { opacity: 0.95; } 31% { opacity: 0.72; } 52% { opacity: 1; } 68% { opacity: 0.84; } 83% { opacity: 0.62; } }
+/* The service status detail opens beside the rail, over the menu, up from its button. It is the
+   theme's own surface: the text goes back to the theme's colours. */
+.nm-estado-panel {
+  --nm-cristal-texto: var(--text-norm);
+  --nm-cristal-pasar: var(--interaction-default-hover);
+  color: var(--text-norm);
+}
 .nm-estado-caja { position: relative; }
 .nm-estado-panel {
   position: absolute;
-  inset-inline: 0;
-  inset-block-end: calc(100% + 0.375rem);
+  inset-inline-start: calc(100% + 0.75rem);
+  inset-block-end: 0;
   z-index: 2;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.625rem;
+  inline-size: 16rem;
   padding: 0.75rem;
   border: 1px solid var(--border-norm);
   border-radius: var(--border-radius-md);
@@ -746,27 +853,10 @@
 .nm-estado-panel__filas dt { min-inline-size: 0; color: var(--text-weak); overflow-wrap: normal; word-break: normal; }
 .nm-estado-panel__palabra { flex: none; white-space: nowrap; color: var(--text-hint); }
 /* The row's word, with a touch of its state's colour: green if it responds, red if not and grey with no data. */
-.nm-estado-panel__palabra--ok { color: var(--signal-success); }
+.nm-estado-panel__palabra--ok { color: var(--nm-verde-texto); }
 .nm-estado-panel__palabra--caido { color: var(--signal-danger); }
-/* The Settings options ("Ajustes", "Cerrar sesión"): open upwards over the bar like the service status detail. */
-.nm-menu-caja { position: relative; }
-.nm-menu-panel {
-  position: absolute;
-  inset-inline: 0;
-  inset-block-end: calc(100% + 0.375rem);
-  z-index: 2;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.125rem;
-  padding: 0.375rem;
-  border: 1px solid var(--border-norm);
-  border-radius: var(--border-radius-md);
-  background: var(--optional-background-elevated, var(--background-norm));
-  box-shadow: 0 0.5rem 1.5rem rgb(var(--shadow-default-color) / var(--shadow-lifted-opacity));
-}
-
 /* Message list */
-.nm-lista { position: relative; display: flex; flex-direction: column; min-block-size: 0; background: var(--optional-background-lowered, var(--background-weak)); border-inline-end: 1px solid var(--border-weak); }
+.nm-lista { position: relative; display: flex; flex-direction: column; min-block-size: 0; background: var(--nm-suelo); border-inline-end: 1px solid var(--border-weak); }
 /* Width handle: 6 px centred on the list's edge, above the reader. At rest only the border shows; on hover, with focus
    or when dragged, a 2 px stripe in the action colour. */
 .nm-tirador { position: absolute; inset-block: 0; inset-inline-end: -3.5px; z-index: 1; inline-size: 6px; cursor: col-resize; touch-action: none; -webkit-user-select: none; user-select: none; }
@@ -774,80 +864,169 @@
 .nm-tirador:hover::after, .nm-arrastrando .nm-tirador::after { background: var(--interaction-norm); }
 .nm-tirador:focus { outline: none; }
 .nm-tirador:focus-visible::after { background: var(--focus-outline); box-shadow: 0 0 0 0.1875rem var(--focus-ring); }
-.nm-lista__cab { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.5rem; padding: 0.875rem 0.75rem 0.75rem 1.125rem; }
-.nm-lista__titulo { font-size: 1.125rem; font-weight: var(--nm-font-weight-bold); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nm-lista__titulo.text-monospace { font-size: 0.875rem; line-height: 1.7; }
-.nm-lista__sub { color: var(--text-weak); font-size: 0.75rem; }
-.nm-lista__aviso { margin: 0 0.75rem 0.75rem; }
-.nm-msgs { flex: 1; min-block-size: 0; overflow: auto; }
+.nm-lista__cab { display: flex; align-items: center; justify-content: space-between; gap: 0.25rem; padding-inline: 1.25rem 0.75rem; }
+/* The title and, at the other end, how many are unread; with no room for both, one under the other. */
+.nm-lista__tit { flex: 1; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: 0.75rem; min-inline-size: 0; }
+.nm-lista__titulo { max-inline-size: 100%; font-size: 1.0625rem; font-weight: var(--nm-font-weight-semibold); line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm-lista__titulo.text-monospace { font-size: 0.875rem; line-height: 1.5; }
+.nm-lista__sub { color: var(--text-weak); font-size: 0.8125rem; line-height: 1.2; }
+.nm-lista__aviso { margin: 0.75rem 0.75rem 0; }
+.nm-msgs { flex: 1; min-block-size: 0; overflow: auto; padding: 0.5rem; }
+.nm-msgs__fila + .nm-msgs__fila { margin-block-start: 0.3125rem; }
+/* Between two rows, a fine line from where the text starts. It goes beside a row with a background of its own (hovered,
+   open or chosen): the background already sets it apart. */
+.nm-msgs__fila + .nm-msgs__fila::before {
+  content: '';
+  position: absolute;
+  inset-block-start: calc(-0.15625rem - 0.5px);
+  inset-inline: 3.75rem 0.75rem;
+  block-size: 1px;
+  background: var(--border-weak);
+  pointer-events: none;
+}
+.nm-msgs__fila:has(> .nm-msg:is(:hover, [aria-current], .nm-msg--elegido))::before,
+.nm-msgs__fila:has(> .nm-msg:is(:hover, [aria-current], .nm-msg--elegido)) + .nm-msgs__fila::before { opacity: 0; }
+/* A row: the sender's avatar and, beside it, who and when, the subject and the first words. */
 .nm-msg {
   position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.125rem;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
   inline-size: 100%;
-  padding: 0.625rem 0.875rem 0.625rem 1.5rem;
-  border-block-start: 1px solid var(--border-weak);
-  background: var(--optional-email-item-read-background-color);
+  padding: 0.75rem;
+  border-radius: 0.875rem;
+  background: var(--nm-suelo);
   color: var(--optional-email-item-read-text-color);
   text-align: start;
   cursor: pointer;
 }
 .nm-msg:hover { background: var(--interaction-default-hover); }
+.nm-msg__cuerpo { flex: 1; min-inline-size: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.1875rem; }
+/* Avatar (components/Avatar.tsx): the initial of an address on one of seven soft colours, the same in both themes. */
+.nm-avatar {
+  flex: none;
+  display: grid;
+  place-items: center;
+  inline-size: 2.25rem;
+  block-size: 2.25rem;
+  border-radius: 50%;
+  color: var(--nm-avatar-texto);
+  font-size: 0.875rem;
+  font-weight: var(--nm-font-weight-bold);
+  line-height: 1;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.nm-avatar--l { inline-size: 2.75rem; block-size: 2.75rem; font-size: 1.0625rem; }
+.nm-avatar--1 { background: var(--nm-avatar-1); }
+.nm-avatar--2 { background: var(--nm-avatar-2); }
+.nm-avatar--3 { background: var(--nm-avatar-3); }
+.nm-avatar--4 { background: var(--nm-avatar-4); }
+.nm-avatar--5 { background: var(--nm-avatar-5); }
+.nm-avatar--6 { background: var(--nm-avatar-6); }
+.nm-avatar--7 { background: var(--nm-avatar-7); }
 .nm-msg__de { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
-.nm-msg__de > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.75rem; }
-.nm-msg__sello { display: inline-flex; margin-inline-end: 0.25rem; vertical-align: -0.125rem; color: var(--text-weak); }
+/* Only the address is cut when it does not fit: its seal and the count of the conversation stay in sight. */
+.nm-msg__de > span:first-child { display: flex; align-items: baseline; min-inline-size: 0; white-space: nowrap; color: var(--text-weak); font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.75rem; }
+.nm-msg__dir { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
+.nm-msg__sello { flex: none; align-self: center; display: inline-flex; margin-inline-end: 0.25rem; color: var(--text-weak); }
 .nm-msg__sello .nm-ic { inline-size: 0.75rem; block-size: 0.75rem; }
 /* Forged (says it comes from NightMail without being end-to-end mail): the warning colour of the reader's notice. */
 .nm-msg__sello--forged,
 .nm-msg__sello--notAuthentic { color: var(--signal-warning); }
 .nm-msg__hora { flex: none; color: var(--text-weak); font-size: 0.75rem; }
 /* How many messages of the conversation are in the list: a quiet count after the sender. */
-.nm-msg__hilo { margin-inline-start: 0.375rem; color: var(--text-weak); font-family: var(--nm-font-sans); font-weight: normal; }
+.nm-msg__hilo { flex: none; margin-inline-start: 0.375rem; color: var(--text-weak); font-family: var(--nm-font-sans); font-weight: normal; }
 .nm-msg__hilo::before { content: "("; }
 .nm-msg__hilo::after { content: ")"; }
-.nm-msg__asunto, .nm-msg__resumen { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nm-msg__resumen { color: var(--text-weak); font-size: 0.8125rem; }
+.nm-msg__asunto, .nm-msg__resumen-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm-msg__asunto { font-size: 0.9375rem; font-weight: 500; }
+.nm-msg__resumen { display: flex; align-items: center; gap: 0.5rem; min-block-size: 1.25rem; color: var(--text-weak); font-size: 0.8125rem; }
+.nm-msg__resumen-txt { flex: 1; min-inline-size: 0; }
+/* Unread: the light, at the end of the line. */
+.nm-msg__punto { flex: none; inline-size: 0.5rem; block-size: 0.5rem; margin-inline-end: 0.125rem; border-radius: 50%; background: var(--nm-marca); box-shadow: var(--nm-halo); }
 .nm-msg__para { display: flex; align-items: center; gap: 0.375rem; margin-block-start: 0.125rem; color: var(--text-hint); font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.6875rem; }
 .nm-msg__para .nm-ic { inline-size: 0.75rem; block-size: 0.75rem; }
-.nm-msg--nuevo { background: var(--background-norm); color: var(--text-norm); }
-.nm-msg--nuevo .nm-msg__de > span:first-child, .nm-msg--nuevo .nm-msg__asunto { font-weight: var(--nm-font-weight-bold); }
-.nm-msg--nuevo::before {
-  content: "";
-  position: absolute;
-  inset-inline-start: 0.625rem;
-  inset-block-start: 1.05rem;
-  inline-size: 0.4375rem;
-  block-size: 0.4375rem;
-  border-radius: 50%;
-  background: var(--nm-marca);
-  box-shadow: var(--nm-halo);
-}
+.nm-msg--nuevo .nm-msg__de > span:first-child { color: var(--text-norm); }
+.nm-msg--nuevo .nm-msg__asunto { font-weight: var(--nm-font-weight-bold); }
 .nm-msg[aria-current] {
   background: var(--optional-email-item-selected-background-color);
   color: var(--optional-email-item-selected-text-color);
-  box-shadow: inset 3px 0 0 var(--primary);
 }
+.nm-msg[aria-current] .nm-msg__de > span:first-child { color: var(--text-norm); }
 /* On the tint of "open" or of hover, the hint tone does not reach 4.5 : 1: it switches to the secondary. */
 .nm-msg:hover .nm-msg__para,
 .nm-msg[aria-current] .nm-msg__para { color: var(--text-weak); }
 
 /* Reader */
-.nm-lector { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; background: var(--background-norm); }
+.nm-lector { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; container: nm-lector / inline-size; }
 /* `flex-wrap`: if the buttons do not fit in one row (longer texts, high zoom), they drop to another instead of overflowing. */
-.nm-lector__barra { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; row-gap: 0.375rem; padding: 0.625rem 0.75rem 0.625rem 1.25rem; border-block-end: 1px solid var(--border-weak); }
-.nm-lector__barra > :last-child { margin-inline-start: auto; }
-.nm-lector__cab { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.625rem; padding: 1rem 1.25rem 0.75rem; }
-.nm-lector__asunto { font-size: 1.25rem; font-weight: var(--nm-font-weight-bold); line-height: 1.3; letter-spacing: -0.005em; overflow-wrap: anywhere; }
-.nm-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.125rem 0.75rem; font-size: 0.8125rem; }
-.nm-meta dt { color: var(--text-weak); }
+.nm-lector__barra { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem; padding-inline: 1.75rem 1.25rem; }
+/* The buttons for a message, here and over the chosen ones of the list. */
+:is(.nm-lector__barra, .nm-lista__acciones) .button { min-block-size: 2rem; padding: 0 0.75rem; border-radius: 99px; font-size: 0.8125rem; font-weight: 500; gap: 0.375rem; }
+:is(.nm-lector__barra, .nm-lista__acciones) .button > .nm-ic { inline-size: 0.875rem; block-size: 0.875rem; }
+:is(.nm-lector__barra, .nm-lista__acciones) .button-outline-weak { --button-default-background-color: var(--nm-boton); --button-default-border-color: var(--border-norm); }
+.nm-lector__barra .button-for-icon { inline-size: 2rem; padding-inline: 0; }
+/* What leaves the message (Reader.tsx, `Leave`): last in the document (the last Tab stop before the paper) and seen
+   first, followed by the separator. Its drawing, not its edge, lines up with the subject under it. */
+.nm-lector__barra > .nm-lector__volver { order: -2; margin-inline-start: -0.5625rem; }
+.nm-lector__sep { order: -1; inline-size: 1px; block-size: 1.375rem; margin-inline: 0.25rem; background: var(--border-norm); }
+.nm-lector__formato { margin-inline-start: auto; }
+.nm-lector__cab { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; max-inline-size: 45rem; padding: 1.75rem 1.75rem 1.5rem; }
+.nm-lector__asunto { font-size: 1.75rem; font-weight: var(--nm-font-weight-semibold); line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+/* Who it is from and to, beside the sender's avatar, with the dates at the other end. Narrow, one under another. */
+.nm-lector__gente { display: flex; align-items: center; gap: 0.875rem; }
+.nm-meta { flex: 1; min-inline-size: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.1875rem 0.75rem; color: var(--text-weak); font-size: 0.8125rem; }
+.nm-meta > div { display: flex; align-items: baseline; gap: 0.375rem; min-inline-size: 0; }
+.nm-meta__uno { grid-row: 1; }
+.nm-meta__dos { grid-row: 2; }
+.nm-meta > .nm-meta__fecha { grid-column: 2; justify-self: end; }
 .nm-meta dd { min-inline-size: 0; overflow-wrap: anywhere; }
-.nm-lector__nota { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0 1.25rem 0.75rem; color: var(--text-weak); font-size: 0.8125rem; }
+.nm-meta__uno:not(.nm-meta__fecha) dd { color: var(--text-norm); }
+/* One row, whatever the width: the buttons with words are left with their icon, their name for the screen reader and
+   their tooltip as the words stop fitting. First the one of the format, then the one back to the list and then the
+   answers; with "Responder a todos" there too, sooner. The words are clipped, not `display: none`, which would take the
+   name away. */
+@container nm-lector (max-width: 45rem) {
+  .nm-lector__barra--larga > .nm-lector__formato > .nm-lector__rotulo { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nm-lector__barra--larga > .nm-lector__formato:not(.button-for-icon) { inline-size: 2rem; padding-inline: 0; }
+}
+@container nm-lector (max-width: 38rem) {
+  .nm-lector__barra--larga > .nm-lector__volver > .nm-lector__rotulo { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nm-lector__barra--larga > .nm-lector__volver:not(.button-for-icon) { inline-size: 2rem; padding-inline: 0; }
+}
+@container nm-lector (max-width: 35rem) {
+  .nm-lector__barra > .nm-lector__formato > .nm-lector__rotulo { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nm-lector__barra > .nm-lector__formato:not(.button-for-icon) { inline-size: 2rem; padding-inline: 0; }
+}
+@container nm-lector (max-width: 30rem) {
+  .nm-lector__barra--larga > .button > .nm-lector__rotulo { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nm-lector__barra--larga > .button:not(.button-for-icon) { inline-size: 2rem; padding-inline: 0; }
+}
+@container nm-lector (max-width: 28rem) {
+  .nm-lector__barra > .nm-lector__volver > .nm-lector__rotulo { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nm-lector__barra > .nm-lector__volver:not(.button-for-icon) { inline-size: 2rem; padding-inline: 0; }
+}
+@container nm-lector (max-width: 20rem) {
+  .nm-lector__barra > .button > .nm-lector__rotulo { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nm-lector__barra > .button:not(.button-for-icon) { inline-size: 2rem; padding-inline: 0; }
+}
+@container nm-lector (max-width: 28rem) {
+  .nm-lector__barra { padding-inline: 1.25rem 0.75rem; }
+  .nm-lector__cab { padding-inline: 1.25rem; }
+  .nm-lector > .nm-texto { padding-inline: 1.25rem; }
+}
+@container nm-lector (max-width: 32rem) {
+  .nm-lector__gente { align-items: flex-start; }
+  .nm-meta { grid-template-columns: minmax(0, 1fr); }
+  .nm-meta > div, .nm-meta > .nm-meta__fecha { grid-area: auto; justify-self: start; }
+}
+.nm-lector__nota { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0 1.75rem 0.75rem; color: var(--text-weak); font-size: 0.8125rem; }
 .nm-lector__nota .nm-ic { margin-block-start: 0.125rem; }
-.nm-lector__aviso { margin: 0 0.75rem 0.75rem; }
-.nm-lector__sello { display: flex; align-items: center; gap: 0.375rem; margin: 0; color: var(--text-weak); font-size: 0.8125rem; }
-.nm-lector__remite { display: flex; flex-wrap: wrap; align-items: center; column-gap: 0.75rem; row-gap: 0.125rem; }
-.nm-meta .nm-lector__sello { margin-block-start: 0; }
+.nm-lector__aviso { margin: 0 1.75rem 1rem; }
+/* How it came: one line in a box of its own, under the addresses. */
+.nm-lector__sello { display: flex; align-items: center; gap: 0.5rem; padding: 0.625rem 0.875rem; border-radius: 0.75rem; background: var(--optional-email-item-selected-background-color); color: var(--text-weak); font-size: 0.8125rem; }
+.nm-lector__sello--bien > .nm-ic { color: var(--signal-success); }
 /* Mail from outside NightMail or with the sender not checked. */
 .nm-lector__sello--claro { color: var(--signal-warning-major-1); }
 .nm-lector__cab .nm-lector__aviso { margin: 0; }
@@ -875,29 +1054,27 @@
   -webkit-user-select: none;
   user-select: none;
 }
-/* Text-only mail: painted by the app (React escapes it), so it follows the theme. */
+/* Text-only mail: painted by the app (React escapes it), so it follows the theme. It lines up with the subject and does
+   not grow past a comfortable measure. */
 .nm-texto {
   flex: 1;
   min-block-size: 8rem;
-  margin: 0 0.75rem 0.75rem;
-  padding: 1rem 1.25rem;
+  padding: 0 max(1.75rem, calc(100% - 43rem)) 1.75rem 1.75rem;
   overflow: auto;
-  border: 1px solid var(--border-weak);
-  border-radius: var(--border-radius-md);
   font-family: var(--nm-font-sans);
-  font-size: 0.9375rem;
-  line-height: 1.6;
+  font-size: 1rem;
+  line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .nm-lector__hueco { flex: 1; display: grid; place-items: center; padding: 2rem; color: var(--text-weak); text-align: center; }
 /* Folds at the foot: links and attachments, outside the iframe. */
 .nm-raiz details.nm-pliegue { border: 0; border-block-start: 1px solid var(--border-weak); }
-.nm-pliegue > summary { display: flex; align-items: center; gap: 0.5rem; padding: 0.625rem 1.25rem; font-size: 0.8125rem; font-weight: var(--nm-font-weight-semibold); list-style: none; cursor: pointer; }
+.nm-pliegue > summary { display: flex; align-items: center; gap: 0.5rem; padding: 0.625rem 1.75rem; font-size: 0.8125rem; font-weight: var(--nm-font-weight-semibold); list-style: none; cursor: pointer; }
 .nm-pliegue > summary::-webkit-details-marker { display: none; }
 .nm-pliegue > summary .nm-ic:last-child { margin-inline-start: auto; color: var(--text-hint); transition: transform 0.15s; }
 .nm-pliegue[open] > summary .nm-ic:last-child { transform: rotate(180deg); }
-.nm-pliegue__cuerpo { max-block-size: 15rem; overflow: auto; padding: 0 1.25rem 0.875rem; font-size: 0.8125rem; }
+.nm-pliegue__cuerpo { max-block-size: 15rem; overflow: auto; padding: 0 1.75rem 0.875rem; font-size: 0.8125rem; }
 .nm-enlaces > li { display: grid; grid-template-columns: 2rem minmax(0, 1fr) auto; align-items: center; gap: 0.125rem 0.5rem; padding-block: 0.375rem; border-block-start: 1px solid var(--border-weak); }
 .nm-enlaces__n { color: var(--text-hint); font-family: var(--nm-font-mono); }
 .nm-enlaces__txt { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -907,15 +1084,18 @@
 .nm-adjuntos > li > span:last-child { margin-inline-start: auto; color: var(--text-weak); white-space: nowrap; }
 
 /* Management pages (addresses, plan and wallet) */
-.nm-pagina { flex: 1; min-block-size: 0; overflow: auto; padding: 1.5rem 2rem 2rem; background: var(--optional-background-lowered, var(--background-weak)); }
-.nm-pagina__cab { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.25rem; margin-block-end: 1.25rem; }
-.nm-pagina__titulo { font-size: 1.5rem; font-weight: var(--nm-font-weight-bold); line-height: 1.25; letter-spacing: -0.01em; }
-.nm-pagina__cab p { max-inline-size: 86ch; color: var(--text-weak); }
+.nm-pagina { flex: 1; min-block-size: 0; overflow: auto; padding: 0 2rem 2rem; }
+.nm-pagina__cab { display: flex; align-items: center; margin-inline: -2rem; padding-inline: 2rem; }
+.nm-pagina__titulo { font-size: 1.125rem; font-weight: var(--nm-font-weight-semibold); line-height: 1.3; }
+.nm-pagina__intro { max-inline-size: 86ch; margin-block: 1.25rem; color: var(--text-weak); }
+/* The page has the whole window but the rail: its cards stop growing at a comfortable width. */
+.nm-pagina__cuerpo { max-inline-size: 72rem; }
 .nm-cols { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: 1.25rem; align-items: start; }
 .nm-col { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; min-inline-size: 0; }
 
-/* Empty state: the drawing (`emptyDrawing`, dibujos.ts) is always night, also in the light theme. */
-.nm-vacio { flex: 1; display: grid; justify-items: center; align-content: center; gap: 1rem; padding: 2rem; text-align: center; background: var(--background-norm); }
+/* Empty state: the drawing (`emptyDrawing`, dibujos.ts) is always night, also in the light theme. It starts below the
+   line of the headers and the notices, and scrolls when it does not fit. */
+.nm-vacio { flex: 1; min-block-size: 0; overflow: auto; display: grid; justify-items: center; align-content: safe center; gap: 1rem; margin-block-start: calc(var(--nm-linea) + var(--nm-avisos, 0px)); padding: 1.5rem 2rem; text-align: center; background: var(--nm-suelo); }
 .nm-vacio__noche { inline-size: min(26rem, 100%); border-radius: var(--border-radius-xl); background: var(--nm-noche-900); overflow: hidden; }
 .nm-vacio__titulo { font-size: 1.25rem; font-weight: var(--nm-font-weight-bold); line-height: 1.3; }
 .nm-vacio p { max-inline-size: 46ch; color: var(--text-weak); }
@@ -953,7 +1133,7 @@
 .nm-portada__lema { margin-block-start: 0.75rem; max-inline-size: 30ch; font-size: clamp(1rem, 1.9vw, 1.25rem); font-weight: var(--nm-font-weight-semibold); line-height: 1.3; color: color-mix(in srgb, var(--nm-alba-100) 80%, transparent); overflow-wrap: normal; hyphens: manual; }
 /* Rotating slogans (`slogans.ts`): all in the same cell, so the box is as tall as the longest and the night does not
    jump. A soft, two-stage fade (the previous one leaves, then the new one enters; never two half-faded at once). Only
-   `opacity`, and only during the change: nothing is painted in between. With the window still (`data-quieto`), the clock in `slogans.ts` stops and there are no changes. */
+   `opacity`, and only during the change: nothing is painted in between. With the window hidden (`data-oculta`), the clock in `slogans.ts` stops and there are no changes. */
 .nm-lemas { display: grid; }
 .nm-lema { grid-area: 1 / 1; opacity: 0; visibility: hidden; transition: opacity 450ms ease-in, visibility 0s linear 450ms; }
 .nm-lema--visible { opacity: 1; visibility: visible; transition: opacity 600ms ease-out 450ms, visibility 0s linear 450ms; }
@@ -962,7 +1142,7 @@
 /* Front screen motion. Only `opacity` and `transform`, slow and of small amplitude: nothing flashes (periods of 5 s or
    more, the light never drops below 0.55) and the layout does not move. */
 /* Smooth, like the light (above): a continuous curve, no steps.
-   The beats are on the groups (each light, yours); they pause with the window in the background (`data-quieto`). */
+   The beats are on the groups (each light, yours); they pause with the window hidden (`data-oculta`). */
 .nm-noche__luz { animation: nm-noche-late 5.3s ease-in-out infinite; }
 .nm-noche__luz--2 { animation-duration: 7.1s; animation-delay: -2s; }
 .nm-noche__luz--3 { animation-duration: 11.3s; animation-delay: -6s; }
@@ -993,14 +1173,12 @@
 @keyframes nm-noche-llega { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 @keyframes nm-noche-late { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 @keyframes nm-noche-vuela { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
-/* Stillness (`stillness.ts`): with the window unfocused or hidden (`data-quieto`), nothing decorative that beats endlessly
-   keeps painting. On return it resumes where it left off. */
-:root[data-quieto] .nm-luz:not(.nm-luz--trabaja),
-:root[data-quieto] .nm-noche__luz,
-:root[data-quieto] .nm-noche__tuya { animation-play-state: paused; }
-/* The three wait indicators only stop with the window hidden (`data-oculta`), not on losing focus:
-   visible but unfocused, they must keep saying the app is working. */
-:root[data-oculta] .nm-luz--trabaja,
+/* Stillness (`stillness.ts`): with the window hidden (`data-oculta`) nothing that repeats endlessly keeps painting; on
+   return it resumes where it left off. Visible behind another window, everything goes on. */
+:root[data-oculta] .nm-luz,
+:root[data-oculta] .nm-punto::after,
+:root[data-oculta] .nm-noche__luz,
+:root[data-oculta] .nm-noche__tuya,
 :root[data-oculta] .nm-fila__gira,
 :root[data-oculta] .nm-espera__gira { animation-play-state: paused; }
 /* The form enters on mounting each step exactly like a view of the mailbox (`nm-vista-entra`, motion block): the same
@@ -1008,7 +1186,7 @@
 .nm-portada__caja { animation: nm-vista-entra var(--nm-mov-vista) var(--nm-curva-vista) backwards; }
 /* The first box after switching profile in place appears at once: a switch shows no transition. */
 .nm-portada__caja.nm-portada__caja--quieta { animation: none; }
-.nm-portada__panel { display: grid; place-items: center; min-block-size: 0; overflow: auto; padding: 2.5rem; background: var(--background-norm); }
+.nm-portada__panel { display: grid; place-items: center; min-block-size: 0; overflow: auto; padding: 2.5rem; background: var(--nm-suelo); }
 .nm-portada__caja { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; inline-size: 100%; max-inline-size: 27rem; }
 .nm-portada__titulo { font-size: 2rem; font-weight: var(--nm-font-weight-bold); line-height: 1.15; letter-spacing: -0.015em; }
 .nm-portada__titulo--s { font-size: 1.5rem; letter-spacing: -0.01em; }
@@ -1116,11 +1294,10 @@
 /* ------------------------------------------------------------------ finishing touches */
 .nm-semilla--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .nm-cupo__dato--ancho { grid-column: 1 / -1; }
-.nm-lista__tit { min-inline-size: 0; }
 .nm-pliegue__nota { margin-block-start: 0.5rem; }
 .nm-pagina__arriba { margin-block-end: 1.25rem; }
 /* Foldable with a card look ("Comprar otro bono"). */
-.nm-raiz details.nm-pliegue--tarjeta { border: 1px solid var(--border-weak); border-radius: var(--border-radius-lg); background: var(--background-norm); }
+.nm-raiz details.nm-pliegue--tarjeta { border: 1px solid var(--border-weak); border-radius: var(--border-radius-lg); background: var(--optional-background-elevated, var(--background-norm)); }
 .nm-pliegue--tarjeta > summary { padding: 1rem 1.25rem; font-size: 0.875rem; }
 .nm-pliegue--tarjeta > .nm-pliegue__cuerpo { max-block-size: none; }
 .nm-raiz .meter-bar, .nm-raiz .meter-bar-thumb { display: block; }
@@ -1130,19 +1307,18 @@
 /* Views that are not shown stay mounted (Main.tsx): `hidden` must win over the `display` of `.nm-paneles`,
    `.nm-lista`... (the base `[hidden]` weighs the same as a class and comes earlier). */
 .nm-raiz [hidden] { display: none; }
-/* Strip of global notices over the panels: it does not eat their height; the notices carry their own padding and bottom line, edge to edge. */
-.nm-main__avisos { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; max-block-size: 40%; overflow: auto; padding: 0; }
+/* Strip of global notices, right under the headers (see `--nm-avisos`, in the frame): the notices carry their own padding
+   and bottom line, edge to edge. */
+.nm-main__avisos { position: absolute; inset-block-start: var(--nm-linea); inset-inline: 0; z-index: 2; background: var(--nm-suelo); display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; max-block-size: 40%; overflow: auto; padding: 0; }
 .nm-main__avisos:empty { display: none; }
 /* The Tor notice's box: it takes focus when its button goes away (the choice was taken). The ring goes inside, since
    the strip scrolls and would cut it. */
 .nm-tor-aviso { outline-offset: -2px; }
 
-.nm-pagina__estrecha { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; max-inline-size: 46rem; }
 .nm-raiz fieldset.nm-ajuste { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.875rem; min-inline-size: 0; margin: 0; padding: 0; border: 0; }
 .nm-ajuste > legend { padding: 0; margin-block-end: 0.875rem; }
 .nm-elecciones { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
-.nm-elecciones--tres { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-/* An option: native radio + text + drawing. The chosen one carries the class; the focus ring uses :has() only for the keyboard (WebKitGTK 2.52 supports it). */
+/* An option: native radio + text. The chosen one carries the class; the focus ring uses :has() only for the keyboard (WebKitGTK 2.52 supports it). */
 .nm-eleccion {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -1162,23 +1338,79 @@
 .nm-eleccion__cuerpo { display: grid; gap: 0.125rem; min-inline-size: 0; }
 .nm-eleccion__titulo { font-weight: var(--nm-font-weight-semibold); }
 .nm-eleccion__texto { color: var(--text-weak); font-size: 0.8125rem; }
-.nm-eleccion > .nm-esquema, .nm-eleccion > .nm-muestra, .nm-eleccion > .nm-letra { grid-column: 1 / -1; }
-/* Layout drawing: three or two boxes. */
-.nm-esquema { display: grid; gap: 3px; block-size: 3.5rem; padding: 4px; border-radius: var(--border-radius-sm); background: var(--background-strong); }
-.nm-esquema--tres { grid-template-columns: 1fr 1.4fr 2.6fr; }
-.nm-esquema--dos { grid-template-columns: 1fr 4fr; }
-.nm-esquema > i { border-radius: 3px; background: var(--background-norm); }
-.nm-esquema > i:first-child { background: var(--background-weak); }
-/* Theme sample: uses the primitives (they do not change with the active theme). */
-.nm-muestra { display: grid; grid-template-columns: 1fr 1fr; block-size: 2.5rem; border: 1px solid var(--border-norm); border-radius: var(--border-radius-sm); overflow: hidden; }
-.nm-muestra--claro > i { background: var(--nm-alba-0); }
-.nm-muestra--claro > i:first-child { background: var(--nm-alba-100); }
-.nm-muestra--oscuro > i { background: var(--nm-noche-900); }
-.nm-muestra--oscuro > i:first-child { background: var(--nm-noche-800); }
-.nm-muestra--sistema > i { background: var(--nm-noche-900); }
-.nm-muestra--sistema > i:first-child { background: var(--nm-alba-100); }
-/* Size sample: "Aa" at each option's scale (set by Settings.tsx). */
-.nm-letra { display: grid; place-items: center; block-size: 3.5rem; border-radius: var(--border-radius-sm); background: var(--background-strong); font-weight: var(--nm-font-weight-semibold); line-height: 1; }
+
+/* ------------------------------------------------------------------ settings */
+/* A section (Settings.tsx): groups of rows (SettingsRows.tsx) in cards, with a hairline between rows. */
+.nm-ajustes__seccion { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; max-inline-size: 43rem; padding-block-start: 1.25rem; }
+.nm-tarjeta.nm-ajustes__grupo { gap: 0; padding: 0 1rem; }
+.nm-ajustes__cab, .nm-ajustes__trozo { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.5rem; padding-block: 0.75rem; }
+.nm-ajustes__cab { gap: 0.25rem; }
+.nm-ajustes__cab > :is(.nm-aviso, .nm-pila) { margin-block-start: 0.375rem; }
+.nm-ajustes__cab > .nm-tarjeta__titulo { font-size: 0.9375rem; }
+.nm-ajustes__grupo > * ~ :is(.nm-renglon, .nm-ajustes__trozo) { border-block-start: 1px solid var(--border-weak); }
+/* A row: the text and its control. The control goes to a line of its own when the text would be left with less than
+   14.5 rem, so no width of the window has to be named here. */
+.nm-renglon { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-block-size: 3.5rem; padding-block: 0.5rem; }
+.nm-renglon__txt { position: relative; flex: 1 1 14.5rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.125rem; min-inline-size: 0; }
+.nm-renglon__nombre { justify-self: start; font-size: 0.875rem; font-weight: var(--nm-font-weight-semibold); line-height: 1.3; }
+.nm-renglon__txt:not(:has(> .nm-renglon__ayuda)) { flex-basis: 8rem; }
+/* The copy on the server, with its lines and up to three buttons: these go under it. */
+.nm-renglon__txt:has(> [role="status"]) { flex-basis: 20rem; }
+/* `pretty`: the "i" never goes down to a line by itself. */
+.nm-renglon__ayuda { color: var(--text-weak); font-size: 0.8125rem; line-height: 1.4; text-wrap: pretty; }
+.nm-renglon__control { flex: 0 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; min-inline-size: 0; }
+.nm-renglon__abajo { flex: 1 0 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.75rem; min-inline-size: 0; }
+.nm-renglon__abajo:empty, .nm-renglon__control:empty { display: none; }
+.nm-renglon--radios { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.125rem; }
+.nm-renglon--radios .nm-eleccion--fila { margin-inline: -0.5rem; padding: 0.4375rem 0.5rem; border-color: transparent; }
+.nm-renglon--radios .nm-eleccion--fila:hover { background: var(--interaction-default-hover); }
+.nm-renglon--radios .nm-eleccion__titulo { font-size: 0.875rem; }
+.nm-renglon--radios[aria-busy], .nm-raiz .nm-conmutador[aria-busy] { opacity: 0.6; cursor: progress; }
+/* The "i" opens under the whole text, as wide as it: over the row it would go out of the page, which scrolls. Closed it
+   is not there at all, or it would add to that scroll. */
+.nm-ajustes__cab { position: relative; }
+.nm-ajustes .nm-renglon__ayuda .nm-info { position: static; }
+.nm-ajustes .nm-info__boton { position: relative; inset-block-start: -0.0625rem; }
+.nm-ajustes .nm-renglon__ayuda .nm-info__texto { display: none; inset-block: calc(100% + 0.25rem) auto; inline-size: auto; max-inline-size: 30rem; }
+.nm-ajustes .nm-renglon__ayuda .nm-info--abierta .nm-info__texto { display: block; }
+.nm-ajustes .nm-renglon__ayuda .nm-info__texto::before { inset-block: -0.5rem auto; }
+.nm-ajustes__nombre { display: flex; align-items: flex-start; gap: 0.5rem; min-inline-size: 0; }
+.nm-ajustes__nombre > .nm-campo { flex: 0 1 14rem; min-inline-size: 0; }
+/* Its rows: this computer and the others, without the leading column of the addresses. */
+.nm-ajustes .nm-filas > li { grid-template-columns: minmax(0, 1fr) auto; }
+/* Buttons and fields as small as the reader's; the dialogs opened from here keep their size. */
+.nm-ajustes .button:not(dialog *) { min-block-size: 2rem; padding: 0 0.75rem; border-radius: 99px; font-size: 0.8125rem; font-weight: 500; }
+.nm-ajustes .field:not(textarea, dialog *) { block-size: 2rem; min-block-size: 0; padding-block: 0; font-size: 0.8125rem; }
+
+/* On or off: a native checkbox drawn as a switch (the base stylesheet hides the native one, opacity 0). */
+.nm-raiz .nm-conmutador {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  flex: none;
+  inline-size: 2.25rem;
+  block-size: 1.25rem;
+  margin: 0;
+  border: 1px solid var(--field-norm);
+  border-radius: 99px;
+  background: var(--background-strong);
+  opacity: 1;
+  cursor: pointer;
+}
+.nm-conmutador::before { content: ""; position: absolute; inset-block-start: 50%; inset-inline-start: 0.1875rem; inline-size: 0.75rem; block-size: 0.75rem; margin-block-start: -0.375rem; border-radius: 50%; background: var(--text-weak); }
+.nm-raiz .nm-conmutador:hover { border-color: var(--field-hover); }
+.nm-raiz .nm-conmutador:checked { border-color: var(--interaction-norm); background: var(--interaction-norm); }
+.nm-conmutador:checked::before { background: var(--interaction-norm-contrast, #fff); transform: translateX(1rem); }
+.nm-raiz .nm-conmutador:focus-visible { outline: 2px solid var(--focus-outline); outline-offset: 2px; box-shadow: 0 0 0 0.1875rem var(--focus-ring); }
+
+/* One of a few: native radios, invisible over their own text, drawn as a single control with the chosen one raised. */
+.nm-segmentos { display: flex; flex-wrap: wrap; gap: 0.125rem; padding: 0.125rem; border-radius: 0.625rem; background: var(--background-strong); }
+.nm-segmento { position: relative; flex: 1 0 auto; display: grid; border-radius: 0.5rem; cursor: pointer; }
+.nm-segmento > input { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.nm-segmento__txt { display: grid; place-items: center; min-block-size: 1.75rem; padding-inline: 0.75rem; border: 1px solid transparent; border-radius: inherit; color: var(--text-weak); font-size: 0.8125rem; font-weight: 500; white-space: nowrap; pointer-events: none; }
+.nm-segmento:hover .nm-segmento__txt { color: var(--text-norm); }
+.nm-segmento > input:checked + .nm-segmento__txt { border-color: var(--border-norm); background: var(--background-norm); color: var(--text-norm); }
+.nm-segmento:has(input:focus-visible) { outline: 2px solid var(--focus-outline); outline-offset: 1px; }
 
 /* The list is a region with focus (tabindex="0"): it shows where it is, as the rows do. */
 .nm-msgs:focus-visible {
@@ -1192,6 +1424,8 @@
 .nm-lector { overflow: auto; }
 /* The reader receives focus when opened (keyboard and screen readers) and shows it like the rest of the app. */
 .nm-lector:focus-visible { outline: 2px solid var(--focus-outline); outline-offset: -2px; }
+/* The bar is over that ring: it draws its part. */
+.nm-lector:focus-visible > .nm-lector__barra { box-shadow: inset 0 2px var(--focus-outline), inset 2px 0 var(--focus-outline), inset -2px 0 var(--focus-outline); }
 /* An error with no header above it (the message did not load) does not stick to the bar. */
 .nm-lector__barra + .nm-lector__aviso { margin-block-start: 0.75rem; }
 
@@ -1202,7 +1436,7 @@
 /* The same rows, in columns: who and to which address | subject and summary | time. Only if the panel is wide (34 rem):
    narrower, the rows stay as in three panels, one under another. */
 @container nm-main (min-width: 34rem) {
-  .nm-paneles--dos .nm-msg {
+  .nm-paneles--dos .nm-msg__cuerpo {
     grid-template-columns: minmax(11rem, 17rem) minmax(0, 1fr) auto;
     column-gap: 1.25rem;
     row-gap: 0.125rem;
@@ -1212,19 +1446,10 @@
   .nm-paneles--dos .nm-msg__de > span:first-child { grid-column: 1; grid-row: 1; }
   .nm-paneles--dos .nm-msg__para { grid-column: 1; grid-row: 2; margin-block-start: 0; min-inline-size: 0; overflow: hidden; white-space: nowrap; }
   .nm-paneles--dos .nm-msg__asunto { grid-column: 2; grid-row: 1; }
-  .nm-paneles--dos .nm-msg__resumen { grid-column: 2; grid-row: 2; }
+  .nm-paneles--dos .nm-msg__resumen { grid-column: 2 / -1; grid-row: 2; }
   .nm-paneles--dos .nm-msg__hora { grid-column: 3; grid-row: 1; }
   .nm-paneles--dos .nm-msg__estado { grid-column: 3; grid-row: 2; justify-self: end; }
 }
-/* A mail's text does not read well at 900 px wide: maximum measure, centred. */
-.nm-paneles--dos .nm-texto { padding-inline: max(1.25rem, calc((100% - 46rem) / 2)); }
-/* Reader bar with "<- Bandeja" (Reader.tsx, `BackToList`): the button is last in the document (the last Tab stop
-   before the paper) and is seen first, followed by the separator; the rest (text/HTML) goes to the right. */
-.nm-lector__sep { align-self: stretch; inline-size: 1px; margin-block: 0.125rem; background: var(--border-norm); }
-.nm-lector__barra--volver > .nm-lector__volver { order: -2; margin-inline-start: 0; }
-.nm-lector__barra--volver > .nm-lector__sep { order: -1; }
-.nm-lector__barra--volver > .nm-fila { margin-inline-start: auto; }
-
 /* Reader footer: "Enlaces" and "Adjuntos" folded under the paper, at their height (each body capped at 15rem). */
 .nm-lector > .nm-pliegue { flex: none; }
 /* Link row: the sender's text can be cut with "..."; the destination is NEVER hidden (it wraps if it does not fit). */
@@ -1237,7 +1462,7 @@
 .nm-dialogo .nm-copiable { max-block-size: 8rem; overflow: auto; }
 
 /* Empty archive (Archive.tsx): one line in the place of the rows, like the list's help. */
-.nm-lista__vacia { padding: 0.25rem 1.125rem; color: var(--text-weak); font-size: 0.8125rem; }
+.nm-lista__vacia { padding: 0.5rem 1.25rem 0; color: var(--text-weak); font-size: 0.8125rem; }
 
 /* Front screen with the postponed-exit notice: the strip on top and the front screen fills the rest (without covering the footer). */
 .nm-cierre { display: flex; flex-direction: column; block-size: 100%; }
@@ -1254,34 +1479,43 @@
 .nm-casilla__caja--si { border-color: var(--interaction-norm); background: var(--interaction-norm); }
 .nm-casilla:hover .nm-casilla__caja:not(.nm-casilla__caja--si) { border-color: var(--field-hover); }
 .nm-casilla:has(input:focus-visible) .nm-casilla__caja { outline: 2px solid var(--focus-outline); outline-offset: 2px; box-shadow: 0 0 0 0.1875rem var(--focus-ring); }
-/* Selection bar, between the header and the rows: the same height with and without buttons (the list does not jump). */
-.nm-lista__acciones { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.25rem 0.5rem; min-block-size: 2.5rem; padding: 0.25rem 0.75rem 0.25rem 1.5rem; border-block-start: 1px solid var(--border-weak); }
+/* Selection bar, between the header and the rows: the same height with and without buttons (the list does not jump). In
+   a list of normal width the buttons keep only their icon, with its name and tooltip, to fit beside the count. */
+.nm-lista__acciones { container: nm-elegidos / inline-size; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.25rem 0.5rem; min-block-size: 2.5rem; padding: 0.25rem 0.75rem 0 1.875rem; }
 .nm-lista__cuenta { color: var(--text-weak); font-size: 0.8125rem; white-space: nowrap; }
 .nm-lista__cuenta--si { color: var(--text-norm); font-weight: var(--nm-font-weight-semibold); }
 .nm-lista__botones { gap: 0.25rem; }
-/* Each row's checkbox: in the place of the "new" dot, visible on hover, with focus on the row or
-   while anything is chosen. Hidden it is still there (opacity), so the click does not land on the row's button. */
+.nm-lista__ic-solo { display: none; }
+@container nm-elegidos (max-width: 26rem) {
+  .nm-lista__rotulo { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .nm-lista__botones > .button { inline-size: 2rem; padding-inline: 0; }
+  .nm-lista__acciones .nm-lista__ic-solo { display: block; }
+}
+/* Each row's checkbox: in the place of the avatar (and as large, to press), visible on hover, with keyboard focus on the
+   row or while anything is chosen. Hidden it is still there (opacity), so the click does not land on the row's button. */
 .nm-msgs__fila { position: relative; }
-.nm-casilla--fila { position: absolute; z-index: 1; inset-inline-start: 0.3125rem; inset-block-start: 0.8125rem; opacity: 0; }
+.nm-casilla--fila { position: absolute; z-index: 1; inset-inline-start: 0.75rem; inset-block-start: 0.75rem; justify-content: center; inline-size: 2.25rem; block-size: 2.25rem; opacity: 0; }
+.nm-casilla--fila > .nm-casilla__caja > input { inset: calc(-0.625rem - 1px); inline-size: 2.25rem; block-size: 2.25rem; }
 .nm-msgs__fila:hover > .nm-casilla--fila,
-.nm-msgs__fila:focus-within > .nm-casilla--fila,
+:root[data-nm-entrada="teclado"] .nm-msgs__fila:focus-within > .nm-casilla--fila,
 .nm-msgs--eligiendo .nm-casilla--fila { opacity: 1; }
-.nm-msgs__fila:hover > .nm-msg--nuevo::before,
-.nm-msgs__fila:focus-within > .nm-msg--nuevo::before,
-.nm-msgs--eligiendo .nm-msg--nuevo::before { visibility: hidden; }
-/* Chosen row: its own tint, different from "open" (which also carries its stripe on the left). */
+.nm-msg > .nm-avatar { transition: opacity var(--nm-mov-rapido) var(--nm-curva-suave); }
+.nm-msgs__fila:hover > .nm-casilla--fila ~ .nm-msg > .nm-avatar,
+:root[data-nm-entrada="teclado"] .nm-msgs__fila:focus-within > .nm-casilla--fila ~ .nm-msg > .nm-avatar,
+.nm-msgs--eligiendo .nm-msg > .nm-avatar { opacity: 0; }
+/* Chosen row: its own tint, stronger than "open", with its box ticked. */
 .nm-msg.nm-msg--elegido { background: var(--interaction-default-active); }
 .nm-msg--elegido .nm-msg__para { color: var(--text-weak); }
 /* What was done in bulk ("12 mensajes borrados."): one line under the bar, with the done mark. */
-.nm-lista__hecho { display: flex; align-items: center; gap: 0.5rem; padding: 0.375rem 1.125rem 0.5rem 1.5rem; color: var(--text-weak); font-size: 0.8125rem; }
+.nm-lista__hecho { display: flex; align-items: center; gap: 0.5rem; padding: 0.375rem 1.25rem 0 1.875rem; color: var(--text-weak); font-size: 0.8125rem; }
 .nm-lista__hecho > .nm-ic { color: var(--signal-success); }
 
 /* Writing a message (Compose.tsx): the form fills the panel, the body takes the free height. Fields with the
    app's own classes (`nm-campo`, the base `.field` and `.textarea`). */
-.nm-redactar { flex: 1; min-block-size: 0; overflow: auto; display: flex; flex-direction: column; background: var(--background-norm); }
-.nm-redactar__cab { padding: 1rem 1.25rem 0.75rem; border-block-end: 1px solid var(--border-weak); }
-.nm-redactar__titulo { font-size: 1.25rem; font-weight: var(--nm-font-weight-bold); line-height: 1.3; }
-.nm-redactar__form { flex: 1; display: flex; flex-direction: column; gap: 0.875rem; inline-size: 100%; max-inline-size: 52rem; min-block-size: 0; padding: 1rem 1.25rem 1.25rem; }
+.nm-redactar { flex: 1; min-block-size: 0; overflow: auto; display: flex; flex-direction: column; }
+.nm-redactar__cab { display: flex; align-items: center; padding-inline: 1.75rem; }
+.nm-redactar__titulo { font-size: 1.125rem; font-weight: var(--nm-font-weight-semibold); line-height: 1.3; }
+.nm-redactar__form { flex: 1; display: flex; flex-direction: column; gap: 0.875rem; inline-size: 100%; max-inline-size: 52rem; min-block-size: 0; padding: 1.25rem 1.75rem; }
 /* Addresses in monospace, as everywhere in the app. */
 .nm-redactar__de, .nm-redactar__para { font-family: var(--nm-font-mono); font-feature-settings: var(--nm-font-mono-features); font-size: 0.8125rem; }
 .nm-redactar__de { cursor: pointer; }
@@ -1324,12 +1558,11 @@
 .nm-main > .nm-vista--quieta { animation: none; }
 @keyframes nm-vista-entra { from { opacity: 0; transform: scale(0.97); } to { opacity: 1; transform: none; } }
 
-/* Dialogs grow from 92 % while the dark background fades in, both in 200 ms; the menus that open upwards from their
-   button ("Ajustes", "Estado del servicio") rise 6 px. Closing stays instant (they stop being painted). Where
+/* Dialogs grow from 92 % while the dark background fades in, both in 200 ms; the panel that opens from its button
+   ("Estado del servicio") rises 6 px. Closing stays instant (they stop being painted). Where
    `::backdrop` does not animate, the background simply appears at once. */
 .nm-dialogo[open] { animation: nm-dialogo-entra var(--nm-mov-medio) var(--nm-curva-sale); }
 .nm-dialogo[open]::backdrop { animation: nm-fundido-entra var(--nm-mov-medio) var(--nm-curva-suave); }
-.nm-menu-panel,
 .nm-estado-panel { animation: nm-menu-entra var(--nm-mov-rapido) var(--nm-curva-sale); }
 @keyframes nm-dialogo-entra { from { opacity: 0; transform: scale(0.92); } to { opacity: 1; transform: none; } }
 @keyframes nm-fundido-entra { from { opacity: 0; } to { opacity: 1; } }
@@ -1344,8 +1577,10 @@
 .nm-msg,
 .nm-cuentas__fila,
 .nm-eleccion,
+.nm-conmutador,
+.nm-segmento__txt,
 .nm-cupo,
-.nm-estado,
+.nm-carril__boton,
 .nm-casilla__caja,
 .nm-copiar__boton,
 .nm-info__boton,
@@ -1412,6 +1647,7 @@
 .nm-copiar__dice { animation: nm-fundido-entra var(--nm-mov-medio) var(--nm-curva-suave); }
 .nm-casilla__caja > .nm-ic { animation: nm-brota var(--nm-mov-rapido) var(--nm-curva-muelle); }
 .nm-eleccion input { box-shadow: inset 0 0 0 0.5rem var(--background-norm); transition: box-shadow var(--nm-mov-rapido) var(--nm-curva-suave); }
+.nm-conmutador::before { transition: transform var(--nm-mov-rapido) var(--nm-curva-suave), background-color var(--nm-mov-rapido) var(--nm-curva-suave); }
 .nm-casilla--fila { transition: opacity var(--nm-mov-rapido) var(--nm-curva-suave); }
 @keyframes nm-brota { from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: none; } }
 
@@ -1449,7 +1685,7 @@
 /* Mail that arrives while the inbox is open in the session (`motion.ts`, `isArrival`): its row drops in and its dot
    flashes once, like the light. What was there when the inbox was first shown does not. */
 .nm-msgs__fila--llega { animation: nm-fila-baja 260ms var(--nm-curva-sale); }
-.nm-msgs__fila--llega > .nm-msg--nuevo::before { animation: nm-destello var(--nm-destello-duracion) var(--nm-destello-curva) 1; }
+.nm-msgs__fila--llega .nm-msg__punto { animation: nm-destello var(--nm-destello-duracion) var(--nm-destello-curva) 1; }
 @keyframes nm-fila-baja { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 
 /* The first time the inbox and the address list are shown in the session, their first rows rise in one after another
@@ -1459,7 +1695,7 @@
 
 /* DRAWINGS (components/dibujos/; the scenes themselves are in styles/dibujos.css). Always night, also in the light
    theme: where the background is not the night panel they sit on a dark card of their own. They pause with the window
-   in the background (`data-quieto`) and a hidden view (`hidden`, a narrow front screen) does not paint them at all.
+   hidden (`data-oculta`) and a hidden view (`hidden`, a narrow front screen) does not paint them at all.
    On the front screen each step puts its own in the place of the brand's night (`.nm-portada__noche > svg`, above). */
 /* Startup ("Abriendo NightMail…"): the lantern lighting up instead of the 48 px symbol. */
 .nm-arranque { inline-size: min(20rem, 100%); border-radius: var(--border-radius-xl); background: var(--nm-noche-950); overflow: hidden; }
@@ -1484,22 +1720,21 @@
 }
 @keyframes nm-enviado-entra { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 @keyframes nm-enviado-sale { to { opacity: 0; } }
-/* With the window unfocused or hidden the card waits: its rise and fade stop, as its 5 s do (`sentCountdown`). */
-:root[data-quieto] .nm-enviado { animation-play-state: paused; }
+/* With the window hidden the card waits: its rise and fade stop, as its 5 s do (`sentCountdown`). */
+:root[data-oculta] .nm-enviado { animation-play-state: paused; }
 
 /* Narrow windows and large fonts */
 /* The breakpoints are in container rem, which follow the font size: at 150 % a 720 px window is 30 rem
-   (10 rem bar and 20 rem for the rest). @media does not work: there a rem is always 16 px. How many panels
+   (13.75 rem of sidebar and the rest). @media does not work: there a rem is always 16 px. How many panels
    show is decided by `effectiveLayout` (prefs.ts). */
 /* Pages (addresses, plan, settings): less margin, and cards and options one under another. */
 @container nm-main (max-width: 48rem) {
   .nm-cols { grid-template-columns: minmax(0, 1fr); }
 }
-@container nm-main (max-width: 40rem) {
-  .nm-elecciones--tres { grid-template-columns: minmax(0, 1fr); }
-}
 @container nm-main (max-width: 34rem) {
-  .nm-pagina { padding: 1rem 1rem 1.5rem; }
+  .nm-pagina { padding: 0 1rem 1.5rem; }
+  .nm-pagina__cab { margin-inline: -1rem; padding-inline: 1rem; }
+  .nm-pagina__intro { margin-block: 1rem; }
   .nm-redactar__cab, .nm-redactar__form { padding-inline: 1rem; }
   .nm-redactar__atajo { display: none; }
   .nm-elecciones, .nm-cupos { grid-template-columns: minmax(0, 1fr); }
@@ -1514,24 +1749,34 @@
   .nm-portada__marca { padding: 1rem 1.25rem; }
   .nm-portada__panel { padding: 3rem 1.25rem 1.5rem; }
 }
-/* Narrow sidebar (below 13.5 rem, with a large font): less padding on the rows and the quota in one
-   column (the two figures overlapped). */
-@container nm-side (max-width: 13.5rem) {
-  .nm-nav__item, .nm-dir { gap: 0.5rem; padding-inline-start: 0.375rem; }
-  .nm-side__titulo { margin-inline: 0.375rem; }
-  .nm-cupo { grid-template-columns: minmax(0, 1fr); padding-inline: 0.5rem; }
-  /* Narrow bar: menu labels wrap to two lines instead of being cut with "...", and the centre reserves more
-     height so the menu, "Tus direcciones" (which may wrap to two lines) and the first address fit whole. */
-  .nm-side__centro { min-block-size: 21rem; }
-  .nm-nav__txt, .nm-nav__item .nm-fila__txt { white-space: normal; overflow-wrap: anywhere; line-height: 1.15; }
-  /* "Actualizar" and the badge drop to their own row under the name (otherwise the name has no room). */
-  .nm-nav__item { block-size: auto; min-block-size: 2.25rem; padding-block: 0.375rem; }
-  .nm-fila__ir, .nm-fila--num .nm-fila__ir { padding-inline-end: 0.5rem; padding-block-end: 2rem; }
-  .nm-fila__fin { inset-block: auto 0.25rem; }
+/* A menu narrower than its full width (the window at its smallest): the labels a step smaller, to fit whole. */
+@container nm-side (max-width: 14rem) {
+  .nm-nav__item { gap: 0.5rem; padding-inline-start: 0.5rem; font-size: 0.875rem; }
+}
+/* Narrow menu (below 12.5 rem, with a large font): less padding, and the quota in one column (the two figures
+   overlapped). */
+@container nm-side (max-width: 12.5rem) {
+  .nm-menu__cab { padding-inline: 0.625rem; }
+  .nm-menu__cab > .nm-menu__nuevo { --padding-inline: 0.5rem; gap: 0.375rem; font-size: 0.875rem; }
+  .nm-perfil { padding-inline: 0.875rem; }
+  .nm-nav__item, .nm-dir { gap: 0.5rem; padding-inline-start: 0.5rem; }
+  .nm-cupo { grid-template-columns: minmax(0, 1fr); padding: 0.5rem 0.875rem 0.75rem; }
+  /* Menu labels wrap to two lines instead of being cut with "...", and the centre reserves more height so the folders,
+     "Tus direcciones" (which may wrap to two lines) and the first address fit whole. */
+  .nm-side__centro { min-block-size: 17rem; padding: 0.5rem 0.375rem; }
+  .nm-nav__item .nm-nav__txt, .nm-nav__item .nm-fila__txt { white-space: normal; overflow-wrap: anywhere; line-height: 1.15; }
+  .nm-nav__item { block-size: auto; min-block-size: 2.5rem; padding-block: 0.375rem; }
+}
+/* Low window with a large font: the rail tightens a little to fit whole, and the service status opens lower than its
+   button, to stay under the header. */
+@container nm-carril (max-height: 24.5rem) {
+  .nm-carril__grupo, .nm-carril__grupo--arriba { gap: 0.25rem; }
+  .nm-carril__grupo--arriba { padding-block-start: 0.625rem; }
+  .nm-estado-panel { inset-block-end: -6.5rem; }
 }
 
 /* The conversation of the open message (screens/Conversation.tsx): one folded line per message, oldest first. */
-.nm-hilo { margin: 0 0.75rem 0.75rem; border: 1px solid var(--border-weak); border-radius: var(--border-radius-md); }
+.nm-hilo { margin: 1.25rem 1.75rem 0; border: 1px solid var(--border-weak); border-radius: var(--border-radius-md); }
 .nm-hilo__titulo { margin: 0; padding: 0.5rem 0.75rem; border-block-end: 1px solid var(--border-weak); color: var(--text-weak); font-size: 0.8125rem; font-weight: normal; }
 .nm-hilo__lista { margin: 0; padding: 0; list-style: none; }
 .nm-hilo__item + .nm-hilo__item { border-block-start: 1px solid var(--border-weak); }

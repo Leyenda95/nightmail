@@ -3,6 +3,7 @@
 import type { MessageView } from './bindings/MessageView.ts';
 import type { SentView } from './bindings/SentView.ts';
 import type { ThreadView } from './bindings/ThreadView.ts';
+import { mailDate } from './format.ts';
 import { neighbor } from './nav.ts';
 
 /** One message of the conversation, received or sent, with the moment it is placed by. */
@@ -10,10 +11,10 @@ export type ThreadItem =
   | { kind: 'received'; at: number; message: MessageView }
   | { kind: 'sent'; at: number; message: SentView };
 
-/** Received and sent in one line, oldest first (arrival for received mail, the date we wrote for ours). */
+/** Received and sent in one line, oldest first, by the date each is shown with (`mailDate` for received mail, the date we wrote for ours). */
 export function threadItems(thread: ThreadView): ThreadItem[] {
   const items: ThreadItem[] = [
-    ...thread.received.map((message) => ({ kind: 'received' as const, at: message.receivedAt, message })),
+    ...thread.received.map((message) => ({ kind: 'received' as const, at: mailDate(message), message })),
     ...thread.sent.map((message) => ({ kind: 'sent' as const, at: message.sentAt, message })),
   ];
   return items.sort((a, b) => a.at - b.at || a.message.id - b.message.id);

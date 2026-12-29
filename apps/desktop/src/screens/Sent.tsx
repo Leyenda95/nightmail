@@ -11,6 +11,7 @@ import type { ProfileRestore } from '../bindings/ProfileRestore.ts';
 import type { SentDetail } from '../bindings/SentDetail.ts';
 import type { SentView } from '../bindings/SentView.ts';
 import { Aviso } from '../components/Aviso.tsx';
+import { Avatar } from '../components/Avatar.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { canRetry, isOut, recipientsText, sentActionText, sentFailureText, sentSubject, statusIcon, statusNote, statusText } from '../compose.ts';
 import { describeError } from '../errors.ts';
@@ -83,17 +84,20 @@ function Row({ m, current, onOpen }: { m: SentView; current: boolean; onOpen: (i
   return (
     <li className="nm-msgs__fila">
       <button type="button" className="nm-msg" aria-current={current ? 'true' : undefined} data-nm-enviado={m.id} onClick={() => onOpen(m.id)}>
-        <span className="nm-msg__de">
-          <span>
-            <span className="sr-only">{words.toSr}</span>
-            {recipientsText(m.to)}
+        <Avatar address={m.to[0]?.address} />
+        <span className="nm-msg__cuerpo">
+          <span className="nm-msg__de">
+            <span>
+              <span className="sr-only">{words.toSr}</span>
+              <span className="nm-msg__dir">{recipientsText(m.to)}</span>
+            </span>
+            <time className="nm-msg__hora" dateTime={new Date(m.sentAt * 1000).toISOString()} title={formatReceived(m.sentAt)}>
+              {formatShortDate(m.sentAt)}
+            </time>
           </span>
-          <time className="nm-msg__hora" dateTime={new Date(m.sentAt * 1000).toISOString()} title={formatReceived(m.sentAt)}>
-            {formatShortDate(m.sentAt)}
-          </time>
+          <span className="nm-msg__asunto">{sentSubject(m.subject)}</span>
+          <Status view={m} className="nm-msg__estado" />
         </span>
-        <span className="nm-msg__asunto">{sentSubject(m.subject)}</span>
-        <Status view={m} className="nm-msg__estado" />
       </button>
     </li>
   );
@@ -316,59 +320,68 @@ function SentReader({ id, reloadKey, backToList, onClose, onChanged, onDeleted }
       tabIndex={-1}
       onAnimationEnd={entrance.onAnimationEnd}
     >
-      <div className={backToList ? 'nm-lector__barra nm-lector__barra--volver' : 'nm-lector__barra'}>
+      {/* What leaves the message is seen first and comes last in the document, as in the inbox's reader (`Leave`). */}
+      <div className="nm-lector__barra">
         {loaded && (
-          <button type="button" className="button button-small button-outline-weak nm-btn" onClick={() => setConfirming(true)}>
+          <button type="button" className="button button-small button-outline-weak nm-btn button-for-icon" title={words.delete} onClick={() => setConfirming(true)}>
             <Icon name="trash" className="nm-ic" />
-            {words.delete}
+            <span className="sr-only">{words.delete}</span>
           </button>
         )}
-        {!backToList && (
-          <button type="button" className="button button-small button-ghost-weak nm-btn button-for-icon" title={words.close} onClick={onClose}>
+        {loaded && <span className="nm-lector__sep" aria-hidden="true" />}
+        {backToList ? (
+          <button type="button" className="button button-small button-ghost-weak nm-btn nm-lector__volver" title={words.backTo} aria-label={words.backTo} onClick={onClose}>
+            <Icon name="arrow-left" className="nm-ic" />
+            <span className="nm-lector__rotulo">{words.title}</span>
+          </button>
+        ) : (
+          <button type="button" className="button button-small button-ghost-weak nm-btn button-for-icon nm-lector__volver" title={words.close} onClick={onClose}>
             <Icon name="cross" className="nm-ic" />
             <span className="sr-only">{words.close}</span>
           </button>
-        )}
-        {backToList && (
-          <>
-            {loaded && <span className="nm-lector__sep" aria-hidden="true" />}
-            <button type="button" className="button button-small button-ghost-weak nm-btn nm-lector__volver" title={words.backTo} aria-label={words.backTo} onClick={onClose}>
-              <Icon name="arrow-left" className="nm-ic" />
-              {words.title}
-            </button>
-          </>
         )}
       </div>
       {summary && (
         <header className="nm-lector__cab">
           <h1 className="nm-lector__asunto">{sentSubject(summary.subject)}</h1>
-          <dl className="nm-meta">
-            <dt>{words.from}</dt>
-            <dd>
-              <span className="text-monospace">{summary.from}</span>
-            </dd>
-            <dt>{words.to}</dt>
-            <dd>
-              {summary.to.length === 1 ? (
-                <span className="text-monospace">{summary.to[0]?.address}</span>
-              ) : (
-                <ul className="nm-destinatarios">
-                  {summary.to.map((r) => (
-                    <li key={r.address}>
-                      <span className="text-monospace">{r.address}</span> <Status view={r} className="nm-envio" />
-                      {r.status === 'failed' && <span className="nm-destinatarios__por"> · {sentFailureText(r.failure)}</span>}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </dd>
-            <dt>{words.date}</dt>
-            <dd>{formatReceived(summary.sentAt)}</dd>
-            <dt>{words.state}</dt>
-            <dd>
-              <Status view={summary} className="nm-envio" />
-            </dd>
-          </dl>
+          <div className="nm-lector__gente">
+            <Avatar address={summary.to[0]?.address} large />
+            <dl className="nm-meta">
+              <div className="nm-meta__uno">
+                <dt>{words.to}</dt>
+                <dd>
+                  {summary.to.length === 1 ? (
+                    <span className="text-monospace">{summary.to[0]?.address}</span>
+                  ) : (
+                    <ul className="nm-destinatarios">
+                      {summary.to.map((r) => (
+                        <li key={r.address}>
+                          <span className="text-monospace">{r.address}</span> <Status view={r} className="nm-envio" />
+                          {r.status === 'failed' && <span className="nm-destinatarios__por"> · {sentFailureText(r.failure)}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </dd>
+              </div>
+              <div className="nm-meta__dos">
+                <dt>{words.from}</dt>
+                <dd>
+                  <span className="text-monospace">{summary.from}</span>
+                </dd>
+              </div>
+              <div className="nm-meta__uno nm-meta__fecha">
+                <dt className="sr-only">{words.date}</dt>
+                <dd>{formatReceived(summary.sentAt)}</dd>
+              </div>
+              <div className="nm-meta__dos nm-meta__fecha">
+                <dt>{words.state}</dt>
+                <dd>
+                  <Status view={summary} className="nm-envio" />
+                </dd>
+              </div>
+            </dl>
+          </div>
         </header>
       )}
       {(summary !== null || error || loadError) && (

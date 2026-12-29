@@ -10,24 +10,92 @@ import {
   escapeCloses,
   focusSelector,
   isList,
+  hasMenu,
+  isMail,
   LIST_TITLE_ID,
+  mailView,
   navigate,
   neighbor,
   neighborOf,
   noticeFocusSelectors,
   openHere,
+  pageTitleId,
   panes,
   quietSwap,
+  SECTIONS,
   START,
+  VIEWS,
   type Nav,
   type NavAction,
   type SwapState,
+  type View,
 } from '../src/nav.ts';
+import { DICTIONARIES } from '../src/i18n/index.ts';
 import type { Layout } from '../src/prefs.ts';
-import { addressesNote, ANSWER_LIMIT_MS, holdDown, mailDownText, mailDownShown, midnightLine, overdue, partLine, waitReason, watchOverdue, type OverdueEnv, planName, quotaPercent, serverLine, serviceLine, sideAddress, type StatusLineView } from '../src/sidebar.ts';
+import { ANSWER_LIMIT_MS, holdDown, mailDownText, mailDownShown, midnightLine, overdue, partLine, waitReason, watchOverdue, type OverdueEnv, planName, quotaPercent, serverLine, serviceLine, sideAddress, type StatusLineView } from '../src/sidebar.ts';
 
 const LAYOUTS: Layout[] = ['tres', 'dos'];
 const run = (layout: Layout, ...actions: NavAction[]): Nav => actions.reduce((nav, a) => navigate(nav, a, layout), START);
+
+const MAIL: View[] = ['bandeja', 'archivo', 'enviados', 'redactar'];
+const PAGES: View[] = ['direcciones', 'plan', 'ajustes'];
+
+test('the mail menu is in the mail and not on the pages, and from them a message being written is one press away', () => {
+  assert.deepEqual([...MAIL, ...PAGES].filter(isMail), MAIL);
+  for (const page of PAGES) {
+    assert.equal(mailView(page, true), 'redactar', page);
+    assert.equal(mailView(page, false), 'bandeja', page);
+  }
+  for (const view of MAIL) assert.equal(mailView(view, true), 'bandeja', `${view}: the inbox, with "Nuevo mensaje" beside`);
+  const sidebar = readFileSync(join(import.meta.dirname, '../src/components/Sidebar.tsx'), 'utf8');
+  assert.match(sidebar, /<nav className="nm-menu"[^>]*hidden=\{!inMail\}>/, 'hidden, still mounted');
+  // The focus of what was pressed in the menu goes to the page's title, which accepts it.
+  assert.equal(new Set(PAGES.map(pageTitleId)).size, PAGES.length);
+  const main = readFileSync(join(import.meta.dirname, '../src/screens/Main.tsx'), 'utf8');
+  assert.match(main, /<h1 id=\{pageTitleId\(of\)\} tabIndex=\{-1\}/);
+});
+
+test('Settings opens at General, then at the last section seen, and a notice at the one it names', () => {
+  assert.equal(START.section, 'general');
+  assert.deepEqual(VIEWS.filter(hasMenu), [...MAIL, 'ajustes']);
+  for (const layout of LAYOUTS) {
+    const first = run(layout, { type: 'go', view: 'ajustes' });
+    assert.deepEqual([first.view, first.section, first.focus], ['ajustes', 'general', null], layout);
+    for (const section of SECTIONS) {
+      const there = navigate(first, { type: 'go', view: 'ajustes', section }, layout);
+      assert.deepEqual([there.view, there.section, there.focus], ['ajustes', section, null], layout);
+      // Kept through the rest of the app, with the message left open.
+      const back = [{ type: 'open', id: 7 }, { type: 'go', view: 'plan' }, { type: 'filter', addrKey: 'ab' }, { type: 'go', view: 'ajustes' }] as const;
+      assert.equal(back.reduce((nav: Nav, action) => navigate(nav, action, layout), there).section, section, layout);
+    }
+    const open = run(layout, { type: 'open', id: 7 }, { type: 'go', view: 'ajustes', section: 'equipos' });
+    assert.deepEqual([open.openId, open.section], [7, 'equipos'], layout);
+  }
+});
+
+test('the sections of Settings: their menu is a nav of its own, and all of them stay mounted', () => {
+  const read = (file: string) => readFileSync(join(import.meta.dirname, '../src', file), 'utf8');
+  assert.match(read('components/Sidebar.tsx'), /<nav className="nm-menu" aria-labelledby=\{titleId\} hidden=\{nav\.view !== 'ajustes'\}>/);
+  assert.match(read('components/Sidebar.tsx'), /\{SECTIONS\.map\(\(section\) => \(\s*<MenuItem/);
+  assert.match(read('screens/Settings.tsx'), /\{SECTIONS\.map\(\(of\) => \(\s*<div key=\{of\} className="nm-ajustes__seccion" hidden=\{of !== section\}>\s*\{sections\[of\]\}/);
+  // What speaks of the copies opens where they are.
+  const main = read('screens/Main.tsx');
+  for (const notice of ['CopyNotice', 'ServerCopyOffer']) {
+    assert.match(main, new RegExp(`<${notice} [^\\n]*onOpen=\\{\\(\\) => onNav\\(\\{ type: 'go', view: 'ajustes', section: 'equipos' \\}\\)\\}`), notice);
+  }
+  for (const texts of [DICTIONARIES.es, DICTIONARIES.en]) for (const section of SECTIONS) assert.ok(texts.settings.sections[section].trim(), section);
+});
+
+test('what leaves the message comes last in both readers, and is seen first', () => {
+  for (const file of ['Reader', 'Sent']) {
+    const source = readFileSync(join(import.meta.dirname, `../src/screens/${file}.tsx`), 'utf8');
+    assert.equal(source.split('nm-lector__volver').length, 3, `${file}: "Cerrar" and the way back to the list`);
+  }
+  const reader = readFileSync(join(import.meta.dirname, '../src/screens/Reader.tsx'), 'utf8');
+  assert.match(reader, /<Leave [^>]*\/>\s*<\/div>/);
+  const css = readFileSync(join(import.meta.dirname, '../src/styles/app.css'), 'utf8');
+  assert.match(css, /\.nm-lector__barra > \.nm-lector__volver \{ order: -2;/);
+});
 
 test('neighbor: the row that takes the place, the next one, the previous if it was the last, or none', () => {
   assert.equal(neighbor([5, 4, 3], 4), 3);
@@ -40,7 +108,7 @@ test('neighbor: the row that takes the place, the next one, the previous if it w
 test('open: the message, in the inbox, with focus on the reader (both layouts)', () => {
   for (const layout of LAYOUTS) {
     const nav = run(layout, { type: 'go', view: 'plan' }, { type: 'open', id: 7 });
-    assert.deepEqual(nav, { view: 'bandeja', addrKey: null, openId: 7, openIn: 'bandeja', focus: { to: 'lector' } }, layout);
+    assert.deepEqual(nav, { view: 'bandeja', addrKey: null, openId: 7, openIn: 'bandeja', section: 'general', focus: { to: 'lector' } }, layout);
   }
 });
 
@@ -108,16 +176,16 @@ test('late archive or delete: if another message was already opened, it is not c
 test("choosing an address: that address's inbox, no message open, going back to it from another view closes nothing", () => {
   for (const layout of LAYOUTS) {
     const nav = run(layout, { type: 'open', id: 7 }, { type: 'filter', addrKey: 'ab' });
-    assert.deepEqual(nav, { view: 'bandeja', addrKey: 'ab', openId: null, openIn: 'bandeja', focus: null }, layout);
+    assert.deepEqual(nav, { view: 'bandeja', addrKey: 'ab', openId: null, openIn: 'bandeja', section: 'general', focus: null }, layout);
     const again = run(layout, { type: 'filter', addrKey: 'ab' }, { type: 'open', id: 2 }, { type: 'go', view: 'plan' }, { type: 'filter', addrKey: 'ab' });
-    assert.deepEqual(again, { view: 'bandeja', addrKey: 'ab', openId: 2, openIn: 'bandeja', focus: null }, layout);
+    assert.deepEqual(again, { view: 'bandeja', addrKey: 'ab', openId: 2, openIn: 'bandeja', section: 'general', focus: null }, layout);
   }
 });
 
 test('the already chosen address, while in its inbox: with three panels the message stays, with two it goes back to the list, to its row', () => {
   const open = (layout: Layout) => run(layout, { type: 'filter', addrKey: 'ab' }, { type: 'open', id: 2 }, { type: 'filter', addrKey: 'ab' });
-  assert.deepEqual(open('tres'), { view: 'bandeja', addrKey: 'ab', openId: 2, openIn: 'bandeja', focus: null });
-  assert.deepEqual(open('dos'), { view: 'bandeja', addrKey: 'ab', openId: null, openIn: 'bandeja', focus: { to: 'fila', id: 2 } });
+  assert.deepEqual(open('tres'), { view: 'bandeja', addrKey: 'ab', openId: 2, openIn: 'bandeja', section: 'general', focus: null });
+  assert.deepEqual(open('dos'), { view: 'bandeja', addrKey: 'ab', openId: null, openIn: 'bandeja', section: 'general', focus: { to: 'fila', id: 2 } });
   // With no message open, with two panels nothing changes (the list is already visible).
   const list = run('dos', { type: 'filter', addrKey: 'ab' });
   assert.equal(navigate(list, { type: 'filter', addrKey: 'ab' }, 'dos'), list);
@@ -147,14 +215,14 @@ test('Esc does nothing without a message, in another view, with a dialog open, i
 test('menu: another view keeps inbox, filter and message for the return, focus stays on the menu', () => {
   for (const layout of LAYOUTS) {
     const nav = run(layout, { type: 'filter', addrKey: 'ab' }, { type: 'open', id: 2 }, { type: 'go', view: 'direcciones' });
-    assert.deepEqual(nav, { view: 'direcciones', addrKey: 'ab', openId: 2, openIn: 'bandeja', focus: null }, layout);
+    assert.deepEqual(nav, { view: 'direcciones', addrKey: 'ab', openId: 2, openIn: 'bandeja', section: 'general', focus: null }, layout);
   }
 });
 
 test('"Bandeja" in the menu clears the filter (and closes the message, which could belong to another address)', () => {
   for (const layout of LAYOUTS) {
     const nav = run(layout, { type: 'filter', addrKey: 'ab' }, { type: 'open', id: 2 }, { type: 'go', view: 'bandeja' });
-    assert.deepEqual(nav, { view: 'bandeja', addrKey: null, openId: null, openIn: 'bandeja', focus: null }, layout);
+    assert.deepEqual(nav, { view: 'bandeja', addrKey: null, openId: null, openIn: 'bandeja', section: 'general', focus: null }, layout);
   }
 });
 
@@ -192,14 +260,14 @@ const inArchive = (layout: Layout, ...actions: NavAction[]) => run(layout, { typ
 test('archive: entering closes the inbox message (it is not archived) and keeps the filter for the return', () => {
   for (const layout of LAYOUTS) {
     const nav = run(layout, { type: 'filter', addrKey: 'ab' }, { type: 'open', id: 2 }, { type: 'go', view: 'archivo' });
-    assert.deepEqual(nav, { view: 'archivo', addrKey: 'ab', openId: null, openIn: 'archivo', focus: null }, layout);
+    assert.deepEqual(nav, { view: 'archivo', addrKey: 'ab', openId: null, openIn: 'archivo', section: 'general', focus: null }, layout);
   }
 });
 
 test('archive: opening a message opens it there, with focus on the reader, the inbox does not show it', () => {
   for (const layout of LAYOUTS) {
     const nav = inArchive(layout, { type: 'open', id: 9, list: 'archivo' });
-    assert.deepEqual(nav, { view: 'archivo', addrKey: null, openId: 9, openIn: 'archivo', focus: { to: 'lector' } }, layout);
+    assert.deepEqual(nav, { view: 'archivo', addrKey: null, openId: 9, openIn: 'archivo', section: 'general', focus: { to: 'lector' } }, layout);
     assert.equal(openHere(nav, 'archivo'), 9, layout);
     assert.equal(openHere(nav, 'bandeja'), null, layout);
   }
@@ -244,7 +312,7 @@ test('archive: "Archivo" while in it with a message: with three panels it stays,
 
 test('archive: opening from the inbox after visiting the archive belongs to the inbox again', () => {
   const nav = inArchive('tres', { type: 'open', id: 9, list: 'archivo' }, { type: 'go', view: 'bandeja' }, { type: 'open', id: 3 });
-  assert.deepEqual(nav, { view: 'bandeja', addrKey: null, openId: 3, openIn: 'bandeja', focus: { to: 'lector' } });
+  assert.deepEqual(nav, { view: 'bandeja', addrKey: null, openId: 3, openIn: 'bandeja', section: 'general', focus: { to: 'lector' } });
 });
 
 test("archive: Esc closes the message open in it, not from another view nor the other list's", () => {
@@ -264,13 +332,6 @@ test('sideAddress: the local part with its @ and the full address as title, with
   assert.deepEqual(sideAddress({ display: 'juan@nightmail.local', slot }), { text: 'juan@', title: 'juan@nightmail.local', named: true });
   assert.deepEqual(sideAddress({ display: '', slot }), { text: 'buzón sin nombre', title: '', named: false });
   assert.deepEqual(sideAddress({ display: 'raro', slot }).text, 'raro');
-});
-
-test('addressesNote: that only you know it', () => {
-  assert.equal(addressesNote(0), 'Aún no tienes ninguna.');
-  assert.equal(addressesNote(1), 'Solo tú sabes que esta dirección es tuya.');
-  assert.equal(addressesNote(3), 'Solo tú sabes que estas direcciones son tuyas.');
-  assert.equal(addressesNote(9), 'Solo tú sabes que estas direcciones son tuyas.');
 });
 
 test('planName and quotaPercent: the footer quota', () => {
@@ -465,9 +526,10 @@ test('serviceLine: red if something serious fails, yellow if only something mino
   assert.deepEqual(serviceLine(SIN, SIN), SIN);
 });
 
-test('the service status shows no words on hover: no `title` (and the screen reader does not hear it twice)', () => {
+test('the service status is a bare dot: what it says on hover is its accessible name, state included', () => {
   const src = readFileSync(join(import.meta.dirname, '../src/screens/ServiceStatus.tsx'), 'utf8');
-  assert.doesNotMatch(src, /\btitle=/);
+  assert.match(src, /const name = `\$\{t\(\)\.screensPlan\.service\.title\}, \$\{line\.text\}`;/);
+  assert.match(src, /title=\{name\}\s*aria-label=\{name\}/);
 });
 
 test('the service status panel has no sentences: only names, dots and "Comprobar conexión"', () => {

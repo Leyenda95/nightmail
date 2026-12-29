@@ -6,7 +6,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-const conf = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
+const read = (name: string) => JSON.parse(readFileSync(new URL(`../src-tauri/${name}`, import.meta.url), 'utf8'));
+const conf = read('tauri.conf.json');
+// Merged over it on Windows, where its `windows` replaces the whole list instead of completing it.
+const windowsConf = read('tauri.windows.conf.json');
 const security = conf.app.security;
 
 const directives = (csp: string) =>
@@ -53,17 +56,40 @@ test('the prototype is frozen and nothing else loosens the webview', () => {
 // The webview has no network of its own (everything goes through the core, by IPC). On Windows (WebView2)
 // no name resolves but the app's own, no DNS prefetch, no WebRTC over UDP without a proxy (there is none), and no
 // background traffic; Tauri's own default arguments stay. Kept out of screen capture from the first frame.
-test('the window has no network of its own and starts out of screen capture', () => {
-  const [w] = conf.app.windows;
-  const args: string = w.additionalBrowserArgs;
-  for (const arg of [
-    '--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection',
-    '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE tauri.localhost, EXCLUDE ipc.localhost"',
-    '--dns-prefetch-disable',
-    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-    '--disable-background-networking',
-  ]) {
-    assert.ok(args.includes(arg), arg);
+test('the window has no network of its own and starts out of screen capture, on every system', () => {
+  for (const { app } of [conf, windowsConf]) {
+    assert.equal(app.windows.length, 1);
+    const [w] = app.windows;
+    assert.equal(w.url, undefined, 'the window loads the bundled app, not a URL');
+    const args: string = w.additionalBrowserArgs;
+    for (const arg of [
+      '--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection',
+      '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE tauri.localhost, EXCLUDE ipc.localhost"',
+      '--dns-prefetch-disable',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--disable-background-networking',
+    ]) {
+      assert.ok(args.includes(arg), arg);
+    }
+    assert.equal(w.contentProtected, true);
   }
-  assert.equal(w.contentProtected, true);
+});
+
+// The window of Windows is the same one but for its frame: no title bar of the system's (the page draws it), with
+// its shadow, round corners and edges to resize it by, and transparent for the glass, so with no background of its own.
+test('the Windows file changes only the frame of the window, and nothing else of the app', () => {
+  assert.deepEqual(Object.keys(windowsConf).sort(), ['$schema', 'app']);
+  assert.deepEqual(Object.keys(windowsConf.app), ['windows']);
+  const { backgroundColor, ...shared } = conf.app.windows[0];
+  assert.ok(backgroundColor, 'elsewhere it opens on the night colour');
+  assert.deepEqual(windowsConf.app.windows, [{ ...shared, decorations: false, transparent: true, shadow: true }]);
+  // Elsewhere: the system's title bar and an opaque window.
+  assert.equal(shared.decorations, undefined);
+  assert.equal(shared.transparent, undefined);
+});
+
+// The page moves, minimizes, maximizes and closes its window only through the core's own commands.
+test('the page gets none of the window permissions of Tauri', () => {
+  const { permissions } = read('capabilities/default.json');
+  assert.deepEqual(permissions.filter((p: unknown) => typeof p !== 'string' || !p.startsWith('allow-')), ['core:event:allow-listen', 'core:event:allow-unlisten']);
 });

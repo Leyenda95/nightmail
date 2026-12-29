@@ -50,7 +50,7 @@ interface Props {
   events: CoreEvents;
   /** Asks for `app_status` again (the session is already open after creating or restoring). */
   onDone: () => void;
-  /** The account list is in front (the back arrow of the unlock step, or "Cerrar sesión" in the sidebar). */
+  /** The account list is in front (the back arrow of the unlock step, or "Bloquear" in the sidebar). */
   chooser: boolean;
   onChooser: (open: boolean) => void;
   /** Why deleting the open profile failed (it opened again), shown on the account list. */

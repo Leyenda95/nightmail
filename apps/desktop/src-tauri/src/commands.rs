@@ -1665,6 +1665,52 @@ pub async fn tor_retry(tor: tauri::State<'_, Arc<crate::tor::Tor>>) -> Reply<boo
     Ok(tor.retry_now())
 }
 
+// ---------- The window's own bar ----------
+// On Windows the window has no title bar of the system's: the page draws it (`WindowBar.tsx`). These five are all it can
+// do to the window; none of Tauri's own window commands is granted to the page (capabilities/default.json).
+//
+// Not `async`: they run on the main thread, which owns the window. A drag has to start while the button is still down.
+
+/// A window command that failed: only logged, the bar has nothing to tell.
+fn window_done(what: &str, done: tauri::Result<()>) {
+    if let Err(e) = done {
+        log::warn!("[window] could not {what}: {e}");
+    }
+}
+
+#[tauri::command]
+pub fn minimize_window(window: tauri::WebviewWindow) {
+    window_done("minimize", window.minimize());
+}
+
+/// Maximizes the window, or restores it.
+#[tauri::command]
+pub fn toggle_maximize_window(window: tauri::WebviewWindow) {
+    window_done(
+        "maximize or restore",
+        window.is_maximized().and_then(|maximized| if maximized { window.unmaximize() } else { window.maximize() }),
+    );
+}
+
+/// The same as the system's own close button: through `CloseRequested` (`lib.rs`), so a wallet operation still delays
+/// the exit and the UI still asks about what has not gone out yet.
+#[tauri::command]
+pub fn close_window(window: tauri::WebviewWindow) {
+    window_done("close", window.close());
+}
+
+/// The window follows the mouse until the button is released, moved by the system itself (it snaps to the screen's
+/// edges, and a maximized one is restored).
+#[tauri::command]
+pub fn drag_window(window: tauri::WebviewWindow) {
+    window_done("start dragging", window.start_dragging());
+}
+
+#[tauri::command]
+pub fn window_maximized(window: tauri::WebviewWindow) -> bool {
+    window.is_maximized().unwrap_or(false)
+}
+
 /// Names of all commands (the same ones `build.rs` declares for capabilities).
 #[cfg(test)]
 pub const COMMANDS: &[&str] = &[
@@ -1773,6 +1819,11 @@ pub const COMMANDS: &[&str] = &[
     "tor_retry",
     "get_tor_bridges",
     "set_tor_bridges",
+    "minimize_window",
+    "toggle_maximize_window",
+    "close_window",
+    "drag_window",
+    "window_maximized",
 ];
 
 #[cfg(test)]

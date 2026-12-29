@@ -1,4 +1,4 @@
-// «Tus equipos» and «Copia del historial» cards in Settings: the profile's devices and passing the
+// «Tus equipos» and «Copia del historial», the section «Equipos y copias» of Settings: the profile's devices and passing the
 // history to a new one, and the copies of it, in a file or on the server. The work runs in the core, one job at a
 // time, whether this page is open or not: here it is started, and its state read again every little while.
 //
@@ -27,6 +27,7 @@ import { ErrorAviso } from './common.tsx';
 import { onSubmitWith } from './forms.ts';
 import { wrongPasswordShake } from './password.ts';
 import { copyChoice, copyEndLines, copyReminder, copyRunLine, lastCopyLine, offersPairing, pairingGoes, pairingLine, spacedCode } from './devices.ts';
+import { ActionRow, Group, GroupHead } from './SettingsRows.tsx';
 import { useAction } from './useAction.ts';
 
 const BUTTON = 'button button-medium button-outline-weak nm-btn';
@@ -79,30 +80,26 @@ export function DevicesCards() {
       window.clearInterval(timer);
     };
   }, [busy, read]);
-  const { devices, copies } = t().settings;
+  const { devices } = t().settings;
   if (state === null) {
     return (
-      <section className="nm-tarjeta">
-        <h2 className="nm-tarjeta__titulo">{devices.title}</h2>
-        <p className="nm-suave">{devices.text}</p>
-        <ErrorAviso message={loadFailed ? devices.loadFailed : null} />
-      </section>
+      <Group>
+        <GroupHead title={devices.title} text={devices.text} more={devices.more}>
+          <ErrorAviso message={loadFailed ? devices.loadFailed : null} />
+        </GroupHead>
+      </Group>
     );
   }
   return (
     <>
-      <section className="nm-tarjeta">
-        <h2 className="nm-tarjeta__titulo">{devices.title}</h2>
-        <p className="nm-suave">{devices.text}</p>
-        <ErrorAviso message={loadFailed ? devices.loadFailed : null} />
+      <Group>
+        <GroupHead title={devices.title} text={devices.text} more={devices.more}>
+          <ErrorAviso message={loadFailed ? devices.loadFailed : null} />
+        </GroupHead>
         <OtherDevices name={state.devices.name} others={state.devices.others} onChanged={read} />
         <Pairing state={state} onChanged={read} />
-      </section>
-      <section className="nm-tarjeta">
-        <h2 className="nm-tarjeta__titulo">{copies.title}</h2>
-        <p className="nm-suave">{copies.text}</p>
-        <Copies state={state} onChanged={read} />
-      </section>
+      </Group>
+      <Copies state={state} onChanged={read} />
     </>
   );
 }
@@ -113,10 +110,9 @@ function OtherDevices({ name, others, onChanged }: { name: string; others: reado
   const close = useCallback(() => setAsking(null), []);
   const s = t().settings.devices;
   return (
-    <>
+    <div className="nm-ajustes__trozo">
       <ul className="nm-filas">
         <li>
-          <span />
           <div className="nm-filas__principal">
             <div className="nm-filas__dir">{name || s.unnamed}</div>
             <div className="nm-filas__sub">{s.thisDevice}</div>
@@ -131,7 +127,6 @@ function OtherDevices({ name, others, onChanged }: { name: string; others: reado
           const shown = device.name || s.unnamed;
           return (
             <li key={device.id}>
-              <span />
               <div className="nm-filas__principal">
                 <div className="nm-filas__dir">{shown}</div>
                 <div className="nm-filas__sub">{s.seen(formatDateTime(device.lastSeen))}</div>
@@ -154,7 +149,7 @@ function OtherDevices({ name, others, onChanged }: { name: string; others: reado
           }}
         />
       )}
-    </>
+    </div>
   );
 }
 
@@ -273,21 +268,22 @@ function Pairing({ state, onChanged }: { state: State; onChanged: () => Promise<
   // Not on a device that evidently is not the new one: nothing in its place.
   if (pairing === null && !offersPairing(state.devices)) return null;
   return (
-    <div className="nm-pila">
-      <h3 className="nm-campo__label">{s.title}</h3>
-      {pairing === null && (
-        <>
-          <p className="nm-suave">{s.text}</p>
-          <div className="nm-fila">
-            <button type="button" className={BUTTON} disabled={state.devices.pairing !== null && pairingGoes(state.devices.pairing)} onClick={() => act(() => api.startPairing('new'))}>
-              {s.isNew}
-            </button>
-          </div>
-        </>
-      )}
+    <ActionRow
+      name={s.title}
+      level={3}
+      text={pairing === null ? s.text : undefined}
+      more={s.more}
+      control={
+        pairing === null && (
+          <button type="button" className={BUTTON} disabled={state.devices.pairing !== null && pairingGoes(state.devices.pairing)} onClick={() => act(() => api.startPairing('new'))}>
+            {s.isNew}
+          </button>
+        )
+      }
+    >
       {pairing !== null && line !== null && <PairingState pairing={pairing} line={line} own={own} last={state.copies.last} onAct={act} inCard />}
       <ErrorAviso message={error} />
-    </div>
+    </ActionRow>
   );
 }
 
@@ -392,79 +388,91 @@ function Copies({ state, onChanged }: { state: State; onChanged: () => Promise<v
   const end = running === null ? copyEndLines(last) : null;
   const blocked = busy || running !== null;
   return (
-    <>
-      <p className="nm-pista">{lastCopyLine(lastCopy, state.at)}</p>
-      {reminder !== null && running === null && (
-        <Aviso tone="atencion">
-          <p>{reminder}</p>
-        </Aviso>
-      )}
-      {running !== null && !pairs && (
-        <div className="nm-pila">
-          <Progreso stage={copyRunLine(running)} />
-          <div>
-            <button type="button" className={BUTTON} onClick={() => act(api.cancelCopy)}>
-              {s.stop}
-            </button>
-          </div>
-        </div>
-      )}
-      {end !== null && (
-        <Aviso tone={end.tone}>
-          {end.lines.map((line) => (
-            <p key={line}>{line}</p>
-          ))}
-        </Aviso>
-      )}
-      <ErrorAviso message={error} />
-      <div className="nm-pila">
-        <h3 className="nm-campo__label">{s.fileTitle}</h3>
-        <p className="nm-suave">{s.fileText}</p>
-        <div className="nm-fila">
-          <button type="button" className={BUTTON} disabled={blocked} onClick={() => setMaking('file')}>
-            {s.export}
-          </button>
-          <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.importCopy)}>
-            {s.import}
-          </button>
-        </div>
-      </div>
-      <div className="nm-pila">
-        <h3 className="nm-campo__label">{s.serverTitle}</h3>
-        <p className="nm-suave">{s.serverText}</p>
-        {unfinished && running === null && (
-          <>
-            <p>{s.unfinished}</p>
-            <div className="nm-fila">
-              {/* What it carries was chosen when it was made: the core goes on with that same copy. */}
-              <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(() => api.uploadCopy(true))}>
-                {s.goOn}
-              </button>
-              <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.forgetCopyUpload)}>
-                {s.discard}
+    <Group>
+      <GroupHead title={s.title} text={s.text} more={s.more}>
+        <p className="nm-pista">{lastCopyLine(lastCopy, state.at)}</p>
+        {reminder !== null && running === null && (
+          <Aviso tone="atencion">
+            <p>{reminder}</p>
+          </Aviso>
+        )}
+        {running !== null && !pairs && (
+          <div className="nm-pila">
+            <Progreso stage={copyRunLine(running)} />
+            <div>
+              <button type="button" className={BUTTON} onClick={() => act(api.cancelCopy)}>
+                {s.stop}
               </button>
             </div>
-          </>
+          </div>
         )}
-        {ask && <ServerCopyLine server={server} failed={serverFailed} />}
-        <div className="nm-fila">
-          {!unfinished && (
-            <button type="button" className={BUTTON} disabled={blocked} onClick={() => setMaking('server')}>
-              {s.upload}
+        {end !== null && (
+          <Aviso tone={end.tone}>
+            {end.lines.map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+          </Aviso>
+        )}
+        <ErrorAviso message={error} />
+      </GroupHead>
+      <ActionRow
+        name={s.fileTitle}
+        level={3}
+        text={s.fileText}
+        control={
+          <>
+            <button type="button" className={BUTTON} disabled={blocked} onClick={() => setMaking('file')}>
+              {s.export}
             </button>
-          )}
-          {server?.copy && (
-            <>
-              <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.downloadCopy)}>
-                {s.download}
+            <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.importCopy)}>
+              {s.import}
+            </button>
+          </>
+        }
+      />
+      <ActionRow
+        name={s.serverTitle}
+        level={3}
+        text={s.serverText}
+        more={s.serverMore}
+        state={
+          <>
+            {ask && <ServerCopyLine server={server} failed={serverFailed} />}
+            {unfinished && running === null && <p className="nm-pista">{s.unfinished}</p>}
+          </>
+        }
+        control={
+          <>
+            {unfinished ? (
+              running === null && (
+                <>
+                  {/* What it carries was chosen when it was made: the core goes on with that same copy. */}
+                  <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(() => api.uploadCopy(true))}>
+                    {s.goOn}
+                  </button>
+                  <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.forgetCopyUpload)}>
+                    {s.discard}
+                  </button>
+                </>
+              )
+            ) : (
+              <button type="button" className={BUTTON} disabled={blocked} onClick={() => setMaking('server')}>
+                {s.upload}
               </button>
-              <button type="button" className={BUTTON} disabled={blocked} onClick={() => setDeleting(server.copy?.upload ?? null)}>
-                {s.delete}
-              </button>
-            </>
-          )}
-        </div>
-      </div>
+            )}
+            {server?.copy && (
+              <>
+                <button type="button" className={BUTTON} disabled={blocked} onClick={() => act(api.downloadCopy)}>
+                  {s.download}
+                </button>
+                <button type="button" className={BUTTON} disabled={blocked} onClick={() => setDeleting(server.copy?.upload ?? null)}>
+                  {s.delete}
+                </button>
+              </>
+            )}
+          </>
+        }
+      />
       {making !== null && <NewCopy target={making} run={run} onClose={closeMaking} onStarted={onChanged} />}
       {deleting !== null && (
         <Confirm
@@ -483,7 +491,7 @@ function Copies({ state, onChanged }: { state: State; onChanged: () => Promise<v
           <p>{s.deleteText}</p>
         </Confirm>
       )}
-    </>
+    </Group>
   );
 }
 

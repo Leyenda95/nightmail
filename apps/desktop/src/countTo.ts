@@ -1,10 +1,10 @@
 // A balance that changes counts its way to the new value (the wallet's token, the balance before paying):
 // a short run with a braking curve, each frame written with the same format as the final value. Amounts are
 // base units in decimal strings that may not fit in a `number`, so the steps are `BigInt`. The first value is shown as
-// it is: only a change seen afterwards counts. With the window in the background (`data-quieto`) or the view hidden,
+// it is: only a change seen afterwards counts. With the window hidden (`data-oculta`) or the view hidden,
 // it jumps straight to the end.
 import { useLayoutEffect, useRef, useState } from 'react';
-import { STILL_ATTR } from './stillness.ts';
+import { HIDDEN_ATTR } from './stillness.ts';
 
 /** How long the count lasts. */
 export const COUNT_MS = 600;
@@ -28,7 +28,7 @@ export function countBetween(from: string, to: string, progress: number): string
   return (a + ((b - a) * BigInt(Math.round(progress * SCALE))) / BigInt(SCALE)).toString();
 }
 
-const stillNow = () => document.documentElement.hasAttribute(STILL_ATTR);
+const stillNow = () => document.documentElement.hasAttribute(HIDDEN_ATTR);
 
 /**
  * `value` written with `format`, counting from the previous value when it changes (`moving` while it counts). The first

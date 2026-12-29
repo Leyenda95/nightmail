@@ -11,16 +11,21 @@ import './styles/brand.css'
 import './styles/app.css'
 // The animated drawings (components/dibujos/): only `.dn` classes, inside their own svg.
 import './styles/dibujos.css'
+// The window's own bar (Windows) and the room it takes: after app.css, whose screens it adjusts.
+import './styles/window.css'
 import App from './App.tsx'
 import { prefs } from './prefs.ts'
 import { watchInputModality } from './modality.ts'
 import { watchStillness } from './stillness.ts'
+import { markOwnBar } from './windowBar.ts'
 
+// Before the first paint of the app: the screens leave room for the bar from the start.
+markOwnBar(document.documentElement, navigator.userAgent)
 // The saved theme was already applied by `public/tema.js` before painting; repeated here in case that script never
 // loaded (the store is the authority from now on). With "system" there is no attribute and `tokens.css` follows the
 // machine on its own, also if it changes while the app is open: no need to listen for it.
 prefs.apply()
-// With the window unfocused or hidden, endless animations stop (without a GPU, every frame costs CPU).
+// With the window hidden, endless animations stop.
 watchStillness()
 // The focus ring only shows when the keyboard is in use (modality.ts and the "keyboard-only focus" part of app.css).
 watchInputModality()

@@ -101,11 +101,21 @@ test('a signed date far from the arrival is noticed, a near one or none is not',
   assert.equal(signedFarFromArrival(arrival + SIGNED_DATE_GAP_SECS + 1, arrival), true, 'from the future');
 });
 
+test('a received mail shows one date: the one its sender signed, or the arrival without one', async () => {
+  const { mailDate } = await import('../src/format.ts');
+  assert.equal(mailDate({ signedAt: 100, receivedAt: 160 }), 100);
+  assert.equal(mailDate({ signedAt: null, receivedAt: 160 }), 160);
+  const reader = readFileSync(new URL('../src/screens/Reader.tsx', import.meta.url), 'utf8');
+  assert.equal(reader.match(/nm-meta__fecha/g)?.length, 1);
+});
+
 // The reader's own marks sit in the header, never inside the sender's paper.
-test('the reader frames the paper and keeps the seal next to the address', () => {
+test('the reader frames the paper and keeps the seal in its own header, under the addresses', () => {
   const reader = readFileSync(new URL('../src/screens/Reader.tsx', import.meta.url), 'utf8');
   assert.match(reader, /<p className="nm-papel__cab" aria-hidden="true">/);
-  assert.match(reader, /<SenderMark live=\{live\} domain=\{domain\} \/>\s*<\/span>\s*<\/dd>/);
+  const header = reader.slice(reader.indexOf('<header className="nm-lector__cab">'), reader.indexOf('</header>'));
+  assert.match(header, /<\/dl>\s*<\/div>\s*<SenderMark live=\{live\} domain=\{domain\} \/>/);
+  assert.equal(reader.match(/<SenderMark /g)?.length, 1, 'nowhere else');
   // Mail from outside NightMail: a short mark and an «i» with the explanation.
   assert.match(reader, /<span>\{words\.sealPlainShort\}<\/span>\s*<InfoTip label=\{words\.sealPlainInfo\} text=\{words\.sealPlain\} \/>/);
   // «Llegó sin cifrar» is always in sight, not only behind the «i», and the «i» cannot be read as end to end.

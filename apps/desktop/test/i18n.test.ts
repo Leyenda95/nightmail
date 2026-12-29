@@ -10,7 +10,7 @@ import { LOCALES, prefs } from '../src/prefs.ts';
 
 /** The namespaces. Frozen: the `index.ts` files of `es/` and `en/` are not touched afterwards, so work on
  *  different namespaces can proceed in parallel without clashing. */
-const NAMESPACES = ['errors', 'format', 'status', 'mail', 'screensMail', 'screensPlan', 'onboarding', 'settings', 'slogans'];
+const NAMESPACES = ['errors', 'format', 'status', 'mail', 'screensMail', 'screensPlan', 'onboarding', 'settings', 'slogans', 'window'];
 
 /** Sample arguments to call the dictionary functions (plurals and figures). */
 const SAMPLES = [0, 1, 2, 5, 1000];

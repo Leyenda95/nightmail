@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -60 420 920" preserveAspectRatio="none">
+  <!-- Light theme: the sun coming up over two hills. Drawn sharp: tools/render.mjs blurs it. -->
+  <defs>
+    <linearGradient id="cielo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9c8e6"/>
+      <stop offset=".22" stop-color="#d9dde0"/>
+      <stop offset=".38" stop-color="#f6d3a4"/>
+      <stop offset=".55" stop-color="#ecc9b4"/>
+      <stop offset=".78" stop-color="#b9cddc"/>
+      <stop offset="1" stop-color="#8fb1cb"/>
+    </linearGradient>
+  </defs>
+  <rect x="-60" y="-60" width="460" height="960" fill="url(#cielo)"/>
+  <circle cx="215" cy="290" r="66" fill="#ffd27a" fill-opacity=".9"/>
+  <path fill="#9dbbd2" d="M-60 640C40 580 130 600 210 680S330 700 400 650V900H-60z"/>
+  <path fill="#7ea3bf" d="M-60 770C80 720 200 790 400 740V900H-60z"/>
+</svg>

@@ -1,4 +1,4 @@
-// A panel that opens from a button at the foot of the sidebar ("Estado del servicio", the Settings options). It closes
+// A panel that opens from a button of the sidebar ("Estado del servicio"). It closes
 // on pressing outside its box (the button itself stays inside: it toggles) or with Esc.
 import { useEffect, useRef, useState } from 'react';
 

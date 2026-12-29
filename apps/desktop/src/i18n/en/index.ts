@@ -11,6 +11,7 @@ import screensPlan from './screensPlan.ts';
 import onboarding from './onboarding.ts';
 import settings from './settings.ts';
 import slogans from './slogans.ts';
+import window from './window.ts';
 
 /** All the English texts, with the same shape as Spanish. */
-export const en = { errors, format, status, mail, screensMail, screensPlan, onboarding, settings, slogans } satisfies Messages;
+export const en = { errors, format, status, mail, screensMail, screensPlan, onboarding, settings, slogans, window } satisfies Messages;

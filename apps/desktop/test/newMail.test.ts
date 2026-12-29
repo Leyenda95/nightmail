@@ -23,7 +23,6 @@ import {
   type NoticeRead,
   type NoticeRow,
 } from '../src/newMail.ts';
-import { soundChoices } from '../src/screens/settings.ts';
 
 const round = (stored: number, more: Partial<SyncView> = {}): SyncView => ({ stored, skipped: 0, failed: 0, deferred: 0, fresh: 0, ...more });
 
@@ -447,11 +446,6 @@ test('if the core rejects it (just locked) it plays nowhere, when off it does no
   });
   assert.equal(await off.play(), false);
   assert.equal(asked, 0);
-});
-
-test('Settings: the sound has its two options, on first, with title and text', () => {
-  assert.deepEqual(soundChoices().map((c) => c.value), ['on', 'off']);
-  for (const c of soundChoices()) assert.ok(c.title.trim() && c.text?.trim(), c.value);
 });
 
 test('the Inbox is only watched with the window visible and focused', () => {

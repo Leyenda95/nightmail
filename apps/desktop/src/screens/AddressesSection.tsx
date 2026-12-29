@@ -14,7 +14,6 @@ import { STAGGER_ANIMATION, staggerEnds, staggerStyle, useStagger } from '../mot
 import { classes } from '../pieces.ts';
 import { t } from '../i18n/index.ts';
 import { neighbor, NEW_NAME_ID, type NavAction } from '../nav.ts';
-import { addressesNote } from '../sidebar.ts';
 import type { CoreEvents } from '../useCoreEvents.ts';
 import { AbandonAddressDialog } from './AbandonAddressDialog.tsx';
 import { ErrorAviso } from './common.tsx';
@@ -228,7 +227,7 @@ export function AddressesSection({ events, onLoaded, reloadKey, onNav, onChanged
               <span className="text-monospace">{addresses.length}</span>
             </div>
             {addresses.length === 0 ? (
-              <p className="nm-suave">{addressesNote(0)}</p>
+              <p className="nm-suave">{t().mail.noAddresses}</p>
             ) : (
               <ul
                 className={classes('nm-filas', stagger.on && 'nm-escalona')}
