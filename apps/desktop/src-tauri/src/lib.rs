@@ -195,10 +195,22 @@ fn build_app(
     Ok((Arc::new(App::new(config, sidecar, transport, sink)), lock))
 }
 
+/// Tells the UI why the app does not close yet, so it asks (`ExitDialog.tsx`), and brings the window to the front: closed
+/// from the taskbar it may be minimized or behind others, and the question would be asked where nobody sees it.
+fn ask_in_window(handle: &AppHandle, busy: BusyKind) {
+    let _ = handle.emit(EVENT, AppEvent::ExitDeferred { busy });
+    for window in handle.webview_windows().values() {
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        let _ = window.set_focus();
+    }
+}
+
 /// Shutdown waits while a wallet operation is in flight (`busy` says which kind): the UI is notified, asks whether to
 /// close now anyway (`commands::confirm_exit`), and otherwise the app exits once it finishes.
 fn exit_when_idle(handle: &AppHandle, busy: BusyKind, finish: impl FnOnce() + Send + 'static) {
-    let _ = handle.emit(EVENT, AppEvent::ExitDeferred { busy });
+    ask_in_window(handle, busy);
     let handle = handle.clone();
     tauri::async_runtime::spawn(async move {
         // Any profile: the open one or one finishing in the background. Whatever the user chose meanwhile, as before:
@@ -217,7 +229,7 @@ fn exit_when_idle(handle: &AppHandle, busy: BusyKind, finish: impl FnOnce() + Se
 async fn ask_before_exit(handle: &AppHandle, window: &tauri::Window) {
     let state = handle.state::<AppState>();
     if state.unsent_pending().await {
-        let _ = handle.emit(EVENT, AppEvent::ExitDeferred { busy: BusyKind::Sending });
+        ask_in_window(handle, BusyKind::Sending);
     } else {
         state.let_close();
         let _ = window.close();
