@@ -2,9 +2,6 @@
 # whoever downloads them can check them (README, «Check a download»). Then sign it offline (release-sign.sh sign) and
 # upload SHA256SUMS.txt and SHA256SUMS.txt.sig with the other files.
 #
-# Before that it writes THIRD-PARTY-LICENSES.txt there, the licenses of what is built into the exe (app-licenses.mjs):
-# they have to be published with it. So run it from the checkout the exe was built from.
-#
 # Every .exe in the folder is first checked with check-release-exe.ps1: one that names the account or
 # the folders of the computer that built it stops here, before anything is hashed.
 #
@@ -25,9 +22,6 @@ if (-not $Dir) {
 }
 if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { Write-Host "ERROR: no folder $Dir"; exit 1 }
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
-
-& node.exe (Join-Path $PSScriptRoot 'app-licenses.mjs') (Join-Path $Dir 'THIRD-PARTY-LICENSES.txt')
-if ($LASTEXITCODE -ne 0) { Write-Host 'ERROR: the licenses of the app could not be written: not hashed.'; exit 1 }
 
 $files = @(Get-ChildItem -LiteralPath $Dir -File |
     Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' -and $_.Extension -ne '.log' } |

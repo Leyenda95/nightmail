@@ -3,7 +3,7 @@
 #
 #   bash tools/dev/up.sh
 #
-# One-time setup first: npm ci, compile the contracts and deploy them to the devnet (see README).
+# One-time setup first: npm ci, compile the contracts and deploy them to the devnet (see DEVELOPMENT.md).
 # Logs go to .data/dev/payer.log and .data/dev/server.log; .data/dev/run.env gets the PIDs and the
 # receipt key fingerprint the app needs (NIGHTMAIL_ISSUER_RECEIPT_KEY). Stop it with tools/dev/down.sh.
 set -uo pipefail

@@ -3,9 +3,9 @@
 //
 //   node tools/dev/app-licenses.mjs <file>
 //
-// kit.ps1 puts it in the kit and release-sums.ps1 next to the executable of a release. Run it in the checkout the
-// executable was built from: it needs its npm ci, Cargo (with the libraries of Cargo.lock, which it downloads if they
-// are missing) and vendor/base-styles. It fails if a library has no license text.
+// kit.ps1 puts it in the kit. Run it in the checkout the executable was built from: it needs its npm ci, Cargo (with the
+// libraries of Cargo.lock, which it downloads if they are missing) and vendor/base-styles. It fails if a library has no
+// license text.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';

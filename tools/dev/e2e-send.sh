@@ -42,7 +42,7 @@ up() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 for port in 9944 8088 6300 8788 8789; do
   up "$port" || { echo "ERROR: nothing on 127.0.0.1:$port. Start the stack first: bash tools/dev/up.sh"; exit 1; }
 done
-[ -f .data/operator/undeployed/contracts.json ] || { echo "ERROR: no contracts deployed on the devnet (see README)."; exit 1; }
+[ -f .data/operator/undeployed/contracts.json ] || { echo "ERROR: no contracts deployed on the devnet (see DEVELOPMENT.md)."; exit 1; }
 
 if [ -z "${NIGHTMAIL_ISSUER_RECEIPT_KEY:-}" ]; then
   NIGHTMAIL_ISSUER_RECEIPT_KEY=$(grep -s '^NIGHTMAIL_ISSUER_RECEIPT_KEY=' .data/dev/run.env | cut -d= -f2)

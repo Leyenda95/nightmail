@@ -64,6 +64,6 @@ runs:
         compact update "$COMPILER"
         compact compile "+$COMPILER" --version
 
-    - name: Compile the contracts (with ZK keys, as in the README)
+    - name: Compile the contracts (with ZK keys, as in DEVELOPMENT.md)
       shell: bash
       run: npm run compile -w contracts
